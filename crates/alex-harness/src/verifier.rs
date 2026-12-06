@@ -1,10 +1,11 @@
 //! Fresh-context Visual Verifier (Item 9 — Wave 2 score-jump engine).
 //!
-//! Runs as a clean, bounded side query (`ThinkingLevel::Off`, `temperature=0.0`, `max_tokens=1024`,
+//! Runs as a clean, bounded side query (`ThinkingLevel::Low`, `temperature=0.2`, `max_tokens=2048`,
 //! `disable_tools=true`) right after the deterministic completion gate passes on `--visual-qc` runs.
-//! Directly catches the exact defects that cost 10-20 points in Wave 7 (dark/blank frames, double
-//! tone-mapping before `OutputPass`, broken glass/liquid physical transmission, crude box-primitive
-//! backgrounds, geometry clipping, or active diagnostic bypasses).
+//! Directly catches the exact severe defects that cost 10-20 points in Wave 7 (dark/blank frames,
+//! double tone-mapping before `OutputPass`, broken glass/liquid physical transmission, crude
+//! box-primitive backgrounds, geometry clipping, or active diagnostic bypasses) while preserving
+//! physical optics (mirror reflections, depth parallax) and capping polish to a single round.
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, ChatMessage, ContentPart, RequestOverrides, StreamTurnOpts, ThinkingLevel,
@@ -14,8 +15,10 @@ use serde::Deserialize;
 
 use crate::prompt::REATTACH_BOUNDARY;
 
-pub const DEFAULT_VERIFIER_MAX_REJECTS: u32 = 3;
-pub const MAX_VERIFIER_PNGS: usize = 2;
+pub const DEFAULT_VERIFIER_MAX_REJECTS: u32 = 1;
+pub const MAX_VERIFIER_PNGS: usize = 3;
+pub const VERIFIER_TASK_SNIP_CHARS: usize = 6_000;
+pub const MIN_VERIFIER_HEADROOM_TURNS: u64 = 20;
 
 #[derive(Debug, Clone)]
 pub struct VerifierConfig {
@@ -59,6 +62,10 @@ impl VerifierState {
     }
 
     pub fn record_png(&mut self, label: String, png: StoredPng) {
+        // Never let tight `zoom_image` crops evict full-frame rendered checkpoints from the verifier.
+        if label.contains("#zoom(") {
+            return;
+        }
         self.latest_fresh_pngs.retain(|(l, _)| l != &label);
         self.latest_fresh_pngs.push((label, png));
         if self.latest_fresh_pngs.len() > MAX_VERIFIER_PNGS {
@@ -112,8 +119,9 @@ fn extract_json_object(s: &str) -> Option<&str> {
     (end > start).then_some(&s[start..=end])
 }
 
-/// Run the fresh-context Visual Verifier side query (`ThinkingLevel::Off`, `temp=0.0`, no tools)
-/// with 1 retry on malformed JSON or transport error before falling open as `Unverified`.
+/// Run the fresh-context Visual Verifier side query (`ThinkingLevel::Low`, `temp=0.2`,
+/// `max_tokens=2048`, no tools) with 1 retry on malformed JSON or transport error before falling
+/// open as `Unverified`.
 pub async fn run_visual_verifier(
     client: &AlexLlmClient,
     state: &mut VerifierState,
@@ -126,21 +134,26 @@ pub async fn run_visual_verifier(
         };
     }
 
-    let sys = "You are an independent, strict Visual QC Verifier reviewing fresh rendered PNG checkpoints from a 3D/graphics coding agent.\n\
-        Inspect the ACTUAL pixels carefully for defects that degrade realism:\n\
-        1. Blank, black, blown-out, or overly dark/muddy frames (including double tone-mapping artifacts from `#include <tonemapping_fragment>` / `<colorspace_fragment>` inside custom shaders feeding an `EffectComposer` with `OutputPass`).\n\
-        2. Broken glass/liquid physical transmission, opaque fogged windows, missing reflections/refraction, or dead flat lighting.\n\
-        3. Crude untextured box primitives in foreground/background, broken geometry, z-fighting, or leftover diagnostic bypasses/debug overlays.\n\
+    let sys = "You are an independent, calibrated Visual QC Verifier reviewing fresh full-frame rendered PNG checkpoints from a 3D/graphics coding agent.\n\
+        Read the full `<task>` visual and physical specification carefully before judging.\n\
+        Approve visually coherent scenes that satisfy the task specification and are free of severe defects — do not reject for minor aesthetic preferences.\n\
+        ONLY reject for unmistakable severe visual defects:\n\
+        1. Blank, pitch-black, blown-out, or severely dark/muddy frames (including double tone-mapping artifacts from `#include <tonemapping_fragment>` / `<colorspace_fragment>` inside custom shaders feeding an `EffectComposer` with `OutputPass`).\n\
+        2. Exploded, severely clipped, or broken geometry, heavy z-fighting, completely missing hero subject, or leftover diagnostic bypasses/debug overlays.\n\
+        3. Solid opaque liquid/glass where physical transmission/refraction is required, or crude flat unlit untextured box primitives.\n\
+        NEVER overrule physical optics:\n\
+        - Mirror and glass reflections of interior signs/objects ARE horizontally flipped — that is physically correct.\n\
+        - Background objects, doors, or lights visible behind foreground props or through glass are depth parallax, not opaque artifacts or defects.\n\
         Respond with ONLY a single JSON object and nothing else:\n\
         {\"decision\": \"approve\" | \"reject\", \"reason\": \"<concise, concrete pixel-level rationale>\"}";
 
-    let task_snip: String = task_summary.chars().take(1_500).collect();
+    let task_snip: String = task_summary.chars().take(VERIFIER_TASK_SNIP_CHARS).collect();
     let answer_snip: String = agent_final_answer.chars().take(1_200).collect();
 
     let mut user_parts = vec![
         ContentPart::Text(format!(
             "<verifier_evidence>\n<task>\n{task_snip}\n</task>\n<agent_claim>\n{answer_snip}\n</agent_claim>\n</verifier_evidence>\n\
-             Inspect the fresh rendered PNG checkpoint(s) below and return your strict JSON verdict."
+             Inspect the fresh full-frame rendered PNG checkpoint(s) below and return your calibrated JSON verdict."
         )),
         ContentPart::Text(REATTACH_BOUNDARY.to_string()),
     ];
@@ -160,9 +173,9 @@ pub async fn run_visual_verifier(
     ];
     let opts = StreamTurnOpts {
         overrides: RequestOverrides {
-            thinking_override: Some(ThinkingLevel::Off),
-            temperature_override: Some(0.0),
-            max_tokens_override: Some(1_024),
+            thinking_override: Some(ThinkingLevel::Low),
+            temperature_override: Some(0.2),
+            max_tokens_override: Some(2_048),
             disable_tools: true,
         },
         replay_after_deltas: false,
@@ -230,18 +243,46 @@ mod tests {
         assert_eq!(parse_verifier_decision("looks good to me"), None);
     }
 
+    #[test]
+    fn record_png_skips_zoom_crops_and_retains_three_full_frames() {
+        let mut state = VerifierState::new(VerifierConfig::for_visual_qc(true, false));
+        assert_eq!(state.config.max_rejects, 1);
+        assert_eq!(MAX_VERIFIER_PNGS, 3);
+
+        state.record_png("shot_t0.png".into(), sample_png());
+        state.record_png("shot_t1.png".into(), sample_png());
+        state.record_png("shot_t1.png#zoom(100,100,400,400,2x)".into(), sample_png());
+        state.record_png("shot_t2.png".into(), sample_png());
+        state.record_png("shot_t2.png#zoom(200,200,500,500,3x)".into(), sample_png());
+
+        let labels: Vec<&str> = state.latest_fresh_pngs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels, vec!["shot_t0.png", "shot_t1.png", "shot_t2.png"]);
+
+        // Fourth full-frame shot evicts oldest full frame, keeping the 3 latest checkpoints.
+        state.record_png("shot_t3.png".into(), sample_png());
+        let labels2: Vec<&str> = state.latest_fresh_pngs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(labels2, vec!["shot_t1.png", "shot_t2.png", "shot_t3.png"]);
+    }
+
     #[tokio::test]
     async fn verifier_retries_malformed_once_then_fails_open_unverified() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let long_task = format!("{}MIRRORED_OPEN_SIGN_PHYSICS_SPEC", "x".repeat(3_200));
         let server = tokio::spawn(async move {
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 16384];
+                let mut buf = vec![0u8; 32768];
                 let n = s.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.contains("\"enable_thinking\":false"), "verifier must run thinking=off");
-                assert!(req.contains("\"temperature\":0.0"), "verifier must run temp=0.0");
+                assert!(req.contains("\"enable_thinking\":true"), "verifier must run thinking=low");
+                assert!(req.contains("\"reasoning_effort\":\"low\""), "verifier must set reasoning_effort=low");
+                assert!(req.contains("\"temperature\":0.2"), "verifier must run temp=0.2");
+                assert!(req.contains("\"max_tokens\":2048"), "verifier must set max_tokens=2048");
+                assert!(
+                    req.contains("MIRRORED_OPEN_SIGN_PHYSICS_SPEC"),
+                    "verifier must preserve task specs beyond 1500 chars (up to 6000)"
+                );
                 let body = "data: {\"choices\":[{\"delta\":{\"content\":\"not json\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -257,7 +298,7 @@ mod tests {
         let mut state = VerifierState::new(VerifierConfig::for_visual_qc(true, false));
         state.record_png("shot.png".into(), sample_png());
 
-        let verdict = run_visual_verifier(&client, &mut state, "Rain window", "Done").await;
+        let verdict = run_visual_verifier(&client, &mut state, &long_task, "Done").await;
         server.await.unwrap();
         assert!(matches!(verdict, VerifierDecision::Unverified { .. }));
         assert_eq!(state.calls, 2);

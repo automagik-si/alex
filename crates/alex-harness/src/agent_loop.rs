@@ -31,7 +31,9 @@ use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
 use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
 };
-use crate::verifier::{VerifierConfig, VerifierDecision, VerifierState, run_visual_verifier};
+use crate::verifier::{
+    MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierState, run_visual_verifier,
+};
 
 pub const DEFAULT_MAX_TURNS: u64 = 120;
 pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
@@ -591,54 +593,74 @@ fn run_loop<'a>(
             }
 
             // Fresh-context Visual Verifier (runs ONLY after deterministic completion gate passes).
+            // Skip (auto-approve with note) when fewer than `MIN_VERIFIER_HEADROOM_TURNS` remain
+            // so the agent is never forced into a mid-refactor cutoff at `max_turns`.
             if verifier.config.enabled && !verifier.latest_fresh_pngs.is_empty() {
-                match run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await {
-                    VerifierDecision::Approve { reason } => {
-                        log.write_record(&json!({
-                            "type": "visual_verifier",
-                            "ts_utc_ms": utc_ms(),
-                            "turn": turn,
-                            "decision": "approve",
-                            "reason": reason,
-                            "prefill_tokens": verifier.prefill_tokens,
-                        }));
-                    }
-                    VerifierDecision::Unverified { reason } => {
-                        log.write_record(&json!({
-                            "type": "visual_verifier",
-                            "ts_utc_ms": utc_ms(),
-                            "turn": turn,
-                            "decision": "unverified",
-                            "reason": reason,
-                            "prefill_tokens": verifier.prefill_tokens,
-                        }));
-                    }
-                    VerifierDecision::Reject { reason } => {
-                        log.write_record(&json!({
-                            "type": "visual_verifier",
-                            "ts_utc_ms": utc_ms(),
-                            "turn": turn,
-                            "decision": "reject",
-                            "rejects": verifier.rejects,
-                            "reason": reason,
-                            "prefill_tokens": verifier.prefill_tokens,
-                        }));
-                        if (verifier.rejects as u32) >= verifier.config.max_rejects {
-                            status = "verifier_rejected".to_string();
-                            break;
+                let remaining_turns = opts.max_turns.saturating_sub(turn);
+                if remaining_turns < MIN_VERIFIER_HEADROOM_TURNS {
+                    verifier.status = "skipped_low_headroom".to_string();
+                    log.write_record(&json!({
+                        "type": "visual_verifier",
+                        "ts_utc_ms": utc_ms(),
+                        "turn": turn,
+                        "decision": "skipped_low_headroom",
+                        "remaining_turns": remaining_turns,
+                        "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
+                        "reason": format!(
+                            "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
+                        ),
+                        "prefill_tokens": verifier.prefill_tokens,
+                    }));
+                } else {
+                    match run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await {
+                        VerifierDecision::Approve { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "approve",
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
                         }
-                        let msg = format_user_turn_with_context(
-                            &[format!(
-                                "<visual_verifier_feedback attempt=\"{}/{}\">\n{reason}\n</visual_verifier_feedback>",
-                                verifier.rejects, verifier.config.max_rejects
-                            )],
-                            "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect above, render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
-                        );
-                        messages.push(ChatMessage::user_text(msg));
-                        if turn == opts.max_turns {
-                            status = "max_turns_reached".to_string();
+                        VerifierDecision::Unverified { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "unverified",
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
                         }
-                        continue;
+                        VerifierDecision::Reject { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "reject",
+                                "rejects": verifier.rejects,
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
+                            // Allow up to `max_rejects` polish rounds (default: 1 single high-leverage round).
+                            if (verifier.rejects as u32) > verifier.config.max_rejects {
+                                status = "verifier_rejected".to_string();
+                                break;
+                            }
+                            let msg = format_user_turn_with_context(
+                                &[format!(
+                                    "<visual_verifier_feedback attempt=\"{}/{}\">\n{reason}\n</visual_verifier_feedback>",
+                                    verifier.rejects, verifier.config.max_rejects
+                                )],
+                                "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect above, render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
+                            );
+                            messages.push(ChatMessage::user_text(msg));
+                            if turn == opts.max_turns {
+                                status = "max_turns_reached".to_string();
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -753,7 +775,10 @@ fn run_loop<'a>(
             log.record_tool_result(turn, &tc.id, &tc.name, out.ok, out.output.len(), png_sha.as_deref());
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
-                verifier.record_png(label.clone(), png.clone());
+                // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
+                if tc.name != "zoom_image" && !label.contains("#zoom(") {
+                    verifier.record_png(label.clone(), png.clone());
+                }
                 pending_pngs.push((label, png));
             }
             let msg = ChatMessage::Tool {
@@ -1920,58 +1945,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn valid_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let rgba = vec![128u8; (w as usize) * (h as usize) * 4];
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        out
+    }
+
     #[tokio::test]
-    async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_off() {
+    async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_low() {
         let dir = std::env::temp_dir().join(format!("alex-loop-verifier-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("shot1.png"), minimal_png(1280, 720)).unwrap();
-        std::fs::write(ws.join("shot2.png"), minimal_png(1280, 720)).unwrap();
+        std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+        std::fs::write(ws.join("shot2.png"), valid_png_bytes(128, 128)).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            // Turn 1: write scene v1 + view shot1.png
+            // Turn 1: write scene v1 + view shot1.png + zoom_image crop (crop must reach agent, NOT verifier!)
             let (mut s, _) = listener.accept().await.unwrap();
             let _ = read_body(&mut s).await;
             send_sse(
                 &mut s,
                 concat!(
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}},{\"index\":2,\"id\":\"z1\",\"type\":\"function\",\"function\":{\"name\":\"zoom_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\",\\\"x1\\\":100,\\\"y1\\\":100,\\\"x2\\\":500,\\\"y2\\\":500,\\\"scale\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
                     "data: [DONE]\n\n"
                 ),
             )
             .await;
 
-            // Turn 2: model attempts completion -> gate passes -> triggers Fresh-Context Visual Verifier!
+            // Turn 2: model sees BOTH full shot1.png AND real zoom crop, then attempts completion -> gate passes -> Verifier!
             let (mut s, _) = listener.accept().await.unwrap();
-            let _ = read_body(&mut s).await;
+            let req2 = read_body(&mut s).await;
+            let req2_dump = serde_json::to_string(&req2).unwrap();
+            assert!(
+                req2_dump.contains("shot1.png#zoom("),
+                "zoom_image must succeed and attach crop inline to agent conversation: {req2_dump}"
+            );
             send_sse(
                 &mut s,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"v1 ready\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             )
             .await;
 
-            // Verifier call 1: MUST run thinking=off, temp=0.0, no tools, fresh 2-msg context w/ shot1.png -> REJECT!
+            // Verifier call 1: MUST run thinking=low, temp=0.2, max_tokens=2048, no tools, fresh 2-msg context w/ full shot1.png only (no #zoom crop) -> REJECT!
             let (mut s, _) = listener.accept().await.unwrap();
             let vreq1 = read_body(&mut s).await;
-            assert_eq!(vreq1["chat_template_kwargs"]["enable_thinking"], false);
-            assert_eq!(vreq1["chat_template_kwargs"]["reasoning_effort"], "off");
-            assert_eq!(vreq1["temperature"], 0.0);
+            assert_eq!(vreq1["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(vreq1["chat_template_kwargs"]["reasoning_effort"], "low");
+            assert_eq!(vreq1["temperature"], 0.2);
+            assert_eq!(vreq1["max_tokens"], 2048);
             assert!(vreq1.get("tools").is_none());
             assert_eq!(vreq1["messages"].as_array().unwrap().len(), 2);
+            let vdump1 = serde_json::to_string(&vreq1).unwrap();
+            assert!(vdump1.contains("shot1.png") && !vdump1.contains("#zoom("), "zoom crop must NOT enter verifier: {vdump1}");
             send_sse(
                 &mut s,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"double tonemapped dark glass\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n",
             )
             .await;
 
-            // Turn 3: model receives <visual_verifier_feedback>, fixes scene v2 + views shot2.png
+            // Turn 3: model receives <visual_verifier_feedback attempt="1/1">, fixes scene v2 + views shot2.png
             let (mut s, _) = listener.accept().await.unwrap();
             let req3 = read_body(&mut s).await;
             let last = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
-            assert!(last.contains("<visual_verifier_feedback") && last.contains("double tonemapped dark glass"), "{last}");
+            assert!(
+                last.contains("<visual_verifier_feedback attempt=\"1/1\">") && last.contains("double tonemapped dark glass"),
+                "{last}"
+            );
             send_sse(
                 &mut s,
                 concat!(
@@ -2017,7 +2063,7 @@ mod tests {
             visual_verifier: true,
             check_cmd: Some("grep -q 'ok v' scene.js".into()),
             in_realism_bench: false,
-            max_turns: 8,
+            max_turns: 30,
             max_parallel: 2,
             view_mode: ViewMode::Quiet,
         })
@@ -2031,6 +2077,70 @@ mod tests {
         assert_eq!(report.verifier_rejects, 1);
         assert_eq!(report.verifier_status, "approved");
         assert_eq!(report.verifier_prefill_tokens, 2_850);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn visual_verifier_skips_when_remaining_turns_below_headroom() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-verifier-headroom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("shot1.png"), minimal_png(1280, 720)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: write scene + view shot1.png
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model stops with only 8 turns remaining (< 20 headroom) -> verifier MUST NOT be called!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done cleanly\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "verifier-headroom-test".into(),
+            prompt: "Build scene".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: true,
+            visual_verifier: true,
+            check_cmd: Some("grep -q 'ok v1' scene.js".into()),
+            in_realism_bench: false,
+            max_turns: 10,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.visual_qc_passed);
+        assert_eq!(report.verifier_calls, 0);
+        assert_eq!(report.verifier_rejects, 0);
+        assert_eq!(report.verifier_status, "skipped_low_headroom");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

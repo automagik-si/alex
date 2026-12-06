@@ -69,8 +69,13 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
              2. Call `view_image` on the fresh rendered PNGs and use `zoom_image` (normalized 0..1000 bbox) whenever fine details (droplets, glass refraction, aliasing, banding, reflections) need lossless pixel-level inspection.\n\
              3. When using Three.js `EffectComposer` with `OutputPass`, avoid duplicate `#include <tonemapping_fragment>` / `#include <colorspace_fragment>` inside custom `ShaderMaterial`s that already render into the composer, and verify physical glass/liquid transmission stays intact.\n\
              4. Run `realism-bench check` after your final edit and confirm exit_code=0.\n\
-             5. Time-box debugging: cap any single bisect to at most 5 turns, never leave temporary diagnostic bypasses active, and reserve your final 10 turns for holistic polish and a clean final check.",
+             5. Time-box debugging: cap any single bisect to at most 5 turns, never leave temporary diagnostic bypasses active, and finish polish with >=15 turns headroom.",
         );
+        if profile.enable_subagents {
+            s.push_str(
+                "\n6. Parallel visual polish: after inspecting rendered checkpoints and `zoom_image` crops, if 2+ modules need visual fixes, delegate parallel polish subagents (`spawn_agent` with disjoint file ownership) instead of serial Lead edits.",
+            );
+        }
     }
 
     s
@@ -170,6 +175,24 @@ mod tests {
         let worker = build_worker_system_prompt("shader-rain", "Shader Worker");
         assert!(worker.contains("`shader-rain`"));
         assert!(!worker.contains("Parallel orchestration"));
+
+        let qc_with_sub = build_system_prompt(PromptProfile {
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: true,
+            has_completion_gate: true,
+        });
+        assert!(qc_with_sub.contains("Parallel visual polish"));
+        assert!(qc_with_sub.contains(">=15 turns headroom"));
+
+        let qc_no_sub = build_system_prompt(PromptProfile {
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: true,
+            has_completion_gate: true,
+        });
+        assert!(!qc_no_sub.contains("spawn_agent"));
+        assert!(qc_no_sub.contains(">=15 turns headroom"));
     }
 
     #[test]
