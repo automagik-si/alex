@@ -28,10 +28,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, ContextOverflowError, DEFAULT_BASE_URL,
-    DEFAULT_MODEL, StreamEvent, ThinkingLevel, TokenUsage, compute_tok_s,
-    default_context_window_for_model, default_max_tokens_for_model, estimate_messages_tokens,
-    resolve_api_key_with_source,
+    AlexLlmClient, AlexLlmConfig, ChatMessage, DEFAULT_BASE_URL, DEFAULT_MODEL, LlmError,
+    StreamEvent, ThinkingLevel, TokenUsage, compute_tok_s, default_context_window_for_model,
+    default_max_tokens_for_model, estimate_messages_tokens, resolve_api_key_with_source,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::deploy::{CONTEXT_NONE, InstanceIdentity};
@@ -46,7 +45,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
-use crate::agent_loop::{DEFAULT_MAX_TURNS, compact_messages_tiered, default_system_prompt};
+use crate::agent_loop::{DEFAULT_MAX_TURNS, default_system_prompt};
+use crate::compaction::compact_messages_tiered_async;
 use crate::host::token as load_or_create_token;
 use crate::tools::{ToolContext, tool_definitions};
 
@@ -785,7 +785,15 @@ impl Daemon {
             let est_before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
             let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
             if est_before >= proactive_threshold && messages.len() > 6 {
-                let stage = compact_messages_tiered(&mut messages, &tools, effective_ctx_window, false);
+                let stage = compact_messages_tiered_async(
+                    &client,
+                    &mut messages,
+                    &tools,
+                    effective_ctx_window,
+                    false,
+                    &self.cfg.data_dir.join("journal.jsonl"),
+                )
+                .await;
                 let est_after = estimate_messages_tokens(&messages, &tools);
                 known_input_tokens = est_after;
                 last_clean_len = messages.len();
@@ -857,19 +865,22 @@ impl Daemon {
                         break r;
                     }
                     Err(err) => {
-                        if let Some(ov) = err.downcast_ref::<ContextOverflowError>()
+                        if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
                             && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
                         {
                             emergency_attempts += 1;
                             if let Some(max_ctx) = ov.max_context {
                                 effective_ctx_window = (max_ctx as u32).max(4_096);
                             }
-                            let stage = compact_messages_tiered(
+                            let stage = compact_messages_tiered_async(
+                                &client,
                                 &mut messages,
                                 &tools,
                                 effective_ctx_window,
                                 emergency_attempts >= 2,
-                            );
+                                &self.cfg.data_dir.join("journal.jsonl"),
+                            )
+                            .await;
                             let after = estimate_messages_tokens(&messages, &tools);
                             known_input_tokens = after;
                             last_clean_len = messages.len();

@@ -1,6 +1,7 @@
 //! Automagik-native append-only agent loop with Full-Think replay, native lossless PNG vision,
 //! parallel N-slot subagent orchestration, and mandatory Visual QC loop gating.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,8 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, ContextOverflowError, GatewayHeaders, StreamEvent, TokenUsage,
-    ToolCall, compute_tok_s, estimate_messages_tokens,
+    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, GatewayHeaders, LlmError, RequestOverrides, StreamEvent,
+    StreamTurnOpts, TokenUsage, ToolCall, compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use alex_protocol::utc_ms;
@@ -18,14 +19,26 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+use crate::compaction::{compact_messages_tiered_async, enforce_image_working_set};
+use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
+use crate::prompt::{
+    PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt, build_worker_system_prompt,
+    format_user_turn_with_context,
+};
 use crate::session_log::{OrchestrationStats, SessionLog};
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
+use crate::turn_guard::{
+    RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
+};
+use crate::verifier::{
+    MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierState, run_visual_verifier,
+};
 
 pub const DEFAULT_MAX_TURNS: u64 = 120;
 pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
 pub const DEFAULT_MAX_PARALLEL: usize = 6;
-const MAX_VISUAL_QC_NUDGES: u32 = 3;
+const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
 /// Trigger proactive context compaction when estimated/measured input reaches 78% of context window
 /// (staying strictly append-only below 78% so RadixAttention keeps 99-100% KV cache hit).
 const PROACTIVE_COMPACT_PCT: u64 = 78;
@@ -42,6 +55,9 @@ pub struct RunConfig {
     pub enable_tools: bool,
     pub enable_subagents: bool,
     pub visual_qc: bool,
+    pub visual_verifier: bool,
+    pub check_cmd: Option<String>,
+    pub in_realism_bench: bool,
     pub max_turns: u64,
     pub max_parallel: usize,
     pub view_mode: ViewMode,
@@ -88,59 +104,35 @@ pub struct RunReport {
     pub usage: TokenUsage,
     pub orchestration: OrchestrationStats,
     pub visual_qc_passed: bool,
+    #[serde(default)]
+    pub gate_checked: bool,
+    #[serde(default)]
+    pub gate_blocks: u64,
+    #[serde(default)]
+    pub transport_retries: u64,
+    #[serde(default)]
+    pub media_degraded: bool,
+    #[serde(default, skip_serializing_if = "TurnRetryStats::is_empty")]
+    pub turn_retries: TurnRetryStats,
+    #[serde(default)]
+    pub verifier_calls: u64,
+    #[serde(default)]
+    pub verifier_rejects: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verifier_status: String,
+    #[serde(default)]
+    pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
     pub session_log: String,
 }
 
-#[derive(Default)]
-struct VisualQcState {
-    edits_count: u64,
-    last_edit_turn: Option<u64>,
-    last_check_pass_turn: Option<u64>,
-    last_png_inspect_turn: Option<u64>,
-    pngs_inspected: u64,
-    nudges: u32,
-}
-
-impl VisualQcState {
-    fn missing_requirements(&self) -> Vec<&'static str> {
-        if self.edits_count == 0 {
-            return vec![];
-        }
-        let mut missing = Vec::new();
-        let edit_turn = self.last_edit_turn.unwrap_or(0);
-        if self.last_png_inspect_turn.is_none_or(|t| t < edit_turn) {
-            missing.push("render fresh checkpoint PNG(s) (e.g. `realism-bench shot`) and visually inspect them inline using `view_image` after your latest edit");
-        }
-        if self.last_check_pass_turn.is_none_or(|t| t < edit_turn) {
-            missing.push("run `realism-bench check` and verify it exits with code 0 after your latest edit");
-        }
-        missing
-    }
-}
-
 pub fn default_system_prompt(visual_qc: bool, enable_subagents: bool) -> String {
-    let mut s = String::from(
-        "You are Alex Harness, an Automagik-native engineering agent running on Qwen4.\n\
-         Work methodically, keep code clean and modular, and verify every change with real tool output.\n\
-         Prefer targeted reads (`read` with offset/limit) and concise edits (`edit`) over dumping huge files.\n\
-         Keep setup/discovery reasoning brief (do not overthink trivial shell or file-read steps); save deep thinking for architecture, shaders, physics, and visual debugging.",
-    );
-    if enable_subagents {
-        s.push_str(
-            "\n\nParallel Orchestration: For multi-module tasks, decompose independent modules/shaders/files and delegate them concurrently in a SINGLE batched `spawn_agent` tool call (`tasks: [...]`) so parallel workers absorb churn in fresh contexts while your orchestrator context stays lean.",
-        );
-    }
-    if visual_qc {
-        s.push_str(
-            "\n\nMandatory Visual QC Gate: Before concluding after editing scene/visual code, you MUST:\n\
-             1. Render checkpoint PNG shots (e.g. `realism-bench shot --t ...` including off-rail angles).\n\
-             2. Call `view_image` directly on the rendered PNG files to inspect real lossless pixels yourself and fix any visual artifacts, dark frames, geometry glitches, or lighting flaws.\n\
-             3. Run `realism-bench check` after your final edit and verify it passes with exit_code=0.\n\
-             4. Time-box debugging: cap any single visual bisect to at most 5 turns (never leave temporary diagnostic bypasses active); reserve your final 10 turns for holistic polish and a clean final `realism-bench check`.",
-        );
-    }
-    s
+    build_system_prompt(PromptProfile {
+        enable_tools: true,
+        enable_subagents,
+        visual_qc,
+        has_completion_gate: visual_qc,
+    })
 }
 
 /// Run the top-level Automagik-native agent loop (headless or single-turn eval).
@@ -158,10 +150,24 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
     let spill_dir = session_log.subagents_dir().join("tool-outputs");
     let tool_ctx = Arc::new(ToolContext::new(cfg.workspace.clone(), spill_dir, media)?);
 
-    let system = cfg
-        .system_prompt
-        .clone()
-        .unwrap_or_else(|| default_system_prompt(cfg.visual_qc, cfg.enable_tools && cfg.enable_subagents));
+    let gate_cfg = GateConfig::for_run(
+        cfg.enable_tools,
+        cfg.visual_qc,
+        cfg.check_cmd.clone(),
+        cfg.in_realism_bench,
+    );
+    let verifier_cfg = VerifierConfig::for_visual_qc(cfg.visual_qc && cfg.enable_tools, !cfg.visual_verifier);
+
+    let system = cfg.system_prompt.clone().unwrap_or_else(|| {
+        build_system_prompt(PromptProfile {
+            enable_tools: cfg.enable_tools,
+            enable_subagents: cfg.enable_tools && cfg.enable_subagents,
+            visual_qc: cfg.visual_qc,
+            has_completion_gate: gate_cfg.enabled,
+        })
+    });
+
+    let initial_user_prompt = build_initial_user_message(&cfg.workspace, cfg.enable_tools, &cfg.prompt);
 
     let sem = Arc::new(Semaphore::new(cfg.max_parallel.max(1)));
     let outcome = run_loop(
@@ -170,10 +176,12 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         session_log.clone(),
         LoopOpts {
             system_prompt: system,
-            user_prompt: cfg.prompt.clone(),
+            user_prompt: initial_user_prompt,
+            raw_task_prompt: cfg.prompt.clone(),
             enable_tools: cfg.enable_tools,
             allow_subagents: cfg.enable_tools && cfg.enable_subagents,
-            visual_qc: cfg.visual_qc,
+            gate: gate_cfg,
+            verifier: verifier_cfg,
             max_turns: cfg.max_turns.max(1),
             agent_label: "orchestrator".to_string(),
             view: view.clone(),
@@ -219,6 +227,15 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         usage: outcome.usage,
         orchestration: outcome.orch,
         visual_qc_passed: outcome.visual_qc_passed,
+        gate_checked: outcome.gate_checked,
+        gate_blocks: outcome.gate_blocks,
+        transport_retries: outcome.transport_retries,
+        media_degraded: outcome.media_degraded,
+        turn_retries: outcome.turn_retries,
+        verifier_calls: outcome.verifier_calls,
+        verifier_rejects: outcome.verifier_rejects,
+        verifier_status: outcome.verifier_status,
+        verifier_prefill_tokens: outcome.verifier_prefill_tokens,
         pngs_inspected: outcome.pngs_inspected,
         session_log: session_log.path().display().to_string(),
     };
@@ -252,9 +269,11 @@ fn summarize_run_latency(
 pub(crate) struct LoopOpts {
     pub system_prompt: String,
     pub user_prompt: String,
+    pub raw_task_prompt: String,
     pub enable_tools: bool,
     pub allow_subagents: bool,
-    pub visual_qc: bool,
+    pub gate: GateConfig,
+    pub verifier: VerifierConfig,
     pub max_turns: u64,
     pub agent_label: String,
     pub view: LiveView,
@@ -272,6 +291,15 @@ pub(crate) struct LoopOutcome {
     pub usage: TokenUsage,
     pub orch: OrchestrationStats,
     pub visual_qc_passed: bool,
+    pub gate_checked: bool,
+    pub gate_blocks: u64,
+    pub transport_retries: u64,
+    pub media_degraded: bool,
+    pub turn_retries: TurnRetryStats,
+    pub verifier_calls: u64,
+    pub verifier_rejects: u64,
+    pub verifier_status: String,
+    pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
     pub turn_latencies: Vec<TurnLatency>,
 }
@@ -307,25 +335,44 @@ pub(crate) fn run_loop_on_messages<'a>(
 
     let mut total_usage = TokenUsage::default();
     let mut orch = OrchestrationStats::default();
-    let mut qc = VisualQcState::default();
+    let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
+    let mut verifier = VerifierState::new(opts.verifier.clone());
+    let mut turn_guard = TurnGuardState::default();
+    let mut last_seen_digest = gate.initial_digest.digest.clone();
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
     let mut status = "completed".to_string();
     let mut turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
     let mut effective_ctx_window = client.config.context_window;
+    let mut transport_retries: u64 = 0;
+    let mut media_degraded = false;
 
     for turn in 1..=opts.max_turns {
         turns = turn;
 
+        // Enforce live image working-set cap (>8 PNGs or >20% window -> keep 3 newest).
+        let folded_imgs = enforce_image_working_set(messages, effective_ctx_window);
+        if folded_imgs > 0 {
+            *known_input_tokens = estimate_messages_tokens(messages, &tools);
+        }
+
         // Proactive context management: stay 100% append-only below 78% of context window
-        // (preserving 99-100% RadixAttention KV cache), then fold old PNGs/tool outputs or
-        // compact middle history before hitting context limits.
+        // (preserving 99-100% RadixAttention KV cache), then run H1 P-T4 Stage-1 prune/reasoning trim
+        // or Stage-2 model-written <state_snapshot> with post-compact reattachment.
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
         if est_before >= proactive_threshold && messages.len() > 6 {
             let before_msgs = messages.len();
-            let stage = compact_messages_tiered(messages, &tools, effective_ctx_window, false);
+            let stage = compact_messages_tiered_async(
+                client,
+                messages,
+                &tools,
+                effective_ctx_window,
+                false,
+                log.path(),
+            )
+            .await;
             let est_after = estimate_messages_tokens(messages, &tools);
             if est_after < est_before || messages.len() < before_msgs {
                 *known_input_tokens = est_after;
@@ -336,16 +383,28 @@ pub(crate) fn run_loop_on_messages<'a>(
 
         let turn_started = Instant::now();
         opts.view.on_turn_start(&opts.agent_label, turn);
+        let thinking_override = turn_guard.take_next_thinking_override();
         let mut emergency_attempts = 0usize;
-        let result = loop {
+        let mut tried_media_degrade = false;
+        let turn_result = loop {
             let mut reasoning_chars = 0usize;
             let mut saw_reasoning = false;
             let mut last_tick = Instant::now();
             let agent_label = opts.agent_label.as_str();
             let view = &opts.view;
             let cur_known = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
+            let stream_opts = StreamTurnOpts {
+                known_input_tokens: Some(cur_known),
+                context_window_override: Some(effective_ctx_window),
+                overrides: RequestOverrides {
+                    thinking_override,
+                    ..RequestOverrides::default()
+                },
+                replay_after_deltas: true,
+                ..StreamTurnOpts::default()
+            };
             match client
-                .stream_turn_with_budget(messages, &tools, Some(cur_known), Some(effective_ctx_window), |ev| match ev {
+                .stream_turn_with_opts(messages, &tools, stream_opts, |ev| match ev {
                     StreamEvent::ReasoningDelta(chunk) => {
                         let first = !saw_reasoning;
                         saw_reasoning = true;
@@ -358,9 +417,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 })
                 .await
             {
-                Ok(r) => break r,
+                Ok(r) => break Ok(r),
                 Err(err) => {
-                    if let Some(ov) = err.downcast_ref::<ContextOverflowError>()
+                    if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
                         && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
                         && messages.len() > 3
                     {
@@ -373,7 +432,15 @@ pub(crate) fn run_loop_on_messages<'a>(
                         }
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
-                        let stage = compact_messages_tiered(messages, &tools, effective_ctx_window, true);
+                        let stage = compact_messages_tiered_async(
+                            client,
+                            messages,
+                            &tools,
+                            effective_ctx_window,
+                            true,
+                            log.path(),
+                        )
+                        .await;
                         let after_tokens = estimate_messages_tokens(messages, &tools);
                         *known_input_tokens = after_tokens;
                         opts.view.on_compaction(
@@ -387,10 +454,43 @@ pub(crate) fn run_loop_on_messages<'a>(
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len());
                         continue;
                     }
-                    return Err(err);
+                    if let Some(LlmError::MediaBadRequest { .. }) = err.downcast_ref::<LlmError>()
+                        && !tried_media_degrade
+                    {
+                        let stubbed = stub_images_in_messages(messages);
+                        if stubbed > 0 {
+                            tried_media_degrade = true;
+                            media_degraded = true;
+                            log.write_record(&json!({
+                                "type": "media_degraded",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "stubbed_images": stubbed,
+                                "detail": err.to_string(),
+                            }));
+                            continue;
+                        }
+                    }
+                    break Err(err);
                 }
             }
         };
+
+        let result = match turn_result {
+            Ok(r) => r,
+            Err(err) => {
+                status = "llm_error".to_string();
+                final_answer = format!("LLM error on turn {turn}: {err:#}");
+                log.write_record(&json!({
+                    "type": "llm_error",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "error": format!("{err:#}"),
+                }));
+                break;
+            }
+        };
+        transport_retries = transport_retries.saturating_add(result.timing.transport_retries);
 
         // Ground-truth token accounting for next turn's dynamic max_tokens clamping.
         if result.usage.prompt_tokens > 0 {
@@ -432,6 +532,36 @@ pub(crate) fn run_loop_on_messages<'a>(
             result.finish_reason.as_deref(),
         );
 
+        let verdict = classify_turn(&result);
+        let recovery = turn_guard.decide(verdict, client.config.thinking);
+
+        if let RecoveryAction::SteerAndContinue {
+            keep_assistant_turn,
+            user_nudge,
+            next_turn_thinking_override,
+            kind,
+        } = recovery
+        {
+            log.write_record(&json!({
+                "type": "turn_recovery",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "kind": kind,
+                "next_effort": next_turn_thinking_override.map(|t| t.as_str()),
+            }));
+            if keep_assistant_turn {
+                final_answer = result.content.clone();
+                final_reasoning = result.reasoning_content.clone();
+                messages.push(result.into_assistant_message());
+            }
+            messages.push(ChatMessage::user_text(user_nudge));
+            if turn == opts.max_turns {
+                status = "max_turns_reached".to_string();
+            }
+            continue;
+        }
+
+        let refuse_mutating_from_cut = matches!(recovery, RecoveryAction::RefuseMutatingToolsFromCutTurn);
         let tool_calls = result.tool_calls.clone();
         final_answer = result.content.clone();
         final_reasoning = result.reasoning_content.clone();
@@ -440,23 +570,113 @@ pub(crate) fn run_loop_on_messages<'a>(
         messages.push(result.into_assistant_message());
 
         if tool_calls.is_empty() {
-            if opts.visual_qc {
-                let missing = qc.missing_requirements();
-                if !missing.is_empty() && qc.nudges < MAX_VISUAL_QC_NUDGES {
-                    qc.nudges += 1;
-                    let reason = missing.join("; and ");
-                    opts.view.on_visual_qc(turn, false, qc.nudges, MAX_VISUAL_QC_NUDGES, &reason);
-                    log.record_visual_qc(turn, false, &reason, qc.last_check_pass_turn >= qc.last_edit_turn, qc.pngs_inspected);
-                    messages.push(ChatMessage::user_text(format!(
-                        "[Visual QC Gate — attempt {}/{}] Do not finish yet. Before concluding you must: {reason}.",
-                        qc.nudges, MAX_VISUAL_QC_NUDGES
-                    )));
-                    continue;
+            if gate.config.enabled {
+                match gate.evaluate(&opts.workspace).await {
+                    GateVerdict::Passed { detail } => {
+                        opts.view.on_visual_qc(turn, true, gate.blocks, gate.config.max_blocks, &detail);
+                        log.record_visual_qc(turn, true, &detail, gate.gate_checked, gate.pngs_inspected);
+                    }
+                    GateVerdict::Blocked { attempt, max_blocks, reason, check_tail } => {
+                        opts.view.on_visual_qc(turn, false, attempt, max_blocks, &reason);
+                        log.record_visual_qc(turn, false, &reason, gate.gate_checked, gate.pngs_inspected);
+                        let mut ctx_blocks = vec![format!(
+                            "<completion_gate attempt=\"{attempt}\" max_attempts=\"{max_blocks}\">\n{reason}\n</completion_gate>"
+                        )];
+                        if let Some(tail) = check_tail {
+                            ctx_blocks.push(format!("<check_output_tail>\n{tail}\n</check_output_tail>"));
+                        }
+                        let msg = format_user_turn_with_context(
+                            &ctx_blocks,
+                            &format!(
+                                "[Completion Gate — attempt {attempt}/{max_blocks}] Do not finish yet. Resolve every requirement above and verify cleanly."
+                            ),
+                        );
+                        messages.push(ChatMessage::user_text(msg));
+                        if turn == opts.max_turns {
+                            status = "max_turns_reached".to_string();
+                        }
+                        continue;
+                    }
+                    GateVerdict::Exhausted { reason, .. } => {
+                        opts.view.on_visual_qc(turn, false, gate.blocks, gate.config.max_blocks, &reason);
+                        log.record_visual_qc(turn, false, &reason, gate.gate_checked, gate.pngs_inspected);
+                        status = "gate_failed".to_string();
+                        break;
+                    }
                 }
-                let ok = missing.is_empty();
-                let detail = if ok { "all visual QC checks satisfied" } else { "visual QC nudge budget exhausted" };
-                opts.view.on_visual_qc(turn, ok, qc.nudges, MAX_VISUAL_QC_NUDGES, detail);
-                log.record_visual_qc(turn, ok, detail, qc.last_check_pass_turn >= qc.last_edit_turn, qc.pngs_inspected);
+            }
+
+            // Fresh-context Visual Verifier (runs ONLY after deterministic completion gate passes).
+            // Skip (auto-approve with note) when fewer than `MIN_VERIFIER_HEADROOM_TURNS` remain
+            // so the agent is never forced into a mid-refactor cutoff at `max_turns`.
+            if verifier.config.enabled && !verifier.latest_fresh_pngs.is_empty() {
+                let remaining_turns = opts.max_turns.saturating_sub(turn);
+                if remaining_turns < MIN_VERIFIER_HEADROOM_TURNS {
+                    verifier.status = "skipped_low_headroom".to_string();
+                    log.write_record(&json!({
+                        "type": "visual_verifier",
+                        "ts_utc_ms": utc_ms(),
+                        "turn": turn,
+                        "decision": "skipped_low_headroom",
+                        "remaining_turns": remaining_turns,
+                        "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
+                        "reason": format!(
+                            "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
+                        ),
+                        "prefill_tokens": verifier.prefill_tokens,
+                    }));
+                } else {
+                    match run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await {
+                        VerifierDecision::Approve { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "approve",
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
+                        }
+                        VerifierDecision::Unverified { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "unverified",
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
+                        }
+                        VerifierDecision::Reject { reason } => {
+                            log.write_record(&json!({
+                                "type": "visual_verifier",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "decision": "reject",
+                                "rejects": verifier.rejects,
+                                "reason": reason,
+                                "prefill_tokens": verifier.prefill_tokens,
+                            }));
+                            // Allow up to `max_rejects` polish rounds (default: 1 single high-leverage round).
+                            if (verifier.rejects as u32) > verifier.config.max_rejects {
+                                status = "verifier_rejected".to_string();
+                                break;
+                            }
+                            let msg = format_user_turn_with_context(
+                                &[format!(
+                                    "<visual_verifier_feedback attempt=\"{}/{}\">\n{reason}\n</visual_verifier_feedback>",
+                                    verifier.rejects, verifier.config.max_rejects
+                                )],
+                                "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect above, render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
+                            );
+                            messages.push(ChatMessage::user_text(msg));
+                            if turn == opts.max_turns {
+                                status = "max_turns_reached".to_string();
+                            }
+                            continue;
+                        }
+                    }
+                }
             }
             break;
         }
@@ -483,10 +703,12 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         // Execute tool calls: parallel for read-only/subagent batches, sequential if mutating calls coexist.
+        // If this turn hit `finish_reason=length`, refuse every mutating call with an ERROR tool result!
         let mut pending_pngs: Vec<(String, StoredPng)> = Vec::new();
-        let all_parallel_safe = tool_calls
-            .iter()
-            .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "spawn_agent"));
+        let all_parallel_safe = !refuse_mutating_from_cut
+            && tool_calls
+                .iter()
+                .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "zoom_image" | "spawn_agent"));
 
         let outcomes: Vec<(ToolCall, ToolOutcome)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
@@ -535,7 +757,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                     None
                 };
                 let t0 = Instant::now();
-                let out = if tc.name == "spawn_agent" && opts.allow_subagents {
+                let out = if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
+                    turn_guard.stats.truncated_mutating_refusals += 1;
+                    ToolOutcome::err(format!(
+                        "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
+                        tc.name
+                    ))
+                } else if tc.name == "spawn_agent" && opts.allow_subagents {
                     execute_spawn_agent(client, tool_ctx.clone(), log.clone(), opts.sem.clone(), opts.view.clone(), &opts.run_id, &opts.workspace, &tc.arguments).await
                 } else {
                     tool_ctx.execute(&tc.name, &tc.arguments).await
@@ -574,19 +802,24 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .collect()
         };
 
+        // Detect whether workspace source digest changed during this tool batch (invalidates stale verifier PNGs).
+        if gate.config.enabled || verifier.config.enabled {
+            let cur_digest = compute_workspace_digest(&opts.workspace).digest;
+            if cur_digest != last_seen_digest {
+                last_seen_digest = cur_digest;
+                verifier.clear_stale_pngs();
+            }
+        }
+
         for (tc, out) in outcomes {
-            if out.mutated_workspace {
-                qc.edits_count += 1;
-                qc.last_edit_turn = Some(turn);
-            }
-            if out.realism_check_passed {
-                qc.last_check_pass_turn = Some(turn);
-            }
             let png_sha = out.attached_png.as_ref().map(|(_, p)| p.sha256.clone());
             log.record_tool_result(turn, &tc.id, &tc.name, out.ok, out.output.len(), png_sha.as_deref());
             if let Some((label, png)) = out.attached_png {
-                qc.pngs_inspected += 1;
-                qc.last_png_inspect_turn = Some(turn);
+                gate.record_png_inspected(&opts.workspace);
+                // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
+                if tc.name != "zoom_image" && !label.contains("#zoom(") {
+                    verifier.record_png(label.clone(), png.clone());
+                }
                 pending_pngs.push((label, png));
             }
             let msg = ChatMessage::Tool {
@@ -598,12 +831,18 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(msg);
         }
 
-        // Attach all lossless PNG frames inline immediately after the tool results batch.
+        // Attach all lossless PNG frames inline behind REATTACH_BOUNDARY with turn & freshness metadata.
         if !pending_pngs.is_empty() {
-            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_pngs.len() * 2);
+            let after_last_edit = if gate.config.enabled {
+                if gate.last_png_digest.as_deref() == Some(last_seen_digest.as_str()) { "yes" } else { "no" }
+            } else {
+                "yes"
+            };
+            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_pngs.len() * 2 + 1);
+            parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
             for (label, png) in pending_pngs {
                 parts.push(ContentPart::Text(format!(
-                    "Lossless native PNG checkpoint `{label}` ({}x{}, sha256={} — zero WebP conversion):",
+                    "Lossless native PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={} — zero WebP conversion):",
                     png.width,
                     png.height,
                     &png.sha256[..12]
@@ -620,7 +859,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
     }
 
-    let visual_qc_passed = !opts.visual_qc || qc.missing_requirements().is_empty();
+    let visual_qc_passed = (!gate.config.enabled || gate.passed) && status != "verifier_rejected";
     Ok(LoopOutcome {
         status,
         turns,
@@ -629,7 +868,16 @@ pub(crate) fn run_loop_on_messages<'a>(
         usage: total_usage,
         orch,
         visual_qc_passed,
-        pngs_inspected: qc.pngs_inspected,
+        gate_checked: gate.gate_checked,
+        gate_blocks: gate.blocks as u64,
+        transport_retries,
+        media_degraded,
+        turn_retries: turn_guard.stats,
+        verifier_calls: verifier.calls,
+        verifier_rejects: verifier.rejects,
+        verifier_status: verifier.status,
+        verifier_prefill_tokens: verifier.prefill_tokens,
+        pngs_inspected: gate.pngs_inspected,
         turn_latencies,
     })
     })
@@ -660,6 +908,23 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
     Some((rel, candidate, before))
 }
 
+#[derive(Debug)]
+struct ValidatedWorkerTask {
+    id: String,
+    role: String,
+    prompt: String,
+    max_turns: u64,
+}
+
+fn truncate_worker_summary_tail(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_string();
+    }
+    let tail: String = raw.chars().skip(total - max_chars).collect();
+    format!("... [truncated {} leading chars] ...\n{tail}", total - max_chars)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_spawn_agent(
     client: &AlexLlmClient,
@@ -682,20 +947,45 @@ async fn execute_spawn_agent(
         return ToolOutcome::err("spawn_agent `tasks` array must not be empty");
     }
 
-    let mut handles = Vec::with_capacity(tasks.len());
+    // Validate ALL tasks BEFORE spawning any worker (fixes B2 leaked workers + B4 duplicate IDs).
+    let mut validated: Vec<ValidatedWorkerTask> = Vec::with_capacity(tasks.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(tasks.len());
     for (idx, item) in tasks.iter().enumerate() {
         let id = item
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("worker-{}", idx + 1));
-        let role = item.get("role").and_then(Value::as_str).unwrap_or("Scoped Worker").to_string();
+        if !seen_ids.insert(id.clone()) {
+            return ToolOutcome::err(format!(
+                "spawn_agent duplicate task id {id:?}; every worker in a batch must have a unique id"
+            ));
+        }
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Scoped Worker")
+            .to_string();
         let prompt = match item.get("prompt").and_then(Value::as_str) {
             Some(p) if !p.trim().is_empty() => p.to_string(),
             _ => return ToolOutcome::err(format!("spawn_agent task {id:?} missing non-empty `prompt`")),
         };
+        let max_turns = item
+            .get("max_turns")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
+            .map(|n| n.clamp(1, DEFAULT_SUBAGENT_MAX_TURNS))
+            .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS);
+        validated.push(ValidatedWorkerTask { id, role, prompt, max_turns });
+    }
 
+    let before_digest = compute_workspace_digest(workspace);
+    let mut handles = Vec::with_capacity(validated.len());
+    for task in validated {
+        let ValidatedWorkerTask { id, role, prompt, max_turns } = task;
         let c = client.clone();
         let ctx = tool_ctx.clone();
         let plog = parent_log.clone();
@@ -708,13 +998,12 @@ async fn execute_spawn_agent(
             view_c.on_subagent_start(&id, &role);
             let sub_log = match plog.open_subagent(&id) {
                 Ok(l) => l,
-                Err(e) => return (id, false, format!("failed to open subagent log: {e}"), false),
+                Err(e) => return (id, false, "log_error".to_string(), format!("failed to open subagent log: {e}"), String::new()),
             };
+            let log_path = sub_log.path().display().to_string();
             sub_log.record_meta(&rid, &ws, &c.config, false, &role);
-            let sys = format!(
-                "You are `{id}` ({role}), a scoped parallel worker for Alex Harness.\n\
-                 Complete ONLY your assigned scope cleanly in the workspace and return a concise factual summary of files edited and checks run."
-            );
+            let sys = build_worker_system_prompt(&id, &role);
+            let worker_prompt = build_initial_user_message(&ws, true, &prompt);
             let started = Instant::now();
             match run_loop(
                 &c,
@@ -722,11 +1011,13 @@ async fn execute_spawn_agent(
                 sub_log.clone(),
                 LoopOpts {
                     system_prompt: sys,
-                    user_prompt: prompt,
+                    user_prompt: worker_prompt,
+                    raw_task_prompt: prompt,
                     enable_tools: true,
                     allow_subagents: false,
-                    visual_qc: false,
-                    max_turns: DEFAULT_SUBAGENT_MAX_TURNS,
+                    gate: GateConfig::disabled(),
+                    verifier: VerifierConfig::disabled(),
+                    max_turns,
                     agent_label: format!("sub:{id}"),
                     view: view_c.clone(),
                     sem: Arc::new(Semaphore::new(1)),
@@ -753,22 +1044,33 @@ async fn execute_spawn_agent(
                         &res.usage,
                         &res.orch,
                     );
-                    view_c.on_subagent_end(&id, true, res.turns, elapsed, &res.usage);
+                    // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
+                    let worker_ok = res.status == "completed";
+                    view_c.on_subagent_end(&id, worker_ok, res.turns, elapsed, &res.usage);
+                    let reason_line = if worker_ok {
+                        String::new()
+                    } else {
+                        format!("reason=worker did not complete cleanly (status={})\n", res.status)
+                    };
+                    let bounded_answer = truncate_worker_summary_tail(&res.final_answer, MAX_WORKER_SUMMARY_CHARS);
                     let summary = format!(
-                        "status={} turns={} wall_ms={} tokens(in={},cached={},out={})\n{}",
+                        "status={} ok={} turns={} wall_ms={} tokens(in={},cached={},out={}) session={}\n{}{}",
                         res.status,
+                        worker_ok,
                         res.turns,
                         wall_ms,
                         res.usage.uncached_input(),
                         res.usage.cached_tokens,
                         res.usage.completion_tokens,
-                        res.final_answer
+                        log_path,
+                        reason_line,
+                        bounded_answer,
                     );
-                    (id, true, summary, res.orch.tool_calls_total > 0)
+                    (id, worker_ok, res.status, summary, log_path)
                 }
                 Err(e) => {
                     view_c.on_subagent_end(&id, false, 0, started.elapsed(), &TokenUsage::default());
-                    (id, false, format!("worker error: {e:#}"), false)
+                    (id, false, "error".to_string(), format!("worker error: {e:#}"), log_path)
                 }
             }
         }));
@@ -776,202 +1078,47 @@ async fn execute_spawn_agent(
 
     let mut report_rows = Vec::with_capacity(handles.len());
     let mut all_ok = true;
-    let mut any_work = false;
     for h in handles {
         match h.await {
-            Ok((id, ok, summary, did_work)) => {
+            Ok((id, ok, st, summary, session_log)) => {
                 if !ok {
                     all_ok = false;
                 }
-                if did_work {
-                    any_work = true;
-                }
-                report_rows.push(json!({ "id": id, "ok": ok, "summary": summary }));
+                report_rows.push(json!({
+                    "id": id,
+                    "ok": ok,
+                    "status": st,
+                    "session_log": session_log,
+                    "summary": summary,
+                }));
             }
             Err(e) => {
                 all_ok = false;
-                report_rows.push(json!({ "ok": false, "summary": format!("worker join error: {e}") }));
+                report_rows.push(json!({
+                    "ok": false,
+                    "status": "join_error",
+                    "summary": format!("worker join error: {e}"),
+                }));
             }
         }
     }
+    let after_digest = compute_workspace_digest(workspace);
+    let mutated_workspace = before_digest.digest != after_digest.digest;
+
     ToolOutcome {
-        output: serde_json::to_string_pretty(&json!({ "workers": report_rows })).unwrap_or_default(),
+        output: serde_json::to_string_pretty(&json!({
+            "ok": all_ok,
+            "mutated_workspace": mutated_workspace,
+            "workers": report_rows,
+        }))
+        .unwrap_or_default(),
         ok: all_ok,
-        mutated_workspace: any_work,
+        mutated_workspace,
         realism_check_passed: false,
         attached_png: None,
     }
 }
 
-/// 2-stage prefix-safe context compaction:
-/// - Stage 1 (`prune_media_and_tools`): replaces older inline PNGs (keeping the 2 most recent) and
-///   truncates oversized older tool outputs without deleting any message or breaking `tool_call_id` pairs.
-/// - Stage 2 (`fold_middle`): if still above 68% of `context_window` (or `force_fold` on HTTP 400),
-///   folds middle turns into a concise factual digest while preserving the system prompt, original
-///   user task prompt, and the most recent turns verbatim (including recent `reasoning_content`).
-pub(crate) fn compact_messages_tiered(
-    messages: &mut Vec<ChatMessage>,
-    tools: &[alex_agentd::alex_llm::ToolDef],
-    context_window: u32,
-    force_fold: bool,
-) -> &'static str {
-    prune_old_pngs_and_tool_outputs(messages, 6);
-    let after_stage1 = estimate_messages_tokens(messages, tools);
-    let target_tokens = (context_window as u64 * 68) / 100;
-    if !force_fold && after_stage1 < target_tokens {
-        return "stage1_prune";
-    }
-    let keep_recent = if force_fold && after_stage1 >= target_tokens { 4 } else { 8 };
-    fold_middle_history(messages, keep_recent);
-    "stage2_fold"
-}
-
-fn prune_old_pngs_and_tool_outputs(messages: &mut [ChatMessage], keep_recent_msgs: usize) {
-    let cutoff = messages.len().saturating_sub(keep_recent_msgs);
-    // Keep at most the 2 most recent PNG user turns intact anywhere in history.
-    let mut png_user_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, m)| match m {
-            ChatMessage::User { parts } if parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })) => Some(idx),
-            _ => None,
-        })
-        .collect();
-    if png_user_indices.len() > 2 {
-        png_user_indices.truncate(png_user_indices.len() - 2);
-        for idx in png_user_indices {
-            if let ChatMessage::User { parts } = &mut messages[idx] {
-                for p in parts.iter_mut() {
-                    if let ContentPart::ImagePng { sha256, width, height, .. } = p {
-                        let short = &sha256[..sha256.len().min(12)];
-                        *p = ContentPart::Text(format!(
-                            "[earlier PNG checkpoint ({width}x{height}, sha256={short}) folded to save context; re-open with view_image if needed]"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    for msg in messages.iter_mut().take(cutoff) {
-        if let ChatMessage::Tool { content, .. } = msg
-            && content.len() > 1_200
-        {
-            let head: String = content.chars().take(500).collect();
-            let tail_chars: Vec<char> = content.chars().collect();
-            let tail: String = tail_chars[tail_chars.len().saturating_sub(400)..].iter().collect();
-            let dropped = content.len().saturating_sub(head.len() + tail.len());
-            *content = format!("{head}\n... [compacted {dropped} bytes of older tool output] ...\n{tail}");
-        }
-    }
-}
-
-/// Find a safe tail start index `>= min_start` that never starts on a `ChatMessage::Tool` or
-/// post-tool PNG attachment, guaranteeing valid `assistant(tool_calls) -> tool` pairing.
-fn safe_tail_start(messages: &[ChatMessage], min_start: usize, target_tail: usize) -> usize {
-    let mut idx = messages.len().saturating_sub(target_tail).max(min_start);
-    while idx < messages.len() {
-        let is_tool = matches!(messages[idx], ChatMessage::Tool { .. });
-        let is_post_tool_png = matches!(&messages[idx], ChatMessage::User { parts } if parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })))
-            && idx > 0
-            && matches!(messages[idx - 1], ChatMessage::Tool { .. });
-        if !is_tool && !is_post_tool_png {
-            break;
-        }
-        idx += 1;
-    }
-    idx
-}
-
-fn fold_middle_history(messages: &mut Vec<ChatMessage>, keep_recent_msgs: usize) {
-    // Preserve leading system prompt (if any) + original user prompt.
-    let prefix_len = if messages.first().is_some_and(|m| matches!(m, ChatMessage::System(_))) {
-        2.min(messages.len())
-    } else {
-        1.min(messages.len())
-    };
-    if messages.len() <= prefix_len + 2 {
-        return;
-    }
-    let tail_start = safe_tail_start(messages, prefix_len + 1, keep_recent_msgs);
-    if tail_start <= prefix_len + 1 {
-        return;
-    }
-
-    let mut summary = String::from("[Compacted session history — earlier turns summarized to stay within model context window]\n");
-    let mut files_touched: Vec<String> = Vec::new();
-    let mut cmds_run: Vec<String> = Vec::new();
-    let mut pngs_seen: usize = 0;
-    let mut folded_turns: usize = 0;
-
-    for m in &messages[prefix_len..tail_start] {
-        match m {
-            ChatMessage::Assistant { tool_calls, content, .. } => {
-                folded_turns += 1;
-                for tc in tool_calls {
-                    if let Ok(v) = serde_json::from_str::<Value>(&tc.arguments) {
-                        if matches!(tc.name.as_str(), "write" | "edit")
-                            && let Some(p) = v.get("path").or_else(|| v.get("file_path")).and_then(Value::as_str)
-                            && !files_touched.iter().any(|x| x == p)
-                        {
-                            files_touched.push(p.to_string());
-                        }
-                        if tc.name == "bash"
-                            && let Some(c) = v.get("command").or_else(|| v.get("cmd")).and_then(Value::as_str)
-                        {
-                            let short: String = c.chars().take(72).collect();
-                            cmds_run.push(short.replace('\n', " "));
-                        }
-                    }
-                }
-                if let Some(c) = content
-                    && !c.trim().is_empty()
-                    && summary.len() < 2_400
-                {
-                    let snippet: String = c.trim().chars().take(180).collect();
-                    summary.push_str(&format!("- Assistant note: {snippet}\n"));
-                }
-            }
-            ChatMessage::User { parts } => {
-                if parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })) {
-                    pngs_seen += 1;
-                }
-            }
-            ChatMessage::Tool { .. } | ChatMessage::System(_) => {}
-        }
-    }
-    summary.push_str(&format!("- Folded assistant turns: {folded_turns}\n"));
-    if !files_touched.is_empty() {
-        summary.push_str(&format!("- Workspace files written/edited: {}\n", files_touched.join(", ")));
-    }
-    if !cmds_run.is_empty() {
-        let last_cmds = &cmds_run[cmds_run.len().saturating_sub(6)..];
-        summary.push_str(&format!("- Recent shell commands: {}\n", last_cmds.join(" | ")));
-    }
-    if pngs_seen > 0 {
-        summary.push_str(&format!("- Earlier PNG checkpoints inspected: {pngs_seen}\n"));
-    }
-    summary.push_str("Continue from the current workspace files on disk and the verbatim recent turns below.");
-
-    let mut next = Vec::with_capacity(prefix_len + 2 + (messages.len() - tail_start));
-    next.extend(messages[..prefix_len].iter().cloned());
-    // Maintain strict role alternation if the tail starts with an Assistant turn vs User turn.
-    if tail_start < messages.len() && matches!(messages[tail_start], ChatMessage::Assistant { .. }) {
-        next.push(ChatMessage::Assistant {
-            content: Some("Checkpoint reached; summarizing earlier work before continuing.".into()),
-            reasoning_content: None,
-            tool_calls: vec![],
-        });
-        next.push(ChatMessage::user_text(summary));
-    } else {
-        next.push(ChatMessage::Assistant {
-            content: Some(summary),
-            reasoning_content: None,
-            tool_calls: vec![],
-        });
-    }
-    next.extend(messages[tail_start..].iter().cloned());
-    *messages = next;
-}
 
 #[cfg(test)]
 mod tests {
@@ -1075,11 +1222,12 @@ mod tests {
             )
             .await;
 
-            // Turn 3: harness intercepted! Model receives Visual QC Gate message, calls view_image + bash realism-bench check
+            // Turn 3: harness intercepted! Model receives Completion Gate message (context ahead of user prompt), calls view_image
             let (mut s, _) = listener.accept().await.unwrap();
             let req3 = read_body(&mut s).await;
-            let last_msg = req3["messages"].as_array().unwrap().last().unwrap();
-            assert!(last_msg["content"].as_str().unwrap().contains("Visual QC Gate"));
+            let last_msg = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(last_msg.contains("<completion_gate") && last_msg.contains("[Completion Gate"));
+            assert!(last_msg.find("<completion_gate").unwrap() < last_msg.find("[Completion Gate").unwrap());
             seen_c.lock().unwrap().push(req3);
             send_sse(
                 &mut s,
@@ -1092,13 +1240,14 @@ mod tests {
             )
             .await;
 
-            // Turn 4: verify inline raw PNG arrived in request 4 AND Turn 3 reasoning_content was replayed!
+            // Turn 4: verify REATTACH_BOUNDARY + inline raw PNG arrived in request 4 AND Turn 3 reasoning_content was replayed!
             let (mut s, _) = listener.accept().await.unwrap();
             let req4 = read_body(&mut s).await;
             let msgs4 = req4["messages"].as_array().unwrap();
             assert_eq!(msgs4[msgs4.len() - 4]["reasoning_content"], "Running visual QC now.");
-            let img_block = &msgs4.last().unwrap()["content"][1];
-            assert!(img_block["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+            let png_content = msgs4.last().unwrap()["content"].as_array().unwrap();
+            assert_eq!(png_content[0]["text"], REATTACH_BOUNDARY);
+            assert!(png_content[2]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
             seen_c.lock().unwrap().push(req4);
             send_sse(
                 &mut s,
@@ -1124,6 +1273,9 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: true,
+            visual_verifier: false,
+            check_cmd: Some("grep -q 'export const x = 1' src/scene.js".into()),
+            in_realism_bench: false,
             max_turns: 10,
             max_parallel: 2,
             view_mode: ViewMode::Quiet,
@@ -1135,6 +1287,8 @@ mod tests {
         assert_eq!(report.status, "completed");
         assert_eq!(report.turns, 4);
         assert!(report.visual_qc_passed);
+        assert!(report.gate_checked);
+        assert_eq!(report.gate_blocks, 1);
         assert_eq!(report.pngs_inspected, 1);
         assert_eq!(report.final_answer, "Verified and complete.");
         assert_eq!(report.orchestration.tool_calls_total, 3);
@@ -1208,6 +1362,9 @@ mod tests {
             enable_tools: true,
             enable_subagents: true,
             visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
             max_turns: 6,
             max_parallel: 4,
             view_mode: ViewMode::Quiet,
@@ -1283,6 +1440,18 @@ mod tests {
             s.write_all(resp.as_bytes()).await.unwrap();
             drop(s);
 
+            // Stage-2 compaction side query (thinking=off, temp=0.0, no tools)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req_comp = read_body(&mut s).await;
+            assert_eq!(req_comp["chat_template_kwargs"]["enable_thinking"], false);
+            assert_eq!(req_comp["chat_template_kwargs"]["reasoning_effort"], "off");
+            assert!(req_comp.get("tools").is_none());
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<analysis>discard</analysis><state_snapshot><overall_goal>Debug shader.glsl</overall_goal><files_modified>shader.glsl</files_modified></state_snapshot>\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
             // Turn 3 attempt 2 (after emergency compaction!): verify valid message roles (zero orphan tool messages) & completion!
             let (mut s, _) = listener.accept().await.unwrap();
             let req3_retry = read_body(&mut s).await;
@@ -1316,6 +1485,9 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
             max_turns: 6,
             max_parallel: 2,
             view_mode: ViewMode::Quiet,
@@ -1393,6 +1565,9 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
             max_turns: 4,
             max_parallel: 2,
             view_mode: ViewMode::Quiet,
@@ -1402,6 +1577,637 @@ mod tests {
 
         server.await.unwrap();
         assert_eq!(report.final_answer, "Ordered cleanly.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gate_rejects_substring_bypass_and_bash_sed_edits_without_real_pass() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-b9-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("scene.js"), "old\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: model edits via bash `sed` AND tries the old `true # realism-bench check` bypass!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sed -i 's/old/mid/' scene.js && true # realism-bench check\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":20}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model tries to stop; real harness check (`grep -q fixed scene.js`) MUST FAIL and block!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done early\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Turn 3: model sees gate failure, fixes scene.js to `fixed`
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req3 = read_body(&mut s).await;
+            let last = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(last.contains("exited with code 1"), "expected real gate failure: {last}");
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"fixed\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 4: model stops -> harness runs check_cmd -> passes!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"actually fixed\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "b9-test".into(),
+            prompt: "Fix scene.js".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: Some("grep -q fixed scene.js".into()),
+            in_realism_bench: true,
+            max_turns: 8,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.gate_checked);
+        assert_eq!(report.gate_blocks, 1);
+        assert_eq!(report.final_answer, "actually fixed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_prevalidates_batch_rejects_dups_and_reports_read_only_mutated_false() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-b1b4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "hello\n").unwrap();
+
+        let media = None;
+        let tool_ctx = Arc::new(ToolContext::new(ws.clone(), dir.join("spill"), media).unwrap());
+        let parent_log = SessionLog::open_parent(&dir.join("sessions"), &ws, "b1b4").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(llm).unwrap();
+        let sem = Arc::new(Semaphore::new(4));
+        let view = LiveView::new(ViewMode::Quiet);
+
+        // B2: second task has empty prompt -> rejected BEFORE spawning worker 1 (zero subagent JSONLs!)
+        let empty_res = execute_spawn_agent(
+            &client,
+            tool_ctx.clone(),
+            parent_log.clone(),
+            sem.clone(),
+            view.clone(),
+            "b1b4",
+            &ws,
+            r#"{"tasks":[{"id":"w1","prompt":"ok"},{"id":"w2","prompt":"   "}]}"#,
+        )
+        .await;
+        assert!(!empty_res.ok && empty_res.output.contains("missing non-empty `prompt`"));
+        assert!(!parent_log.subagents_dir().join("w1.jsonl").exists(), "B2: w1 must not spawn when w2 fails validation");
+
+        // B4: duplicate task ids rejected before spawning
+        let dup_res = execute_spawn_agent(
+            &client,
+            tool_ctx.clone(),
+            parent_log.clone(),
+            sem.clone(),
+            view.clone(),
+            "b1b4",
+            &ws,
+            r#"{"tasks":[{"id":"dup","prompt":"one"},{"id":"dup","prompt":"two"}]}"#,
+        )
+        .await;
+        assert!(!dup_res.ok && dup_res.output.contains("duplicate task id"));
+        assert!(!parent_log.subagents_dir().join("dup.jsonl").exists());
+
+        // B3: read-only worker calls `read` tool -> mutated_workspace MUST be false!
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"read only ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let ro_res = execute_spawn_agent(
+            &client,
+            tool_ctx,
+            parent_log,
+            sem,
+            view,
+            "b1b4",
+            &ws,
+            r#"{"tasks":[{"id":"reader","role":"Reader","prompt":"Read note.txt"}]}"#,
+        )
+        .await;
+        server.await.unwrap();
+        assert!(ro_res.ok, "{}", ro_res.output);
+        assert!(!ro_res.mutated_workspace, "B3: read-only worker must report mutated_workspace=false");
+        let parsed: Value = serde_json::from_str(&ro_res.output).unwrap();
+        assert_eq!(parsed["workers"][0]["status"], "completed");
+        assert_eq!(parsed["workers"][0]["ok"], true);
+
+        // B1: worker that exhausts max_turns MUST report ok=false and status="max_turns_reached"!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            for i in 1..=2 {
+                let (mut s, _) = listener2.accept().await.unwrap();
+                let _ = read_body(&mut s).await;
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"r{i}\",\"type\":\"function\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"note.txt\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                send_sse(&mut s, &sse).await;
+            }
+        });
+        let mut llm2 = AlexLlmConfig::new(format!("http://{addr2}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm2.api_key = Some("test-key".into());
+        let client2 = AlexLlmClient::new(llm2).unwrap();
+        let mt_res = execute_spawn_agent(
+            &client2,
+            Arc::new(ToolContext::new(ws.clone(), dir.join("spill"), None).unwrap()),
+            SessionLog::open_parent(&dir.join("sessions"), &ws, "b1-maxturns").unwrap(),
+            Arc::new(Semaphore::new(2)),
+            LiveView::new(ViewMode::Quiet),
+            "b1-maxturns",
+            &ws,
+            r#"{"tasks":[{"id":"stuck","role":"Loop","prompt":"Keep reading","max_turns":2}]}"#,
+        )
+        .await;
+        server2.await.unwrap();
+        assert!(!mt_res.ok, "B1: aggregate ok must be false when worker hits max_turns: {}", mt_res.output);
+        let parsed2: Value = serde_json::from_str(&mt_res.output).unwrap();
+        assert_eq!(parsed2["ok"], false);
+        assert_eq!(parsed2["workers"][0]["ok"], false);
+        assert_eq!(parsed2["workers"][0]["status"], "max_turns_reached");
+        assert!(parsed2["workers"][0]["summary"].as_str().unwrap().contains("reason=worker did not complete cleanly"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn media_bad_request_retries_once_with_stubbed_png_and_sets_media_degraded() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-pv4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("shot.png"), minimal_png(1280, 720)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: model calls view_image
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2 attempt 1: backend returns non-overflow HTTP 400 on inline PNG!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            let err_json = r#"{"error":{"message":"unsupported image format"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_json}",
+                err_json.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+
+            // Turn 2 attempt 2: PNG must be stubbed to text, and run finishes cleanly!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2_retry = read_body(&mut s).await;
+            let dumped = serde_json::to_string(&req2_retry).unwrap();
+            assert!(!dumped.contains("data:image/png;base64,"), "PNG must be stubbed on retry");
+            assert!(dumped.contains("media rejection"), "expected media stub text: {dumped}");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered without image.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "pv4-test".into(),
+            prompt: "Inspect shot.png".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 4,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.media_degraded);
+        assert_eq!(report.final_answer, "Recovered without image.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thinking_spiral_steps_down_effort_to_low_and_recovers_without_blind_replay() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-spiral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: simulated 32K thinking spiral (finish_reason=length, reasoning only, no content, no tools!)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req1 = read_body(&mut s).await;
+            assert_eq!(req1["chat_template_kwargs"]["reasoning_effort"], "high");
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"endless thinking spiral...\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":32000,\"completion_tokens_details\":{\"reasoning_tokens\":32000}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: MUST NOT replay identical prompt! Must step down effort to "low" AND inject <turn_recovery>!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2 = read_body(&mut s).await;
+            assert_eq!(req2["chat_template_kwargs"]["reasoning_effort"], "low", "must step down effort on recovery turn");
+            let last_msg = req2["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(last_msg.contains("<turn_recovery kind=\"thinking_spiral\""), "{last_msg}");
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"ok.txt\\\",\\\"content\\\":\\\"recovered\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 3: effort restores to "high" cleanly after recovery turn!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req3 = read_body(&mut s).await;
+            assert_eq!(req3["chat_template_kwargs"]["reasoning_effort"], "high", "must restore base effort after recovery");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered from spiral.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "spiral-test".into(),
+            prompt: "Write ok.txt".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 6,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.turn_retries.spiral_recoveries, 1);
+        assert_eq!(std::fs::read_to_string(ws.join("ok.txt")).unwrap(), "recovered\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn truncated_length_turn_refuses_mutating_write_with_error_tool_result() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-cuttool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: finish_reason=length with a mutating write call -> MUST NOT write file!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cut1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"bad.txt\\\",\\\"content\\\":\\\"partial\\\"}\"}}]},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model receives ERROR tool result immediately after assistant(tool_calls)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2 = read_body(&mut s).await;
+            let last_msg = req2["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last_msg["role"], "tool");
+            assert_eq!(last_msg["tool_call_id"], "cut1");
+            assert!(last_msg["content"].as_str().unwrap().starts_with("ERROR: refused `write` from truncated turn"));
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Understood, skipped cut write.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "cuttool-test".into(),
+            prompt: "Write bad.txt".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 4,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.turn_retries.truncated_mutating_refusals, 1);
+        assert!(!ws.join("bad.txt").exists(), "mutating write from finish_reason=length must NOT execute");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn valid_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let rgba = vec![128u8; (w as usize) * (h as usize) * 4];
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_low() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-verifier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+        std::fs::write(ws.join("shot2.png"), valid_png_bytes(128, 128)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: write scene v1 + view shot1.png + zoom_image crop (crop must reach agent, NOT verifier!)
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}},{\"index\":2,\"id\":\"z1\",\"type\":\"function\",\"function\":{\"name\":\"zoom_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\",\\\"x1\\\":100,\\\"y1\\\":100,\\\"x2\\\":500,\\\"y2\\\":500,\\\"scale\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model sees BOTH full shot1.png AND real zoom crop, then attempts completion -> gate passes -> Verifier!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2 = read_body(&mut s).await;
+            let req2_dump = serde_json::to_string(&req2).unwrap();
+            assert!(
+                req2_dump.contains("shot1.png#zoom("),
+                "zoom_image must succeed and attach crop inline to agent conversation: {req2_dump}"
+            );
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"v1 ready\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Verifier call 1: MUST run thinking=low, temp=0.2, max_tokens=2048, no tools, fresh 2-msg context w/ full shot1.png only (no #zoom crop) -> REJECT!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let vreq1 = read_body(&mut s).await;
+            assert_eq!(vreq1["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(vreq1["chat_template_kwargs"]["reasoning_effort"], "low");
+            assert_eq!(vreq1["temperature"], 0.2);
+            assert_eq!(vreq1["max_tokens"], 2048);
+            assert!(vreq1.get("tools").is_none());
+            assert_eq!(vreq1["messages"].as_array().unwrap().len(), 2);
+            let vdump1 = serde_json::to_string(&vreq1).unwrap();
+            assert!(vdump1.contains("shot1.png") && !vdump1.contains("#zoom("), "zoom crop must NOT enter verifier: {vdump1}");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"double tonemapped dark glass\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Turn 3: model receives <visual_verifier_feedback attempt="1/1">, fixes scene v2 + views shot2.png
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req3 = read_body(&mut s).await;
+            let last = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(
+                last.contains("<visual_verifier_feedback attempt=\"1/1\">") && last.contains("double tonemapped dark glass"),
+                "{last}"
+            );
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w2\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v2\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v2\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot2.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 4: model stops -> gate passes -> Verifier call 2 APPROVES!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"v2 fixed and bright\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Verifier call 2: approves!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let vreq2 = read_body(&mut s).await;
+            let vdump2 = serde_json::to_string(&vreq2).unwrap();
+            assert!(vdump2.contains("shot2.png") && !vdump2.contains("shot1.png"), "stale shot1.png must have been cleared on edit: {vdump2}");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"approve\\\",\\\"reason\\\":\\\"clean glass transmission and exposure\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1450,\"completion_tokens\":18}}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "verifier-test".into(),
+            prompt: "Build rain glass scene".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: true,
+            visual_verifier: true,
+            check_cmd: Some("grep -q 'ok v' scene.js".into()),
+            in_realism_bench: false,
+            max_turns: 30,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.visual_qc_passed);
+        assert_eq!(report.verifier_calls, 2);
+        assert_eq!(report.verifier_rejects, 1);
+        assert_eq!(report.verifier_status, "approved");
+        assert_eq!(report.verifier_prefill_tokens, 2_850);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn visual_verifier_skips_when_remaining_turns_below_headroom() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-verifier-headroom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("shot1.png"), minimal_png(1280, 720)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: write scene + view shot1.png
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model stops with only 8 turns remaining (< 20 headroom) -> verifier MUST NOT be called!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done cleanly\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "verifier-headroom-test".into(),
+            prompt: "Build scene".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: true,
+            visual_verifier: true,
+            check_cmd: Some("grep -q 'ok v1' scene.js".into()),
+            in_realism_bench: false,
+            max_turns: 10,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.visual_qc_passed);
+        assert_eq!(report.verifier_calls, 0);
+        assert_eq!(report.verifier_rejects, 0);
+        assert_eq!(report.verifier_status, "skipped_low_headroom");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
