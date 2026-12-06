@@ -11,12 +11,12 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/automagik-si/alex-harness"
-homepage = "https://github.com/automagik-si/alex-harness"
-description = "Automagik-native Rust coding, multimodal, and benchmark harness runtime"
+repository = "https://github.com/automagik-si/alex"
+homepage = "https://github.com/automagik-si/alex"
+description = "Automagik-native Rust coding, multimodal, and benchmark agent runtime"
 
 [workspace.dependencies]
 alex-protocol = { path = "crates/alex-protocol", features = ["io"] }

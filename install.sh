@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install alex-harness, alex-bench, and alex-agentd on Linux or macOS.
+# Install alex (plus alex-bench, alex-agentd, and compatibility alias alex-harness) on Linux or macOS.
 #
 # Channels:
-#   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash
-#   Rolling edge:      curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --edge
-#   Commit/source:     curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --from-source [--ref <sha|branch|tag>]
+#   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash
+#   Rolling edge:      curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --edge
+#   Commit/source:     curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --from-source [--ref <sha|branch|tag>]
 
-REPO_SLUG="${ALEX_HARNESS_GITHUB_REPO:-automagik-si/alex-harness}"
-REPO_URL="${ALEX_HARNESS_REPO:-https://github.com/${REPO_SLUG}.git}"
-REPO_REF="${ALEX_HARNESS_REF:-main}"
-RELEASE_VERSION="${ALEX_HARNESS_VERSION:-stable}"
+REPO_SLUG="${ALEX_GITHUB_REPO:-${ALEX_HARNESS_GITHUB_REPO:-automagik-si/alex}}"
+REPO_URL="${ALEX_REPO:-${ALEX_HARNESS_REPO:-https://github.com/${REPO_SLUG}.git}}"
+REPO_REF="${ALEX_REF:-${ALEX_HARNESS_REF:-main}}"
+RELEASE_VERSION="${ALEX_VERSION:-${ALEX_HARNESS_VERSION:-stable}}"
 PREFIX="${ALEX_INSTALL_DIR:-$HOME/.local/bin}"
 SYMLINK=0
 SKIP_BUILD=0
@@ -25,7 +25,7 @@ Usage: install.sh [OPTIONS]
 Channels & Options:
   (default)              Install latest stable prebuilt binaries (Linux x86_64 + macOS arm64; no compiler needed)
   --edge, --latest       Install latest rolling prebuilt commit from the `edge` release (no compiler needed)
-  --version TAG          Install a specific release tag (e.g. v0.1.0)
+  --version TAG          Install a specific release tag (e.g. v0.2.0)
   --from-source          Compile from source with cargo (use with --ref <commit|branch|tag>)
   --ref REF              Git commit SHA, branch, or tag for --from-source installs (default: main)
   --prefix DIR           Install binaries into DIR (default: ~/.local/bin or $ALEX_INSTALL_DIR)
@@ -109,7 +109,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BINS=(alex-harness alex-bench alex-agentd)
+BINS=(alex alex-bench alex-agentd)
 
 detect_target() {
   local os arch
@@ -148,8 +148,27 @@ verify_sha256() {
   fi
 }
 
+install_binary() {
+  local src="$1"
+  local dst="$2"
+  # Remove any pre-existing file or symlink first so we never write through a symlink target.
+  rm -f "$dst"
+  if [ "$SYMLINK" -eq 1 ]; then
+    ln -sf "$src" "$dst"
+    echo "Linked $dst -> $src"
+  else
+    install -m 0755 "$src" "$dst"
+    echo "Installed $dst"
+  fi
+}
+
+install_compat_alias() {
+  ln -sf "alex" "$PREFIX/alex-harness"
+  echo "Linked $PREFIX/alex-harness -> alex"
+}
+
 try_prebuilt_install() {
-  local target tag base_url asset tarball sums tmp
+  local target tag base_url asset tarball sums tmp legacy_archive
   target="$(detect_target)"
   [ -n "$target" ] || return 1
   command -v curl >/dev/null 2>&1 || return 1
@@ -163,14 +182,23 @@ try_prebuilt_install() {
     tag="$RELEASE_VERSION"
   fi
 
-  asset="alex-harness-${tag}-${target}.tar.gz"
   base_url="https://github.com/${REPO_SLUG}/releases/download/${tag}"
-  CLEANUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alex-harness-install.XXXXXX")"
-  tarball="${CLEANUP_DIR}/${asset}"
+  CLEANUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/alex-install.XXXXXX")"
   sums="${CLEANUP_DIR}/SHA256SUMS.txt"
 
+  asset="alex-${tag}-${target}.tar.gz"
+  tarball="${CLEANUP_DIR}/${asset}"
+  legacy_archive=0
+
   echo "Downloading prebuilt ${asset} from ${REPO_SLUG} (${tag})..."
-  curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+  if ! curl -fsSL "${base_url}/${asset}" -o "$tarball"; then
+    # Back-compat fallback for pre-rename v0.1.0 archives.
+    asset="alex-harness-${tag}-${target}.tar.gz"
+    tarball="${CLEANUP_DIR}/${asset}"
+    legacy_archive=1
+    curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+  fi
+
   if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$sums"; then
     verify_sha256 "$tarball" "$sums" || return 1
     echo "SHA-256 verified."
@@ -179,14 +207,19 @@ try_prebuilt_install() {
   tmp="${CLEANUP_DIR}/extract"
   mkdir -p "$tmp" "$PREFIX"
   tar -xzf "$tarball" -C "$tmp"
+
+  if [ "$legacy_archive" -eq 1 ] && [ -x "$tmp/alex-harness" ] && [ ! -x "$tmp/alex" ]; then
+    mv "$tmp/alex-harness" "$tmp/alex"
+  fi
+
   for b in "${BINS[@]}"; do
     if [ ! -x "$tmp/$b" ]; then
       echo "error: expected binary '$b' missing in release archive" >&2
       return 1
     fi
-    install -m 0755 "$tmp/$b" "$PREFIX/$b"
-    echo "Installed $PREFIX/$b"
+    install_binary "$tmp/$b" "$PREFIX/$b"
   done
+  install_compat_alias
   return 0
 }
 
@@ -200,7 +233,7 @@ fi
 if [ "$IN_LOCAL_CHECKOUT" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ]; then
   if try_prebuilt_install; then
     echo ""
-    "$PREFIX/alex-harness" --version
+    "$PREFIX/alex" --version
     case ":$PATH:" in
       *":$PREFIX:"*) ;;
       *)
@@ -208,7 +241,7 @@ if [ "$IN_LOCAL_CHECKOUT" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ]; then
         echo "  export PATH=\"$PREFIX:\$PATH\""
         ;;
     esac
-    echo "Done. Run 'alex-harness models' or 'alex-harness run --help' to get started."
+    echo "Done. Run 'alex login' to sign in, then 'alex models' or 'alex \"hello\"'."
     exit 0
   fi
   echo "Prebuilt release not available for $(uname -s)/$(uname -m) (${RELEASE_VERSION}); falling back to building from source..."
@@ -218,11 +251,11 @@ if [ "$IN_LOCAL_CHECKOUT" -eq 1 ]; then
   SRC_DIR="$SCRIPT_DIR"
 else
   if [ "$SYMLINK" -eq 1 ]; then
-    echo "error: --symlink requires running inside a local alex-harness checkout" >&2
+    echo "error: --symlink requires running inside a local alex checkout" >&2
     exit 1
   fi
   command -v git >/dev/null 2>&1 || { echo "error: git is required for --from-source install" >&2; exit 1; }
-  CLEANUP_DIR="${CLEANUP_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/alex-harness-install.XXXXXX")}"
+  CLEANUP_DIR="${CLEANUP_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/alex-install.XXXXXX")}"
   SRC_DIR="$CLEANUP_DIR/src"
   echo "Fetching $REPO_URL ($REPO_REF)..."
   mkdir -p "$SRC_DIR"
@@ -261,7 +294,7 @@ if [ "$need_build" -eq 1 ]; then
     echo "Install rustup first: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
   fi
-  CARGO_ARGS=(build --release -p alex-harness --bin alex-harness -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd)
+  CARGO_ARGS=(build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd)
   if [ "$AUDIO_DEVICES" -eq 1 ]; then
     CARGO_ARGS+=(--features alex-harness/audio-devices)
   fi
@@ -277,17 +310,12 @@ for b in "${BINS[@]}"; do
     echo "error: expected built binary missing: $src" >&2
     exit 1
   fi
-  if [ "$SYMLINK" -eq 1 ]; then
-    ln -sf "$src" "$dst"
-    echo "Linked $dst -> $src"
-  else
-    install -m 0755 "$src" "$dst"
-    echo "Installed $dst"
-  fi
+  install_binary "$src" "$dst"
 done
+install_compat_alias
 
 echo ""
-"$PREFIX/alex-harness" --version
+"$PREFIX/alex" --version
 case ":$PATH:" in
   *":$PREFIX:"*) ;;
   *)
@@ -295,4 +323,4 @@ case ":$PATH:" in
     echo "  export PATH=\"$PREFIX:\$PATH\""
     ;;
 esac
-echo "Done. Run 'alex-harness models' or 'alex-harness run --help' to get started."
+echo "Done. Run 'alex login' to sign in, then 'alex models' or 'alex \"hello\"'."

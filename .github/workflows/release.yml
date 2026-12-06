@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach artifacts to (e.g. v0.1.0 or edge)"
+        description: "Release tag to build and attach artifacts to (e.g. v0.2.0 or edge)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -78,10 +78,12 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --release -p alex-harness --bin alex-harness -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
+        run: cargo build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
 
       - name: Smoke test built binary
-        run: ./target/release/alex-harness --version
+        run: |
+          ./target/release/alex --version
+          ./target/release/alex --help >/dev/null
 
       - name: Package release archive
         env:
@@ -89,8 +91,8 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          tar -czf "dist/alex-harness-${TAG}-${TARGET}.tar.gz" \
-            -C target/release alex-harness alex-bench alex-agentd
+          tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
+            -C target/release alex alex-bench alex-agentd
 
       - uses: actions/upload-artifact@v4
         with:
@@ -113,7 +115,7 @@ jobs:
       - name: Compute combined SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum alex-harness-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          sha256sum alex-*.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload release assets
@@ -125,19 +127,19 @@ jobs:
           COMMIT_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           if [ "$IS_EDGE" = "true" ]; then
-            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `main` commit `%s` (Linux x86_64 + macOS Apple Silicon arm64).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA")"
+            NOTES="$(printf 'Rolling prebuilt binaries built automatically from `main` commit `%s` (Linux x86_64 + macOS Apple Silicon arm64).\n\nInstall without compiling:\n```bash\ncurl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --edge\n```' "$COMMIT_SHA")"
             # Move rolling 'edge' tag to the built commit
             git tag -f edge "$COMMIT_SHA"
             git push origin refs/tags/edge --force
             if gh release view edge --repo "${{ github.repository }}" >/dev/null 2>&1; then
               gh release edit edge --repo "${{ github.repository }}" \
-                --title "Alex Harness edge (${SHORT_SHA})" \
+                --title "Alex edge (${SHORT_SHA})" \
                 --notes "$NOTES" \
                 --prerelease
               gh release upload edge dist/* --repo "${{ github.repository }}" --clobber
             else
               gh release create edge dist/* --repo "${{ github.repository }}" \
-                --title "Alex Harness edge (${SHORT_SHA})" \
+                --title "Alex edge (${SHORT_SHA})" \
                 --notes "$NOTES" \
                 --prerelease
             fi
@@ -146,7 +148,7 @@ jobs:
               gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
             else
               gh release create "$TAG" dist/* --repo "${{ github.repository }}" \
-                --title "Alex Harness ${TAG}" \
+                --title "Alex ${TAG}" \
                 --generate-notes
             fi
           fi

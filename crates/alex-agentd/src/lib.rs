@@ -1,7 +1,8 @@
 //! Reusable `alex-agentd` core modules shared by the persistent daemon (`alex-agentd`)
-//! and the headless Automagik-native CLI (`alex-harness`).
+//! and the headless Automagik-native CLI (`alex`).
 
 pub mod alex_llm;
+pub mod auth;
 pub mod backend;
 pub mod commands;
 pub mod context;

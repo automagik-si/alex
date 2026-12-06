@@ -107,7 +107,7 @@ impl LiveView {
                 let reset = self.style("\x1b[0m");
                 let _ = writeln!(
                     err,
-                    "{bold_cyan}▶ alex-harness{reset}  model={model}  thinking={thinking}  visual_qc={qc}  max_parallel={max_parallel}",
+                    "{bold_cyan}▶ alex{reset}  model={model}  thinking={thinking}  visual_qc={qc}  max_parallel={max_parallel}",
                     model = llm.model,
                     thinking = llm.thinking.as_str(),
                     qc = if visual_qc { "on" } else { "off" },
@@ -556,7 +556,7 @@ impl LiveView {
                 }
                 let _ = writeln!(
                     err,
-                    "{bold}{green}■ alex-harness{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={} session={}",
+                    "{bold}{green}■ alex{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={} session={}",
                     report.status,
                     report.turns,
                     report.wall_ms,

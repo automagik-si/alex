@@ -20,7 +20,6 @@
 //!    `"stream_options": {"include_usage": true}` on every streaming request.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -57,7 +56,7 @@ pub const CONTEXT_SAFETY_MARGIN: u64 = 2_048;
 /// Minimum completion budget we try to preserve before triggering emergency compaction.
 pub const MIN_OUTPUT_TOKENS: u32 = 2_048;
 /// Explicit User-Agent sent on every request (avoids CDN/WAF generic-UA blocks like Cloudflare 1010).
-pub const ALEX_USER_AGENT: &str = concat!("alex-harness/", env!("CARGO_PKG_VERSION"));
+pub const ALEX_USER_AGENT: &str = concat!("alex/", env!("CARGO_PKG_VERSION"));
 
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const MAX_OVERFLOW_SHRINK_RETRIES: usize = 2;
@@ -383,33 +382,41 @@ impl AlexLlmConfig {
     }
 }
 
-/// Resolve the Alex / Automagik API key from explicit value, env vars, or `~/.config/alex/credentials.json`.
-pub fn resolve_api_key(explicit: Option<&str>, env_override: Option<&str>) -> Option<String> {
+/// Resolve the Alex / Automagik API key along with a human-readable source label.
+pub fn resolve_api_key_with_source(explicit: Option<&str>, env_override: Option<&str>) -> Option<(String, String)> {
     if let Some(k) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(k.to_string());
+        return Some((k.to_string(), "explicit".to_string()));
     }
     if let Some(var) = env_override
         && let Ok(v) = std::env::var(var)
         && !v.trim().is_empty()
     {
-        return Some(v.trim().to_string());
+        return Some((v.trim().to_string(), format!("env:{var}")));
     }
     for var in ["AUTOMAGIK_LLM_API_KEY", "ALEX_API_KEY", "OPENAI_API_KEY"] {
         if let Ok(v) = std::env::var(var)
             && !v.trim().is_empty()
         {
-            return Some(v.trim().to_string());
+            return Some((v.trim().to_string(), format!("env:{var}")));
         }
     }
-    load_alex_credentials_key()
+    if let Some(k) = load_alex_credentials_key() {
+        let src = crate::auth::credentials_path(None)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.config/alex/credentials.json".to_string());
+        return Some((k, src));
+    }
+    None
+}
+
+/// Resolve the Alex / Automagik API key from explicit value, env vars, or `~/.config/alex/credentials.json`.
+pub fn resolve_api_key(explicit: Option<&str>, env_override: Option<&str>) -> Option<String> {
+    resolve_api_key_with_source(explicit, env_override).map(|(k, _)| k)
 }
 
 pub fn load_alex_credentials_key() -> Option<String> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let path = home.join(".config/alex/credentials.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    v.get("api_key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    let creds = crate::auth::load_credentials(None)?;
+    creds.trimmed_api_key().map(str::to_string)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

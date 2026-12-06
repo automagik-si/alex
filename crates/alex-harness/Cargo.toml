@@ -3,8 +3,12 @@ name = "alex-harness"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Primary binary is `alex-harness`; companion bins: `alex-host`, `alex-voice`, `alex-m4`.
-default-run = "alex-harness"
+# Primary binary is `alex`; companion bins: `alex-host`, `alex-voice`, `alex-m4`.
+default-run = "alex"
+
+[[bin]]
+name = "alex"
+path = "src/main.rs"
 
 [features]
 default = []

@@ -1,18 +1,29 @@
-//! `alex-harness`: Automagik-native headless coding & multimodal agent runtime.
+//! `alex`: Automagik-native headless coding & multimodal agent runtime.
 //!
-//!   alex-harness run [--model M] [--base-url URL] [--thinking off|low|medium|high|xhigh]
-//!                    [--effort LEVEL] [--max-tokens N] [--max-turns N] [--max-parallel N]
-//!                    [--yolo] [--headless] [--visual-qc] [--no-tools] [--no-subagents]
-//!                    [--system TEXT] [--cwd DIR] [--sessions-dir DIR] [--output-json PATH]
-//!                    [--quiet] [--prompt-file PATH | -p TEXT | PROMPT]
-//!   alex-harness models [--base-url URL] [--json]
-//!   alex-harness tui [--restart]   legacy microVM TUI attach
-//!   alex-harness stop              stop the legacy microVM
+//!   alex login [--api-key KEY] [--create] [--no-browser]
+//!   alex whoami [--json]
+//!   alex logout
+//!   alex models [--base-url URL] [--json]
+//!   alex [run] [--model M] [--base-url URL] [--thinking off|low|medium|high|xhigh]
+//!              [--effort LEVEL] [--max-tokens N] [--max-turns N] [--max-parallel N]
+//!              [--yolo] [--headless] [--visual-qc] [--no-tools] [--no-subagents]
+//!              [--system TEXT] [--cwd DIR] [--sessions-dir DIR] [--output-json PATH]
+//!              [--quiet] [--prompt-file PATH | -p TEXT | PROMPT]
+//!   alex tui [--restart]   legacy microVM TUI attach
+//!   alex stop              stop the legacy microVM
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use alex_agentd::alex_llm::{AlexLlmClient, AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel, resolve_api_key};
+use alex_agentd::alex_llm::{
+    AlexLlmClient, AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel,
+    resolve_api_key, resolve_api_key_with_source,
+};
+use alex_agentd::auth::{
+    DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
+    load_credentials, mask_secret, portal_token_instructions, run_device_login, save_config_api_base,
+    save_credentials, save_direct_api_key,
+};
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
@@ -46,13 +57,16 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-V") | Some("--version") => {
-            println!("alex-harness {}", env!("CARGO_PKG_VERSION"));
+            println!("alex {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         None | Some("-h") | Some("--help") | Some("help") => {
             print_help();
             return Ok(());
         }
+        Some("login") => return run_login(&args[1..]).await,
+        Some("whoami") => return run_whoami(&args[1..]),
+        Some("logout") => return run_logout(&args[1..]),
         Some("stop") => {
             let status = std::process::Command::new("msb").args(["stop", vm::VM_NAME]).status()?;
             std::process::exit(status.code().unwrap_or(1));
@@ -60,19 +74,22 @@ async fn main() -> Result<()> {
         Some("tui") => return run_tui(&args[1..]).await,
         Some("models") => return run_models(&args[1..]).await,
         Some("run") => return run_headless(&args[1..]).await,
-        // Direct invocation (`alex-harness --model ... -p "..."` or `--prompt-file ...`) runs headless.
+        // Direct invocation (`alex "prompt"` or `alex --model ... -p "..."`) runs headless.
         _ => return run_headless(&args).await,
     }
 }
 
 fn print_help() {
     println!(
-        "alex-harness {} — Automagik-native headless coding & multimodal agent runtime (default: {DEFAULT_BASE_URL})\n\n\
+        "alex {} — Automagik-native headless coding & multimodal agent (default: {DEFAULT_BASE_URL})\n\n\
          USAGE:\n  \
-           alex-harness run [OPTIONS] [PROMPT]\n  \
-           alex-harness models [--base-url URL] [--json]\n  \
-           alex-harness tui [--restart]\n  \
-           alex-harness stop\n\n\
+           alex login [--api-key KEY] [--create] [--no-browser]\n  \
+           alex whoami [--json]\n  \
+           alex logout\n  \
+           alex models [--base-url URL] [--json]\n  \
+           alex [run] [OPTIONS] [PROMPT]\n  \
+           alex tui [--restart]\n  \
+           alex stop\n\n\
          RUN OPTIONS:\n  \
            -m, --model <ID>         Model alias or ID (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
            --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
@@ -93,7 +110,7 @@ fn print_help() {
            --no-subagents           Disable parallel spawn_agent tool\n  \
            --yolo, --headless       Headless autonomous flags (accepted for realism-bench parity)\n  \
            --show-thinking          Stream dimmed Qwen4 reasoning_content live to stderr (or ALEX_SHOW_THINKING=1)\n  \
-           --events-jsonl           Emit structured live NDJSON events on stdout (for Automagik / Unfold Desktop)\n  \
+           --events-jsonl           Emit structured live NDJSON events on stdout (for Automagik)\n  \
            -q, --quiet              Suppress live token streaming and progress output",
         env!("CARGO_PKG_VERSION")
     );
@@ -211,7 +228,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--events-jsonl" => out.events_jsonl = true,
             "-q" | "--quiet" => out.quiet = true,
             "--yolo" | "--headless" => {}
-            _ if arg.starts_with("--") => bail!("unknown flag {arg} (see `alex-harness --help`)"),
+            _ if arg.starts_with("--") => bail!("unknown flag {arg} (see `alex --help`)"),
             _ => positional.push(raw[i].clone()),
         }
         i += 1;
@@ -220,6 +237,202 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         out.prompt = Some(positional.join(" "));
     }
     Ok(out)
+}
+
+async fn run_login(raw: &[String]) -> Result<()> {
+    let mut opts = DeviceLoginOptions::default();
+    let mut direct_api_key: Option<String> = None;
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  \
+                       alex login [--api-key KEY] [--create] [--no-browser] [--device-url URL] [--poll-url URL]\n\n\
+                     Sign in via Automagik ID (OIDC device flow) and store your token in\n\
+                     ~/.config/alex/credentials.json (mode 0600)."
+                );
+                return Ok(());
+            }
+            "--api-key" => direct_api_key = Some(next(&mut i, arg)?),
+            "--create" => opts.create_account = true,
+            "--no-browser" => opts.open_browser = false,
+            "--device-url" | "--device-start-url" => opts.device_start_url = next(&mut i, arg)?,
+            "--poll-url" | "--device-poll-url" => opts.device_poll_url = next(&mut i, arg)?,
+            other => bail!("unknown flag for login: {other} (see `alex login --help`)"),
+        }
+        i += 1;
+    }
+
+    if let Some(key) = direct_api_key {
+        let (path, creds) = save_direct_api_key(&key, None)?;
+        println!(
+            "Saved Alex token ({}) to {} (mode 0600).",
+            mask_secret(&creds.api_key),
+            path.display()
+        );
+        return Ok(());
+    }
+
+    match run_device_login(&opts, |uri, code| {
+        println!("\nSign in with Automagik ID to activate your Alex token:");
+        println!("  Open: {uri}");
+        if !code.is_empty() {
+            println!("  Code: {code}");
+        }
+        println!("\nWaiting for browser approval (works over SSH too)...");
+    })
+    .await
+    {
+        Ok(res) => {
+            let creds = res.into_credentials();
+            let path = save_credentials(&creds, None)?;
+            if !res.base_url.is_empty() && res.base_url.trim_end_matches('/') != DEFAULT_BASE_URL {
+                let _ = save_config_api_base(&res.base_url, None);
+            }
+            let who = [&res.name, &res.user_id, &res.subject]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or("Automagik ID user");
+            println!(
+                "Signed in as {who} via Automagik ID ({}, saved to {} mode 0600).",
+                mask_secret(&creds.api_key),
+                path.display()
+            );
+            println!("Try: alex models  or  alex \"hello\"");
+            Ok(())
+        }
+        Err(DeviceLoginError::Unavailable { status, url }) => {
+            eprintln!("Device login endpoint unavailable (HTTP {status}) at {url}.");
+            eprintln!("\n{}", portal_token_instructions(DEFAULT_PORTAL_URL));
+            std::process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("Automagik ID login failed: {err}");
+            eprintln!("\n{}", portal_token_instructions(DEFAULT_PORTAL_URL));
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_whoami(raw: &[String]) -> Result<()> {
+    let mut base_url = std::env::var("ALEX_BASE_URL")
+        .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let mut as_json = false;
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "-h" | "--help" => {
+                println!("USAGE:\n  alex whoami [--base-url URL] [--json]");
+                return Ok(());
+            }
+            "--base-url" => {
+                i += 1;
+                base_url = raw.get(i).cloned().context("--base-url requires a value")?;
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag for whoami: {other}"),
+        }
+        i += 1;
+    }
+
+    let resolved = resolve_api_key_with_source(None, None);
+    let stored = load_credentials(None);
+    let creds_file = credentials_path(None).map(|p| p.display().to_string()).unwrap_or_default();
+
+    let (authenticated, masked_key, source) = match resolved {
+        Some((key, src)) => (true, mask_secret(&key), src),
+        None => (false, "<unset>".to_string(), "none".to_string()),
+    };
+
+    let user_id = stored.as_ref().map(|c| c.user_id.as_str()).unwrap_or("");
+    let subject = stored.as_ref().map(|c| c.subject.as_str()).unwrap_or("");
+    let role = stored.as_ref().map(|c| c.role.as_str()).unwrap_or("");
+    let key_source = stored.as_ref().map(|c| c.key_source.as_str()).unwrap_or("");
+    let issued_at = stored.as_ref().map(|c| c.issued_at.as_str()).unwrap_or("");
+
+    if as_json {
+        let out = serde_json::json!({
+            "authenticated": authenticated,
+            "source": source,
+            "api_key_masked": masked_key,
+            "user_id": user_id,
+            "subject": subject,
+            "role": role,
+            "key_source": key_source,
+            "issued_at": issued_at,
+            "base_url": base_url,
+            "credentials_path": creds_file,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else if authenticated {
+        println!("Authenticated: yes");
+        println!("  API key:     {masked_key}");
+        println!("  Source:      {source}");
+        println!("  Endpoint:    {base_url}");
+        if !user_id.is_empty() {
+            println!("  User ID:     {user_id}");
+        }
+        if !subject.is_empty() && subject != user_id {
+            println!("  Subject:     {subject}");
+        }
+        if !role.is_empty() {
+            println!("  Role:        {role}");
+        }
+        if !key_source.is_empty() {
+            println!("  Key source:  {key_source}");
+        }
+        if !issued_at.is_empty() {
+            println!("  Issued at:   {issued_at}");
+        }
+    } else {
+        println!("Authenticated: no");
+        println!("  Endpoint:    {base_url}");
+        println!("  Credentials: {creds_file} (not found)");
+        println!("\nRun `alex login` to sign in with Automagik ID.");
+    }
+
+    if !authenticated {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_logout(raw: &[String]) -> Result<()> {
+    for arg in raw {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("USAGE:\n  alex logout\n\nRemove saved credentials from ~/.config/alex/credentials.json.");
+                return Ok(());
+            }
+            other => bail!("unknown flag for logout: {other}"),
+        }
+    }
+
+    let (path, removed) = clear_credentials(None)?;
+    if removed {
+        println!("Signed out (removed {}).", path.display());
+    } else {
+        println!("Already signed out (no credentials file at {}).", path.display());
+    }
+
+    let env_vars: Vec<&str> = ["AUTOMAGIK_LLM_API_KEY", "ALEX_API_KEY", "OPENAI_API_KEY"]
+        .into_iter()
+        .filter(|v| std::env::var(v).ok().is_some_and(|val| !val.trim().is_empty()))
+        .collect();
+    if !env_vars.is_empty() {
+        println!("note: environment variable(s) still set in this shell: {}", env_vars.join(", "));
+    }
+    Ok(())
 }
 
 async fn run_models(raw: &[String]) -> Result<()> {
@@ -232,6 +445,10 @@ async fn run_models(raw: &[String]) -> Result<()> {
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
+            "-h" | "--help" => {
+                println!("USAGE:\n  alex models [--base-url URL] [--json]");
+                return Ok(());
+            }
             "--base-url" => {
                 i += 1;
                 base_url = raw.get(i).cloned().context("--base-url requires a value")?;
