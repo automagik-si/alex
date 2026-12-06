@@ -300,6 +300,7 @@ mod tests {
                 decode_tok_s: 96.4,
                 e2e_tok_s: 78.0,
                 gateway_headers: Default::default(),
+                transport_retries: 0,
             },
             tool_count: 1,
             finish_reason: Some("stop".into()),

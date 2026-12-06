@@ -22,12 +22,13 @@ use anyhow::Result;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::agent_loop::{
-    LoopOpts, compact_messages_tiered, default_system_prompt, run_loop_on_messages,
-};
+use crate::agent_loop::{LoopOpts, default_system_prompt, run_loop_on_messages};
+use crate::compaction::compact_messages_tiered_async;
+use crate::gate::GateConfig;
 use crate::live_view::LiveView;
 use crate::session_log::SessionLog;
 use crate::tools::{ToolContext, tool_definitions};
+use crate::verifier::VerifierConfig;
 
 const MAX_ATTACHED_FILE_BYTES: u64 = 64 * 1024;
 
@@ -208,7 +209,20 @@ pub async fn run_tui_backend(
                     vec![]
                 };
                 let before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
-                let stage = compact_messages_tiered(&mut messages, &tools, opts.llm.context_window, true);
+                let stage = match AlexLlmClient::new(opts.llm.clone()) {
+                    Ok(client) => {
+                        compact_messages_tiered_async(
+                            &client,
+                            &mut messages,
+                            &tools,
+                            opts.llm.context_window,
+                            true,
+                            session_log.path(),
+                        )
+                        .await
+                    }
+                    Err(_) => "stage1_prune_p_t4",
+                };
                 let after = estimate_messages_tokens(&messages, &tools);
                 known_input_tokens = after;
                 let _ = ev_tx.send(TuiEvent::Compaction {
@@ -237,9 +251,15 @@ pub async fn run_tui_backend(
                 let loop_opts = LoopOpts {
                     system_prompt: build_sys(&opts),
                     user_prompt: prompt,
+                    raw_task_prompt: text,
                     enable_tools: opts.enable_tools,
                     allow_subagents: opts.enable_tools && opts.enable_subagents,
-                    visual_qc: opts.visual_qc,
+                    gate: if opts.visual_qc {
+                        GateConfig::for_run(opts.enable_tools, true, None, false)
+                    } else {
+                        GateConfig::disabled()
+                    },
+                    verifier: VerifierConfig::disabled(),
                     max_turns: opts.max_turns.max(1),
                     agent_label: "orchestrator".to_string(),
                     view: LiveView::for_tui(ev_tx.clone()),

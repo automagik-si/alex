@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alex_protocol::ResponseStatus;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,8 +58,11 @@ pub const MIN_OUTPUT_TOKENS: u32 = 2_048;
 /// Explicit User-Agent sent on every request (avoids CDN/WAF generic-UA blocks like Cloudflare 1010).
 pub const ALEX_USER_AGENT: &str = concat!("alex/", env!("CARGO_PKG_VERSION"));
 
-const MAX_TRANSIENT_RETRIES: usize = 3;
+const MAX_TRANSIENT_RETRIES: usize = 6;
 const MAX_OVERFLOW_SHRINK_RETRIES: usize = 2;
+const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
+const DEFAULT_RETRY_MAX_MS: u64 = 30_000;
+const DEFAULT_OUTAGE_BUDGET_SECS: u64 = 600;
 
 /// Model-aware default `max_tokens` when the caller did not set `--max-tokens` / `ALEX_MAX_TOKENS`.
 pub fn default_max_tokens_for_model(model: &str) -> u32 {
@@ -108,7 +111,102 @@ pub struct ContextOverflowInfo {
     pub input_tokens: Option<u64>,
 }
 
-/// Conservative fast token estimator for `messages` + `tools` (~3 bytes/token + PNG budget).
+/// Typed error hierarchy for LLM HTTP/SSE turns so callers distinguish overflow, media 400,
+/// transient transport failures, incomplete streams, and fatal errors cleanly.
+#[derive(Debug)]
+pub enum LlmError {
+    ContextOverflow(ContextOverflowError),
+    MediaBadRequest { status: u16, detail: String },
+    Transient { status: Option<u16>, detail: String },
+    StreamIncomplete { detail: String },
+    Fatal { status: Option<u16>, detail: String },
+}
+
+impl std::fmt::Display for LlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ContextOverflow(ov) => write!(f, "{ov}"),
+            Self::MediaBadRequest { status, detail } => write!(f, "LLM HTTP {status} media bad request: {detail}"),
+            Self::Transient { status: Some(code), detail } => write!(f, "LLM transient HTTP {code}: {detail}"),
+            Self::Transient { status: None, detail } => write!(f, "LLM transient transport error: {detail}"),
+            Self::StreamIncomplete { detail } => write!(f, "LLM incomplete SSE stream: {detail}"),
+            Self::Fatal { status: Some(code), detail } => write!(f, "LLM fatal HTTP {code}: {detail}"),
+            Self::Fatal { status: None, detail } => write!(f, "LLM fatal error: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for LlmError {}
+
+/// Per-request wire overrides (used for anti-spiral effort step-down, thinking-off Visual Verifier,
+/// and thinking-off Stage-2 compaction without mutating the shared client config).
+#[derive(Debug, Clone, Default)]
+pub struct RequestOverrides {
+    pub thinking_override: Option<ThinkingLevel>,
+    pub temperature_override: Option<f64>,
+    pub max_tokens_override: Option<u32>,
+    pub disable_tools: bool,
+}
+
+/// Per-call retry and budget controls for `stream_turn_with_opts`.
+#[derive(Debug, Clone)]
+pub struct StreamTurnOpts {
+    pub known_input_tokens: Option<u64>,
+    pub context_window_override: Option<u32>,
+    pub overrides: RequestOverrides,
+    /// When `true` (headless agent loop), mid-stream drops and incomplete streams (no `finish_reason`
+    /// and no `[DONE]`) are replayed cleanly within the retry budget. When `false` (`alex-agentd`
+    /// live streaming), never replays once deltas were emitted.
+    pub replay_after_deltas: bool,
+    pub max_transient_attempts: usize,
+    pub retry_base_delay: Duration,
+    pub retry_max_delay: Duration,
+    pub outage_budget: Duration,
+}
+
+impl Default for StreamTurnOpts {
+    fn default() -> Self {
+        Self {
+            known_input_tokens: None,
+            context_window_override: None,
+            overrides: RequestOverrides::default(),
+            replay_after_deltas: true,
+            max_transient_attempts: MAX_TRANSIENT_RETRIES,
+            retry_base_delay: Duration::from_millis(DEFAULT_RETRY_BASE_MS),
+            retry_max_delay: Duration::from_millis(DEFAULT_RETRY_MAX_MS),
+            outage_budget: Duration::from_secs(DEFAULT_OUTAGE_BUDGET_SECS),
+        }
+    }
+}
+
+/// Returns true if any message currently carries an inline PNG image block.
+pub fn messages_have_images(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|m| match m {
+        ChatMessage::User { parts } => parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })),
+        _ => false,
+    })
+}
+
+/// Replace all inline PNG parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
+pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
+    let mut replaced = 0usize;
+    for m in messages.iter_mut() {
+        if let ChatMessage::User { parts } = m {
+            for p in parts.iter_mut() {
+                if let ContentPart::ImagePng { sha256, width, height, .. } = p {
+                    let short = &sha256[..sha256.len().min(12)];
+                    *p = ContentPart::Text(format!(
+                        "[image omitted due to HTTP 400 media rejection: {width}x{height} sha256={short}]"
+                    ));
+                    replaced += 1;
+                }
+            }
+        }
+    }
+    replaced
+}
+
+/// Conservative fast token estimator for `messages` + `tools` (~3 bytes/token + Qwen4VL 32x32px stride).
 pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> u64 {
     let mut bytes = 0u64;
     let mut fixed = 0u64;
@@ -120,10 +218,11 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> 
                 for p in parts {
                     match p {
                         ContentPart::Text(t) => bytes += t.len() as u64,
-                        // Conservative vision patch budget so inline PNGs never under-estimate context.
+                        // Qwen4VLProcessor: patch_size=16, merge_size=2 -> 32x32px effective stride
+                        // (e.g. 1280x720 -> 40*23 = 920 vision tokens).
                         ContentPart::ImagePng { width, height, .. } => {
-                            let patches = ((*width as u64).div_ceil(28) * (*height as u64).div_ceil(28)).max(256);
-                            fixed += patches.clamp(512, 3_072);
+                            let patches = ((*width as u64).div_ceil(32) * (*height as u64).div_ceil(32)).max(64);
+                            fixed += patches.clamp(64, 4_096);
                         }
                     }
                 }
@@ -635,6 +734,10 @@ impl GatewayHeaders {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// First-class per-turn latency & throughput telemetry for profiling gateways vs direct GPUs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnTiming {
@@ -646,6 +749,8 @@ pub struct TurnTiming {
     pub first_answer_ms: Option<u64>,
     pub decode_tok_s: f64,
     pub e2e_tok_s: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub transport_retries: u64,
     #[serde(default, skip_serializing_if = "GatewayHeaders::is_empty")]
     pub gateway_headers: GatewayHeaders,
 }
@@ -681,33 +786,64 @@ impl TurnResult {
 
 /// Build the exact OpenAI Chat Completions wire payload with Qwen4 sampling + Full-Think replay.
 pub fn build_request_body(cfg: &AlexLlmConfig, messages: &[ChatMessage], tools: &[ToolDef], stream: bool) -> Value {
+    build_request_body_with_overrides(cfg, messages, tools, stream, &RequestOverrides::default())
+}
+
+/// Build the OpenAI Chat Completions wire payload applying optional per-request `RequestOverrides`.
+/// Guarantees `chat_template_kwargs.reasoning_effort` is ALWAYS explicitly set (`off|low|high|xhigh`).
+pub fn build_request_body_with_overrides(
+    cfg: &AlexLlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDef],
+    stream: bool,
+    overrides: &RequestOverrides,
+) -> Value {
+    let mut effective_cfg = cfg.clone();
+    if let Some(level) = overrides.thinking_override {
+        effective_cfg = effective_cfg.with_thinking(level);
+    }
+    if let Some(temp) = overrides.temperature_override {
+        effective_cfg.sampling.temperature = temp;
+    }
+    if let Some(mt) = overrides.max_tokens_override {
+        effective_cfg.max_tokens = mt;
+    }
+    let effective_tools: &[ToolDef] = if overrides.disable_tools { &[] } else { tools };
+
     let wire_msgs: Vec<Value> = messages.iter().map(ChatMessage::to_wire_json).collect();
     let mut obj = serde_json::Map::new();
-    obj.insert("model".into(), json!(cfg.model));
+    obj.insert("model".into(), json!(effective_cfg.model));
     obj.insert("messages".into(), Value::Array(wire_msgs));
     obj.insert("stream".into(), json!(stream));
     if stream {
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    obj.insert("max_tokens".into(), json!(cfg.max_tokens));
-    obj.insert("store".into(), json!(cfg.store));
-    obj.insert("temperature".into(), json!(cfg.sampling.temperature));
-    obj.insert("top_p".into(), json!(cfg.sampling.top_p));
-    obj.insert("top_k".into(), json!(cfg.sampling.top_k));
-    if let Some(pp) = cfg.sampling.presence_penalty {
+    obj.insert("max_tokens".into(), json!(effective_cfg.max_tokens));
+    obj.insert("store".into(), json!(effective_cfg.store));
+    obj.insert("temperature".into(), json!(effective_cfg.sampling.temperature));
+    obj.insert("top_p".into(), json!(effective_cfg.sampling.top_p));
+    obj.insert("top_k".into(), json!(effective_cfg.sampling.top_k));
+    if let Some(pp) = effective_cfg.sampling.presence_penalty {
         obj.insert("presence_penalty".into(), json!(pp));
     }
-    if let Some(effort) = cfg.sampling.reasoning_effort {
+    if let Some(effort) = effective_cfg.sampling.reasoning_effort {
         obj.insert("reasoning_effort".into(), json!(effort));
     }
     let mut ctk = serde_json::Map::new();
-    ctk.insert("enable_thinking".into(), json!(cfg.sampling.enable_thinking));
-    if cfg.sampling.enable_thinking {
-        ctk.insert("preserve_thinking".into(), json!(cfg.sampling.preserve_thinking));
+    ctk.insert("enable_thinking".into(), json!(effective_cfg.sampling.enable_thinking));
+    // Empirical SGLang Qwen4 Jinja contract (H2): `chat_template_kwargs.reasoning_effort`
+    // is ALWAYS explicitly set to `off | low | high | xhigh` (never omitted, never `medium`).
+    let ctk_effort = effective_cfg.sampling.reasoning_effort.unwrap_or("off");
+    ctk.insert("reasoning_effort".into(), json!(ctk_effort));
+    if effective_cfg.sampling.enable_thinking {
+        ctk.insert("preserve_thinking".into(), json!(effective_cfg.sampling.preserve_thinking));
     }
     obj.insert("chat_template_kwargs".into(), Value::Object(ctk));
-    if !tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(tools.iter().map(ToolDef::to_wire_json).collect()));
+    if !effective_tools.is_empty() {
+        obj.insert(
+            "tools".into(),
+            Value::Array(effective_tools.iter().map(ToolDef::to_wire_json).collect()),
+        );
         obj.insert("tool_choice".into(), json!("auto"));
     }
     Value::Object(obj)
@@ -718,6 +854,8 @@ struct SseAccumulator {
     content: String,
     reasoning: String,
     saw_reasoning: bool,
+    saw_done: bool,
+    saw_any_delta: bool,
     tool_calls: BTreeMap<usize, ToolCall>,
     finish_reason: Option<String>,
     usage: TokenUsage,
@@ -771,6 +909,7 @@ impl SseAccumulator {
         {
             self.saw_reasoning = true;
             if !rc.is_empty() {
+                self.saw_any_delta = true;
                 self.mark_first_token();
                 self.reasoning.push_str(rc);
                 on_event(StreamEvent::ReasoningDelta(rc));
@@ -779,6 +918,7 @@ impl SseAccumulator {
         if let Some(c) = delta.get("content").and_then(Value::as_str)
             && !c.is_empty()
         {
+            self.saw_any_delta = true;
             self.mark_first_answer();
             self.content.push_str(c);
             on_event(StreamEvent::ContentDelta(c));
@@ -798,11 +938,17 @@ impl SseAccumulator {
                     entry.id = id.to_string();
                 }
                 if let Some(func) = tc.get("function").and_then(Value::as_object) {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        if !name.is_empty() {
-                            saw_tool_delta = true;
+                    if let Some(name) = func.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        saw_tool_delta = true;
+                        // Append streaming name fragments ("ba"+"sh" -> "bash"),
+                        // but do NOT duplicate a repeated full name ("bash"+"bash" -> "bash").
+                        if entry.name.is_empty() {
+                            entry.name.push_str(name);
+                        } else if entry.name != name {
+                            entry.name.push_str(name);
                         }
-                        entry.name.push_str(name);
                     }
                     if let Some(args) = func.get("arguments").and_then(Value::as_str) {
                         if !args.is_empty() {
@@ -813,6 +959,7 @@ impl SseAccumulator {
                 }
             }
             if saw_tool_delta {
+                self.saw_any_delta = true;
                 self.mark_first_token();
             }
         }
@@ -844,10 +991,15 @@ impl SseAccumulator {
 
     #[cfg(test)]
     fn finish(self) -> TurnResult {
-        self.finish_with_timing(0, GatewayHeaders::default())
+        self.finish_with_timing(0, 0, GatewayHeaders::default())
     }
 
-    fn finish_with_timing(self, http_headers_ms: u64, gateway_headers: GatewayHeaders) -> TurnResult {
+    fn finish_with_timing(
+        self,
+        http_headers_ms: u64,
+        transport_retries: u64,
+        gateway_headers: GatewayHeaders,
+    ) -> TurnResult {
         static FALLBACK_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
         let wall_ms = self.started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
         let ttft_ms = self.ttft_ms;
@@ -875,6 +1027,7 @@ impl SseAccumulator {
                 first_answer_ms,
                 decode_tok_s,
                 e2e_tok_s,
+                transport_retries,
                 gateway_headers,
             },
         }
@@ -930,120 +1083,301 @@ impl AlexLlmClient {
         tools: &[ToolDef],
         known_input_tokens: Option<u64>,
         context_window_override: Option<u32>,
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<TurnResult> {
+        self.stream_turn_with_opts(
+            messages,
+            tools,
+            StreamTurnOpts {
+                known_input_tokens,
+                context_window_override,
+                ..StreamTurnOpts::default()
+            },
+            on_event,
+        )
+        .await
+    }
+
+    /// Stream one completion turn with typed `LlmError` classification, retry/replay on transient
+    /// HTTP (`408`/`409`/`429`/`5xx`), mid-stream drops, and incomplete streams (no `finish_reason`
+    /// and no `[DONE]`), respecting `opts.replay_after_deltas` and `opts.outage_budget`.
+    pub async fn stream_turn_with_opts(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        opts: StreamTurnOpts,
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<TurnResult> {
         let url = self.config.chat_completions_url();
         let headers = self.auth_headers()?;
-        let ctx_win = context_window_override.unwrap_or(self.config.context_window);
-        let est_input = estimate_messages_tokens(messages, tools).max(known_input_tokens.unwrap_or(0));
-        let mut effective_max_tokens = clamp_max_tokens(self.config.max_tokens, ctx_win, est_input);
+        let ctx_win = opts.context_window_override.unwrap_or(self.config.context_window);
+        let effective_tools: &[ToolDef] = if opts.overrides.disable_tools { &[] } else { tools };
+        let est_input = estimate_messages_tokens(messages, effective_tools).max(opts.known_input_tokens.unwrap_or(0));
+        let configured_mt = opts.overrides.max_tokens_override.unwrap_or(self.config.max_tokens);
+        let mut effective_max_tokens = clamp_max_tokens(configured_mt, ctx_win, est_input);
         let mut shrink_retries = 0usize;
+        let mut transient_retries = 0u64;
+        let has_images = messages_have_images(messages);
+        let overall_started = Instant::now();
 
-        let mut transient_attempt = 0usize;
-        let (mut resp, req_started) = loop {
-            let mut turn_cfg = self.config.clone();
-            turn_cfg.max_tokens = effective_max_tokens;
-            let body_bytes = serde_json::to_vec(&build_request_body(&turn_cfg, messages, tools, true))?;
+        loop {
+            let mut turn_overrides = opts.overrides.clone();
+            turn_overrides.max_tokens_override = Some(effective_max_tokens);
+            let body_bytes = serde_json::to_vec(&build_request_body_with_overrides(
+                &self.config,
+                messages,
+                tools,
+                true,
+                &turn_overrides,
+            ))?;
             let attempt_started = Instant::now();
 
-            match self.http.post(&url).headers(headers.clone()).body(body_bytes).send().await {
+            let mut resp = match self.http.post(&url).headers(headers.clone()).body(body_bytes).send().await {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        break (r, attempt_started);
-                    }
-                    let code = status.as_u16();
-                    let err_body = r.text().await.unwrap_or_default();
-                    let snippet: String = err_body.chars().take(400).collect();
+                        r
+                    } else {
+                        let code = status.as_u16();
+                        let retry_after = parse_retry_after_secs(r.headers());
+                        let err_body = r.text().await.unwrap_or_default();
+                        let snippet: String = err_body.chars().take(400).collect();
 
-                    // Auto-recover from HTTP 400 context-length overflows by clamping max_tokens in-place
-                    // (preserving 100% of KV cache when prompt still fits) or signaling ContextOverflowError
-                    // to the agent loop for immediate history compaction.
-                    if code == 400
-                        && let Some(ov) = parse_context_overflow(&err_body)
-                    {
-                        let exact_avail = match (ov.max_context, ov.input_tokens) {
-                            (Some(mc), Some(inp)) => Some(mc.saturating_sub(inp.saturating_add(512))),
-                            _ => None,
-                        };
-                        if shrink_retries < MAX_OVERFLOW_SHRINK_RETRIES {
-                            let next_budget = match exact_avail {
-                                Some(avail) if avail >= 1_024 && avail < effective_max_tokens as u64 => Some(avail as u32),
-                                None if effective_max_tokens > MIN_OUTPUT_TOKENS => Some((effective_max_tokens / 2).max(MIN_OUTPUT_TOKENS)),
+                        // Auto-recover from HTTP 400 context-length overflows by clamping max_tokens
+                        // in-place or signaling LlmError::ContextOverflow to trigger compaction.
+                        if code == 400
+                            && let Some(ov) = parse_context_overflow(&err_body)
+                        {
+                            let exact_avail = match (ov.max_context, ov.input_tokens) {
+                                (Some(mc), Some(inp)) => Some(mc.saturating_sub(inp.saturating_add(512))),
                                 _ => None,
                             };
-                            if let Some(new_mt) = next_budget {
-                                shrink_retries += 1;
-                                eprintln!(
-                                    "[alex-llm] HTTP 400 context overflow (input={:?}, max_ctx={:?}): clamping max_tokens {} -> {} and retrying ({}/{MAX_OVERFLOW_SHRINK_RETRIES})",
-                                    ov.input_tokens, ov.max_context, effective_max_tokens, new_mt, shrink_retries
-                                );
-                                effective_max_tokens = new_mt;
-                                continue;
+                            if shrink_retries < MAX_OVERFLOW_SHRINK_RETRIES {
+                                let next_budget = match exact_avail {
+                                    Some(avail) if avail >= 1_024 && avail < effective_max_tokens as u64 => Some(avail as u32),
+                                    None if effective_max_tokens > MIN_OUTPUT_TOKENS => Some((effective_max_tokens / 2).max(MIN_OUTPUT_TOKENS)),
+                                    _ => None,
+                                };
+                                if let Some(new_mt) = next_budget {
+                                    shrink_retries += 1;
+                                    eprintln!(
+                                        "[alex-llm] HTTP 400 context overflow (input={:?}, max_ctx={:?}): clamping max_tokens {} -> {} and retrying ({}/{MAX_OVERFLOW_SHRINK_RETRIES})",
+                                        ov.input_tokens, ov.max_context, effective_max_tokens, new_mt, shrink_retries
+                                    );
+                                    effective_max_tokens = new_mt;
+                                    continue;
+                                }
                             }
+                            return Err(anyhow::Error::new(LlmError::ContextOverflow(ContextOverflowError {
+                                max_context: ov.max_context,
+                                input_tokens: ov.input_tokens,
+                                detail: snippet,
+                            })));
                         }
-                        return Err(anyhow::Error::new(ContextOverflowError {
-                            max_context: ov.max_context,
-                            input_tokens: ov.input_tokens,
-                            detail: snippet,
+
+                        // Non-overflow HTTP 400 when carrying inline PNGs -> allow caller 1 degraded retry.
+                        if code == 400 && has_images {
+                            return Err(anyhow::Error::new(LlmError::MediaBadRequest {
+                                status: code,
+                                detail: snippet,
+                            }));
+                        }
+
+                        if is_retryable_http_status(code)
+                            && (transient_retries as usize) < opts.max_transient_attempts
+                            && overall_started.elapsed() < opts.outage_budget
+                        {
+                            transient_retries += 1;
+                            let delay = compute_retry_delay(
+                                transient_retries,
+                                retry_after,
+                                opts.retry_base_delay,
+                                opts.retry_max_delay,
+                                opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                            );
+                            eprintln!(
+                                "[alex-llm] HTTP {code} from {url}: {snippet}; retrying ({transient_retries}/{}) in {}ms",
+                                opts.max_transient_attempts,
+                                delay.as_millis()
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        if is_retryable_http_status(code) {
+                            return Err(anyhow::Error::new(LlmError::Transient {
+                                status: Some(code),
+                                detail: format!("{url}: {snippet}"),
+                            }));
+                        }
+                        return Err(anyhow::Error::new(LlmError::Fatal {
+                            status: Some(code),
+                            detail: format!("{url}: {snippet}"),
                         }));
                     }
-
-                    let err = anyhow!("LLM HTTP {code} from {url}: {snippet}");
-                    if matches!(code, 429 | 502 | 503 | 504) && transient_attempt < MAX_TRANSIENT_RETRIES {
-                        transient_attempt += 1;
-                        eprintln!("[alex-llm] {err}; retrying ({transient_attempt}/{MAX_TRANSIENT_RETRIES})");
-                        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (transient_attempt - 1)))).await;
-                        continue;
-                    }
-                    return Err(err);
                 }
                 Err(e) => {
-                    if transient_attempt < MAX_TRANSIENT_RETRIES {
-                        transient_attempt += 1;
-                        let err = anyhow!("HTTP send to {url}: {e}");
-                        eprintln!("[alex-llm] {err}; retrying ({transient_attempt}/{MAX_TRANSIENT_RETRIES})");
-                        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (transient_attempt - 1)))).await;
+                    if (transient_retries as usize) < opts.max_transient_attempts
+                        && overall_started.elapsed() < opts.outage_budget
+                    {
+                        transient_retries += 1;
+                        let delay = compute_retry_delay(
+                            transient_retries,
+                            None,
+                            opts.retry_base_delay,
+                            opts.retry_max_delay,
+                            opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                        );
+                        eprintln!(
+                            "[alex-llm] HTTP send to {url}: {e}; retrying ({transient_retries}/{}) in {}ms",
+                            opts.max_transient_attempts,
+                            delay.as_millis()
+                        );
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                         continue;
                     }
-                    return Err(anyhow!("HTTP send to {url}: {e}"));
+                    return Err(anyhow::Error::new(LlmError::Transient {
+                        status: None,
+                        detail: format!("HTTP send to {url}: {e}"),
+                    }));
+                }
+            };
+
+            let http_headers_ms = attempt_started.elapsed().as_millis() as u64;
+            let gateway_headers = GatewayHeaders::from_response_headers(resp.headers());
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            // Graceful fallback if an upstream proxy returned a single JSON object instead of SSE.
+            if content_type.contains("application/json") {
+                match resp.bytes().await {
+                    Ok(raw) => {
+                        let v: Value = serde_json::from_slice(&raw)
+                            .map_err(|e| anyhow::Error::new(LlmError::StreamIncomplete { detail: format!("parsing JSON body: {e}") }))?;
+                        if let Some(err) = v.get("error") {
+                            let detail = format!("JSON error payload: {err}");
+                            if (transient_retries as usize) < opts.max_transient_attempts
+                                && overall_started.elapsed() < opts.outage_budget
+                            {
+                                transient_retries += 1;
+                                let delay = compute_retry_delay(
+                                    transient_retries,
+                                    None,
+                                    opts.retry_base_delay,
+                                    opts.retry_max_delay,
+                                    opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                                );
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                continue;
+                            }
+                            return Err(anyhow::Error::new(LlmError::Transient { status: None, detail }));
+                        }
+                        let mut acc = SseAccumulator::with_start(attempt_started);
+                        acc.feed_json(&v, &mut on_event);
+                        return Ok(acc.finish_with_timing(http_headers_ms, transient_retries, gateway_headers));
+                    }
+                    Err(e) => {
+                        if (transient_retries as usize) < opts.max_transient_attempts
+                            && overall_started.elapsed() < opts.outage_budget
+                        {
+                            transient_retries += 1;
+                            let delay = compute_retry_delay(
+                                transient_retries,
+                                None,
+                                opts.retry_base_delay,
+                                opts.retry_max_delay,
+                                opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                        return Err(anyhow::Error::new(LlmError::Transient {
+                            status: None,
+                            detail: format!("reading JSON completion body: {e}"),
+                        }));
+                    }
                 }
             }
-        };
 
-        let http_headers_ms = req_started.elapsed().as_millis() as u64;
-        let gateway_headers = GatewayHeaders::from_response_headers(resp.headers());
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+            let mut acc = SseAccumulator::with_start(attempt_started);
+            let mut raw_buf: Vec<u8> = Vec::new();
+            let mut stream_err: Option<String> = None;
 
-        // Graceful fallback if an upstream proxy returned a single JSON object instead of SSE.
-        if content_type.contains("application/json") {
-            let raw = resp.bytes().await.context("reading JSON completion body")?;
-            let v: Value = serde_json::from_slice(&raw).context("parsing JSON completion body")?;
-            let mut acc = SseAccumulator::with_start(req_started);
-            acc.feed_json(&v, &mut on_event);
-            return Ok(acc.finish_with_timing(http_headers_ms, gateway_headers));
-        }
-
-        let mut acc = SseAccumulator::with_start(req_started);
-        let mut raw_buf: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading SSE chunk")? {
-            raw_buf.extend_from_slice(&chunk);
-            while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
-                let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
-                let line = String::from_utf8_lossy(&line_bytes);
-                process_sse_line(line.trim(), &mut acc, &mut on_event)?;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        raw_buf.extend_from_slice(&chunk);
+                        while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            if let Err(e) = process_sse_line(line.trim(), &mut acc, &mut on_event) {
+                                stream_err = Some(format!("{e:#}"));
+                                break;
+                            }
+                        }
+                        if stream_err.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        stream_err = Some(format!("reading SSE chunk: {e}"));
+                        break;
+                    }
+                }
             }
+            if stream_err.is_none() && !raw_buf.is_empty() {
+                let line = String::from_utf8_lossy(&raw_buf);
+                if let Err(e) = process_sse_line(line.trim(), &mut acc, &mut on_event) {
+                    stream_err = Some(format!("{e:#}"));
+                }
+            }
+
+            // B8: a stream that closes without `finish_reason` AND without `[DONE]` is truncated/incomplete.
+            if stream_err.is_none() && acc.finish_reason.is_none() && !acc.saw_done {
+                stream_err = Some("SSE stream ended without finish_reason or [DONE]".to_string());
+            }
+
+            if let Some(detail) = stream_err {
+                let can_replay = !acc.saw_any_delta || opts.replay_after_deltas;
+                if can_replay
+                    && (transient_retries as usize) < opts.max_transient_attempts
+                    && overall_started.elapsed() < opts.outage_budget
+                {
+                    transient_retries += 1;
+                    let delay = compute_retry_delay(
+                        transient_retries,
+                        None,
+                        opts.retry_base_delay,
+                        opts.retry_max_delay,
+                        opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                    );
+                    eprintln!(
+                        "[alex-llm] {detail}; replaying turn ({transient_retries}/{}) in {}ms",
+                        opts.max_transient_attempts,
+                        delay.as_millis()
+                    );
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                return Err(anyhow::Error::new(LlmError::StreamIncomplete { detail }));
+            }
+
+            return Ok(acc.finish_with_timing(http_headers_ms, transient_retries, gateway_headers));
         }
-        if !raw_buf.is_empty() {
-            let line = String::from_utf8_lossy(&raw_buf);
-            process_sse_line(line.trim(), &mut acc, &mut on_event)?;
-        }
-        Ok(acc.finish_with_timing(http_headers_ms, gateway_headers))
     }
 
     /// Query `GET <base_url>/models` for live model discovery.
@@ -1069,6 +1403,34 @@ impl AlexLlmClient {
     }
 }
 
+fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 408 | 409 | 429 | 500..=599)
+}
+
+fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    raw.parse::<u64>().ok()
+}
+
+fn compute_retry_delay(
+    attempt: u64,
+    retry_after_secs: Option<u64>,
+    base: Duration,
+    max: Duration,
+    remaining_budget: Duration,
+) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs).min(max).min(remaining_budget);
+    }
+    let shift = attempt.saturating_sub(1).min(5);
+    let exp_ms = (base.as_millis() as u64).saturating_mul(1u64 << shift);
+    let capped_ms = exp_ms.min(max.as_millis() as u64);
+    // Deterministic lightweight jitter (±15%) avoiding extra RNG dependencies on hot path.
+    let jitter_div = ((attempt.wrapping_mul(37)) % 7) as i64 - 3;
+    let jittered = ((capped_ms as i64) + ((capped_ms as i64) * jitter_div) / 20).max(0) as u64;
+    Duration::from_millis(jittered).min(remaining_budget)
+}
+
 fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl FnMut(StreamEvent<'_>)) -> Result<()> {
     if line.is_empty() || line.starts_with(':') {
         return Ok(());
@@ -1076,7 +1438,11 @@ fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl Fn
     let Some(data) = line.strip_prefix("data:").map(str::trim) else {
         return Ok(());
     };
-    if data.is_empty() || data == "[DONE]" {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data == "[DONE]" {
+        acc.saw_done = true;
         return Ok(());
     }
     let v: Value = serde_json::from_str(data).with_context(|| format!("malformed SSE data frame: {}", data.chars().take(200).collect::<String>()))?;
@@ -1176,11 +1542,19 @@ pub fn connect(cfg: AlexLlmConfig) -> Result<Session> {
                         let rid = response_id.clone();
                         let task = tokio::spawn(async move {
                             let _ = out.send(Output::Started { response_id: rid.clone(), request_id }).await;
-                            let res = c.stream_turn(&req_msgs, &[], |ev| {
-                                if let StreamEvent::ContentDelta(delta) = ev {
-                                    let _ = out.try_send(Output::Delta { response_id: rid.clone(), text: delta.to_string() });
-                                }
-                            }).await.map_err(|e| e.to_string());
+                            let res = c.stream_turn_with_opts(
+                                &req_msgs,
+                                &[],
+                                StreamTurnOpts {
+                                    replay_after_deltas: false,
+                                    ..StreamTurnOpts::default()
+                                },
+                                |ev| {
+                                    if let StreamEvent::ContentDelta(delta) = ev {
+                                        let _ = out.try_send(Output::Delta { response_id: rid.clone(), text: delta.to_string() });
+                                    }
+                                },
+                            ).await.map_err(|e| e.to_string());
                             let _ = dtx.send((rid, res));
                         });
                         active = Some((response_id, task));
@@ -1275,10 +1649,16 @@ mod tests {
         assert!(body_t.get("presence_penalty").is_none(), "no presence_penalty in thinking mode");
         assert_eq!(body_t["reasoning_effort"], "high");
         assert_eq!(body_t["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body_t["chat_template_kwargs"]["reasoning_effort"], "high");
         assert_eq!(body_t["chat_template_kwargs"]["preserve_thinking"], true);
         assert_eq!(body_t["max_tokens"], DEFAULT_MAX_TOKENS);
         assert_eq!(body_t["store"], false);
         assert_eq!(body_t["stream_options"]["include_usage"], true);
+
+        // Medium maps to Qwen4 native "high" (NEVER sends "medium" which raises SGLang Jinja error).
+        let cfg_med = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-swarm", ThinkingLevel::Medium);
+        let body_med = build_request_body(&cfg_med, &[ChatMessage::user_text("solve")], &[], true);
+        assert_eq!(body_med["chat_template_kwargs"]["reasoning_effort"], "high");
 
         // Non-thinking mode (off)
         let cfg_nt = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-voice", ThinkingLevel::Off);
@@ -1289,6 +1669,7 @@ mod tests {
         assert_eq!(body_nt["presence_penalty"], 1.5);
         assert!(body_nt.get("reasoning_effort").is_none());
         assert_eq!(body_nt["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body_nt["chat_template_kwargs"]["reasoning_effort"], "off");
         assert!(body_nt["chat_template_kwargs"].get("preserve_thinking").is_none());
     }
 
@@ -1625,5 +2006,125 @@ mod tests {
         assert!(!dumped.contains("sk-secret"));
         assert!(!dumped.contains("secret-cookie"));
         assert!(dumped.contains("\"x-litellm-overhead-duration-ms\":11.25"));
+    }
+
+    #[test]
+    fn sse_tool_name_concatenates_fragments_without_duplicating_repeated_full_name() {
+        let mut acc = SseAccumulator::default();
+        // Fragmented name "ba" + "sh" -> "bash", followed by repeated full name "bash" -> stays "bash".
+        for l in [
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"ba","arguments":"{"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"sh","arguments":"\"cmd\":\"ls\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"bash","arguments":""}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "data: [DONE]",
+        ] {
+            process_sse_line(l, &mut acc, &mut |_| {}).unwrap();
+        }
+        let res = acc.finish();
+        assert_eq!(res.tool_calls[0].name, "bash");
+        assert_eq!(res.tool_calls[0].arguments, r#"{"cmd":"ls"}"#);
+    }
+
+    #[test]
+    fn qwen4_vl_32px_stride_estimates_1280x720_near_920_tokens() {
+        let msg = ChatMessage::user_png("", &sample_png());
+        // 1280/32=40, ceil(720/32)=23 -> 920 image tokens + 8 fixed message overhead = 928.
+        assert_eq!(estimate_messages_tokens(&[msg], &[]), 928);
+    }
+
+    #[tokio::test]
+    async fn retries_http_500_and_incomplete_stream_and_respects_replay_after_deltas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: HTTP 500 (B7)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s1).await;
+            s1.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom")
+                .await
+                .unwrap();
+
+            // Attempt 2: SSE stream closes mid-flight with NO finish_reason and NO [DONE] (B8)
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s2).await;
+            let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}",
+                partial.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+
+            // Attempt 3: clean complete turn
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s3).await;
+            let ok_body = "data: {\"choices\":[{\"delta\":{\"content\":\"complete!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+
+            // Attempt 4 (separate call with replay_after_deltas=false): truncated stream must NOT replay
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s4).await;
+            s4.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+
+        let fast_opts = StreamTurnOpts {
+            replay_after_deltas: true,
+            retry_base_delay: Duration::from_millis(5),
+            retry_max_delay: Duration::from_millis(20),
+            ..StreamTurnOpts::default()
+        };
+        let turn = client
+            .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], fast_opts.clone(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(turn.content, "complete!");
+        assert_eq!(turn.timing.transport_retries, 2);
+
+        let no_replay_opts = StreamTurnOpts {
+            replay_after_deltas: false,
+            ..fast_opts
+        };
+        let err = client
+            .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], no_replay_opts, |_| {})
+            .await
+            .expect_err("must not replay after deltas when replay_after_deltas=false");
+        assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::StreamIncomplete { .. })));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_overflow_http_400_with_images_emits_media_bad_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s).await;
+            let body = r#"{"error":{"message":"invalid image payload"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-vision", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let mut msgs = vec![ChatMessage::user_png("inspect", &sample_png())];
+        let err = client.stream_turn(&msgs, &[], |_| {}).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::MediaBadRequest { status: 400, .. })));
+        assert_eq!(stub_images_in_messages(&mut msgs), 1);
+        assert!(!messages_have_images(&msgs));
+        server.await.unwrap();
     }
 }
