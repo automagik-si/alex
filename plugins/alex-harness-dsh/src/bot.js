@@ -111,7 +111,7 @@ export function installAlexBot(rt, team, env = process.env) {
       id: ALEX_KIND,
       name: ALEX_NAME,
       description: 'Alex Harness sandboxed engineering & multimodal agent',
-      instructions: ALEX_INSTRUCTIONS,
+      prompt: ALEX_INSTRUCTIONS,
     }), 'alex-bot: role definition')
   }
 
