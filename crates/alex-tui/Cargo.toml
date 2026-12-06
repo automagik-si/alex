@@ -1,0 +1,22 @@
+[package]
+name = "alex-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Codex-grade inline Ratatui terminal shell for the Alex harness"
+
+[dependencies]
+alex-agentd = { path = "../alex-agentd" }
+alex-protocol.workspace = true
+anyhow.workspace = true
+crossterm = { version = "0.29.0", features = ["bracketed-paste"] }
+ignore = "0.4"
+nucleo = "0.5"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "=0.30.2"
+serde.workspace = true
+serde_json.workspace = true
+similar = "2"
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"

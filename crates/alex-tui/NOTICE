@@ -1,0 +1,14 @@
+Alex TUI (`alex-tui`)
+Copyright (c) Automagik Contributors
+Licensed under the Apache License, Version 2.0.
+
+This crate includes components adapted from OpenAI Codex (`openai/codex`),
+licensed under the Apache License, Version 2.0:
+  Upstream repository: https://github.com/openai/codex
+  Pinned commit SHA:   57a86aa4a619b4df16421777106c529f88d16776
+
+Adapted upstream modules:
+  - `src/color.rs`       <- `codex-rs/tui/src/color.rs`
+  - `src/shimmer.rs`     <- `codex-rs/tui/src/shimmer.rs`
+  - `src/file_search.rs` <- `codex-rs/file-search/src/lib.rs` (ignore + nucleo fuzzy matcher)
+  - `src/markdown.rs`    <- streaming newline-gated commit design from `codex-rs/tui/src/markdown_stream.rs`

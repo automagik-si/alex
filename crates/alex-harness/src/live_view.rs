@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{AlexLlmConfig, TokenUsage, TurnTiming};
 use alex_protocol::utc_ms;
+use alex_tui::TuiEvent;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agent_loop::RunReport;
 
@@ -31,6 +33,7 @@ pub struct LiveView {
     color: bool,
     tty: bool,
     state: Arc<Mutex<TermState>>,
+    tui_tx: Option<UnboundedSender<TuiEvent>>,
 }
 
 #[derive(Default)]
@@ -43,7 +46,28 @@ impl LiveView {
     pub fn new(mode: ViewMode) -> Self {
         let tty = std::io::stderr().is_terminal();
         let color = tty && std::env::var_os("NO_COLOR").is_none();
-        Self { mode, color, tty, state: Arc::new(Mutex::new(TermState::default())) }
+        Self { mode, color, tty, state: Arc::new(Mutex::new(TermState::default())), tui_tx: None }
+    }
+
+    /// Create a silent `LiveView` that forwards all structured live events into `alex-tui`.
+    pub fn for_tui(tx: UnboundedSender<TuiEvent>) -> Self {
+        Self {
+            mode: ViewMode::Quiet,
+            color: false,
+            tty: false,
+            state: Arc::new(Mutex::new(TermState::default())),
+            tui_tx: Some(tx),
+        }
+    }
+
+    pub fn has_tui_sink(&self) -> bool {
+        self.tui_tx.is_some()
+    }
+
+    fn emit_tui(&self, ev: TuiEvent) {
+        if let Some(tx) = &self.tui_tx {
+            let _ = tx.send(ev);
+        }
     }
 
     fn style<'a>(&self, code: &'a str) -> &'a str {
@@ -125,6 +149,7 @@ impl LiveView {
     }
 
     pub fn on_turn_start(&self, agent: &str, turn: u64) {
+        self.emit_tui(TuiEvent::TurnStart { agent: agent.to_string(), turn });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -163,6 +188,11 @@ impl LiveView {
         last_tick: &mut Instant,
         first_chunk: bool,
     ) {
+        self.emit_tui(TuiEvent::ReasoningDelta {
+            agent: agent.to_string(),
+            turn,
+            delta: chunk.to_string(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -208,6 +238,11 @@ impl LiveView {
     }
 
     pub fn on_content_delta(&self, agent: &str, turn: u64, chunk: &str) {
+        self.emit_tui(TuiEvent::ContentDelta {
+            agent: agent.to_string(),
+            turn,
+            delta: chunk.to_string(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -246,6 +281,15 @@ impl LiveView {
         has_content: bool,
         finish_reason: Option<&str>,
     ) {
+        self.emit_tui(TuiEvent::TurnEnd {
+            agent: agent.to_string(),
+            turn,
+            elapsed_ms: timing.wall_ms.max(elapsed.as_millis() as u64),
+            usage: usage.clone(),
+            timing: timing.clone(),
+            tool_count,
+            finish_reason: finish_reason.map(str::to_string),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => {
@@ -324,6 +368,12 @@ impl LiveView {
 
     pub fn on_tool_start(&self, agent: &str, turn: u64, name: &str, raw_args: &str) {
         let summary = summarize_tool_args(name, raw_args);
+        self.emit_tui(TuiEvent::ToolStart {
+            agent: agent.to_string(),
+            turn,
+            name: name.to_string(),
+            summary: summary.clone(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -364,6 +414,37 @@ impl LiveView {
         png: Option<(&str, u32, u32, &str)>,
         error_line: Option<&str>,
     ) {
+        self.on_tool_end_with_diff(agent, turn, name, elapsed, ok, output_bytes, png, error_line, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_with_diff(
+        &self,
+        agent: &str,
+        turn: u64,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
+        let png_summary = png.map(|(label, w, h, sha)| {
+            let short = &sha[..sha.len().min(12)];
+            format!("{label} ({w}×{h}, sha={short})")
+        });
+        self.emit_tui(TuiEvent::ToolEnd {
+            agent: agent.to_string(),
+            turn,
+            name: name.to_string(),
+            elapsed_ms: elapsed.as_millis() as u64,
+            ok,
+            output_bytes,
+            diff,
+            png_summary,
+            error: error_line.map(str::to_string),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -410,6 +491,7 @@ impl LiveView {
     }
 
     pub fn on_subagent_start(&self, id: &str, role: &str) {
+        self.emit_tui(TuiEvent::SubagentStart { id: id.to_string(), role: role.to_string() });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -432,6 +514,13 @@ impl LiveView {
     }
 
     pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
+        self.emit_tui(TuiEvent::SubagentEnd {
+            id: id.to_string(),
+            ok,
+            turns,
+            elapsed_ms: elapsed.as_millis() as u64,
+            usage: usage.clone(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -465,6 +554,13 @@ impl LiveView {
     }
 
     pub fn on_visual_qc(&self, turn: u64, passed: bool, attempt: u32, max_attempts: u32, detail: &str) {
+        self.emit_tui(TuiEvent::VisualQc {
+            turn,
+            passed,
+            attempt,
+            max_attempts,
+            detail: detail.to_string(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -494,6 +590,12 @@ impl LiveView {
     }
 
     pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
+        self.emit_tui(TuiEvent::Compaction {
+            stage: stage.to_string(),
+            before_tokens,
+            after_tokens,
+            reason: reason.to_string(),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({

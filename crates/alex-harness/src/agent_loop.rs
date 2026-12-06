@@ -249,30 +249,31 @@ fn summarize_run_latency(
     (ttft_ms, first_answer_ms, decode_tok_s, e2e_tok_s, gateway_headers)
 }
 
-struct LoopOpts {
-    system_prompt: String,
-    user_prompt: String,
-    enable_tools: bool,
-    allow_subagents: bool,
-    visual_qc: bool,
-    max_turns: u64,
-    agent_label: String,
-    view: LiveView,
-    sem: Arc<Semaphore>,
-    run_id: String,
-    workspace: PathBuf,
+pub(crate) struct LoopOpts {
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub enable_tools: bool,
+    pub allow_subagents: bool,
+    pub visual_qc: bool,
+    pub max_turns: u64,
+    pub agent_label: String,
+    pub view: LiveView,
+    pub sem: Arc<Semaphore>,
+    pub run_id: String,
+    pub workspace: PathBuf,
 }
 
-struct LoopOutcome {
-    status: String,
-    turns: u64,
-    final_answer: String,
-    final_reasoning: Option<String>,
-    usage: TokenUsage,
-    orch: OrchestrationStats,
-    visual_qc_passed: bool,
-    pngs_inspected: u64,
-    turn_latencies: Vec<TurnLatency>,
+#[allow(dead_code)]
+pub(crate) struct LoopOutcome {
+    pub status: String,
+    pub turns: u64,
+    pub final_answer: String,
+    pub final_reasoning: Option<String>,
+    pub usage: TokenUsage,
+    pub orch: OrchestrationStats,
+    pub visual_qc_passed: bool,
+    pub pngs_inspected: u64,
+    pub turn_latencies: Vec<TurnLatency>,
 }
 
 fn run_loop<'a>(
@@ -282,13 +283,27 @@ fn run_loop<'a>(
     opts: LoopOpts,
 ) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
     Box::pin(async move {
+        // Append-only message vector for maximum prefix-cache reuse on llm.automagik.si / SGLang / Strata.
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        if !opts.system_prompt.trim().is_empty() {
+            messages.push(ChatMessage::System(opts.system_prompt.clone()));
+        }
+        messages.push(ChatMessage::user_text(opts.user_prompt.clone()));
+        let mut known_input_tokens: u64 = 0;
+        run_loop_on_messages(client, tool_ctx, log, opts, &mut messages, &mut known_input_tokens).await
+    })
+}
+
+pub(crate) fn run_loop_on_messages<'a>(
+    client: &'a AlexLlmClient,
+    tool_ctx: Arc<ToolContext>,
+    log: SessionLog,
+    opts: LoopOpts,
+    messages: &'a mut Vec<ChatMessage>,
+    known_input_tokens: &'a mut u64,
+) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
+    Box::pin(async move {
     let tools = if opts.enable_tools { tool_definitions(opts.allow_subagents) } else { vec![] };
-    // Append-only message vector for maximum prefix-cache reuse on llm.automagik.si / SGLang / Strata.
-    let mut messages: Vec<ChatMessage> = Vec::new();
-    if !opts.system_prompt.trim().is_empty() {
-        messages.push(ChatMessage::System(opts.system_prompt.clone()));
-    }
-    messages.push(ChatMessage::user_text(opts.user_prompt.clone()));
 
     let mut total_usage = TokenUsage::default();
     let mut orch = OrchestrationStats::default();
@@ -299,7 +314,6 @@ fn run_loop<'a>(
     let mut turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
     let mut effective_ctx_window = client.config.context_window;
-    let mut known_input_tokens: u64 = 0;
 
     for turn in 1..=opts.max_turns {
         turns = turn;
@@ -307,14 +321,14 @@ fn run_loop<'a>(
         // Proactive context management: stay 100% append-only below 78% of context window
         // (preserving 99-100% RadixAttention KV cache), then fold old PNGs/tool outputs or
         // compact middle history before hitting context limits.
-        let est_before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
+        let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
         if est_before >= proactive_threshold && messages.len() > 6 {
             let before_msgs = messages.len();
-            let stage = compact_messages_tiered(&mut messages, &tools, effective_ctx_window, false);
-            let est_after = estimate_messages_tokens(&messages, &tools);
+            let stage = compact_messages_tiered(messages, &tools, effective_ctx_window, false);
+            let est_after = estimate_messages_tokens(messages, &tools);
             if est_after < est_before || messages.len() < before_msgs {
-                known_input_tokens = est_after;
+                *known_input_tokens = est_after;
                 opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
                 log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len());
             }
@@ -329,9 +343,9 @@ fn run_loop<'a>(
             let mut last_tick = Instant::now();
             let agent_label = opts.agent_label.as_str();
             let view = &opts.view;
-            let cur_known = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
+            let cur_known = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
             match client
-                .stream_turn_with_budget(&messages, &tools, Some(cur_known), Some(effective_ctx_window), |ev| match ev {
+                .stream_turn_with_budget(messages, &tools, Some(cur_known), Some(effective_ctx_window), |ev| match ev {
                     StreamEvent::ReasoningDelta(chunk) => {
                         let first = !saw_reasoning;
                         saw_reasoning = true;
@@ -359,9 +373,9 @@ fn run_loop<'a>(
                         }
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
-                        let stage = compact_messages_tiered(&mut messages, &tools, effective_ctx_window, true);
-                        let after_tokens = estimate_messages_tokens(&messages, &tools);
-                        known_input_tokens = after_tokens;
+                        let stage = compact_messages_tiered(messages, &tools, effective_ctx_window, true);
+                        let after_tokens = estimate_messages_tokens(messages, &tools);
+                        *known_input_tokens = after_tokens;
                         opts.view.on_compaction(
                             &opts.agent_label,
                             turn,
@@ -380,7 +394,7 @@ fn run_loop<'a>(
 
         // Ground-truth token accounting for next turn's dynamic max_tokens clamping.
         if result.usage.prompt_tokens > 0 {
-            known_input_tokens = result.usage.prompt_tokens.saturating_add(result.usage.completion_tokens);
+            *known_input_tokens = result.usage.prompt_tokens.saturating_add(result.usage.completion_tokens);
         }
 
         opts.view.on_turn_end(
@@ -515,15 +529,42 @@ fn run_loop<'a>(
             for idx in exec_order {
                 let tc = &tool_calls[idx];
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
+                let diff_before = if opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
+                    snapshot_file_for_diff(&opts.workspace, &tc.arguments)
+                } else {
+                    None
+                };
                 let t0 = Instant::now();
                 let out = if tc.name == "spawn_agent" && opts.allow_subagents {
                     execute_spawn_agent(client, tool_ctx.clone(), log.clone(), opts.sem.clone(), opts.view.clone(), &opts.run_id, &opts.workspace, &tc.arguments).await
                 } else {
                     tool_ctx.execute(&tc.name, &tc.arguments).await
                 };
+                let diff_text = if out.ok {
+                    diff_before.and_then(|(rel, path, before)| {
+                        let after = std::fs::read_to_string(&path).ok()?;
+                        if after == before {
+                            return None;
+                        }
+                        let (diff, _) = alex_tui::compute_unified_diff(&rel, &before, &after, 40);
+                        Some(diff)
+                    })
+                } else {
+                    None
+                };
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                opts.view.on_tool_end(&opts.agent_label, turn, &tc.name, t0.elapsed(), out.ok, out.output.len(), png_info, err_line.as_deref());
+                opts.view.on_tool_end_with_diff(
+                    &opts.agent_label,
+                    turn,
+                    &tc.name,
+                    t0.elapsed(),
+                    out.ok,
+                    out.output.len(),
+                    png_info,
+                    err_line.as_deref(),
+                    diff_text,
+                );
                 ordered_out[idx] = Some(out);
             }
             tool_calls
@@ -553,7 +594,7 @@ fn run_loop<'a>(
                 name: tc.name,
                 content: out.output,
             };
-            known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&msg), &[]));
+            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&msg), &[]));
             messages.push(msg);
         }
 
@@ -570,7 +611,7 @@ fn run_loop<'a>(
                 parts.push(ContentPart::from_png(&png));
             }
             let png_msg = ChatMessage::User { parts };
-            known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&png_msg), &[]));
+            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&png_msg), &[]));
             messages.push(png_msg);
         }
 
@@ -592,6 +633,31 @@ fn run_loop<'a>(
         turn_latencies,
     })
     })
+}
+
+fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option<(String, PathBuf, String)> {
+    const MAX_DIFF_BYTES: u64 = 256 * 1024;
+    let v: Value = serde_json::from_str(raw_args).ok()?;
+    let rel = v.get("path").or_else(|| v.get("file_path")).and_then(Value::as_str)?.trim().to_string();
+    if rel.is_empty() {
+        return None;
+    }
+    let candidate = workspace.join(&rel);
+    let root = workspace.canonicalize().ok()?;
+    let before = if candidate.exists() {
+        let canon = candidate.canonicalize().ok()?;
+        if !canon.starts_with(&root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&canon).ok()?;
+        if meta.len() > MAX_DIFF_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(&canon).ok()?
+    } else {
+        String::new()
+    };
+    Some((rel, candidate, before))
 }
 
 #[allow(clippy::too_many_arguments)]

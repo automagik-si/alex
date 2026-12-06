@@ -3,6 +3,7 @@ members = [
     "crates/alex-protocol",
     "crates/alex-harness",
     "crates/alex-agentd",
+    "crates/alex-tui",
     "crates/alex-bench",
     "crates/alex-voice",
     "crates/alex-deploy",
