@@ -937,6 +937,7 @@ pub fn mic_status(f: &crate::voice::FenceState) -> Value {
 
 /// Read-only controller status, lock-free: the active artifact and its activation receipt,
 /// any pending transition, and the self-repo HEAD/dirty state. Never writes the record.
+#[cfg(feature = "legacy-microvm")]
 pub fn controller_status(src: &StatusSource) -> Value {
     let layout = alex_deploy::controller::Layout::new(&src.data);
     let dir = layout.box_dir(&src.vm);
@@ -982,6 +983,20 @@ pub fn controller_status(src: &StatusSource) -> Value {
     };
     let recreate = alex_deploy::controller::pending_recreate(&dir).map(|p| json!({"phase": p["phase"], "target_artifact": p["target_artifact"], "original_deployment": p["original_deployment"]}));
     json!({"deployment": deployment, "self_repo": self_repo, "controller": {"data": src.data, "vm": src.vm, "read": "lock-free (activation.json is replaced atomically)", "recreate_pending": recreate}})
+}
+
+#[cfg(not(feature = "legacy-microvm"))]
+pub fn controller_status(src: &StatusSource) -> Value {
+    json!({
+        "deployment": null,
+        "self_repo": null,
+        "controller": {
+            "data": src.data,
+            "vm": src.vm,
+            "mode": "arca-native",
+            "note": "legacy microVM controller disabled (Arca owns sandboxing)"
+        }
+    })
 }
 
 // ── the link ──
