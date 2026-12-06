@@ -25,6 +25,14 @@ name = "alex-voice"
 path = "src/bin/alex-voice.rs"
 required-features = ["legacy-microvm"]
 
+[[test]]
+name = "end_stream"
+required-features = ["legacy-microvm"]
+
+[[test]]
+name = "lifeline"
+required-features = ["legacy-microvm"]
+
 [features]
 default = []
 # Real microphone/speaker devices via cpal (needs libasound2-dev on Linux; CoreAudio on macOS).
