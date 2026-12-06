@@ -13,6 +13,7 @@
 //!   alex stop              stop the legacy microVM
 
 use std::path::PathBuf;
+#[cfg(feature = "legacy-microvm")]
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
@@ -26,23 +27,36 @@ use alex_agentd::auth::{
 };
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
 use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon};
+#[cfg(feature = "legacy-microvm")]
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
 use alex_harness::session_log::default_sessions_root;
+use alex_protocol::utc_ms;
+#[cfg(feature = "legacy-microvm")]
 use alex_protocol::io::read_frame;
-use alex_protocol::{AGENT_PORT, Envelope, Event, MonotonicClock, PROTOCOL_VERSION, Role, Source, Stamper, producer_name, utc_ms};
+#[cfg(feature = "legacy-microvm")]
+use alex_protocol::{AGENT_PORT, Envelope, Event, MonotonicClock, PROTOCOL_VERSION, Role, Source, Stamper, producer_name};
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "legacy-microvm")]
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+#[cfg(feature = "legacy-microvm")]
 use tokio::io::{AsyncWriteExt, BufReader};
+#[cfg(feature = "legacy-microvm")]
 use tokio::net::TcpStream;
+#[cfg(feature = "legacy-microvm")]
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(feature = "legacy-microvm")]
 use tokio::sync::mpsc;
 
+#[cfg(feature = "legacy-microvm")]
 mod ui;
+#[cfg(feature = "legacy-microvm")]
 mod vm;
 
+#[cfg(feature = "legacy-microvm")]
 use ui::App;
 
+#[cfg(feature = "legacy-microvm")]
 pub enum Msg {
     Status(String),
     Booted { boot_ms: u128, agent_started: bool },
@@ -51,6 +65,17 @@ pub enum Msg {
     /// One audio chunk was offered to the store; the view counts it instead of printing it.
     Audio { accepted: bool },
     Disconnected(String),
+}
+
+fn default_alex_data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ALEX_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("alex");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/alex")
 }
 
 #[tokio::main]
@@ -71,10 +96,7 @@ async fn main() -> Result<()> {
         Some("logout") => return run_logout(&args[1..]),
         Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
-        Some("stop") => {
-            let status = std::process::Command::new("msb").args(["stop", vm::VM_NAME]).status()?;
-            std::process::exit(status.code().unwrap_or(1));
-        }
+        Some("stop") => return run_stop_cmd(),
         Some("tui") => return run_tui(&args[1..]).await,
         Some("models") => return run_models(&args[1..]).await,
         Some("run") => return run_headless(&args[1..]).await,
@@ -480,7 +502,7 @@ async fn run_models(raw: &[String]) -> Result<()> {
 
 async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let cwd = std::env::current_dir().context("current dir")?;
-    let default_runtime = alex_deploy::data_dir().join(mode.as_str());
+    let default_runtime = default_alex_data_dir().join(mode.as_str());
     let mut runtime_dir: Option<PathBuf> = None;
     let mut socket_path: Option<PathBuf> = None;
     let mut listen_addr: Option<std::net::SocketAddr> = None;
@@ -677,6 +699,27 @@ async fn run_headless(raw: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "legacy-microvm")]
+fn run_stop_cmd() -> Result<()> {
+    let status = std::process::Command::new("msb").args(["stop", vm::VM_NAME]).status()?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(not(feature = "legacy-microvm"))]
+fn run_stop_cmd() -> Result<()> {
+    println!("alex runs ephemerally inside its Arca container or host (no local microVM to stop).");
+    println!("Use Ctrl+C or POST /v1/cancel to stop an active turn.");
+    Ok(())
+}
+
+#[cfg(not(feature = "legacy-microvm"))]
+async fn run_tui(_args: &[String]) -> Result<()> {
+    println!("Legacy microVM TUI is disabled (Arca owns sandboxing).");
+    println!("Use `alex app-server` with Automagik, or `alex \"<prompt>\"` for headless runs.");
+    Ok(())
+}
+
+#[cfg(feature = "legacy-microvm")]
 async fn run_tui(args: &[String]) -> Result<()> {
     let restart = args.iter().any(|a| a == "--restart");
     // A controller-managed rth-core (after the council/27 migration) runs the recorded artifact,
@@ -746,6 +789,7 @@ async fn run_tui(args: &[String]) -> Result<()> {
 }
 
 /// The cross-compiled guest binary lives next to the workspace target dir unless overridden.
+#[cfg(feature = "legacy-microvm")]
 fn agent_dir() -> Result<PathBuf> {
     let target = alex_protocol::deploy::DEFAULT_GUEST_TARGET;
     let dir = match std::env::var_os("ALEX_AGENTD_DIR").or_else(|| std::env::var_os("RTH_AGENTD_DIR")) {
@@ -763,11 +807,13 @@ fn agent_dir() -> Result<PathBuf> {
 }
 
 /// Sends to the UI without ever blocking the link; overflow is counted, not queued.
+#[cfg(feature = "legacy-microvm")]
 struct UiSink {
     tx: mpsc::Sender<Msg>,
     dropped: u64,
 }
 
+#[cfg(feature = "legacy-microvm")]
 impl UiSink {
     fn send(&mut self, msg: Msg) -> bool {
         match self.tx.try_send(msg) {
@@ -781,6 +827,7 @@ impl UiSink {
     }
 }
 
+#[cfg(feature = "legacy-microvm")]
 async fn boot_and_link(
     agent_dir: PathBuf,
     restart: bool,
@@ -869,6 +916,7 @@ async fn boot_and_link(
 }
 
 /// Audio chunks go to the store, not the view. Returns whether `env` should still be shown.
+#[cfg(feature = "legacy-microvm")]
 fn store_audio(audio: &mut Option<AudioStore>, ui: &mut UiSink, env: &Envelope) -> bool {
     match &env.event {
         Event::AgentAudio { response_id, chunk, sample_offset, sample_rate, format, data } => {
@@ -898,6 +946,7 @@ fn store_audio(audio: &mut Option<AudioStore>, ui: &mut UiSink, env: &Envelope) 
 
 /// Attached means the agent said Hello with our protocol and answered Attach with Ready.
 /// The host-side port proxy accepts TCP before the guest listens, so a connect proves nothing.
+#[cfg(feature = "legacy-microvm")]
 async fn attach(ui: &mut UiSink, attachment_id: &str) -> Option<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
     let mut stamper = Stamper::new(Source::Host, attachment_id, Box::new(MonotonicClock::start()));
     loop {
@@ -923,6 +972,7 @@ async fn attach(ui: &mut UiSink, attachment_id: &str) -> Option<(BufReader<Owned
 }
 
 /// Ok(true) attached, Ok(false) agent not ready yet (retry), Err incompatible (stop).
+#[cfg(feature = "legacy-microvm")]
 async fn handshake(
     reader: &mut BufReader<OwnedReadHalf>,
     write: &mut OwnedWriteHalf,
