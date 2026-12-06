@@ -105,7 +105,12 @@ impl ToolContext {
             "grep" => self.tool_grep(&args).await,
             "glob" => self.tool_glob(&args),
             "view_image" => self.tool_view_image(&args),
-            other => Err(anyhow!("unknown tool {other:?}")),
+            "spawn_agent" => Err(anyhow!(
+                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image"
+            )),
+            other => Err(anyhow!(
+                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image"
+            )),
         };
         match res {
             Ok(out) => out,
@@ -145,10 +150,8 @@ impl ToolContext {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = args
-            .get("limit")
-            .and_then(Value::as_u64)
+        let offset = arg_u64(args, "offset").unwrap_or(1).max(1) as usize;
+        let limit = arg_u64(args, "limit")
             .map(|n| (n as usize).clamp(1, MAX_READ_LIMIT))
             .unwrap_or(DEFAULT_READ_LIMIT);
         let start_idx = (offset - 1).min(total);
@@ -215,23 +218,20 @@ impl ToolContext {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
         let old_text = str_field(args, &["old_text", "old_string"]).context("missing string field 'old_text'")?;
         let new_text = str_field(args, &["new_text", "new_string"]).context("missing string field 'new_text'")?;
-        let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+        let replace_all = arg_bool(args, "replace_all").unwrap_or(false);
         if old_text.is_empty() {
             bail!("old_text must not be empty");
         }
         let path = self.resolve_inside_workspace(raw_path)?;
         let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let count = src.matches(old_text).count();
-        if count == 0 {
-            bail!("old_text not found in {raw_path}");
-        }
-        if count > 1 && !replace_all {
-            bail!("old_text matched {count} times in {raw_path}; include more context or pass replace_all=true");
-        }
-        let updated = if replace_all { src.replace(old_text, new_text) } else { src.replacen(old_text, new_text, 1) };
+        let (updated, count, match_kind) = apply_edit_tolerant(&src, old_text, new_text, replace_all, raw_path)?;
         std::fs::write(&path, updated.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
         Ok(ToolOutcome {
-            output: format!("Edited {raw_path} ({count} replacement{}, {} bytes)", if count == 1 { "" } else { "s" }, updated.len()),
+            output: format!(
+                "Edited {raw_path} ({count} replacement{}, {match_kind} match, {} bytes)",
+                if count == 1 { "" } else { "s" },
+                updated.len()
+            ),
             ok: true,
             mutated_workspace: true,
             realism_check_passed: false,
@@ -241,9 +241,7 @@ impl ToolContext {
 
     async fn tool_bash(&self, args: &Value) -> Result<ToolOutcome> {
         let cmd = str_field(args, &["command", "cmd"]).context("missing string field 'command'")?;
-        let timeout_s = args
-            .get("timeout_secs")
-            .and_then(Value::as_u64)
+        let timeout_s = arg_u64(args, "timeout_secs")
             .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
             .clamp(1, MAX_BASH_TIMEOUT_SECS);
 
@@ -268,41 +266,47 @@ impl ToolContext {
         }
 
         let formatted = if combined.len() > BASH_SPILL_BYTES {
-            let seq = self.spill_seq.fetch_add(1, Ordering::Relaxed);
-            let spill_path = self.spill_dir.join(format!("bash-{seq}.log"));
-            let _ = std::fs::write(&spill_path, combined.as_bytes());
-            let lines: Vec<&str> = combined.lines().collect();
-            let head = lines.iter().take(BASH_HEAD_LINES).copied().collect::<Vec<_>>().join("\n");
-            let tail = if lines.len() > BASH_HEAD_LINES {
-                let skip = lines.len().saturating_sub(BASH_TAIL_LINES).max(BASH_HEAD_LINES);
-                lines[skip..].join("\n")
-            } else {
-                String::new()
-            };
-            format!(
-                "exit_code={code}\n{head}\n\n... [output spilled ({} bytes, {} lines) to {}] ...\n\n{tail}",
-                combined.len(),
-                lines.len(),
-                spill_path.display()
-            )
+            let spilled = self.spill_output("bash", &combined);
+            format!("exit_code={code}\n{spilled}")
         } else {
             format!("exit_code={code}\n{combined}")
         };
 
-        let is_realism_check = cmd.contains("realism-bench") && cmd.contains("check") && code == 0;
         Ok(ToolOutcome {
             output: formatted,
             ok: code == 0,
             mutated_workspace: false,
-            realism_check_passed: is_realism_check,
+            realism_check_passed: false,
             attached_png: None,
         })
+    }
+
+    fn spill_output(&self, tool_name: &str, combined: &str) -> String {
+        let seq = self.spill_seq.fetch_add(1, Ordering::Relaxed);
+        let spill_path = self.spill_dir.join(format!("{tool_name}-{seq}.log"));
+        let _ = std::fs::write(&spill_path, combined.as_bytes());
+        let lines: Vec<&str> = combined.lines().collect();
+        let head = lines.iter().take(BASH_HEAD_LINES).copied().collect::<Vec<_>>().join("\n");
+        let tail = if lines.len() > BASH_HEAD_LINES {
+            let skip = lines.len().saturating_sub(BASH_TAIL_LINES).max(BASH_HEAD_LINES);
+            lines[skip..].join("\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "<persisted-output path=\"{}\" bytes=\"{}\" lines=\"{}\">\n{head}\n\n... [{} bytes spilled to disk; inspect specific ranges via `read(path=\"{}\", offset=..., limit=...)`] ...\n\n{tail}\n</persisted-output>",
+            spill_path.display(),
+            combined.len(),
+            lines.len(),
+            combined.len(),
+            spill_path.display(),
+        )
     }
 
     async fn tool_grep(&self, args: &Value) -> Result<ToolOutcome> {
         let pattern = args.get("pattern").and_then(Value::as_str).context("missing string field 'pattern'")?;
         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(80).clamp(1, 500) as usize;
+        let max_results = arg_u64(args, "max_results").unwrap_or(80).clamp(1, 500) as usize;
         let target = self.resolve_readable(rel)?;
 
         if let Ok(out) = Command::new("rg")
@@ -317,7 +321,11 @@ impl ToolContext {
             if lines.is_empty() {
                 return Ok(ToolOutcome::ok("(no matches)"));
             }
-            return Ok(ToolOutcome::ok(lines.join("\n")));
+            let joined = lines.join("\n");
+            if joined.len() > BASH_SPILL_BYTES {
+                return Ok(ToolOutcome::ok(self.spill_output("grep", &joined)));
+            }
+            return Ok(ToolOutcome::ok(joined));
         }
 
         // Pure-Rust substring fallback when `rg` is absent.
@@ -341,14 +349,19 @@ impl ToolContext {
         if hits.is_empty() {
             Ok(ToolOutcome::ok("(no matches)"))
         } else {
-            Ok(ToolOutcome::ok(hits.join("\n")))
+            let joined = hits.join("\n");
+            if joined.len() > BASH_SPILL_BYTES {
+                Ok(ToolOutcome::ok(self.spill_output("grep", &joined)))
+            } else {
+                Ok(ToolOutcome::ok(joined))
+            }
         }
     }
 
     fn tool_glob(&self, args: &Value) -> Result<ToolOutcome> {
         let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(200).clamp(1, 1000) as usize;
+        let max_results = arg_u64(args, "max_results").unwrap_or(200).clamp(1, 1000) as usize;
         let target = self.resolve_readable(rel)?;
         let mut found = Vec::new();
         walk_files(&target, &mut |file| {
@@ -495,6 +508,193 @@ fn str_field<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| args.get(*k).and_then(Value::as_str))
 }
 
+/// Schema-driven integer coercion (fixes B6: accepts JSON numbers OR stringified integers like `"600"`).
+fn arg_u64(args: &Value, key: &str) -> Option<u64> {
+    let v = args.get(key)?;
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f >= 0.0
+        && f.fract() == 0.0
+    {
+        return Some(f as u64);
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+/// Schema-driven boolean coercion (fixes B6: accepts JSON booleans OR `"true"`/`"false"`/`"1"`/`"0"`).
+fn arg_bool(args: &Value, key: &str) -> Option<bool> {
+    let v = args.get(key)?;
+    if let Some(b) = v.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = v.as_u64() {
+        return match n {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn normalize_unicode_lookalikes(line: &str) -> String {
+    line.trim_end()
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2013}' | '\u{2014}' => '-',
+            '\u{00A0}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Apply `edit` with 3-tier matching (`exact` -> `trimmed` trailing whitespace/CRLF -> `normalized`
+/// Unicode look-alikes), preserving strict ambiguity checks and showing nearest lines on miss.
+fn apply_edit_tolerant(
+    src: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    display_path: &str,
+) -> Result<(String, usize, &'static str)> {
+    // Tier 1: Exact byte match.
+    let exact_count = src.matches(old_text).count();
+    if exact_count > 0 {
+        if exact_count > 1 && !replace_all {
+            bail!("old_text matched {exact_count} times in {display_path}; include more context or pass replace_all=true");
+        }
+        let updated = if replace_all {
+            src.replace(old_text, new_text)
+        } else {
+            src.replacen(old_text, new_text, 1)
+        };
+        return Ok((updated, exact_count, "exact"));
+    }
+
+    // Tier 2 & 3: Line-oriented trailing-whitespace/CRLF trim, then Unicode look-alike normalization.
+    let src_lines = split_lines_with_spans(src);
+    let old_norm_lf = old_text.replace("\r\n", "\n");
+    let old_lines: Vec<&str> = old_norm_lf.lines().map(str::trim_end).collect();
+    if !old_lines.is_empty() && !src_lines.is_empty() {
+        let try_line_tier = |tier_name: &'static str, norm: fn(&str) -> String| -> Result<Option<(String, usize, &'static str)>> {
+            let needle: Vec<String> = old_lines.iter().map(|l| norm(l)).collect();
+            let hay: Vec<String> = src_lines.iter().map(|(l, _, _)| norm(l)).collect();
+            let win = needle.len();
+            if win > hay.len() {
+                return Ok(None);
+            }
+            let mut match_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i + win <= hay.len() {
+                if hay[i..i + win] == needle[..] {
+                    let start_byte = src_lines[i].1;
+                    let end_byte = src_lines[i + win - 1].2;
+                    match_ranges.push((start_byte, end_byte));
+                    i += win;
+                } else {
+                    i += 1;
+                }
+            }
+            if match_ranges.is_empty() {
+                return Ok(None);
+            }
+            if match_ranges.len() > 1 && !replace_all {
+                bail!(
+                    "old_text ({tier_name} match) matched {} times in {display_path}; include more context or pass replace_all=true",
+                    match_ranges.len()
+                );
+            }
+            let count = match_ranges.len();
+            let replacement = new_text.trim_end_matches(['\r', '\n']);
+            let mut updated = src.to_string();
+            for (start, end) in match_ranges.into_iter().rev() {
+                updated.replace_range(start..end, replacement);
+            }
+            Ok(Some((updated, count, tier_name)))
+        };
+
+        if let Some(res) = try_line_tier("trimmed", |l| l.trim_end().to_string())? {
+            return Ok(res);
+        }
+        if let Some(res) = try_line_tier("normalized", normalize_unicode_lookalikes)? {
+            return Ok(res);
+        }
+    }
+
+    let hint = nearest_lines_hint(src, old_text);
+    if hint.is_empty() {
+        bail!("old_text not found in {display_path}");
+    }
+    bail!("old_text not found in {display_path}. Nearest lines:\n{hint}");
+}
+
+/// Split `src` into `(line_without_newline, start_byte, end_byte_excluding_newline)`.
+fn split_lines_with_spans(src: &str) -> Vec<(&str, usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = src.as_bytes();
+    while start < bytes.len() {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        let line_end = if end > start && bytes[end - 1] == b'\r' { end - 1 } else { end };
+        out.push((&src[start..line_end], start, line_end));
+        start = if end < bytes.len() { end + 1 } else { end };
+    }
+    out
+}
+
+fn nearest_lines_hint(src: &str, old_text: &str) -> String {
+    let anchor = old_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if anchor.is_empty() {
+        return String::new();
+    }
+    let anchor_tokens: Vec<&str> = anchor
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if anchor_tokens.is_empty() {
+        return String::new();
+    }
+    let mut scored: Vec<(usize, usize, &str)> = src
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let low = line.to_ascii_lowercase();
+            let hits = anchor_tokens.iter().filter(|t| low.contains(**t)).count();
+            (hits > 0).then_some((hits, idx + 1, line))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(4);
+    scored
+        .into_iter()
+        .map(|(_, line_no, line)| format!("  L{line_no}: {}", line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -634,12 +834,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_spills_large_output_and_detects_realism_check() {
+    async fn bash_spills_large_output_into_persisted_output_block() {
         let ws = tmp_ws("bash");
         let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
 
         let big = ctx.execute("bash", r#"{"command":"python3 -c 'print(\"x\"*20000)'"}"#).await;
-        assert!(big.ok && big.output.contains("output spilled"), "{}", big.output);
+        assert!(big.ok && big.output.contains("<persisted-output ") && big.output.contains("</persisted-output>"), "{}", big.output);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn schema_coercion_handles_stringified_numbers_and_booleans() {
+        let ws = tmp_ws("coerce");
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+        std::fs::write(ws.join("a.txt"), "line1\nfoo\nfoo\nline4\n").unwrap();
+
+        let r = ctx.execute("read", r#"{"path":"a.txt","offset":"2","limit":"2"}"#).await;
+        assert!(r.ok && r.output.contains("lines 2-3 of 4"), "{}", r.output);
+
+        let e = ctx
+            .execute("edit", r#"{"path":"a.txt","old_text":"foo","new_text":"bar","replace_all":"true"}"#)
+            .await;
+        assert!(e.ok && e.output.contains("2 replacements"), "{}", e.output);
+
+        let b = ctx.execute("bash", r#"{"command":"echo ok","timeout_secs":"15"}"#).await;
+        assert!(b.ok && b.output.contains("ok"), "{}", b.output);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn edit_tolerates_trailing_whitespace_and_unicode_quotes_and_shows_nearest_lines() {
+        let ws = tmp_ws("edittol");
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+        std::fs::write(
+            ws.join("shader.glsl"),
+            "uniform float uTime;   \nuniform float uGain;\nconst char* title = \u{201C}Rain\u{201D};\n",
+        )
+        .unwrap();
+
+        // Multi-line match where line 1 has trailing spaces on disk -> exact match fails, Tier 2 trimmed match succeeds.
+        let e1 = ctx
+            .execute(
+                "edit",
+                r#"{"path":"shader.glsl","old_text":"uniform float uTime;\nuniform float uGain;","new_text":"uniform float uTimeSec;\nuniform float uGain;"}"#,
+            )
+            .await;
+        assert!(e1.ok && e1.output.contains("trimmed match"), "{}", e1.output);
+
+        // Straight quotes matching curly Unicode quotes on disk -> Tier 3 normalized match succeeds.
+        let e2 = ctx
+            .execute("edit", r#"{"path":"shader.glsl","old_text":"const char* title = \"Rain\";","new_text":"const char* title = \"Storm\";"}"#)
+            .await;
+        assert!(e2.ok && e2.output.contains("normalized match"), "{}", e2.output);
+
+        let miss = ctx
+            .execute("edit", r#"{"path":"shader.glsl","old_text":"uniform float uTimeSec_MISSING;","new_text":"x"}"#)
+            .await;
+        assert!(!miss.ok && miss.output.contains("Nearest lines:") && miss.output.contains("L1:"), "{}", miss.output);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -105,7 +105,8 @@ fn print_help() {
            --cwd <DIR>              Workspace directory (default: current dir)\n  \
            --sessions-dir <DIR>     Session JSONL output root (default: ~/.alex-harness/sessions)\n  \
            --output-json <PATH>     Write structured RunReport JSON to file\n  \
-           --visual-qc              Enforce native PNG inspection + realism-bench check before finishing\n  \
+           --visual-qc              Enforce fresh lossless PNG inspection + completion check before finishing\n  \
+           --check-cmd <CMD>        Explicit completion check command run by the harness before finishing\n  \
            --no-tools               Single-turn completion mode (Unfold Bench / Open AA-Mirror)\n  \
            --no-subagents           Disable parallel spawn_agent tool\n  \
            --yolo, --headless       Headless autonomous flags (accepted for realism-bench parity)\n  \
@@ -133,6 +134,7 @@ struct HeadlessArgs {
     sessions_dir: Option<PathBuf>,
     output_json: Option<PathBuf>,
     visual_qc: bool,
+    check_cmd: Option<String>,
     enable_tools: bool,
     enable_subagents: bool,
     show_thinking: bool,
@@ -184,6 +186,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         sessions_dir: None,
         output_json: None,
         visual_qc: false,
+        check_cmd: None,
         enable_tools: true,
         enable_subagents: true,
         show_thinking: env_show_thinking,
@@ -219,6 +222,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--sessions-dir" => out.sessions_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--output-json" => out.output_json = Some(PathBuf::from(next(&mut i, arg)?)),
             "--visual-qc" => out.visual_qc = true,
+            "--check-cmd" => out.check_cmd = Some(next(&mut i, arg)?),
             "--no-tools" => {
                 out.enable_tools = false;
                 out.enable_subagents = false;
@@ -491,11 +495,12 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         None => std::env::current_dir().context("current dir")?,
     };
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
-    let run_id = std::env::var("REALISM_BENCH_RUN_ID")
+    let realism_env_run_id = std::env::var("REALISM_BENCH_RUN_ID")
         .or_else(|_| std::env::var("LMARK_RUN_ID"))
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("alex-{}-{}", utc_ms(), std::process::id()));
+        .filter(|s| !s.trim().is_empty());
+    let in_realism_bench = realism_env_run_id.is_some();
+    let run_id = realism_env_run_id.unwrap_or_else(|| format!("alex-{}-{}", utc_ms(), std::process::id()));
 
     let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
     if let Some(mt) = parsed.max_tokens {
@@ -524,6 +529,8 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
+        check_cmd: parsed.check_cmd,
+        in_realism_bench,
         max_turns: parsed.max_turns,
         max_parallel: parsed.max_parallel,
         view_mode,
