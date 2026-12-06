@@ -1,6 +1,6 @@
 {
   "name": "@automagik/alex-harness-dsh",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Alex Harness for Automagik / DeepSeek Harness: native Alex Bot, serverless alex app-server (optional daemon) with OpenAI /v1/* schema, live Stop cancel, model & thinking switcher, Events & Presence, Mind, 5-lane Trajectory, Settings & TTFT/KV-cache telemetry, Capabilities, and opt-in Loopback Bridge.",
   "keywords": [
     "dsh-plugin",
