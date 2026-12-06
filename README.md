@@ -29,10 +29,18 @@
 
 ## Install
 
-### Quick Install (Linux x86_64 prebuilt release with SHA-256 check, or automatic source build)
+### Quick Install — Prebuilt Binaries (Linux `x86_64` & macOS Apple Silicon `arm64`, SHA-256 verified, zero compile)
 
 ```bash
+# Latest stable release (recommended)
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash
+
+# Rolling `edge` channel (latest commit on `main`, prebuilt — no compiler needed)
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --edge
+
+# Pin a specific version or build a specific commit from source
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --from-source --ref main
 ```
 
 ### From a Local Clone

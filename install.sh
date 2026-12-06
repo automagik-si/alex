@@ -3,14 +3,15 @@ set -euo pipefail
 
 # Install alex-harness, alex-bench, and alex-agentd on Linux or macOS.
 #
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash
-#   ./install.sh [--prefix DIR] [--symlink] [--skip-build] [--from-source] [--version vX.Y.Z] [--with-audio-devices]
+# Channels:
+#   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash
+#   Rolling edge:      curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --edge
+#   Commit/source:     curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --from-source [--ref <sha|branch|tag>]
 
 REPO_SLUG="${ALEX_HARNESS_GITHUB_REPO:-automagik-si/alex-harness}"
 REPO_URL="${ALEX_HARNESS_REPO:-https://github.com/${REPO_SLUG}.git}"
 REPO_REF="${ALEX_HARNESS_REF:-main}"
-RELEASE_VERSION="${ALEX_HARNESS_VERSION:-latest}"
+RELEASE_VERSION="${ALEX_HARNESS_VERSION:-stable}"
 PREFIX="${ALEX_INSTALL_DIR:-$HOME/.local/bin}"
 SYMLINK=0
 SKIP_BUILD=0
@@ -21,15 +22,17 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Options:
+Channels & Options:
+  (default)              Install latest stable prebuilt binaries (Linux x86_64 + macOS arm64; no compiler needed)
+  --edge, --latest       Install latest rolling prebuilt commit from the `edge` release (no compiler needed)
+  --version TAG          Install a specific release tag (e.g. v0.1.0)
+  --from-source          Compile from source with cargo (use with --ref <commit|branch|tag>)
+  --ref REF              Git commit SHA, branch, or tag for --from-source installs (default: main)
   --prefix DIR           Install binaries into DIR (default: ~/.local/bin or $ALEX_INSTALL_DIR)
-  --version TAG          Release tag to install when downloading prebuilt binaries (default: latest)
-  --from-source          Build from source with cargo instead of downloading prebuilt binaries
   --symlink              Symlink target/release binaries instead of copying (local checkout only)
   --skip-build           Skip cargo build if release binaries already exist (local checkout only)
-  --with-audio-devices   Enable optional host audio device capture feature (cpal/ALSA; builds from source)
-  --repo URL             Git repository URL for source installs
-  --ref REF              Git branch/tag for source installs (default: main)
+  --with-audio-devices   Enable optional host audio device capture feature (cpal/ALSA; implies --from-source)
+  --repo URL             Git repository URL for --from-source installs
   -h, --help             Show this help
 EOF
 }
@@ -39,6 +42,10 @@ while [ "$#" -gt 0 ]; do
     --prefix)
       PREFIX="$2"
       shift 2
+      ;;
+    --edge|--latest)
+      RELEASE_VERSION="edge"
+      shift
       ;;
     --version)
       RELEASE_VERSION="$2"
@@ -148,7 +155,7 @@ try_prebuilt_install() {
   command -v curl >/dev/null 2>&1 || return 1
   command -v tar >/dev/null 2>&1 || return 1
 
-  if [ "$RELEASE_VERSION" = "latest" ]; then
+  if [ "$RELEASE_VERSION" = "stable" ] || [ "$RELEASE_VERSION" = "latest" ]; then
     tag="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
       | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
     [ -n "$tag" ] || return 1
@@ -204,7 +211,7 @@ if [ "$IN_LOCAL_CHECKOUT" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ]; then
     echo "Done. Run 'alex-harness models' or 'alex-harness run --help' to get started."
     exit 0
   fi
-  echo "Prebuilt release not available for $(uname -s)/$(uname -m); falling back to building from source..."
+  echo "Prebuilt release not available for $(uname -s)/$(uname -m) (${RELEASE_VERSION}); falling back to building from source..."
 fi
 
 if [ "$IN_LOCAL_CHECKOUT" -eq 1 ]; then
@@ -214,11 +221,22 @@ else
     echo "error: --symlink requires running inside a local alex-harness checkout" >&2
     exit 1
   fi
-  command -v git >/dev/null 2>&1 || { echo "error: git is required for source install" >&2; exit 1; }
+  command -v git >/dev/null 2>&1 || { echo "error: git is required for --from-source install" >&2; exit 1; }
   CLEANUP_DIR="${CLEANUP_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/alex-harness-install.XXXXXX")}"
-  echo "Cloning $REPO_URL ($REPO_REF)..."
-  git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$CLEANUP_DIR/src"
   SRC_DIR="$CLEANUP_DIR/src"
+  echo "Fetching $REPO_URL ($REPO_REF)..."
+  mkdir -p "$SRC_DIR"
+  if ! (
+    cd "$SRC_DIR" \
+      && git init -q \
+      && git remote add origin "$REPO_URL" \
+      && git fetch --depth 1 origin "$REPO_REF" \
+      && git checkout -q FETCH_HEAD
+  ); then
+    rm -rf "$SRC_DIR"
+    git clone "$REPO_URL" "$SRC_DIR"
+    (cd "$SRC_DIR" && git checkout -q "$REPO_REF")
+  fi
 fi
 
 RELEASE_DIR="$SRC_DIR/target/release"

@@ -2,20 +2,58 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach artifacts to (e.g. v0.1.0)"
+        description: "Release tag to build and attach artifacts to (e.g. v0.1.0 or edge)"
         required: true
         default: "v0.1.0"
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
 jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
+      is_edge: ${{ steps.resolve.outputs.is_edge }}
+    steps:
+      - id: resolve
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ "$TAG" = "edge" ]; then
+              echo "tag=edge" >> "$GITHUB_OUTPUT"
+              echo "checkout_ref=main" >> "$GITHUB_OUTPUT"
+              echo "is_edge=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+              echo "checkout_ref=${TAG}" >> "$GITHUB_OUTPUT"
+              echo "is_edge=false" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${{ github.ref }}" >> "$GITHUB_OUTPUT"
+            echo "is_edge=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=edge" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "is_edge=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: meta
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ needs.meta.outputs.checkout_ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -47,7 +85,7 @@ jobs:
 
       - name: Package release archive
         env:
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG: ${{ needs.meta.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
@@ -60,9 +98,13 @@ jobs:
           path: dist/*.tar.gz
 
   publish:
-    needs: build
+    needs: [meta, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.checkout_ref }}
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -77,10 +119,39 @@ jobs:
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          IS_EDGE: ${{ needs.meta.outputs.is_edge }}
         run: |
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          if [ "$IS_EDGE" = "true" ]; then
+            NOTES="Rolling prebuilt binaries built automatically from \`main\` commit \`${COMMIT_SHA}\` (Linux x86_64 + macOS Apple Silicon arm64).
+
+Install without compiling:
+\`\`\`bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex-harness/main/install.sh | bash -s -- --edge
+\`\`\`"
+            # Move rolling 'edge' tag to the built commit
+            git tag -f edge "$COMMIT_SHA"
+            git push origin refs/tags/edge --force
+            if gh release view edge --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release edit edge --repo "${{ github.repository }}" \
+                --title "Alex Harness edge (${SHORT_SHA})" \
+                --notes "$NOTES" \
+                --prerelease
+              gh release upload edge dist/* --repo "${{ github.repository }}" --clobber
+            else
+              gh release create edge dist/* --repo "${{ github.repository }}" \
+                --title "Alex Harness edge (${SHORT_SHA})" \
+                --notes "$NOTES" \
+                --prerelease
+            fi
           else
-            gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "Alex Harness ${TAG}" --generate-notes
+            if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+            else
+              gh release create "$TAG" dist/* --repo "${{ github.repository }}" \
+                --title "Alex Harness ${TAG}" \
+                --generate-notes
+            fi
           fi
