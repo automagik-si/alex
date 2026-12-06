@@ -1,0 +1,41 @@
+[package]
+name = "alex-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# Primary binary is `alex-harness`; companion bins: `alex-host`, `alex-voice`, `alex-m4`.
+default-run = "alex-harness"
+
+[features]
+default = []
+# Real microphone/speaker devices via cpal (needs libasound2-dev on Linux; CoreAudio on macOS).
+audio-devices = ["dep:cpal"]
+
+[dependencies]
+alex-protocol.workspace = true
+alex-agentd = { path = "../alex-agentd" }
+alex-tasks = { path = "../alex-tasks" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal", "process"] }
+serde.workspace = true
+anyhow.workspace = true
+base64 = "0.22"
+sha2 = "=0.10.9"
+# Runtime (msb + libkrunfw) is installed by the microsandbox installer, so no download-binaries.
+microsandbox = { version = "=0.7.8", default-features = false, features = ["local", "net"] }
+ratatui = "=0.30.2"
+alex-voice = { path = "../alex-voice" }
+# Controller for a migrated core (only used once a controller record exists).
+alex-deploy = { path = "../alex-deploy" }
+# Native audio (CoreAudio on macOS, ALSA on Linux). Only `rth::devices` touches it, and only
+# behind an explicit `--voice` when compiled with `--features audio-devices`; tests and the WAV
+# harness use the fake devices.
+cpal = { version = "=0.18.2", optional = true }
+
+# Apple voice processing (council/32): ONE VoiceProcessingIO unit owns capture and render, so the
+# OS cancels the agent's own output (AEC, noise suppression) before the VAD or Gemini hear the
+# microphone. Same versions cpal already locks; only `rth::devices` (behind --voice) uses them.
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+objc2 = "=0.6.5"
+

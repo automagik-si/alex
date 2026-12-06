@@ -1,0 +1,7 @@
+Alex Harness
+Copyright 2026 Automagik / we unfold (https://automagik.si · https://weunfold.ai)
+
+Licensed under the Apache License, Version 2.0 (the "License").
+
+This project builds upon the Apache-2.0 Rust daemon, protocol, durable task ledger,
+voice core, and sealed benchmark architecture originally developed in weunfold/unfold.

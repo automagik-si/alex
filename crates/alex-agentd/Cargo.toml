@@ -1,0 +1,28 @@
+[package]
+name = "alex-agentd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alex-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Gemini Live: WebSocket over rustls with ring (no OpenSSL, no cmake in the musl cross build).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+# Digests of journaled-out microphone PCM and content-addressed PNG media (pure Rust; same pin as alex-bench).
+sha2 = "=0.10.9"
+# Alex-First OpenAI-compatible HTTP/SSE backend (rustls-no-provider uses ring already linked above; zero OpenSSL/cmake).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset"] }
+
+[dev-dependencies]
+# Host voice core, for the end-to-end mock test (mic chunks in, local flush out). Pure Rust,
+# no device code; dev-only, so the guest build never sees it.
+alex-voice = { path = "../alex-voice" }

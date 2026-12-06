@@ -1,0 +1,703 @@
+//! Live terminal observability & structured NDJSON event streaming for `alex-harness`.
+//!
+//! Three clean modes:
+//! - `Terminal`: human-readable live trace on `stderr` (thinking progress, tool calls + timings,
+//!   parallel subagents, lossless PNG inspections, Visual QC nudges) while streaming final answer
+//!   tokens cleanly to `stdout`. ANSI colors auto-enable on TTY unless `NO_COLOR` is set.
+//! - `EventsJsonl`: machine-readable NDJSON events on `stdout` for Automagik / Unfold Desktop.
+//! - `Quiet`: suppresses live token/trace streaming (keeps scripts and eval harnesses clean).
+
+use std::io::{IsTerminal, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use alex_agentd::alex_llm::{AlexLlmConfig, TokenUsage, TurnTiming};
+use alex_protocol::utc_ms;
+use serde_json::{Value, json};
+
+use crate::agent_loop::RunReport;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Terminal { show_thinking: bool },
+    EventsJsonl,
+    Quiet,
+}
+
+#[derive(Clone)]
+pub struct LiveView {
+    mode: ViewMode,
+    color: bool,
+    tty: bool,
+    state: Arc<Mutex<TermState>>,
+}
+
+#[derive(Default)]
+struct TermState {
+    inline_open: bool,
+    thinking_header_shown: bool,
+}
+
+impl LiveView {
+    pub fn new(mode: ViewMode) -> Self {
+        let tty = std::io::stderr().is_terminal();
+        let color = tty && std::env::var_os("NO_COLOR").is_none();
+        Self { mode, color, tty, state: Arc::new(Mutex::new(TermState::default())) }
+    }
+
+    fn style<'a>(&self, code: &'a str) -> &'a str {
+        if self.color { code } else { "" }
+    }
+
+    fn emit_json(&self, event: Value) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(line) = serde_json::to_string(&event) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }
+
+    fn finish_inline_locked(&self, st: &mut TermState, err: &mut impl Write) {
+        if st.inline_open {
+            if self.tty {
+                let _ = write!(err, "\r\x1b[2K");
+            } else {
+                let _ = writeln!(err);
+            }
+            st.inline_open = false;
+        }
+        if st.thinking_header_shown {
+            let _ = writeln!(err, "{}", self.style("\x1b[0m"));
+            st.thinking_header_shown = false;
+        }
+    }
+
+    pub fn on_run_start(
+        &self,
+        run_id: &str,
+        llm: &AlexLlmConfig,
+        cwd: &Path,
+        session_path: &Path,
+        visual_qc: bool,
+        max_parallel: usize,
+    ) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "run_start",
+                "ts_utc_ms": utc_ms(),
+                "run_id": run_id,
+                "model": llm.model,
+                "base_url": llm.base_url,
+                "thinking": llm.thinking.as_str(),
+                "max_tokens": llm.max_tokens,
+                "visual_qc": visual_qc,
+                "max_parallel": max_parallel,
+                "cwd": cwd.display().to_string(),
+                "session_log": session_path.display().to_string(),
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let bold_cyan = self.style("\x1b[1;36m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let _ = writeln!(
+                    err,
+                    "{bold_cyan}▶ alex-harness{reset}  model={model}  thinking={thinking}  visual_qc={qc}  max_parallel={max_parallel}",
+                    model = llm.model,
+                    thinking = llm.thinking.as_str(),
+                    qc = if visual_qc { "on" } else { "off" },
+                );
+                let _ = writeln!(
+                    err,
+                    "{dim}  endpoint={url}  cwd={cwd}{reset}",
+                    url = llm.base_url,
+                    cwd = cwd.display(),
+                );
+                let _ = writeln!(err, "{dim}  session={sess}{reset}", sess = session_path.display());
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_turn_start(&self, agent: &str, turn: u64) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "turn_start",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+            })),
+            ViewMode::Terminal { .. } => {
+                if agent != "orchestrator" {
+                    return;
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                if self.tty {
+                    let _ = write!(err, "{dim}[t{turn}] waiting for model...{reset}");
+                    st.inline_open = true;
+                } else {
+                    let _ = writeln!(err, "[t{turn}] waiting for model...");
+                }
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_reasoning_delta(
+        &self,
+        agent: &str,
+        turn: u64,
+        chunk: &str,
+        total_chars: usize,
+        elapsed: Duration,
+        last_tick: &mut Instant,
+        first_chunk: bool,
+    ) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "reasoning_delta",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+                "delta": chunk,
+            })),
+            ViewMode::Terminal { show_thinking } => {
+                if agent != "orchestrator" {
+                    return;
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                if show_thinking {
+                    if !st.thinking_header_shown {
+                        self.finish_inline_locked(&mut st, &mut err);
+                        let _ = write!(err, "{dim}[t{turn}] 💭 ");
+                        st.thinking_header_shown = true;
+                    }
+                    let _ = write!(err, "{chunk}");
+                    let _ = err.flush();
+                } else if first_chunk || last_tick.elapsed() >= Duration::from_secs(2) {
+                    *last_tick = Instant::now();
+                    let secs = elapsed.as_secs_f64();
+                    if self.tty {
+                        let _ = write!(
+                            err,
+                            "\r\x1b[2K{dim}[t{turn}] 💭 thinking... ({} chars, {secs:.1}s){reset}",
+                            fmt_count(total_chars as u64)
+                        );
+                        st.inline_open = true;
+                    } else if first_chunk {
+                        let _ = writeln!(err, "[t{turn}] thinking...");
+                    }
+                    let _ = err.flush();
+                }
+            }
+        }
+    }
+
+    pub fn on_content_delta(&self, agent: &str, turn: u64, chunk: &str) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "content_delta",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+                "delta": chunk,
+            })),
+            ViewMode::Terminal { .. } => {
+                if agent != "orchestrator" {
+                    return;
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.inline_open || st.thinking_header_shown {
+                    let mut err = std::io::stderr().lock();
+                    self.finish_inline_locked(&mut st, &mut err);
+                    let _ = err.flush();
+                }
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(chunk.as_bytes());
+                let _ = out.flush();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_turn_end(
+        &self,
+        agent: &str,
+        turn: u64,
+        elapsed: Duration,
+        usage: &TokenUsage,
+        timing: &TurnTiming,
+        tool_count: usize,
+        has_content: bool,
+        finish_reason: Option<&str>,
+    ) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => {
+                let mut ev = json!({
+                    "type": "turn_end",
+                    "ts_utc_ms": utc_ms(),
+                    "agent": agent,
+                    "turn": turn,
+                    "wall_ms": timing.wall_ms.max(elapsed.as_millis() as u64),
+                    "http_headers_ms": timing.http_headers_ms,
+                    "ttft_ms": timing.ttft_ms,
+                    "first_answer_ms": timing.first_answer_ms,
+                    "decode_tok_s": timing.decode_tok_s,
+                    "e2e_tok_s": timing.e2e_tok_s,
+                    "tool_calls": tool_count,
+                    "finish_reason": finish_reason,
+                    "usage": usage,
+                });
+                if !timing.gateway_headers.is_empty() {
+                    ev["gateway_headers"] = json!(&timing.gateway_headers);
+                }
+                self.emit_json(ev);
+            }
+            ViewMode::Terminal { .. } => {
+                if agent != "orchestrator" {
+                    return;
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                if has_content {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out);
+                    let _ = out.flush();
+                }
+                let cyan = self.style("\x1b[36m");
+                let dim = self.style("\x1b[2m");
+                let green = self.style("\x1b[32m");
+                let reset = self.style("\x1b[0m");
+                let cache_pct = if usage.prompt_tokens > 0 {
+                    (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let mut lat_parts = Vec::new();
+                if let Some(t) = timing.ttft_ms {
+                    lat_parts.push(format!("ttft={t}ms"));
+                }
+                if let Some(a) = timing.first_answer_ms {
+                    lat_parts.push(format!("ans={a}ms"));
+                }
+                if timing.decode_tok_s > 0.0 || timing.e2e_tok_s > 0.0 {
+                    lat_parts.push(format!("{:.1} dec/{:.1} e2e tok/s", timing.decode_tok_s, timing.e2e_tok_s));
+                }
+                if let Some(oh) = timing.gateway_headers.x_litellm_overhead_duration_ms {
+                    lat_parts.push(format!("gw_oh={oh:.1}ms"));
+                }
+                let lat_note = if lat_parts.is_empty() { String::new() } else { format!(" ({})", lat_parts.join(" ")) };
+                let tools_note = if tool_count > 0 {
+                    format!(" · {tool_count} tool{}", if tool_count == 1 { "" } else { "s" })
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    err,
+                    "{cyan}[t{turn}]{reset} {dim}{secs:.2}s{lat_note} · in={in_tok} ({green}cache {cache_pct:.0}%{reset}{dim}) · out={out_tok} (reason={reason}){tools_note}{reset}",
+                    secs = elapsed.as_secs_f64(),
+                    in_tok = fmt_count(usage.prompt_tokens),
+                    out_tok = fmt_count(usage.completion_tokens),
+                    reason = fmt_count(usage.reasoning_tokens),
+                );
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_tool_start(&self, agent: &str, turn: u64, name: &str, raw_args: &str) {
+        let summary = summarize_tool_args(name, raw_args);
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "tool_start",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+                "name": name,
+                "summary": summary,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let yellow = self.style("\x1b[33m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let prefix = if agent == "orchestrator" {
+                    format!("  {yellow}⚙{reset} ")
+                } else {
+                    format!("    {dim}↳ [{agent} t{turn}]{reset} ")
+                };
+                let _ = writeln!(err, "{prefix}{summary}");
+                let _ = err.flush();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end(
+        &self,
+        agent: &str,
+        turn: u64,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+    ) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "tool_end",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+                "name": name,
+                "wall_ms": elapsed.as_millis() as u64,
+                "ok": ok,
+                "output_bytes": output_bytes,
+                "png": png.map(|(label, w, h, sha)| json!({ "label": label, "width": w, "height": h, "sha256": sha })),
+                "error": error_line,
+            })),
+            ViewMode::Terminal { .. } => {
+                if agent != "orchestrator" && ok && png.is_none() {
+                    return;
+                }
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let green = self.style("\x1b[32m");
+                let red = self.style("\x1b[31m");
+                let magenta = self.style("\x1b[35m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let indent = if agent == "orchestrator" { "    " } else { "      " };
+                let dur = fmt_duration(elapsed);
+                if let Some((label, w, h, sha)) = png {
+                    let short_sha = &sha[..sha.len().min(12)];
+                    let _ = writeln!(
+                        err,
+                        "{indent}{magenta}🖼 PNG attached{reset} {label} ({w}×{h}, sha={short_sha}, {dur})"
+                    );
+                } else if ok {
+                    let _ = writeln!(err, "{indent}{green}✓{reset} {dim}{name} ok ({}, {dur}){reset}", fmt_bytes(output_bytes));
+                } else {
+                    let msg = error_line.unwrap_or("failed");
+                    let _ = writeln!(err, "{indent}{red}✗ {name} err ({dur}): {msg}{reset}");
+                }
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_subagent_start(&self, id: &str, role: &str) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "subagent_start",
+                "ts_utc_ms": utc_ms(),
+                "id": id,
+                "role": role,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let blue = self.style("\x1b[34m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let _ = writeln!(err, "    {blue}▸ subagent [{id}]{reset} {dim}({role}) started{reset}");
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "subagent_end",
+                "ts_utc_ms": utc_ms(),
+                "id": id,
+                "ok": ok,
+                "turns": turns,
+                "wall_ms": elapsed.as_millis() as u64,
+                "usage": usage,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let green = self.style("\x1b[32m");
+                let red = self.style("\x1b[31m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let icon = if ok { format!("{green}✓{reset}") } else { format!("{red}✗{reset}") };
+                let _ = writeln!(
+                    err,
+                    "    {icon} subagent [{id}] {dim}{turns} turn(s), {}, in={}, out={}{reset}",
+                    fmt_duration(elapsed),
+                    fmt_count(usage.prompt_tokens),
+                    fmt_count(usage.completion_tokens),
+                );
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_visual_qc(&self, turn: u64, passed: bool, attempt: u32, max_attempts: u32, detail: &str) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "visual_qc",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "passed": passed,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "detail": detail,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let green = self.style("\x1b[1;32m");
+                let yellow = self.style("\x1b[1;33m");
+                let reset = self.style("\x1b[0m");
+                if passed {
+                    let _ = writeln!(err, "  {green}👁 visual-qc PASSED{reset}: {detail}");
+                } else {
+                    let _ = writeln!(err, "  {yellow}👁 visual-qc nudge [{attempt}/{max_attempts}]{reset}: {detail}");
+                }
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "compaction",
+                "ts_utc_ms": utc_ms(),
+                "agent": agent,
+                "turn": turn,
+                "stage": stage,
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+                "reason": reason,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let yellow = self.style("\x1b[1;33m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let _ = writeln!(
+                    err,
+                    "  {yellow}⚡ context compacted ({stage}){reset}: {} → {} est tokens {dim}({reason}){reset}",
+                    fmt_count(before_tokens),
+                    fmt_count(after_tokens)
+                );
+                let _ = err.flush();
+            }
+        }
+    }
+
+    pub fn on_run_end(&self, report: &RunReport) {
+        match self.mode {
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "run_end",
+                "ts_utc_ms": utc_ms(),
+                "report": report,
+            })),
+            ViewMode::Quiet | ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let bold = self.style("\x1b[1m");
+                let green = self.style("\x1b[32m");
+                let reset = self.style("\x1b[0m");
+                let ttft_s = report.ttft_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "-".into());
+                let ans_s = report.first_answer_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "-".into());
+                let mut gw_s = String::new();
+                if let Some(oh) = report.gateway_headers.x_litellm_overhead_duration_ms {
+                    gw_s.push_str(&format!(" litellm_oh={oh:.1}ms"));
+                }
+                if let Some(dur) = report.gateway_headers.x_litellm_response_duration_ms {
+                    gw_s.push_str(&format!(" litellm_dur={dur:.1}ms"));
+                }
+                if let Some(gw) = &report.gateway_headers.x_litellm_gateway {
+                    if gw.contains(char::is_whitespace) {
+                        gw_s.push_str(&format!(" gw=\"{gw}\""));
+                    } else {
+                        gw_s.push_str(&format!(" gw={gw}"));
+                    }
+                }
+                let _ = writeln!(
+                    err,
+                    "{bold}{green}■ alex-harness{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={} session={}",
+                    report.status,
+                    report.turns,
+                    report.wall_ms,
+                    ttft_s,
+                    ans_s,
+                    report.decode_tok_s,
+                    report.e2e_tok_s,
+                    report.usage.uncached_input(),
+                    report.usage.cached_tokens,
+                    report.usage.completion_tokens,
+                    report.usage.reasoning_tokens,
+                    report.orchestration.tool_calls_total,
+                    report.orchestration.subagents_spawned,
+                    report.pngs_inspected,
+                    report.session_log
+                );
+                let _ = err.flush();
+            }
+        }
+    }
+}
+
+/// Produce a crisp 1-line human summary for a tool call without dumping megabytes to the terminal.
+pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(raw_args) else {
+        return format!("{name}({})", truncate_single_line(raw_args, 80));
+    };
+    let get_str = |keys: &[&str]| keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str));
+    match name {
+        "read" => {
+            let p = get_str(&["path", "file_path"]).unwrap_or("?");
+            match (v.get("offset").and_then(Value::as_u64), v.get("limit").and_then(Value::as_u64)) {
+                (Some(o), Some(l)) => format!("read({p}, L{o}+{})", l),
+                (Some(o), None) => format!("read({p}, L{o}..)"),
+                _ => format!("read({p})"),
+            }
+        }
+        "write" => {
+            let p = get_str(&["path", "file_path"]).unwrap_or("?");
+            let n = v.get("content").and_then(Value::as_str).map(str::len).unwrap_or(0);
+            format!("write({p}, {})", fmt_bytes(n))
+        }
+        "edit" => {
+            let p = get_str(&["path", "file_path"]).unwrap_or("?");
+            format!("edit({p})")
+        }
+        "bash" => {
+            let cmd = get_str(&["command", "cmd"]).unwrap_or("?");
+            format!("bash(\"{}\")", truncate_single_line(cmd, 90))
+        }
+        "grep" => {
+            let pat = get_str(&["pattern"]).unwrap_or("?");
+            let p = get_str(&["path"]).unwrap_or(".");
+            format!("grep(\"{}\", {p})", truncate_single_line(pat, 50))
+        }
+        "glob" => {
+            let pat = get_str(&["pattern"]).unwrap_or("*");
+            let p = get_str(&["path"]).unwrap_or(".");
+            format!("glob(\"{pat}\", {p})")
+        }
+        "view_image" => {
+            let p = get_str(&["path", "file_path", "image_path"]).unwrap_or("?");
+            format!("view_image({p})")
+        }
+        "spawn_agent" => {
+            let ids: Vec<String> = v
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .map(|(i, t)| t.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("w{}", i + 1)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("spawn_agent ×{} [{}]", ids.len(), ids.join(", "))
+        }
+        _ => format!("{name}({})", truncate_single_line(raw_args, 80)),
+    }
+}
+
+pub fn first_error_line(output: &str) -> String {
+    let first = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("error").trim();
+    truncate_single_line(first, 110)
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_bytes(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms >= 1000 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarizes_coding_and_swarm_tools_compactly() {
+        assert_eq!(summarize_tool_args("read", r#"{"path":"src/scene.js","offset":10,"limit":80}"#), "read(src/scene.js, L10+80)");
+        assert_eq!(summarize_tool_args("view_image", r#"{"path":"shots/t05.png"}"#), "view_image(shots/t05.png)");
+        assert_eq!(
+            summarize_tool_args("spawn_agent", r#"{"tasks":[{"id":"sky","prompt":"a"},{"id":"rain","prompt":"b"}]}"#),
+            "spawn_agent ×2 [sky, rain]"
+        );
+        assert_eq!(
+            summarize_tool_args("bash", r#"{"command":"realism-bench shot --t 0.5\necho done"}"#),
+            "bash(\"realism-bench shot --t 0.5 echo done\")"
+        );
+    }
+}

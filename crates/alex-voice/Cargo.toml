@@ -1,0 +1,14 @@
+[package]
+name = "alex-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Device-independent voice core: playback queue with epochs, the single speech owner, an
+# energy VAD, microphone chunking, resampling and WAV reading. No audio device code lives
+# here (that is `rth::devices`, behind an explicit --voice), so every piece is testable.
+
+[dependencies]
+alex-protocol.workspace = true
+base64 = "0.22"
+sha2 = "=0.10.9"

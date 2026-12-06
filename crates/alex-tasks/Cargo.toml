@@ -1,0 +1,11 @@
+[package]
+name = "alex-tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Delegation slice 1 (council/55): the delegate tool contract and agentd's durable task ledger. Pure, clock-injected; no I/O beyond its own log file."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"

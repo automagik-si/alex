@@ -1,0 +1,1622 @@
+//! Alex-First OpenAI-compatible HTTP/SSE backend (`alex-llm`) tuned for Qwen4-35B-A3B
+//! on Automagik LLM Cloud (`https://llm.automagik.si/v1`) or any OpenAI-compatible server
+//! (SGLang, Strata, vLLM, llama.cpp).
+//!
+//! Non-negotiable empirical invariants:
+//! 1. **Full-Think Replay:** `messages[].reasoning_content` is captured verbatim from SSE
+//!    `delta.reasoning_content` and ALWAYS replayed on every assistant message — including
+//!    assistant turns with `tool_calls` (eliminating the `omp` `resolve.ts:561` regression).
+//! 2. **Official Qwen4 Sampling Profiles:**
+//!    - Thinking Mode (`low` / `medium` / `high` / `xhigh`):
+//!      `temperature=1.0`, `top_p=0.95`, `top_k=20`,
+//!      `chat_template_kwargs: { enable_thinking: true, preserve_thinking: true }`,
+//!      `reasoning_effort: "low" | "high" | "xhigh"`, `max_tokens=49152`.
+//!    - Non-Thinking Mode (`off`):
+//!      `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`,
+//!      `chat_template_kwargs: { enable_thinking: false }`.
+//! 3. **Native Inline PNG Vision:** Raw lossless PNGs (`data:image/png;base64,...`) go straight
+//!    to the model — strictly zero WebP conversion, zero 4-bit vision sidecar.
+//! 4. **Zero-Retention Default & Exact Telemetry:** `"store": false` and
+//!    `"stream_options": {"include_usage": true}` on every streaming request.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use alex_protocol::ResponseStatus;
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::backend::{Cap, Capabilities, Command, Evidence, Flags, Output, Session};
+use crate::context::Turn;
+use crate::media::StoredPng;
+
+/// Canonical Automagik Alex inference endpoint.
+pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
+/// Default Alex model alias on `https://llm.automagik.si/v1`.
+pub const DEFAULT_MODEL: &str = "alex-swarm";
+/// Prevents mid-tool-call `stop=length` truncations under `--thinking high`.
+pub const DEFAULT_MAX_TOKENS: u32 = 49_152;
+/// Safe default completion budget for 65K-context `alex-vision` unless overridden.
+pub const VISION_DEFAULT_MAX_TOKENS: u32 = 16_384;
+/// Safe default completion budget for 8K-context `alex-voice` unless overridden.
+pub const VOICE_DEFAULT_MAX_TOKENS: u32 = 1_024;
+/// Default model context window (Qwen4-35B-A3B coding/swarm tiers).
+pub const DEFAULT_CONTEXT_WINDOW: u32 = 131_072;
+/// Default model context window for `alex-vision`.
+pub const VISION_DEFAULT_CONTEXT_WINDOW: u32 = 65_536;
+/// Default model context window for `alex-voice`.
+pub const VOICE_DEFAULT_CONTEXT_WINDOW: u32 = 8_192;
+/// Safety headroom reserved when clamping `max_tokens` against `(context_window - input_tokens)`.
+pub const CONTEXT_SAFETY_MARGIN: u64 = 2_048;
+/// Minimum completion budget we try to preserve before triggering emergency compaction.
+pub const MIN_OUTPUT_TOKENS: u32 = 2_048;
+/// Explicit User-Agent sent on every request (avoids CDN/WAF generic-UA blocks like Cloudflare 1010).
+pub const ALEX_USER_AGENT: &str = concat!("alex-harness/", env!("CARGO_PKG_VERSION"));
+
+const MAX_TRANSIENT_RETRIES: usize = 3;
+const MAX_OVERFLOW_SHRINK_RETRIES: usize = 2;
+
+/// Model-aware default `max_tokens` when the caller did not set `--max-tokens` / `ALEX_MAX_TOKENS`.
+pub fn default_max_tokens_for_model(model: &str) -> u32 {
+    let m = model.trim().to_ascii_lowercase();
+    if m == "alex-voice" || m.ends_with("/alex-voice") {
+        VOICE_DEFAULT_MAX_TOKENS
+    } else if m == "alex-vision" || m.ends_with("/alex-vision") {
+        VISION_DEFAULT_MAX_TOKENS
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+}
+
+/// Model-aware default `context_window` when `--context-window` / `ALEX_CONTEXT_WINDOW` is unset.
+pub fn default_context_window_for_model(model: &str) -> u32 {
+    let m = model.trim().to_ascii_lowercase();
+    if m == "alex-voice" || m.ends_with("/alex-voice") {
+        VOICE_DEFAULT_CONTEXT_WINDOW
+    } else if m == "alex-vision" || m.ends_with("/alex-vision") {
+        VISION_DEFAULT_CONTEXT_WINDOW
+    } else {
+        DEFAULT_CONTEXT_WINDOW
+    }
+}
+
+/// Typed error emitted when input messages genuinely exceed the server's context window
+/// even after shrinking `max_tokens`, signaling callers to compact history and retry.
+#[derive(Debug, Clone)]
+pub struct ContextOverflowError {
+    pub max_context: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub detail: String,
+}
+
+impl std::fmt::Display for ContextOverflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "context overflow (input={:?}, max_context={:?}): {}", self.input_tokens, self.max_context, self.detail)
+    }
+}
+
+impl std::error::Error for ContextOverflowError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextOverflowInfo {
+    pub max_context: Option<u64>,
+    pub input_tokens: Option<u64>,
+}
+
+/// Conservative fast token estimator for `messages` + `tools` (~3 bytes/token + PNG budget).
+pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> u64 {
+    let mut bytes = 0u64;
+    let mut fixed = 0u64;
+    for m in messages {
+        fixed += 8;
+        match m {
+            ChatMessage::System(s) => bytes += s.len() as u64,
+            ChatMessage::User { parts } => {
+                for p in parts {
+                    match p {
+                        ContentPart::Text(t) => bytes += t.len() as u64,
+                        // Conservative vision patch budget so inline PNGs never under-estimate context.
+                        ContentPart::ImagePng { width, height, .. } => {
+                            let patches = ((*width as u64).div_ceil(28) * (*height as u64).div_ceil(28)).max(256);
+                            fixed += patches.clamp(512, 3_072);
+                        }
+                    }
+                }
+            }
+            ChatMessage::Assistant { content, reasoning_content, tool_calls } => {
+                if let Some(c) = content {
+                    bytes += c.len() as u64;
+                }
+                if let Some(rc) = reasoning_content {
+                    bytes += rc.len() as u64;
+                }
+                for tc in tool_calls {
+                    fixed += 12;
+                    bytes += (tc.name.len() + tc.arguments.len()) as u64;
+                }
+            }
+            ChatMessage::Tool { name, content, .. } => {
+                bytes += (name.len() + content.len()) as u64;
+            }
+        }
+    }
+    for td in tools {
+        fixed += 16;
+        bytes += (td.name.len() + td.description.len()) as u64;
+        if let Ok(s) = serde_json::to_string(&td.parameters) {
+            bytes += s.len() as u64;
+        }
+    }
+    fixed + bytes.div_ceil(3)
+}
+
+/// Dynamically clamp `max_tokens` so `estimated_input_tokens + max_tokens + safety_margin <= context_window`.
+pub fn clamp_max_tokens(configured_max_tokens: u32, context_window: u32, estimated_input_tokens: u64) -> u32 {
+    let ctx = context_window as u64;
+    let margin = CONTEXT_SAFETY_MARGIN.min(ctx / 8);
+    let remaining = ctx.saturating_sub(estimated_input_tokens.saturating_add(margin));
+    let floor = MIN_OUTPUT_TOKENS.min(configured_max_tokens).min((ctx / 4).max(256) as u32) as u64;
+    if remaining == 0 {
+        // Signal severe pressure by clamping to a small probe; caller compacts if needed.
+        floor.min(1_024) as u32
+    } else if remaining < floor {
+        remaining.max(256) as u32
+    } else {
+        (configured_max_tokens as u64).min(remaining) as u32
+    }
+}
+
+/// Parse SGLang / vLLM / OpenAI / llama.cpp HTTP 400 context-overflow messages to recover exact budgets.
+pub fn parse_context_overflow(err_body: &str) -> Option<ContextOverflowInfo> {
+    let lower = err_body.to_ascii_lowercase();
+    let is_overflow = lower.contains("context length")
+        || lower.contains("context size")
+        || lower.contains("maximum context")
+        || lower.contains("max_tokens") && lower.contains("exceed")
+        || lower.contains("prompt is too long");
+    if !is_overflow {
+        return None;
+    }
+
+    let first_num_after = |haystack: &str, needle: &str| -> Option<u64> {
+        let pos = haystack.find(needle)?;
+        let rest = &haystack[pos + needle.len()..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse::<u64>().ok()
+    };
+
+    let last_num_before = |haystack: &str, needle: &str| -> Option<u64> {
+        let pos = haystack.find(needle)?;
+        let prefix = haystack[..pos].trim_end();
+        let digits_rev: String = prefix
+            .chars()
+            .rev()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let digits: String = digits_rev.chars().rev().collect();
+        digits.parse::<u64>().ok()
+    };
+
+    let max_context = first_num_after(&lower, "max context length of")
+        .or_else(|| first_num_after(&lower, "maximum context length is"))
+        .or_else(|| first_num_after(&lower, "context size ("))
+        .or_else(|| first_num_after(&lower, "context length is"))
+        .or_else(|| first_num_after(&lower, "context length of"));
+
+    let input_tokens = last_num_before(&lower, " input +")
+        .or_else(|| first_num_after(&lower, "messages resulted in"))
+        .or_else(|| first_num_after(&lower, "input tokens ("))
+        .or_else(|| first_num_after(&lower, "your messages have"));
+
+    Some(ContextOverflowInfo { max_context, input_tokens })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkingLevel {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Ok(Self::Off),
+            "minimal" | "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "max" => Ok(Self::XHigh),
+            other => bail!("unknown thinking level {other:?} (expected off, low, medium, high, xhigh)"),
+        }
+    }
+
+    pub fn is_thinking(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Maps Alex effort levels cleanly to Qwen4's native `{low, high, xhigh}`.
+    pub fn qwen4_effort(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Low => Some("low"),
+            Self::Medium | Self::High => Some("high"),
+            Self::XHigh => Some("xhigh"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
+/// Official Qwen4-35B-A3B sampling parameters (fail-closed typed contract).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingProfile {
+    pub enable_thinking: bool,
+    pub preserve_thinking: bool,
+    pub reasoning_effort: Option<&'static str>,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub presence_penalty: Option<f64>,
+}
+
+impl SamplingProfile {
+    /// Construct the empirically verified official Qwen4 sampling profile for `thinking`.
+    pub fn for_qwen4(thinking: ThinkingLevel) -> Self {
+        match thinking {
+            ThinkingLevel::Off => Self {
+                enable_thinking: false,
+                preserve_thinking: false,
+                reasoning_effort: None,
+                temperature: 0.7,
+                top_p: 0.80,
+                top_k: 20,
+                presence_penalty: Some(1.5),
+            },
+            level => Self {
+                enable_thinking: true,
+                preserve_thinking: true,
+                reasoning_effort: level.qwen4_effort(),
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                presence_penalty: None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AlexLlmConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub thinking: ThinkingLevel,
+    pub sampling: SamplingProfile,
+    pub max_tokens: u32,
+    pub context_window: u32,
+    /// Charter zero-retention default: `false`.
+    pub store: bool,
+    pub system_prompt: Option<String>,
+    pub connect_timeout: Duration,
+}
+
+impl AlexLlmConfig {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>, thinking: ThinkingLevel) -> Self {
+        let model = model.into();
+        let max_tokens = default_max_tokens_for_model(&model);
+        let context_window = default_context_window_for_model(&model);
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model,
+            api_key: resolve_api_key(None, None),
+            thinking,
+            sampling: SamplingProfile::for_qwen4(thinking),
+            max_tokens,
+            context_window,
+            store: false,
+            system_prompt: None,
+            connect_timeout: Duration::from_secs(30),
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        let base_url = std::env::var("ALEX_BASE_URL")
+            .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let model = std::env::var("ALEX_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let thinking = match std::env::var("ALEX_THINKING").ok().filter(|s| !s.trim().is_empty()) {
+            Some(v) => ThinkingLevel::parse(&v)?,
+            None => ThinkingLevel::High,
+        };
+        let mut cfg = Self::new(base_url, model, thinking);
+        if let Some(mt) = std::env::var("ALEX_MAX_TOKENS").ok().and_then(|s| s.parse::<u32>().ok()) {
+            cfg.max_tokens = mt;
+        }
+        if let Some(cw) = std::env::var("ALEX_CONTEXT_WINDOW").ok().and_then(|s| s.parse::<u32>().ok()) {
+            cfg.context_window = cw;
+        }
+        if let Some(sys) = std::env::var("ALEX_SYSTEM").ok().filter(|s| !s.trim().is_empty()) {
+            cfg.system_prompt = Some(sys);
+        }
+        Ok(cfg)
+    }
+
+    pub fn with_thinking(mut self, thinking: ThinkingLevel) -> Self {
+        self.thinking = thinking;
+        self.sampling = SamplingProfile::for_qwen4(thinking);
+        self
+    }
+
+    pub fn chat_completions_url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+
+    pub fn models_url(&self) -> String {
+        format!("{}/models", self.base_url.trim_end_matches('/'))
+    }
+}
+
+/// Resolve the Alex / Automagik API key from explicit value, env vars, or `~/.config/alex/credentials.json`.
+pub fn resolve_api_key(explicit: Option<&str>, env_override: Option<&str>) -> Option<String> {
+    if let Some(k) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(k.to_string());
+    }
+    if let Some(var) = env_override
+        && let Ok(v) = std::env::var(var)
+        && !v.trim().is_empty()
+    {
+        return Some(v.trim().to_string());
+    }
+    for var in ["AUTOMAGIK_LLM_API_KEY", "ALEX_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    load_alex_credentials_key()
+}
+
+pub fn load_alex_credentials_key() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let path = home.join(".config/alex/credentials.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("api_key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    /// Native inline raw PNG (`data:image/png;base64,...`) — NEVER WebP, NEVER sidecar!
+    ImagePng {
+        data_url: String,
+        sha256: String,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl ContentPart {
+    pub fn from_png(png: &StoredPng) -> Self {
+        Self::ImagePng {
+            data_url: png.to_data_url(),
+            sha256: png.sha256.clone(),
+            width: png.width,
+            height: png.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatMessage {
+    System(String),
+    User {
+        parts: Vec<ContentPart>,
+    },
+    Assistant {
+        content: Option<String>,
+        /// Verbatim reasoning_content from the model — ALWAYS replayed on every assistant turn,
+        /// including turns with `tool_calls`.
+        reasoning_content: Option<String>,
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
+impl ChatMessage {
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Self::User { parts: vec![ContentPart::Text(text.into())] }
+    }
+
+    pub fn user_png(caption: impl Into<String>, png: &StoredPng) -> Self {
+        Self::User { parts: vec![ContentPart::Text(caption.into()), ContentPart::from_png(png)] }
+    }
+
+    /// Serialize to OpenAI Chat Completions wire JSON while strictly enforcing Full-Think replay.
+    pub fn to_wire_json(&self) -> Value {
+        match self {
+            ChatMessage::System(text) => json!({
+                "role": "system",
+                "content": text,
+            }),
+            ChatMessage::User { parts } => {
+                if parts.len() == 1
+                    && let ContentPart::Text(t) = &parts[0]
+                {
+                    return json!({ "role": "user", "content": t });
+                }
+                let arr: Vec<Value> = parts
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text(t) => json!({ "type": "text", "text": t }),
+                        ContentPart::ImagePng { data_url, .. } => json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }),
+                    })
+                    .collect();
+                json!({ "role": "user", "content": arr })
+            }
+            ChatMessage::Assistant { content, reasoning_content, tool_calls } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("role".into(), json!("assistant"));
+                obj.insert("content".into(), json!(content.as_deref().unwrap_or("")));
+                // CRITICAL INVARIANT: NEVER strip reasoning_content on tool-call or follow-up turns!
+                if let Some(rc) = reasoning_content {
+                    obj.insert("reasoning_content".into(), json!(rc));
+                }
+                if !tool_calls.is_empty() {
+                    let calls: Vec<Value> = tool_calls
+                        .iter()
+                        .map(|tc| {
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                }
+                            })
+                        })
+                        .collect();
+                    obj.insert("tool_calls".into(), Value::Array(calls));
+                }
+                Value::Object(obj)
+            }
+            ChatMessage::Tool { tool_call_id, name, content } => json!({
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "name": name,
+                "content": content,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+impl ToolDef {
+    pub fn to_wire_json(&self) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn add(&mut self, other: &TokenUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+    }
+
+    /// Non-cached input tokens (matching `omp` / `realism-bench` accounting).
+    pub fn uncached_input(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent<'a> {
+    ReasoningDelta(&'a str),
+    ContentDelta(&'a str),
+}
+
+/// Strictly allowlisted gateway/timing response headers (NEVER auth headers or secrets).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GatewayHeaders {
+    #[serde(rename = "x-litellm-gateway", skip_serializing_if = "Option::is_none")]
+    pub x_litellm_gateway: Option<String>,
+    #[serde(rename = "x-litellm-response-duration-ms", skip_serializing_if = "Option::is_none")]
+    pub x_litellm_response_duration_ms: Option<f64>,
+    #[serde(rename = "x-litellm-overhead-duration-ms", skip_serializing_if = "Option::is_none")]
+    pub x_litellm_overhead_duration_ms: Option<f64>,
+    #[serde(rename = "x-litellm-call-id", skip_serializing_if = "Option::is_none")]
+    pub x_litellm_call_id: Option<String>,
+    #[serde(rename = "server-timing", skip_serializing_if = "Option::is_none")]
+    pub server_timing: Option<String>,
+}
+
+impl GatewayHeaders {
+    pub fn from_response_headers(headers: &HeaderMap) -> Self {
+        let get_str = |name: &str| -> Option<String> {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let get_ms = |name: &str| -> Option<f64> {
+            let raw = get_str(name)?;
+            let cleaned = raw.trim_end_matches("ms").trim();
+            cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+        };
+        Self {
+            x_litellm_gateway: get_str("x-litellm-gateway"),
+            x_litellm_response_duration_ms: get_ms("x-litellm-response-duration-ms"),
+            x_litellm_overhead_duration_ms: get_ms("x-litellm-overhead-duration-ms"),
+            x_litellm_call_id: get_str("x-litellm-call-id"),
+            server_timing: get_str("server-timing"),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x_litellm_gateway.is_none()
+            && self.x_litellm_response_duration_ms.is_none()
+            && self.x_litellm_overhead_duration_ms.is_none()
+            && self.x_litellm_call_id.is_none()
+            && self.server_timing.is_none()
+    }
+}
+
+/// First-class per-turn latency & throughput telemetry for profiling gateways vs direct GPUs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnTiming {
+    pub wall_ms: u64,
+    pub http_headers_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_answer_ms: Option<u64>,
+    pub decode_tok_s: f64,
+    pub e2e_tok_s: f64,
+    #[serde(default, skip_serializing_if = "GatewayHeaders::is_empty")]
+    pub gateway_headers: GatewayHeaders,
+}
+
+pub fn compute_tok_s(tokens: u64, elapsed_ms: u64) -> f64 {
+    if tokens == 0 || elapsed_ms == 0 {
+        return 0.0;
+    }
+    let raw = (tokens as f64) / (elapsed_ms as f64 / 1000.0);
+    (raw * 100.0).round() / 100.0
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnResult {
+    pub content: String,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
+    pub usage: TokenUsage,
+    pub timing: TurnTiming,
+}
+
+impl TurnResult {
+    /// Convert this model response into an assistant message preserving `reasoning_content` verbatim.
+    pub fn into_assistant_message(self) -> ChatMessage {
+        ChatMessage::Assistant {
+            content: (!self.content.is_empty()).then_some(self.content),
+            reasoning_content: self.reasoning_content,
+            tool_calls: self.tool_calls,
+        }
+    }
+}
+
+/// Build the exact OpenAI Chat Completions wire payload with Qwen4 sampling + Full-Think replay.
+pub fn build_request_body(cfg: &AlexLlmConfig, messages: &[ChatMessage], tools: &[ToolDef], stream: bool) -> Value {
+    let wire_msgs: Vec<Value> = messages.iter().map(ChatMessage::to_wire_json).collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), json!(cfg.model));
+    obj.insert("messages".into(), Value::Array(wire_msgs));
+    obj.insert("stream".into(), json!(stream));
+    if stream {
+        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
+    obj.insert("max_tokens".into(), json!(cfg.max_tokens));
+    obj.insert("store".into(), json!(cfg.store));
+    obj.insert("temperature".into(), json!(cfg.sampling.temperature));
+    obj.insert("top_p".into(), json!(cfg.sampling.top_p));
+    obj.insert("top_k".into(), json!(cfg.sampling.top_k));
+    if let Some(pp) = cfg.sampling.presence_penalty {
+        obj.insert("presence_penalty".into(), json!(pp));
+    }
+    if let Some(effort) = cfg.sampling.reasoning_effort {
+        obj.insert("reasoning_effort".into(), json!(effort));
+    }
+    let mut ctk = serde_json::Map::new();
+    ctk.insert("enable_thinking".into(), json!(cfg.sampling.enable_thinking));
+    if cfg.sampling.enable_thinking {
+        ctk.insert("preserve_thinking".into(), json!(cfg.sampling.preserve_thinking));
+    }
+    obj.insert("chat_template_kwargs".into(), Value::Object(ctk));
+    if !tools.is_empty() {
+        obj.insert("tools".into(), Value::Array(tools.iter().map(ToolDef::to_wire_json).collect()));
+        obj.insert("tool_choice".into(), json!("auto"));
+    }
+    Value::Object(obj)
+}
+
+#[derive(Default)]
+struct SseAccumulator {
+    content: String,
+    reasoning: String,
+    saw_reasoning: bool,
+    tool_calls: BTreeMap<usize, ToolCall>,
+    finish_reason: Option<String>,
+    usage: TokenUsage,
+    started: Option<Instant>,
+    ttft_ms: Option<u64>,
+    first_answer_ms: Option<u64>,
+}
+
+impl SseAccumulator {
+    fn with_start(started: Instant) -> Self {
+        Self { started: Some(started), ..Self::default() }
+    }
+
+    fn elapsed_ms(&self) -> Option<u64> {
+        self.started.map(|s| s.elapsed().as_millis() as u64)
+    }
+
+    fn mark_first_token(&mut self) {
+        if self.ttft_ms.is_none() {
+            self.ttft_ms = self.elapsed_ms();
+        }
+    }
+
+    fn mark_first_answer(&mut self) {
+        self.mark_first_token();
+        if self.first_answer_ms.is_none() {
+            self.first_answer_ms = self.elapsed_ms();
+        }
+    }
+
+    fn feed_json(&mut self, v: &Value, on_event: &mut impl FnMut(StreamEvent<'_>)) {
+        if let Some(u) = v.get("usage").and_then(Value::as_object) {
+            self.parse_usage(u);
+        }
+        let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else {
+            return;
+        };
+        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(fr.to_string());
+        }
+        // Handle streaming `delta` or non-streaming `message`.
+        let delta = choice.get("delta").or_else(|| choice.get("message"));
+        let Some(delta) = delta.and_then(Value::as_object) else {
+            return;
+        };
+        // Prefer canonical `reasoning_content`, fallback to `reasoning` alias if present.
+        if let Some(rc) = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+        {
+            self.saw_reasoning = true;
+            if !rc.is_empty() {
+                self.mark_first_token();
+                self.reasoning.push_str(rc);
+                on_event(StreamEvent::ReasoningDelta(rc));
+            }
+        }
+        if let Some(c) = delta.get("content").and_then(Value::as_str)
+            && !c.is_empty()
+        {
+            self.mark_first_answer();
+            self.content.push_str(c);
+            on_event(StreamEvent::ContentDelta(c));
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            let mut saw_tool_delta = false;
+            for (pos, tc) in calls.iter().enumerate() {
+                let idx = tc.get("index").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(pos);
+                let entry = self.tool_calls.entry(idx).or_insert_with(|| ToolCall {
+                    id: String::new(),
+                    name: String::new(),
+                    arguments: String::new(),
+                });
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    entry.id = id.to_string();
+                }
+                if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                        if !name.is_empty() {
+                            saw_tool_delta = true;
+                        }
+                        entry.name.push_str(name);
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        if !args.is_empty() {
+                            saw_tool_delta = true;
+                        }
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+            if saw_tool_delta {
+                self.mark_first_token();
+            }
+        }
+    }
+
+    fn parse_usage(&mut self, u: &serde_json::Map<String, Value>) {
+        if let Some(n) = u.get("prompt_tokens").and_then(Value::as_u64) {
+            self.usage.prompt_tokens = n;
+        }
+        if let Some(n) = u.get("completion_tokens").and_then(Value::as_u64) {
+            self.usage.completion_tokens = n;
+        }
+        if let Some(cached) = u
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        {
+            self.usage.cached_tokens = cached;
+        }
+        if let Some(rt) = u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.usage.reasoning_tokens = rt;
+        }
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> TurnResult {
+        self.finish_with_timing(0, GatewayHeaders::default())
+    }
+
+    fn finish_with_timing(self, http_headers_ms: u64, gateway_headers: GatewayHeaders) -> TurnResult {
+        static FALLBACK_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+        let wall_ms = self.started.map(|s| s.elapsed().as_millis() as u64).unwrap_or(0);
+        let ttft_ms = self.ttft_ms;
+        let first_answer_ms = self.first_answer_ms;
+        let decode_ms = ttft_ms.map(|t| wall_ms.saturating_sub(t)).unwrap_or(0);
+        let decode_tok_s = compute_tok_s(self.usage.completion_tokens, decode_ms);
+        let e2e_tok_s = compute_tok_s(self.usage.completion_tokens, wall_ms);
+        let mut calls: Vec<ToolCall> = self.tool_calls.into_values().collect();
+        for c in &mut calls {
+            if c.id.is_empty() {
+                let seq = FALLBACK_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                c.id = format!("call_{seq}");
+            }
+        }
+        TurnResult {
+            content: self.content,
+            reasoning_content: self.saw_reasoning.then_some(self.reasoning),
+            tool_calls: calls,
+            finish_reason: self.finish_reason,
+            usage: self.usage,
+            timing: TurnTiming {
+                wall_ms,
+                http_headers_ms,
+                ttft_ms,
+                first_answer_ms,
+                decode_tok_s,
+                e2e_tok_s,
+                gateway_headers,
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AlexLlmClient {
+    http: reqwest::Client,
+    pub config: AlexLlmConfig,
+}
+
+impl AlexLlmClient {
+    pub fn new(config: AlexLlmConfig) -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(Duration::from_secs(300))
+            .use_rustls_tls()
+            .build()
+            .context("building Alex HTTP client")?;
+        Ok(Self { http, config })
+    }
+
+    fn auth_headers(&self) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(USER_AGENT, HeaderValue::from_static(ALEX_USER_AGENT));
+        if let Some(key) = &self.config.api_key {
+            let mut val = HeaderValue::from_str(&format!("Bearer {key}")).context("invalid API key header characters")?;
+            val.set_sensitive(true);
+            headers.insert(AUTHORIZATION, val);
+        }
+        Ok(headers)
+    }
+
+    /// Stream one completion turn with automatic Full-Think capture, dynamic `max_tokens` clamping,
+    /// HTTP 400 context-overflow budget shrink, and bounded pre-first-token transient retries.
+    pub async fn stream_turn(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<TurnResult> {
+        self.stream_turn_with_budget(messages, tools, None, None, on_event).await
+    }
+
+    /// Stream one completion turn using an optional ground-truth `known_input_tokens` (e.g. from the
+    /// previous turn's usage) and optional `context_window_override` for precise dynamic `max_tokens` clamping.
+    pub async fn stream_turn_with_budget(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        known_input_tokens: Option<u64>,
+        context_window_override: Option<u32>,
+        mut on_event: impl FnMut(StreamEvent<'_>),
+    ) -> Result<TurnResult> {
+        let url = self.config.chat_completions_url();
+        let headers = self.auth_headers()?;
+        let ctx_win = context_window_override.unwrap_or(self.config.context_window);
+        let est_input = estimate_messages_tokens(messages, tools).max(known_input_tokens.unwrap_or(0));
+        let mut effective_max_tokens = clamp_max_tokens(self.config.max_tokens, ctx_win, est_input);
+        let mut shrink_retries = 0usize;
+
+        let mut transient_attempt = 0usize;
+        let (mut resp, req_started) = loop {
+            let mut turn_cfg = self.config.clone();
+            turn_cfg.max_tokens = effective_max_tokens;
+            let body_bytes = serde_json::to_vec(&build_request_body(&turn_cfg, messages, tools, true))?;
+            let attempt_started = Instant::now();
+
+            match self.http.post(&url).headers(headers.clone()).body(body_bytes).send().await {
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        break (r, attempt_started);
+                    }
+                    let code = status.as_u16();
+                    let err_body = r.text().await.unwrap_or_default();
+                    let snippet: String = err_body.chars().take(400).collect();
+
+                    // Auto-recover from HTTP 400 context-length overflows by clamping max_tokens in-place
+                    // (preserving 100% of KV cache when prompt still fits) or signaling ContextOverflowError
+                    // to the agent loop for immediate history compaction.
+                    if code == 400
+                        && let Some(ov) = parse_context_overflow(&err_body)
+                    {
+                        let exact_avail = match (ov.max_context, ov.input_tokens) {
+                            (Some(mc), Some(inp)) => Some(mc.saturating_sub(inp.saturating_add(512))),
+                            _ => None,
+                        };
+                        if shrink_retries < MAX_OVERFLOW_SHRINK_RETRIES {
+                            let next_budget = match exact_avail {
+                                Some(avail) if avail >= 1_024 && avail < effective_max_tokens as u64 => Some(avail as u32),
+                                None if effective_max_tokens > MIN_OUTPUT_TOKENS => Some((effective_max_tokens / 2).max(MIN_OUTPUT_TOKENS)),
+                                _ => None,
+                            };
+                            if let Some(new_mt) = next_budget {
+                                shrink_retries += 1;
+                                eprintln!(
+                                    "[alex-llm] HTTP 400 context overflow (input={:?}, max_ctx={:?}): clamping max_tokens {} -> {} and retrying ({}/{MAX_OVERFLOW_SHRINK_RETRIES})",
+                                    ov.input_tokens, ov.max_context, effective_max_tokens, new_mt, shrink_retries
+                                );
+                                effective_max_tokens = new_mt;
+                                continue;
+                            }
+                        }
+                        return Err(anyhow::Error::new(ContextOverflowError {
+                            max_context: ov.max_context,
+                            input_tokens: ov.input_tokens,
+                            detail: snippet,
+                        }));
+                    }
+
+                    let err = anyhow!("LLM HTTP {code} from {url}: {snippet}");
+                    if matches!(code, 429 | 502 | 503 | 504) && transient_attempt < MAX_TRANSIENT_RETRIES {
+                        transient_attempt += 1;
+                        eprintln!("[alex-llm] {err}; retrying ({transient_attempt}/{MAX_TRANSIENT_RETRIES})");
+                        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (transient_attempt - 1)))).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(e) => {
+                    if transient_attempt < MAX_TRANSIENT_RETRIES {
+                        transient_attempt += 1;
+                        let err = anyhow!("HTTP send to {url}: {e}");
+                        eprintln!("[alex-llm] {err}; retrying ({transient_attempt}/{MAX_TRANSIENT_RETRIES})");
+                        tokio::time::sleep(Duration::from_millis(500 * (1u64 << (transient_attempt - 1)))).await;
+                        continue;
+                    }
+                    return Err(anyhow!("HTTP send to {url}: {e}"));
+                }
+            }
+        };
+
+        let http_headers_ms = req_started.elapsed().as_millis() as u64;
+        let gateway_headers = GatewayHeaders::from_response_headers(resp.headers());
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Graceful fallback if an upstream proxy returned a single JSON object instead of SSE.
+        if content_type.contains("application/json") {
+            let raw = resp.bytes().await.context("reading JSON completion body")?;
+            let v: Value = serde_json::from_slice(&raw).context("parsing JSON completion body")?;
+            let mut acc = SseAccumulator::with_start(req_started);
+            acc.feed_json(&v, &mut on_event);
+            return Ok(acc.finish_with_timing(http_headers_ms, gateway_headers));
+        }
+
+        let mut acc = SseAccumulator::with_start(req_started);
+        let mut raw_buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("reading SSE chunk")? {
+            raw_buf.extend_from_slice(&chunk);
+            while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                process_sse_line(line.trim(), &mut acc, &mut on_event)?;
+            }
+        }
+        if !raw_buf.is_empty() {
+            let line = String::from_utf8_lossy(&raw_buf);
+            process_sse_line(line.trim(), &mut acc, &mut on_event)?;
+        }
+        Ok(acc.finish_with_timing(http_headers_ms, gateway_headers))
+    }
+
+    /// Query `GET <base_url>/models` for live model discovery.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let url = self.config.models_url();
+        let headers = self.auth_headers()?;
+        let resp = self.http.get(&url).headers(headers).send().await.with_context(|| format!("GET {url}"))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("GET {url} failed ({status}): {}", body.chars().take(300).collect::<String>());
+        }
+        let v: Value = serde_json::from_str(&body).context("parsing /models response")?;
+        let mut ids: Vec<String> = v
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+}
+
+fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl FnMut(StreamEvent<'_>)) -> Result<()> {
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(());
+    }
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return Ok(());
+    };
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(());
+    }
+    let v: Value = serde_json::from_str(data).with_context(|| format!("malformed SSE data frame: {}", data.chars().take(200).collect::<String>()))?;
+    if let Some(err) = v.get("error") {
+        bail!("LLM stream error: {err}");
+    }
+    acc.feed_json(&v, on_event);
+    Ok(())
+}
+
+/// Wire `AlexLlmClient` behind `alex-agentd`'s `backend::Session` port.
+/// Keeps an append-only conversation history with full `reasoning_content` preserved across turns.
+pub fn connect(cfg: AlexLlmConfig) -> Result<Session> {
+    let client = AlexLlmClient::new(cfg.clone())?;
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<Command>(64);
+    let (out_tx, out_rx) = mpsc::channel::<Output>(1024);
+
+    tokio::spawn(async move {
+        let mut history: Vec<ChatMessage> = Vec::new();
+        if let Some(sys) = &client.config.system_prompt {
+            history.push(ChatMessage::System(sys.clone()));
+        }
+        let mut active: Option<(String, JoinHandle<()>)> = None;
+
+        let _ = out_tx
+            .send(Output::Log {
+                level: "info",
+                msg: format!(
+                    "alex-llm ready · base_url={} model={} thinking={} temp={} top_p={} top_k={} preserve_thinking={} max_tokens={}",
+                    client.config.base_url,
+                    client.config.model,
+                    client.config.thinking.as_str(),
+                    client.config.sampling.temperature,
+                    client.config.sampling.top_p,
+                    client.config.sampling.top_k,
+                    client.config.sampling.preserve_thinking,
+                    client.config.max_tokens
+                ),
+            })
+            .await;
+
+        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<(String, Result<TurnResult, String>)>();
+
+        loop {
+            tokio::select! {
+                Some((rid, res)) = done_rx.recv() => {
+                    let is_current = active.as_ref().is_some_and(|(a, _)| a == &rid);
+                    if !is_current {
+                        continue;
+                    }
+                    active = None;
+                    match res {
+                        Ok(turn) => {
+                            let usage = turn.usage.clone();
+                            let has_rc = turn.reasoning_content.is_some();
+                            history.push(turn.into_assistant_message());
+                            let _ = out_tx.send(Output::Log {
+                                level: "info",
+                                msg: format!(
+                                    "alex-llm turn {rid} complete · prompt={} cached={} completion={} reasoning={} full_think_saved={has_rc}",
+                                    usage.prompt_tokens, usage.cached_tokens, usage.completion_tokens, usage.reasoning_tokens
+                                ),
+                            }).await;
+                            let _ = out_tx.send(Output::Done { response_id: rid, status: ResponseStatus::Completed }).await;
+                        }
+                        Err(why) => {
+                            let _ = out_tx.send(Output::Diagnostic {
+                                response_id: rid.clone(),
+                                session_generation: 1,
+                                provider_status: None,
+                                provider_reason: Some(why.clone()),
+                                outcome_source: "provider",
+                                local_reason: None,
+                            }).await;
+                            let _ = out_tx.send(Output::Done { response_id: rid, status: ResponseStatus::Failed }).await;
+                        }
+                    }
+                }
+                cmd = cmd_rx.recv() => match cmd {
+                    None => break,
+                    Some(Command::Restore { turns }) => {
+                        let (restored, bytes) = restore_turns(&mut history, &turns);
+                        if restored > 0 {
+                            let _ = out_tx.send(Output::ContextInjected { turns: restored, bytes, omitted: 0, truncated: 0 }).await;
+                        }
+                    }
+                    Some(Command::UserText { request_id, response_id, text, .. }) => {
+                        if let Some((old_rid, handle)) = active.take() {
+                            handle.abort();
+                            let _ = out_tx.send(Output::Done { response_id: old_rid, status: ResponseStatus::Cancelled }).await;
+                        }
+                        history.push(ChatMessage::user_text(text));
+                        let req_msgs = history.clone();
+                        let c = client.clone();
+                        let out = out_tx.clone();
+                        let dtx = done_tx.clone();
+                        let rid = response_id.clone();
+                        let task = tokio::spawn(async move {
+                            let _ = out.send(Output::Started { response_id: rid.clone(), request_id }).await;
+                            let res = c.stream_turn(&req_msgs, &[], |ev| {
+                                if let StreamEvent::ContentDelta(delta) = ev {
+                                    let _ = out.try_send(Output::Delta { response_id: rid.clone(), text: delta.to_string() });
+                                }
+                            }).await.map_err(|e| e.to_string());
+                            let _ = dtx.send((rid, res));
+                        });
+                        active = Some((response_id, task));
+                    }
+                    Some(Command::Cancel { response_id }) => {
+                        if let Some((cur_rid, handle)) = active.take() {
+                            if cur_rid == response_id {
+                                handle.abort();
+                                let _ = out_tx.send(Output::Done { response_id, status: ResponseStatus::Cancelled }).await;
+                            } else {
+                                active = Some((cur_rid, handle));
+                            }
+                        }
+                    }
+                    Some(Command::Audio { .. } | Command::AudioEnd { .. }) => {}
+                    Some(Command::Respond { response_id, .. }) => {
+                        let _ = out_tx.send(Output::Done { response_id, status: ResponseStatus::Failed }).await;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Session {
+        caps: Capabilities {
+            name: "alex-llm@v1",
+            cancel: true,
+            audio_in: false,
+            audio_out: false,
+            opened_policy: "provider:alex-llm@v1",
+            restore: crate::context::BackendKind::AlexLlm,
+            flags: Flags {
+                explicit_replies: Cap::Yes(Evidence::Documented),
+                dynamic_tools: Cap::Yes(Evidence::Documented),
+                ..Flags::UNKNOWN
+            },
+        },
+        commands: cmd_tx,
+        outputs: out_rx,
+    })
+}
+
+fn restore_turns(history: &mut Vec<ChatMessage>, turns: &[Turn]) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for t in turns {
+        if t.role == "user" {
+            if t.kind == "speech" && (t.finished != Some(true) || t.boundary.as_deref() == Some("provider_turn")) {
+                continue;
+            }
+            bytes += t.text.len() as u64;
+            count += 1;
+            history.push(ChatMessage::user_text(t.text.clone()));
+        } else if t.role == "model" && t.status.as_deref() == Some("completed") {
+            bytes += t.text.len() as u64;
+            count += 1;
+            history.push(ChatMessage::Assistant {
+                content: Some(t.text.clone()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+        }
+    }
+    (count, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_png() -> StoredPng {
+        let mut raw = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        raw.extend_from_slice(&13u32.to_be_bytes());
+        raw.extend_from_slice(b"IHDR");
+        raw.extend_from_slice(&1280u32.to_be_bytes());
+        raw.extend_from_slice(&720u32.to_be_bytes());
+        raw.extend_from_slice(&[8, 2, 0, 0, 0]);
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        StoredPng::from_bytes(raw).unwrap()
+    }
+
+    #[test]
+    fn qwen4_sampling_profiles_match_official_spec_exactly() {
+        // Thinking mode (high)
+        let cfg_t = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-swarm", ThinkingLevel::High);
+        let body_t = build_request_body(&cfg_t, &[ChatMessage::user_text("solve")], &[], true);
+        assert_eq!(body_t["temperature"], 1.0);
+        assert_eq!(body_t["top_p"], 0.95);
+        assert_eq!(body_t["top_k"], 20);
+        assert!(body_t.get("presence_penalty").is_none(), "no presence_penalty in thinking mode");
+        assert_eq!(body_t["reasoning_effort"], "high");
+        assert_eq!(body_t["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body_t["chat_template_kwargs"]["preserve_thinking"], true);
+        assert_eq!(body_t["max_tokens"], DEFAULT_MAX_TOKENS);
+        assert_eq!(body_t["store"], false);
+        assert_eq!(body_t["stream_options"]["include_usage"], true);
+
+        // Non-thinking mode (off)
+        let cfg_nt = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-voice", ThinkingLevel::Off);
+        let body_nt = build_request_body(&cfg_nt, &[ChatMessage::user_text("oi")], &[], true);
+        assert_eq!(body_nt["temperature"], 0.7);
+        assert_eq!(body_nt["top_p"], 0.80);
+        assert_eq!(body_nt["top_k"], 20);
+        assert_eq!(body_nt["presence_penalty"], 1.5);
+        assert!(body_nt.get("reasoning_effort").is_none());
+        assert_eq!(body_nt["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body_nt["chat_template_kwargs"].get("preserve_thinking").is_none());
+    }
+
+    #[test]
+    fn full_think_replay_preserves_reasoning_content_on_every_tool_call_turn() {
+        let msgs = vec![
+            ChatMessage::System("Be precise.".into()),
+            ChatMessage::user_text("Fix shader.glsl"),
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: Some("Step 1: inspect shader.glsl before editing.".into()),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/shader.glsl"}"#.into(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "call_1".into(),
+                name: "read".into(),
+                content: "void main() {}".into(),
+            },
+            ChatMessage::Assistant {
+                content: Some("Let me verify the shot.".into()),
+                reasoning_content: Some("Step 2: render PNG and visually inspect.".into()),
+                tool_calls: vec![ToolCall {
+                    id: "call_2".into(),
+                    name: "view_image".into(),
+                    arguments: r#"{"path":"shot.png"}"#.into(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "call_2".into(),
+                name: "view_image".into(),
+                content: r#"{"status":"loaded_png","width":1280,"height":720}"#.into(),
+            },
+            ChatMessage::user_png("Inspect this rendered PNG checkpoint.", &sample_png()),
+        ];
+
+        let cfg = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-swarm", ThinkingLevel::High);
+        let body = build_request_body(&cfg, &msgs, &[], true);
+        let wire = body["messages"].as_array().unwrap();
+
+        // Both tool-calling assistant turns MUST preserve verbatim `reasoning_content`!
+        assert_eq!(wire[2]["role"], "assistant");
+        assert_eq!(wire[2]["reasoning_content"], "Step 1: inspect shader.glsl before editing.");
+        assert_eq!(wire[2]["tool_calls"][0]["function"]["name"], "read");
+
+        assert_eq!(wire[4]["role"], "assistant");
+        assert_eq!(wire[4]["reasoning_content"], "Step 2: render PNG and visually inspect.");
+        assert_eq!(wire[4]["tool_calls"][0]["function"]["name"], "view_image");
+
+        // Native inline PNG image block must use lossless image/png data URI, never WebP.
+        let img_url = wire[6]["content"][1]["image_url"]["url"].as_str().unwrap();
+        assert!(img_url.starts_with("data:image/png;base64,"), "{img_url}");
+        assert!(!img_url.contains("webp"));
+    }
+
+    #[test]
+    fn sse_parser_reassembles_reasoning_content_tool_calls_and_usage() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"First, "}}]}"#,
+            r#"data: {"choices":[{"delta":{"reasoning_content":"check file."}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"Reading "}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"re","arguments":"{\"pa"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ad","arguments":"th\":\"a.rs\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens_details":{"reasoning_tokens":80}}}"#,
+            "data: [DONE]",
+        ];
+        let mut acc = SseAccumulator::default();
+        let mut seen_r = String::new();
+        let mut seen_c = String::new();
+        for l in lines {
+            process_sse_line(l, &mut acc, &mut |ev| match ev {
+                StreamEvent::ReasoningDelta(s) => seen_r.push_str(s),
+                StreamEvent::ContentDelta(s) => seen_c.push_str(s),
+            })
+            .unwrap();
+        }
+        let res = acc.finish();
+        assert_eq!(seen_r, "First, check file.");
+        assert_eq!(seen_c, "Reading ");
+        assert_eq!(res.reasoning_content.as_deref(), Some("First, check file."));
+        assert_eq!(res.content, "Reading ");
+        assert_eq!(res.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0], ToolCall { id: "c1".into(), name: "read".into(), arguments: r#"{"path":"a.rs"}"#.into() });
+        assert_eq!(res.usage, TokenUsage { prompt_tokens: 1000, completion_tokens: 120, cached_tokens: 900, reasoning_tokens: 80 });
+    }
+
+    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                panic!("eof before headers");
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let cl = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + cl {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&buf[header_end..header_end + cl]).to_string()
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mock_sse_server_verifies_full_think_replay_across_tool_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: model thinks + emits a tool call
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1: Value = serde_json::from_str(&read_http_request_body(&mut s1).await).unwrap();
+            assert_eq!(req1["chat_template_kwargs"]["preserve_thinking"], true);
+            assert_eq!(req1["temperature"], 1.0);
+            let sse1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Deep thought turn 1.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":12}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp1 = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse1.len(), sse1);
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // Turn 2: assert Turn 1's reasoning_content is replayed verbatim alongside tool_calls!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2: Value = serde_json::from_str(&read_http_request_body(&mut s2).await).unwrap();
+            let msgs = req2["messages"].as_array().unwrap();
+            assert_eq!(msgs[1]["role"], "assistant");
+            assert_eq!(msgs[1]["reasoning_content"], "Deep thought turn 1.");
+            assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_abc");
+            assert_eq!(msgs[2]["role"], "tool");
+            let sse2 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Verified file.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":60},\"completion_tokens_details\":{\"reasoning_tokens\":8}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp2 = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse2.len(), sse2);
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+
+        let mut msgs = vec![ChatMessage::user_text("Read a.txt")];
+        let t1 = client.stream_turn(&msgs, &[], |_| {}).await.unwrap();
+        assert_eq!(t1.reasoning_content.as_deref(), Some("Deep thought turn 1."));
+        assert_eq!(t1.tool_calls.len(), 1);
+        msgs.push(t1.into_assistant_message());
+        msgs.push(ChatMessage::Tool { tool_call_id: "call_abc".into(), name: "read".into(), content: "hello".into() });
+
+        let t2 = client.stream_turn(&msgs, &[], |_| {}).await.unwrap();
+        assert_eq!(t2.content, "All done.");
+        assert_eq!(t2.usage.cached_tokens, 60);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn model_aware_max_tokens_and_explicit_user_agent() {
+        assert_eq!(default_max_tokens_for_model("alex-swarm"), DEFAULT_MAX_TOKENS);
+        assert_eq!(default_max_tokens_for_model("alex-fast"), DEFAULT_MAX_TOKENS);
+        assert_eq!(default_max_tokens_for_model("alex-vision"), VISION_DEFAULT_MAX_TOKENS);
+        assert_eq!(default_max_tokens_for_model("alex-voice"), VOICE_DEFAULT_MAX_TOKENS);
+        let cfg = AlexLlmConfig::new(DEFAULT_BASE_URL, "alex-vision", ThinkingLevel::High);
+        assert_eq!(cfg.max_tokens, VISION_DEFAULT_MAX_TOKENS);
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let headers = client.auth_headers().unwrap();
+        assert_eq!(headers.get(USER_AGENT).and_then(|v| v.to_str().ok()), Some(ALEX_USER_AGENT));
+    }
+
+    #[test]
+    fn clamps_max_tokens_and_parses_real_context_overflow_errors() {
+        // Exact Showdown #1 Turn 38 scenario: 82320 input + 49152 max_tokens > 131072!
+        let clamped = clamp_max_tokens(49_152, 131_072, 82_320);
+        assert_eq!(clamped, 131_072 - 82_320 - CONTEXT_SAFETY_MARGIN as u32);
+        assert!(82_320 + clamped as u64 <= 131_072);
+
+        // Exact verbatim SGLang/vLLM error string from BF16 TP=2 Showdown #1
+        let sglang_err = "Requested token count exceeds model max context length of 131072 tokens. Requested 131472 = 82320 input + 49152 max_tokens";
+        let ov = parse_context_overflow(sglang_err).expect("must parse SGLang overflow");
+        assert_eq!(ov.max_context, Some(131_072));
+        assert_eq!(ov.input_tokens, Some(82_320));
+
+        // OpenAI / vLLM variant
+        let vllm_err = "This model's maximum context length is 65536 tokens. However, your messages resulted in 61000 tokens.";
+        let ov2 = parse_context_overflow(vllm_err).expect("must parse vLLM overflow");
+        assert_eq!(ov2.max_context, Some(65_536));
+        assert_eq!(ov2.input_tokens, Some(61_000));
+
+        // Unrelated HTTP 400 should not match
+        assert!(parse_context_overflow("invalid JSON in request body").is_none());
+    }
+
+    #[tokio::test]
+    async fn http_400_context_overflow_auto_shrinks_max_tokens_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: simulate Showdown #1 Turn 38 HTTP 400 (max_tokens too large for remaining window)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1: Value = serde_json::from_str(&read_http_request_body(&mut s1).await).unwrap();
+            assert_eq!(req1["max_tokens"], 49_152);
+            let err_json = r#"{"error":{"message":"Requested token count exceeds model max context length of 131072 tokens. Requested 131472 = 82320 input + 49152 max_tokens"}}"#;
+            let resp1 = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_json.len(),
+                err_json
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // Attempt 2: client must have clamped max_tokens <= (131072 - 82320 - 512) = 48240 and preserved all messages!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2: Value = serde_json::from_str(&read_http_request_body(&mut s2).await).unwrap();
+            let mt2 = req2["max_tokens"].as_u64().unwrap();
+            assert!(mt2 <= 48_240 && mt2 >= 40_000, "unexpected clamped max_tokens: {mt2}");
+            assert_eq!(req2["messages"], req1["messages"]);
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let msgs = vec![ChatMessage::user_text("Continue debugging shader")];
+        let turn = client.stream_turn(&msgs, &[], |_| {}).await.unwrap();
+        assert_eq!(turn.content, "Recovered!");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn captures_ttft_first_answer_tok_s_and_allowlisted_litellm_headers_only() {
+        assert_eq!(ThinkingLevel::parse("minimal").unwrap(), ThinkingLevel::Low);
+        assert_eq!(ThinkingLevel::Low.qwen4_effort(), Some("low"));
+        assert_eq!(compute_tok_s(100, 1_000), 100.0);
+        assert_eq!(compute_tok_s(50, 250), 200.0);
+        assert_eq!(compute_tok_s(50, 0), 0.0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req: Value = serde_json::from_str(&read_http_request_body(&mut s).await).unwrap();
+            assert_eq!(req["reasoning_effort"], "low");
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let head = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "x-litellm-gateway: automagik-edge-1\r\n",
+                "x-litellm-response-duration-ms: 142.5\r\n",
+                "x-litellm-overhead-duration-ms: 11.25ms\r\n",
+                "x-litellm-call-id: call-xyz-999\r\n",
+                "server-timing: litellm;dur=11.2, upstream;dur=131.3\r\n",
+                "authorization: Bearer sk-secret-must-never-capture\r\n",
+                "set-cookie: session=secret-cookie\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+
+            // Reasoning token arrives first (sets ttft_ms, NOT first_answer_ms)
+            s.write_all(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(35)).await;
+
+            // First answer token arrives later (sets first_answer_ms > ttft_ms)
+            s.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(35)).await;
+
+            s.write_all(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens_details\":{\"reasoning_tokens\":15}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::parse("minimal").unwrap());
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let turn = client.stream_turn(&[ChatMessage::user_text("Hi")], &[], |_| {}).await.unwrap();
+        server.await.unwrap();
+
+        let ttft = turn.timing.ttft_ms.expect("ttft_ms must be recorded");
+        let ans = turn.timing.first_answer_ms.expect("first_answer_ms must be recorded");
+        assert!(ttft >= 15, "ttft={ttft}");
+        assert!(ans >= ttft + 25, "expected first_answer_ms ({ans}) > ttft_ms ({ttft})");
+        assert!(turn.timing.wall_ms >= ans + 25, "wall_ms={}", turn.timing.wall_ms);
+        assert!(turn.timing.decode_tok_s > 0.0 && turn.timing.e2e_tok_s > 0.0);
+        assert!(turn.timing.decode_tok_s > turn.timing.e2e_tok_s, "decode={} e2e={}", turn.timing.decode_tok_s, turn.timing.e2e_tok_s);
+
+        let gw = &turn.timing.gateway_headers;
+        assert_eq!(gw.x_litellm_gateway.as_deref(), Some("automagik-edge-1"));
+        assert_eq!(gw.x_litellm_response_duration_ms, Some(142.5));
+        assert_eq!(gw.x_litellm_overhead_duration_ms, Some(11.25));
+        assert_eq!(gw.x_litellm_call_id.as_deref(), Some("call-xyz-999"));
+        assert_eq!(gw.server_timing.as_deref(), Some("litellm;dur=11.2, upstream;dur=131.3"));
+
+        let dumped = serde_json::to_string(&turn.timing).unwrap();
+        assert!(!dumped.contains("sk-secret"));
+        assert!(!dumped.contains("secret-cookie"));
+        assert!(dumped.contains("\"x-litellm-overhead-duration-ms\":11.25"));
+    }
+}

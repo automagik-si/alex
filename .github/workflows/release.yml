@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p alex-harness --bin alex-harness -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
+
+      - name: Package release archive & checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/alex-harness-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            -C target/release alex-harness alex-bench alex-agentd
+          (cd dist && sha256sum "alex-harness-${TAG}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS.txt)
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Alex Harness ${TAG}" --generate-notes
+          fi
