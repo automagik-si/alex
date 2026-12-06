@@ -1,0 +1,97 @@
+{
+  "name": "@automagik/alex-harness-dsh",
+  "version": "0.2.0",
+  "description": "Alex Harness for Automagik / DeepSeek Harness: native Alex Bot, serverless alex app-server (optional daemon) with OpenAI /v1/* schema, live Stop cancel, model & thinking switcher, Events & Presence, Mind, 5-lane Trajectory, Settings & TTFT/KV-cache telemetry, Capabilities, and opt-in Loopback Bridge.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "alex",
+    "alex-harness",
+    "automagik",
+    "agents"
+  ],
+  "homepage": "https://github.com/automagik-si/alex/tree/main/plugins/alex-harness-dsh#readme",
+  "bugs": {
+    "url": "https://github.com/automagik-si/alex/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/automagik-si/alex.git",
+    "directory": "plugins/alex-harness-dsh"
+  },
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "catalog/",
+    "capabilities/",
+    "third_party/",
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "build:check": "node scripts/build-client.mjs --check",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.2 <0.3.0-0",
+    "node": ">=24.9"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-agent": "*",
+    "@deepseek-ai/dsh-llm": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "dependencies": {
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "external": [
+        "@automagik/bots-dsh/client"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "automagik": {
+    "market": {
+      "title": {
+        "en": "Alex Harness"
+      },
+      "description": {
+        "en": "Run Alex natively inside Automagik on your Bot team. Auto-manages local `alex daemon`, streams replies with Full-Think and workspace coding tools, switches Alex models & thinking levels live, and includes Presence, Mind, Events, Setup/Telemetry, and Capabilities views."
+      },
+      "category": "automagik",
+      "keywords": [
+        "alex",
+        "alex-harness",
+        "bot",
+        "agents",
+        "qwen4"
+      ]
+    }
+  }
+}

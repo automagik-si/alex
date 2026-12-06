@@ -1,0 +1,5 @@
+# Mounts the unified Alex Harness plugin inside Automagik / DeepSeek Harness.
+# Coexists cleanly beside the user's existing Main Bot and team without modifying other Bots.
+- insert:
+    - id: alex-harness
+      name: '@automagik/alex-harness-dsh'

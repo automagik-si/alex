@@ -743,7 +743,7 @@ async fn execute_spawn_agent(
 /// - Stage 2 (`fold_middle`): if still above 68% of `context_window` (or `force_fold` on HTTP 400),
 ///   folds middle turns into a concise factual digest while preserving the system prompt, original
 ///   user task prompt, and the most recent turns verbatim (including recent `reasoning_content`).
-fn compact_messages_tiered(
+pub(crate) fn compact_messages_tiered(
     messages: &mut Vec<ChatMessage>,
     tools: &[alex_agentd::alex_llm::ToolDef],
     context_window: u32,

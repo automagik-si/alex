@@ -4,6 +4,7 @@ pub mod agent_loop;
 pub mod audio;
 pub mod call;
 pub mod crash;
+pub mod daemon;
 pub mod devices;
 pub mod host;
 pub mod live_view;

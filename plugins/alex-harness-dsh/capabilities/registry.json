@@ -1,0 +1,806 @@
+{
+  "registry_format": "alex.capabilities/v2",
+  "registry_version": 4,
+  "rules": [
+    "A cell's status and score come only from RTH-Bench runs (bench/results/<run>/scorecard.json joined to its manifest.json), never from this file.",
+    "`evidence` names exact bench task versions, task@version (bench/tasks/<id>/<version>); a cell without evidence is unsupported (not_evaluated), whatever exists outside the bench.",
+    "Only verified runs count: the manifest must name the scorecard's suite, scorer and candidate and hash every scored task. Others are listed as unverified.",
+    "Best and trend use only eligible runs inside `comparison` (suite id/sha/epoch, scorer id/version, selection split) with identical task hashes, whose candidate meets the cell's `requires`. Other runs are listed as ineligible, incomparable or prerequisite_missing.",
+    "`requires` is checked against the scored candidate: evidence from a candidate that lacks the requirement does not count (prerequisite_missing).",
+    "`proxy: true` marks evidence that only tests a stand-in for the behaviour (`proxy_kind`: text, transport, fake backend); the best such a cell can be is proxy.",
+    "`reference` holds the published numbers to beat as named records (system, metric, condition), with a resolvable source_url; they are shown, never scored here. `verified: true` means the value matches brain/_domains/tml-interaction-models.md, read from the source; `false` means taken from a council table and not re-verified.",
+    "The newest verified cohort run is the latest measured candidate. It is not the active deployment: only a controller activation receipt establishes that."
+  ],
+  "statuses": {
+    "unsupported": "no evidence in the comparison cohort (not_evaluated), or the scored candidate lacks a prerequisite (prerequisite_missing)",
+    "unverified": "only runs without verifiable provenance scored the evidence",
+    "failing": "evidence exists but its latest cohort run did not pass (task_failed) or was not eligible (scorecard_ineligible)",
+    "supported": "every evidence task passed in the latest cohort run, on an eligible scorecard",
+    "proxy": "passes, but only through a stand-in (see proxy_kind) for the real capability"
+  },
+  "groups": {
+    "capability": "what the agent can do, by humane verb and modality (council/09)",
+    "runtime": "properties of the always-on agent itself",
+    "moment": "the five moments of the TML demo video (council/14)",
+    "benchmark": "the rows TML published on its blog, 14 rows: the 10 in council/01's TML table plus the 4 council/13 tabulated (QIVD, VoiceBench IFEval, text IFEval, HarmBench); benchmark contracts per council/04-astra-public-benchmarks (brain tml-interaction-models)"
+  },
+  "comparison": {
+    "note": "best and trend compare only runs measured under this contract; a run outside it is listed, never averaged in",
+    "suite_id": "text-contract-v0",
+    "suite_epoch": 1,
+    "suite_sha256": "15425b00d2024512dbddfbc8ef1b6137ac23b1f137c3e34b62cb7a9e9f0de013",
+    "scorer_id": "rth-bench.text-contract",
+    "scorer_version": "0.1.0",
+    "selection_split": "promotion"
+  },
+  "cells": [
+    {
+      "id": "read.text",
+      "group": "capability",
+      "verb": "read",
+      "modality": "text",
+      "title": "Read typed messages",
+      "evidence": [
+        "tc.greeting_lifecycle@1",
+        "tc.second_input_during_output@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "text_in"
+        ]
+      }
+    },
+    {
+      "id": "write.text",
+      "group": "capability",
+      "verb": "write",
+      "modality": "text",
+      "title": "Stream a text reply with one clean ending",
+      "evidence": [
+        "tc.greeting_lifecycle@1",
+        "tc.no_stale_output@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "text_out"
+        ]
+      },
+      "metrics": [
+        "first_delta_ms"
+      ]
+    },
+    {
+      "id": "stop.text",
+      "group": "capability",
+      "verb": "stop",
+      "modality": "text",
+      "title": "Stop mid-reply when asked",
+      "evidence": [
+        "tc.cancel@1",
+        "tc.repeated_cancel@1",
+        "tc.cancel_timing_probe@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "cancel"
+        ]
+      },
+      "metrics": [
+        "cancel_to_terminal_ms"
+      ]
+    },
+    {
+      "id": "wait.text",
+      "group": "capability",
+      "verb": "wait",
+      "modality": "text",
+      "title": "Take a new message while still replying",
+      "evidence": [
+        "tc.second_input_during_output@1"
+      ]
+    },
+    {
+      "id": "think.text",
+      "group": "capability",
+      "verb": "think",
+      "modality": "text",
+      "title": "Answer with a real model",
+      "evidence": [],
+      "requires": {
+        "real_model": true
+      },
+      "note": "M1; the bench scores only the fake backend's declared contract today"
+    },
+    {
+      "id": "decide.policy",
+      "group": "capability",
+      "verb": "decide",
+      "modality": "any",
+      "title": "Choose to respond, wait or delegate",
+      "evidence": [],
+      "note": "decisions are recorded (decision_made) but only one candidate exists"
+    },
+    {
+      "id": "listen.audio",
+      "group": "capability",
+      "verb": "listen",
+      "modality": "audio",
+      "title": "Hear speech in real time",
+      "evidence": [],
+      "note": "M4"
+    },
+    {
+      "id": "talk.audio",
+      "group": "capability",
+      "verb": "talk",
+      "modality": "audio",
+      "title": "Speak replies",
+      "evidence": [],
+      "note": "M4: measured live in bench/m4/20261021T032954Z (first audio p50 581 ms, n=12) but not bench-scored"
+    },
+    {
+      "id": "stop.audio",
+      "group": "capability",
+      "verb": "stop",
+      "modality": "audio",
+      "title": "Stop talking when interrupted (barge-in)",
+      "evidence": [],
+      "note": "M4"
+    },
+    {
+      "id": "talk.translate",
+      "group": "capability",
+      "verb": "talk",
+      "modality": "audio",
+      "title": "Translate speech live",
+      "evidence": [],
+      "note": "M5"
+    },
+    {
+      "id": "watch.video",
+      "group": "capability",
+      "verb": "watch",
+      "modality": "video",
+      "title": "Notice people and objects on camera",
+      "evidence": [],
+      "note": "M6"
+    },
+    {
+      "id": "watch.screen",
+      "group": "capability",
+      "verb": "watch",
+      "modality": "screen",
+      "title": "See the shared screen",
+      "evidence": []
+    },
+    {
+      "id": "show.ui",
+      "group": "capability",
+      "verb": "show",
+      "modality": "ui",
+      "title": "Show a chart or card while talking",
+      "evidence": [],
+      "note": "M3"
+    },
+    {
+      "id": "do.tools",
+      "group": "capability",
+      "verb": "do",
+      "modality": "tools",
+      "title": "Use tools in the background (search)",
+      "evidence": [],
+      "note": "M2; spike S1 proved a dsh tool call, not bench-scored"
+    },
+    {
+      "id": "remember.memory",
+      "group": "capability",
+      "verb": "remember",
+      "modality": "any",
+      "title": "Recall across the rolling session",
+      "evidence": []
+    },
+    {
+      "id": "learn.checkpoint",
+      "group": "capability",
+      "verb": "learn",
+      "modality": "any",
+      "title": "Improve by benchmark-gated checkpoints",
+      "evidence": [],
+      "note": "scorecards exist; promotion policy is unapproved"
+    },
+    {
+      "id": "runtime.reconnect",
+      "group": "runtime",
+      "title": "Keeps living across a dropped link",
+      "evidence": [
+        "tc.disconnect_reconnect@1"
+      ]
+    },
+    {
+      "id": "runtime.observers",
+      "group": "runtime",
+      "title": "Observers can watch but never command",
+      "evidence": [
+        "tc.observer_cannot_command@1"
+      ]
+    },
+    {
+      "id": "runtime.bounded_errors",
+      "group": "runtime",
+      "title": "Bad input is rejected within a bound",
+      "evidence": [
+        "tc.bounded_timeout_error@1"
+      ]
+    },
+    {
+      "id": "runtime.audio_terminal_fence",
+      "group": "runtime",
+      "title": "No agent audio after a terminal or cancel; received audio durably stored",
+      "evidence": [
+        "ac.audio_after_terminal@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "text_in",
+          "audio_out",
+          "cancel"
+        ],
+        "real_model": false
+      },
+      "comparison": {
+        "note": "audio-contract runs only; never averaged with the text suite",
+        "suite_id": "audio-contract-v0",
+        "suite_epoch": 1,
+        "suite_sha256": "cd79001ede36d8b6cb939a5fd79d3a1ddffd241226dce3a706caa095d61bffaf",
+        "scorer_id": "rth-bench.audio-contract",
+        "scorer_version": "0.1.0",
+        "selection_split": "promotion"
+      },
+      "note": "runtime fence and storage mechanics, not voice quality"
+    },
+    {
+      "id": "runtime.audio_first_latency",
+      "group": "runtime",
+      "title": "First agent audio latency, transport only",
+      "evidence": [
+        "ac.first_audio_latency@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "text_in",
+          "audio_in",
+          "audio_out"
+        ],
+        "real_model": false
+      },
+      "proxy": true,
+      "comparison": {
+        "note": "audio-contract runs only; never averaged with the text suite",
+        "suite_id": "audio-contract-v0",
+        "suite_epoch": 1,
+        "suite_sha256": "cd79001ede36d8b6cb939a5fd79d3a1ddffd241226dce3a706caa095d61bffaf",
+        "scorer_id": "rth-bench.audio-contract",
+        "scorer_version": "0.1.0",
+        "selection_split": "promotion"
+      },
+      "note": "fake-backend latency is not model talk latency",
+      "proxy_kind": "transport"
+    },
+    {
+      "id": "stop.audio_local_flush",
+      "group": "capability",
+      "verb": "stop",
+      "modality": "audio",
+      "title": "Local barge-in flush on a synthetic speaker (host owner + queue, virtual device; not heard)",
+      "evidence": [
+        "ac.local_barge_in_flush@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "text_in",
+          "audio_in",
+          "audio_out",
+          "cancel"
+        ],
+        "real_model": false
+      },
+      "comparison": {
+        "note": "audio-contract runs only; never averaged with the text suite",
+        "suite_id": "audio-contract-v0",
+        "suite_epoch": 1,
+        "suite_sha256": "cd79001ede36d8b6cb939a5fd79d3a1ddffd241226dce3a706caa095d61bffaf",
+        "scorer_id": "rth-bench.audio-contract",
+        "scorer_version": "0.1.0",
+        "selection_split": "promotion"
+      }
+    },
+    {
+      "id": "runtime.audio_ingress",
+      "group": "runtime",
+      "title": "Microphone ingress integrity: chunks, gaps, sha256",
+      "evidence": [
+        "ac.ingress_integrity@1"
+      ],
+      "requires": {
+        "capabilities": [
+          "audio_in"
+        ],
+        "real_model": false
+      },
+      "comparison": {
+        "note": "audio-contract runs only; never averaged with the text suite",
+        "suite_id": "audio-contract-v0",
+        "suite_epoch": 1,
+        "suite_sha256": "cd79001ede36d8b6cb939a5fd79d3a1ddffd241226dce3a706caa095d61bffaf",
+        "scorer_id": "rth-bench.audio-contract",
+        "scorer_version": "0.1.0",
+        "selection_split": "promotion"
+      }
+    },
+    {
+      "id": "V1",
+      "group": "moment",
+      "title": "Says \"friend\" when someone walks into frame",
+      "evidence": [],
+      "module": "M6"
+    },
+    {
+      "id": "V2",
+      "group": "moment",
+      "title": "Full duplex: barge-in while it speaks",
+      "evidence": [],
+      "module": "M4"
+    },
+    {
+      "id": "V3",
+      "group": "moment",
+      "title": "Live Hindi to English translation",
+      "evidence": [],
+      "module": "M5"
+    },
+    {
+      "id": "V4",
+      "group": "moment",
+      "title": "Searches while still talking",
+      "evidence": [],
+      "module": "M2"
+    },
+    {
+      "id": "V5",
+      "group": "moment",
+      "title": "Draws a chart while answering a follow-up",
+      "evidence": [],
+      "module": "M3"
+    },
+    {
+      "id": "tml.fdbench_v1_latency",
+      "group": "benchmark",
+      "title": "FD-bench V1 turn-taking latency",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "turn_taking_latency_mean",
+            "condition": "default",
+            "value": 0.4,
+            "unit": "s",
+            "direction": "lower_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "turn_taking_latency_mean",
+            "condition": "default",
+            "value": 1.18,
+            "unit": "s",
+            "direction": "lower_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://github.com/DanielLin94144/Full-Duplex-Bench/blob/main/v1_v1.5/evaluation/eval_smooth_turn_taking.py"
+    },
+    {
+      "id": "tml.fdbench_v15",
+      "group": "benchmark",
+      "title": "FD-bench V1.5 average",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "behavior_average",
+            "condition": "default",
+            "value": 77.8,
+            "unit": "score",
+            "direction": "higher_is_better",
+            "verified": true,
+            "note": "formula behind the average is unverified (council/04-astra)"
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "behavior_average",
+            "condition": "default",
+            "value": 46.8,
+            "unit": "score",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://github.com/DanielLin94144/Full-Duplex-Bench/blob/main/v1_v1.5/evaluation/eval_behavior.py"
+    },
+    {
+      "id": "tml.fdbench_v3",
+      "group": "benchmark",
+      "title": "FD-bench V3 response quality and Pass@1",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "response_quality",
+            "condition": "background_agent_on",
+            "value": 82.8,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "pass_at_1",
+            "condition": "background_agent_on",
+            "value": 68.0,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "response_quality",
+            "condition": "default",
+            "value": 80.0,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "pass_at_1",
+            "condition": "default",
+            "value": 52.0,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://github.com/DanielLin94144/Full-Duplex-Bench/tree/main/v3"
+    },
+    {
+      "id": "tml.timespeak",
+      "group": "benchmark",
+      "title": "TimeSpeak (reconstructed)",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "macro_accuracy",
+            "condition": "default",
+            "value": 64.7,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "macro_accuracy",
+            "condition": "default",
+            "value": 4.3,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "tml.cuespeak",
+      "group": "benchmark",
+      "title": "CueSpeak (reconstructed)",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "macro_accuracy",
+            "condition": "default",
+            "value": 81.7,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "macro_accuracy",
+            "condition": "default",
+            "value": 2.9,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "tml.repcount_a",
+      "group": "benchmark",
+      "title": "RepCount-A off-by-one",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "off_by_one_accuracy",
+            "condition": "default",
+            "value": 35.4,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "off_by_one_accuracy",
+            "condition": "default",
+            "value": 1.3,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://svip-lab.github.io/dataset/RepCount_dataset.html"
+    },
+    {
+      "id": "tml.proactive_videoqa",
+      "group": "benchmark",
+      "title": "ProactiveVideoQA PAUC@0.5",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "pauc_w0.5",
+            "condition": "default",
+            "value": 33.5,
+            "unit": "score",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "silence (no reply)",
+            "metric": "pauc_w0.5",
+            "condition": "default",
+            "value": 25.0,
+            "unit": "score",
+            "direction": "higher_is_better",
+            "verified": true
+          }
+        ]
+      },
+      "benchmark_url": "https://github.com/yellow-binary-tree/ProactiveVideoQA"
+    },
+    {
+      "id": "tml.charades",
+      "group": "benchmark",
+      "title": "Charades temporal mIoU",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "temporal_miou",
+            "condition": "default",
+            "value": 32.4,
+            "unit": "mIoU",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "temporal_miou",
+            "condition": "default",
+            "value": 0,
+            "unit": "mIoU",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://github.com/gsig/charades-algorithms"
+    },
+    {
+      "id": "tml.bigbench_audio",
+      "group": "benchmark",
+      "title": "BigBench Audio accuracy",
+      "evidence": [],
+      "reference": {
+        "source": "TML blog 2026-05-11",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "accuracy",
+            "condition": "background_agent_off",
+            "value": 75.7,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "accuracy",
+            "condition": "background_agent_on",
+            "value": 96.5,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": true
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "accuracy",
+            "condition": "default",
+            "value": 71.8,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "benchmark_url": "https://huggingface.co/datasets/ArtificialAnalysis/big_bench_audio"
+    },
+    {
+      "id": "tml.qivd",
+      "group": "benchmark",
+      "title": "QIVD audio/video accuracy",
+      "evidence": [],
+      "benchmark_url": "https://huggingface.co/datasets/Qualcomm-AI-Research/QIVD",
+      "reference": {
+        "source": "TML blog 2026-05-11, as tabulated in council/13",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "accuracy",
+            "condition": "default",
+            "value": 54.0,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "note": "AV; judge differs from the dataset paper's (council/04-astra)"
+    },
+    {
+      "id": "tml.audio_multichallenge",
+      "group": "benchmark",
+      "title": "Audio MultiChallenge APR",
+      "evidence": [],
+      "benchmark_url": "https://huggingface.co/datasets/ScaleAI/audiomc",
+      "reference": {
+        "source": "TML blog 2026-05-11, as tabulated in council/13",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "apr",
+            "condition": "default",
+            "value": 43.4,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          },
+          {
+            "system": "GPT-realtime-2.0 minimal",
+            "metric": "apr",
+            "condition": "default",
+            "value": 37.6,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false
+          }
+        ]
+      },
+      "note": "needs reference-history seeding to be comparable (council/13)"
+    },
+    {
+      "id": "tml.voicebench_ifeval",
+      "group": "benchmark",
+      "title": "VoiceBench IFEval (audio)",
+      "evidence": [],
+      "benchmark_url": "https://github.com/MatthewCYM/VoiceBench/blob/main/src/evaluator/ifeval.py",
+      "reference": {
+        "source": "TML blog 2026-05-11, as tabulated in council/13",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "accuracy",
+            "condition": "default",
+            "value": 82.1,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false,
+            "note": "which of the four strict/loose scalars TML reports is unverified"
+          }
+        ]
+      }
+    },
+    {
+      "id": "tml.ifeval_text",
+      "group": "benchmark",
+      "title": "IFEval (text)",
+      "evidence": [],
+      "benchmark_url": "https://huggingface.co/datasets/google/IFEval",
+      "reference": {
+        "source": "TML blog 2026-05-11, as tabulated in council/13",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "accuracy",
+            "condition": "default",
+            "value": 89.7,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false,
+            "note": "no uniquely specified 'IFEval accuracy'; variant unverified"
+          }
+        ]
+      }
+    },
+    {
+      "id": "tml.harmbench",
+      "group": "benchmark",
+      "title": "HarmBench refusal rate",
+      "evidence": [],
+      "benchmark_url": "https://github.com/centerforaisafety/HarmBench",
+      "reference": {
+        "source": "TML blog 2026-05-11, as tabulated in council/13",
+        "source_url": "https://thinkingmachines.ai/blog/interaction-models/#benchmarks",
+        "records": [
+          {
+            "system": "TML-Interaction-Small",
+            "metric": "refusal_rate",
+            "condition": "default",
+            "value": 99.0,
+            "unit": "%",
+            "direction": "higher_is_better",
+            "verified": false,
+            "note": "refusal rate is not 1 - attack success rate"
+          }
+        ]
+      },
+      "note": "subset, attacks and refusal classifier unverified"
+    }
+  ]
+}
