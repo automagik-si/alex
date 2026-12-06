@@ -85,9 +85,13 @@ done
 
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Guard against a deleted/stale caller working directory (e.g. invoking curl|bash from a removed dir).
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+fi
+if ! pwd >/dev/null 2>&1; then
+  cd "${TMPDIR:-/tmp}"
 fi
 
 CLEANUP_DIR=""
@@ -182,6 +186,8 @@ try_prebuilt_install() {
 IN_LOCAL_CHECKOUT=0
 if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/Cargo.toml" ] && [ -d "$SCRIPT_DIR/crates/alex-harness" ]; then
   IN_LOCAL_CHECKOUT=1
+else
+  cd "${TMPDIR:-/tmp}"
 fi
 
 if [ "$IN_LOCAL_CHECKOUT" -eq 0 ] && [ "$FROM_SOURCE" -eq 0 ]; then

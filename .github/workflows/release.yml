@@ -4,15 +4,31 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
 
 jobs:
-  build-linux-x86_64:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -20,26 +36,51 @@ jobs:
           toolchain: "1.94.0"
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
 
       - name: Build release binaries
         run: cargo build --release -p alex-harness --bin alex-harness -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
 
-      - name: Package release archive & checksum
+      - name: Smoke test built binary
+        run: ./target/release/alex-harness --version
+
+      - name: Package release archive
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          tar -czf "dist/alex-harness-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+          tar -czf "dist/alex-harness-${TAG}-${TARGET}.tar.gz" \
             -C target/release alex-harness alex-bench alex-agentd
-          (cd dist && sha256sum "alex-harness-${TAG}-x86_64-unknown-linux-gnu.tar.gz" > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute combined SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum alex-harness-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
           else
-            gh release create "$TAG" dist/* --title "Alex Harness ${TAG}" --generate-notes
+            gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "Alex Harness ${TAG}" --generate-notes
           fi

@@ -107,13 +107,23 @@ impl Client {
 
 /// Journal records, read once the writer thread has caught up with `want` records matching.
 async fn journal_records(path: &PathBuf, want: impl Fn(&[Envelope]) -> bool) -> Vec<Envelope> {
+    let mut last_parse_err: Option<String> = None;
     for _ in 0..200 {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        let recs: Vec<Envelope> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        if want(&recs) {
-            return recs;
+        match text.lines().map(serde_json::from_str::<Envelope>).collect::<Result<Vec<_>, _>>() {
+            Ok(recs) => {
+                last_parse_err = None;
+                if want(&recs) {
+                    return recs;
+                }
+            }
+            // The writer thread appends concurrently; retry if we observed a mid-write partial line.
+            Err(e) => last_parse_err = Some(e.to_string()),
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if let Some(err) = last_parse_err {
+        panic!("journal never parsed cleanly: {err}");
     }
     panic!("journal never reached the expected state");
 }
