@@ -1,0 +1,2497 @@
+//! `alex app-server` (serverless-first) & `alex daemon` (optional persistent mode):
+//! single-process, silicon-speed Rust runtime for Arca sandboxes, Automagik, and OpenAI SDKs.
+//!
+//! Combines:
+//! 1. Native OpenAI-compatible HTTP/JSON/SSE endpoints over BOTH an authenticated 0600 UDS
+//!    (`--socket`) AND an optional loopback TCP listener (`--listen 127.0.0.1:<port>`):
+//!    - `GET  /v1/models`           — all 12 canonical Alex models (standard OpenAI list)
+//!    - `POST /v1/chat/completions` — standard OpenAI Chat Completions (SSE streaming + JSON)
+//!    - `POST /v1/responses`        — standard OpenAI Responses API (SSE streaming + JSON)
+//!    - `GET  /v1/status`           — effective runtime, masked auth, TTFT/tok_s/KV-cache telemetry
+//!    - `GET  /v1/answer-with`      — live Alex model & thinking menu (`/answer-with` alias)
+//!    - `POST /v1/answer-with`      — switch active model / thinking live (`/answer-with` alias)
+//!    - `POST /v1/cancel`           — live cancellation of in-flight LLM stream & tools (`/cancel` alias)
+//!    - `POST /submit`              — async turn admission for DSH SessionBridge
+//!    - `GET  /health`              — liveness, boot_id, session_id, runtime_mode, observer_addr
+//! 2. An `alex-protocol` v2 NDJSON TCP observer server (`127.0.0.1:0`, published atomically to
+//!    `--observer-file` mode 0600) feeding Automagik's Events, Presence, Mind, Trajectory & Settings.
+//!
+//! Zero inner VM/hypervisor bloat: Arca owns container sandboxing ("one Alex, one sandbox").
+
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use alex_agentd::alex_llm::{
+    AlexLlmClient, AlexLlmConfig, ChatMessage, ContextOverflowError, DEFAULT_BASE_URL,
+    DEFAULT_MODEL, StreamEvent, ThinkingLevel, TokenUsage, compute_tok_s,
+    default_context_window_for_model, default_max_tokens_for_model, estimate_messages_tokens,
+    resolve_api_key_with_source,
+};
+use alex_agentd::media::Store as MediaStore;
+use alex_protocol::deploy::{CONTEXT_NONE, InstanceIdentity};
+use alex_protocol::io::read_frame;
+use alex_protocol::{
+    CommandStatus, Envelope, Event, MonotonicClock, PROTOCOL_VERSION, ResponseStatus, Role, Source,
+    Stamper, producer_name, utc_ms,
+};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
+
+use crate::agent_loop::{DEFAULT_MAX_TURNS, compact_messages_tiered, default_system_prompt};
+use crate::host::token as load_or_create_token;
+use crate::tools::{ToolContext, tool_definitions};
+
+const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUBMIT_CHARS: usize = 32_768;
+const PROACTIVE_COMPACT_PCT: u64 = 78;
+const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerMode {
+    /// Ephemeral serverless-first runtime (default for Automagik, Arca containers, CI).
+    AppServer,
+    /// Optional persistent local multi-client daemon mode.
+    Daemon,
+}
+
+impl ServerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppServer => "app-server",
+            Self::Daemon => "daemon",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub mode: ServerMode,
+    pub socket_path: PathBuf,
+    pub listen_addr: Option<SocketAddr>,
+    pub token_file: PathBuf,
+    pub observer_file: PathBuf,
+    pub data_dir: PathBuf,
+    pub cwd: PathBuf,
+    pub base_url: String,
+    pub model: String,
+    pub thinking: ThinkingLevel,
+    pub api_key_env: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub context_window: Option<u32>,
+    pub max_turns: u64,
+    pub enable_tools: bool,
+    pub lifeline_stdin: bool,
+    pub allow_unauthenticated: bool,
+}
+
+impl DaemonConfig {
+    pub fn from_defaults(runtime_dir: PathBuf, cwd: PathBuf) -> Self {
+        let base_url = std::env::var("ALEX_BASE_URL")
+            .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let model = std::env::var("ALEX_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let thinking = std::env::var("ALEX_THINKING")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| ThinkingLevel::parse(&s).ok())
+            .map(normalize_thinking)
+            .unwrap_or(ThinkingLevel::High);
+        let max_tokens = std::env::var("ALEX_MAX_TOKENS").ok().and_then(|s| s.trim().parse().ok());
+        let context_window = std::env::var("ALEX_CONTEXT_WINDOW").ok().and_then(|s| s.trim().parse().ok());
+        Self {
+            mode: ServerMode::AppServer,
+            socket_path: runtime_dir.join("control.sock"),
+            listen_addr: None,
+            token_file: runtime_dir.join("token"),
+            observer_file: runtime_dir.join("observer.addr"),
+            data_dir: runtime_dir,
+            cwd,
+            base_url,
+            model,
+            thinking,
+            api_key_env: None,
+            max_tokens,
+            context_window,
+            max_turns: DEFAULT_MAX_TURNS,
+            enable_tools: true,
+            lifeline_stdin: false,
+            allow_unauthenticated: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ModelOption {
+    id: String,
+    name: String,
+    context_window: u32,
+    max_output_tokens: u32,
+    store_default: bool,
+    efforts: Vec<ThinkingLevel>,
+    default_effort: ThinkingLevel,
+}
+
+fn alex_model_catalog(initial_model: &str, initial_thinking: ThinkingLevel) -> Vec<ModelOption> {
+    let all = vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::XHigh];
+    let mut list = vec![
+        ModelOption { id: "alex-swarm".into(), name: "Alex Swarm".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-fast".into(), name: "Alex Fast".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
+        ModelOption { id: "alex-eco".into(), name: "Alex Eco".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-code".into(), name: "Alex Code".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-vision".into(), name: "Alex Vision".into(), context_window: 65_536, max_output_tokens: 16_384, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-voice".into(), name: "Alex Voice".into(), context_window: 8_192, max_output_tokens: 384, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low], default_effort: ThinkingLevel::Off },
+        ModelOption { id: "alex-cx".into(), name: "Alex CX".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
+        ModelOption { id: "alex-translate".into(), name: "Alex Translate".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
+        ModelOption { id: "alex-cyber-blue".into(), name: "Alex Cyber Blue".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-cyber-red".into(), name: "Alex Cyber Red".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-free".into(), name: "Alex Free".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High], default_effort: ThinkingLevel::Low },
+        ModelOption { id: "alex".into(), name: "Alex".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+    ];
+    let norm = normalize_thinking(initial_thinking);
+    if !initial_model.trim().is_empty() && !list.iter().any(|m| m.id == initial_model) {
+        list.insert(0, ModelOption {
+            id: initial_model.to_string(),
+            name: initial_model.to_string(),
+            context_window: default_context_window_for_model(initial_model),
+            max_output_tokens: default_max_tokens_for_model(initial_model),
+            store_default: true,
+            efforts: all,
+            default_effort: norm,
+        });
+    }
+    list
+}
+
+fn detect_sandbox_boundary() -> &'static str {
+    if std::env::var_os("ARCA_SANDBOX").is_some()
+        || std::env::var_os("ARCA_SANDBOX_ID").is_some()
+        || std::path::Path::new("/.dockerenv").exists()
+        || std::path::Path::new("/run/.containerenv").exists()
+    {
+        "arca-container"
+    } else {
+        "host-workspace"
+    }
+}
+
+enum LiveTurnEvent {
+    ReasoningDelta(String),
+    ContentDelta(String),
+    Finished {
+        status: ResponseStatus,
+        content: String,
+        reasoning: String,
+        usage: TokenUsage,
+        error: Option<String>,
+    },
+}
+
+fn normalize_thinking(level: ThinkingLevel) -> ThinkingLevel {
+    match level {
+        ThinkingLevel::Medium => ThinkingLevel::High,
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TelemetryState {
+    turns: u64,
+    last_ttft_ms: Option<u64>,
+    last_decode_tok_s: f64,
+    usage: TokenUsage,
+    estimated_context_tokens: u64,
+    context_window: u32,
+}
+
+struct SessionState {
+    model: String,
+    thinking: ThinkingLevel,
+    answer_rev: u64,
+    catalog: Vec<ModelOption>,
+    messages: Vec<ChatMessage>,
+    busy: bool,
+    active_turn_id: Option<String>,
+    active_response_id: Option<String>,
+    telemetry: TelemetryState,
+}
+
+struct Daemon {
+    cfg: DaemonConfig,
+    token: String,
+    boot_id: String,
+    instance_id: String,
+    session_id: String,
+    utc_ms_at_origin: u64,
+    started: Instant,
+    observer_addr: SocketAddr,
+    listen_addr: Option<SocketAddr>,
+    journal_path: PathBuf,
+    journal_file: std::sync::Mutex<Option<std::fs::File>>,
+    stamper: std::sync::Mutex<Stamper>,
+    bus: broadcast::Sender<Arc<Envelope>>,
+    attachments: AtomicU64,
+    command_gen: AtomicU64,
+    turn_seq: AtomicU64,
+    session: Mutex<SessionState>,
+    cancel_tx: Mutex<Option<watch::Sender<bool>>>,
+    tool_ctx: Arc<ToolContext>,
+}
+
+impl Daemon {
+    fn stamp_and_publish(&self, event: Event, cause: Option<String>) -> Envelope {
+        let env = self.stamper.lock().expect("stamper").stamp(event, cause);
+        if let Ok(mut guard) = self.journal_file.lock()
+            && let Some(file) = guard.as_mut()
+        {
+            let _ = file.write_all(env.to_line().as_bytes());
+        }
+        let _ = self.bus.send(Arc::new(env.clone()));
+        env
+    }
+
+    fn ephemeral_envelope(&self, event: Event) -> Envelope {
+        let s = self.stamper.lock().expect("stamper");
+        s.ephemeral(event)
+    }
+
+    fn hello_event(&self) -> Event {
+        let model = self
+            .session
+            .try_lock()
+            .map(|s| s.model.clone())
+            .unwrap_or_else(|_| self.cfg.model.clone());
+        let journal_bytes = std::fs::metadata(&self.journal_path).map(|m| m.len()).unwrap_or(0);
+        Event::Hello {
+            protocol: PROTOCOL_VERSION,
+            agent: "alex".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            boot_id: self.boot_id.clone(),
+            utc_ms_at_origin: self.utc_ms_at_origin,
+            journal: self.journal_path.display().to_string(),
+            backend: Some(format!("alex-llm:{model}")),
+            deployment: None,
+            instance: Some(InstanceIdentity {
+                instance_id: self.instance_id.clone(),
+                session_id: self.session_id.clone(),
+                state_schema: 1,
+                journal_bytes_at_boot: journal_bytes,
+                context: CONTEXT_NONE.into(),
+                context_restore: None,
+            }),
+            command_generation: Some(self.command_gen.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn resolve_auth(&self) -> (Option<String>, String) {
+        match resolve_api_key_with_source(None, self.cfg.api_key_env.as_deref()) {
+            Some((k, src)) => (Some(k), src),
+            None => (None, "none".into()),
+        }
+    }
+
+    fn auth_ok_or_loopback(&self) -> bool {
+        let (key, _) = self.resolve_auth();
+        key.is_some() || self.cfg.allow_unauthenticated || is_loopback_url(&self.cfg.base_url)
+    }
+
+    async fn answer_with_json(&self) -> Value {
+        let s = self.session.lock().await;
+        let current = s.catalog.iter().find(|m| m.id == s.model).unwrap_or(&s.catalog[0]);
+        let levels: Vec<&str> = current.efforts.iter().map(|e| e.as_str()).collect();
+        let chosen_effort = if current.efforts.contains(&s.thinking) {
+            s.thinking.as_str()
+        } else {
+            current.default_effort.as_str()
+        };
+        let options: Vec<Value> = s
+            .catalog
+            .iter()
+            .map(|m| {
+                let opt_levels: Vec<&str> = m.efforts.iter().map(|e| e.as_str()).collect();
+                json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "where": "direct",
+                    "provider": "Automagik Cloud",
+                    "memories": false,
+                    "confirm": false,
+                    "efforts": !m.efforts.is_empty(),
+                    "levels": opt_levels,
+                })
+            })
+            .collect();
+        let why = if self.auth_ok_or_loopback() {
+            Value::Null
+        } else {
+            json!("Not signed in: run `alex login` in a terminal")
+        };
+        json!({
+            "rev": s.answer_rev,
+            "chosen": s.model,
+            "answering": s.model,
+            "why": why,
+            "effort": {
+                "chosen": chosen_effort,
+                "levels": levels,
+            },
+            "options": options,
+        })
+    }
+
+    async fn pick_answer_with(&self, body: &Value) -> std::result::Result<Value, (u16, &'static str)> {
+        let choice = body.get("choice").and_then(Value::as_str);
+        let effort = body.get("effort").and_then(Value::as_str);
+        if choice.is_none() && effort.is_none() {
+            return Err((400, "body"));
+        }
+
+        let mut s = self.session.lock().await;
+        if let Some(model_id) = choice {
+            let Some(spec) = s.catalog.iter().find(|m| m.id == model_id).cloned() else {
+                return Err((409, "not_offered"));
+            };
+            s.model = spec.id;
+            if !spec.efforts.contains(&s.thinking) {
+                s.thinking = spec.default_effort;
+            }
+        }
+        if let Some(raw_effort) = effort {
+            let Ok(parsed) = ThinkingLevel::parse(raw_effort).map(normalize_thinking) else {
+                return Err((409, "not_offered"));
+            };
+            let current = s.catalog.iter().find(|m| m.id == s.model).unwrap_or(&s.catalog[0]);
+            if !current.efforts.contains(&parsed) {
+                return Err((409, "not_offered"));
+            }
+            s.thinking = parsed;
+        }
+        s.answer_rev += 1;
+        let rev = s.answer_rev;
+        let after_reply = s.busy;
+        let model = s.model.clone();
+        let thinking = s.thinking.as_str().to_string();
+        drop(s);
+
+        self.stamp_and_publish(
+            Event::Log {
+                level: "info".into(),
+                msg: format!("alex model switched · model={model} thinking={thinking} rev={rev}"),
+            },
+            None,
+        );
+        Ok(json!({ "rev": rev, "after_reply": after_reply }))
+    }
+
+    async fn status_json(&self) -> Value {
+        let (key, auth_source) = self.resolve_auth();
+        let authenticated = key.is_some();
+        let s = self.session.lock().await;
+        let ctx_window = s.telemetry.context_window.max(
+            self.cfg
+                .context_window
+                .unwrap_or_else(|| default_context_window_for_model(&s.model)),
+        );
+        json!({
+            "ok": true,
+            "agent": {
+                "boot_id": self.boot_id,
+                "session_id": self.session_id,
+                "runtime_mode": self.cfg.mode.as_str(),
+                "backend": format!("alex-llm:{}", s.model),
+                "model": s.model,
+                "thinking": s.thinking.as_str(),
+                "base_url": self.cfg.base_url,
+                "authenticated": authenticated,
+                "auth_source": auth_source,
+                "workspace": self.cfg.cwd.display().to_string(),
+                "tools_enabled": self.cfg.enable_tools,
+                "sandbox": detect_sandbox_boundary(),
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "telemetry": {
+                "turns": s.telemetry.turns,
+                "last_ttft_ms": s.telemetry.last_ttft_ms,
+                "last_decode_tok_s": s.telemetry.last_decode_tok_s,
+                "prompt_tokens": s.telemetry.usage.prompt_tokens,
+                "cached_tokens": s.telemetry.usage.cached_tokens,
+                "completion_tokens": s.telemetry.usage.completion_tokens,
+                "reasoning_tokens": s.telemetry.usage.reasoning_tokens,
+                "total_tokens": s.telemetry.usage.prompt_tokens.saturating_add(s.telemetry.usage.completion_tokens),
+                "context_window": ctx_window,
+                "estimated_context_tokens": s.telemetry.estimated_context_tokens,
+            },
+            "host": {
+                "pid": std::process::id(),
+                "uptime_ms": self.started.elapsed().as_millis() as u64,
+                "runtime_mode": self.cfg.mode.as_str(),
+                "observer_addr": self.observer_addr.to_string(),
+                "listen_addr": self.listen_addr.map(|a| a.to_string()),
+                "active_turn": s.active_turn_id,
+                "active_response": s.active_response_id,
+                "command_generation": self.command_gen.load(Ordering::Relaxed),
+                "attachments": self.attachments.load(Ordering::Relaxed),
+            },
+        })
+    }
+
+    async fn models_json(&self) -> Value {
+        let s = self.session.lock().await;
+        let created = self.utc_ms_at_origin / 1000;
+        let data: Vec<Value> = s
+            .catalog
+            .iter()
+            .map(|m| {
+                let levels: Vec<&str> = m.efforts.iter().map(|e| e.as_str()).collect();
+                json!({
+                    "id": m.id,
+                    "object": "model",
+                    "created": created,
+                    "owned_by": "automagik",
+                    "name": m.name,
+                    "context_window": m.context_window,
+                    "max_output_tokens": m.max_output_tokens,
+                    "store_default": m.store_default,
+                    "thinking_levels": levels,
+                    "default_thinking": m.default_effort.as_str(),
+                })
+            })
+            .collect();
+        json!({ "object": "list", "data": data })
+    }
+
+    async fn submit_turn(self: &Arc<Self>, body: &Value) -> std::result::Result<Value, (u16, &'static str)> {
+        let Some(text) = body.get("text").and_then(Value::as_str) else {
+            return Err((400, "body"));
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() || text.chars().count() > MAX_SUBMIT_CHARS {
+            return Err((400, "body"));
+        }
+        if let Some(sess) = body.get("session").and_then(Value::as_str)
+            && !sess.is_empty()
+            && sess != self.session_id
+            && sess != "alex-root"
+            && sess != "default"
+        {
+            return Err((404, "session"));
+        }
+
+        let (api_key, _) = self.resolve_auth();
+        if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
+            return Err((503, "unauthenticated"));
+        }
+
+        let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+        let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn_id = format!("alex-cmd-{seq}");
+        let response_id = format!("{}-r{seq}", self.boot_id);
+        let decision_id = format!("{}-d{seq}", self.boot_id);
+
+        // Cancel any previous in-flight turn before starting a new one.
+        if let Some(prev_tx) = self.cancel_tx.lock().await.take() {
+            let _ = prev_tx.send(true);
+        }
+
+        let (model, thinking, messages_snapshot) = {
+            let mut s = self.session.lock().await;
+            s.busy = true;
+            s.active_turn_id = Some(turn_id.clone());
+            s.active_response_id = Some(response_id.clone());
+            s.messages.push(ChatMessage::user_text(text.to_string()));
+            (s.model.clone(), s.thinking, s.messages.clone())
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *self.cancel_tx.lock().await = Some(cancel_tx);
+
+        // Publish canonical protocol v2 admission + decision + response_started frames.
+        let admitted_env = self.stamp_and_publish(
+            Event::CommandAdmitted {
+                command_id: turn_id.clone(),
+                generation: cmd_gen,
+                status: CommandStatus::Admitted,
+                duplicate: false,
+                decision_id: Some(decision_id.clone()),
+                response_id: Some(response_id.clone()),
+                result_text: None,
+                detail: None,
+            },
+            None,
+        );
+        let decision_env = self.stamp_and_publish(
+            Event::Decision {
+                decision_id: decision_id.clone(),
+                episode_id: turn_id.clone(),
+                trigger_event: admitted_env.id.clone(),
+                context_rev: cmd_gen,
+                candidate_schema: "alex.turn/v1".into(),
+                candidates: vec!["respond".into()],
+                selected: "respond".into(),
+                policy: format!("alex-harness:{model}"),
+                latency_ns: 0,
+                training_eligibility: "eligible".into(),
+                utterance_id: None,
+            },
+            Some(admitted_env.id),
+        );
+        self.stamp_and_publish(
+            Event::ResponseStarted {
+                response_id: response_id.clone(),
+                request_id: turn_id.clone(),
+                utterance_id: None,
+            },
+            Some(decision_env.id.clone()),
+        );
+
+        let daemon = Arc::clone(self);
+        let tid = turn_id.clone();
+        let rid = response_id.clone();
+        let dec_id = decision_env.id;
+        tokio::spawn(async move {
+            daemon
+                .run_turn_loop(
+                    tid,
+                    rid,
+                    dec_id,
+                    model,
+                    thinking,
+                    api_key,
+                    messages_snapshot,
+                    true,
+                    None,
+                    cancel_rx,
+                    None,
+                )
+                .await;
+        });
+
+        Ok(json!({ "accepted": true, "turn_id": turn_id, "response_id": response_id }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_openai_turn(
+        self: &Arc<Self>,
+        model_override: Option<&str>,
+        effort_override: Option<&str>,
+        max_tokens_override: Option<u32>,
+        messages_override: Vec<ChatMessage>,
+        persist_to_session: bool,
+    ) -> std::result::Result<(String, String, mpsc::UnboundedReceiver<LiveTurnEvent>, watch::Sender<bool>), (u16, &'static str)> {
+        let (api_key, _) = self.resolve_auth();
+        if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
+            return Err((503, "unauthenticated"));
+        }
+
+        let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+        let cmd_gen = self.command_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn_id = format!("alex-cmd-{seq}");
+        let response_id = format!("{}-r{seq}", self.boot_id);
+        let decision_id = format!("{}-d{seq}", self.boot_id);
+
+        if let Some(prev_tx) = self.cancel_tx.lock().await.take() {
+            let _ = prev_tx.send(true);
+        }
+
+        let (model, thinking, final_messages) = {
+            let mut s = self.session.lock().await;
+            let chosen_model = model_override
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| s.model.clone());
+            let chosen_thinking = effort_override
+                .and_then(|e| ThinkingLevel::parse(e).ok())
+                .map(normalize_thinking)
+                .unwrap_or(s.thinking);
+            s.busy = true;
+            s.active_turn_id = Some(turn_id.clone());
+            s.active_response_id = Some(response_id.clone());
+            let msgs = if persist_to_session {
+                for m in messages_override {
+                    s.messages.push(m);
+                }
+                s.messages.clone()
+            } else {
+                let has_sys = messages_override.iter().any(|m| matches!(m, ChatMessage::System(_)));
+                let mut out = Vec::with_capacity(messages_override.len() + usize::from(!has_sys));
+                if !has_sys {
+                    let sys = default_system_prompt(false, false);
+                    if !sys.trim().is_empty() {
+                        out.push(ChatMessage::System(sys));
+                    }
+                }
+                out.extend(messages_override);
+                out
+            };
+            (chosen_model, chosen_thinking, msgs)
+        };
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *self.cancel_tx.lock().await = Some(cancel_tx.clone());
+        let (live_tx, live_rx) = mpsc::unbounded_channel();
+
+        let admitted_env = self.stamp_and_publish(
+            Event::CommandAdmitted {
+                command_id: turn_id.clone(),
+                generation: cmd_gen,
+                status: CommandStatus::Admitted,
+                duplicate: false,
+                decision_id: Some(decision_id.clone()),
+                response_id: Some(response_id.clone()),
+                result_text: None,
+                detail: None,
+            },
+            None,
+        );
+        let decision_env = self.stamp_and_publish(
+            Event::Decision {
+                decision_id: decision_id.clone(),
+                episode_id: turn_id.clone(),
+                trigger_event: admitted_env.id.clone(),
+                context_rev: cmd_gen,
+                candidate_schema: "alex.turn/v1".into(),
+                candidates: vec!["respond".into()],
+                selected: "respond".into(),
+                policy: format!("alex-harness:{model}"),
+                latency_ns: 0,
+                training_eligibility: "eligible".into(),
+                utterance_id: None,
+            },
+            Some(admitted_env.id),
+        );
+        self.stamp_and_publish(
+            Event::ResponseStarted {
+                response_id: response_id.clone(),
+                request_id: turn_id.clone(),
+                utterance_id: None,
+            },
+            Some(decision_env.id.clone()),
+        );
+
+        let daemon = Arc::clone(self);
+        let tid = turn_id.clone();
+        let rid = response_id.clone();
+        let m_clone = model.clone();
+        let dec_id = decision_env.id;
+        tokio::spawn(async move {
+            daemon
+                .run_turn_loop(
+                    tid,
+                    rid,
+                    dec_id,
+                    m_clone,
+                    thinking,
+                    api_key,
+                    final_messages,
+                    persist_to_session,
+                    max_tokens_override,
+                    cancel_rx,
+                    Some(live_tx),
+                )
+                .await;
+        });
+
+        Ok((response_id, model, live_rx, cancel_tx))
+    }
+
+    async fn cancel_active(&self) -> Value {
+        let had = if let Some(tx) = self.cancel_tx.lock().await.as_ref() {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        };
+        json!({ "cancelled": had })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_turn_loop(
+        self: Arc<Self>,
+        turn_id: String,
+        response_id: String,
+        decision_env_id: String,
+        model: String,
+        thinking: ThinkingLevel,
+        api_key: Option<String>,
+        mut messages: Vec<ChatMessage>,
+        persist_messages: bool,
+        max_tokens_override: Option<u32>,
+        mut cancel_rx: watch::Receiver<bool>,
+        live_tx: Option<mpsc::UnboundedSender<LiveTurnEvent>>,
+    ) {
+        let mut llm_cfg = AlexLlmConfig::new(&self.cfg.base_url, &model, thinking);
+        llm_cfg.api_key = api_key;
+        llm_cfg.max_tokens = max_tokens_override
+            .or(self.cfg.max_tokens)
+            .unwrap_or_else(|| default_max_tokens_for_model(&model));
+        llm_cfg.context_window = self
+            .cfg
+            .context_window
+            .unwrap_or_else(|| default_context_window_for_model(&model));
+
+        let client = match AlexLlmClient::new(llm_cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("client init failed: {e}");
+                if let Some(tx) = &live_tx {
+                    let _ = tx.send(LiveTurnEvent::Finished {
+                        status: ResponseStatus::Failed,
+                        content: String::new(),
+                        reasoning: String::new(),
+                        usage: TokenUsage::default(),
+                        error: Some(err_msg.clone()),
+                    });
+                }
+                self.finish_turn_error(&turn_id, &response_id, &decision_env_id, err_msg, messages, persist_messages)
+                    .await;
+                return;
+            }
+        };
+
+        let tools = if self.cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let mut effective_ctx_window = client.config.context_window;
+        let mut known_input_tokens: u64 = 0;
+        let mut last_clean_len = messages.len();
+        let mut turn_usage = TokenUsage::default();
+        let mut last_ttft_ms: Option<u64> = None;
+        let mut last_decode_tok_s = 0.0f64;
+        let mut final_status = ResponseStatus::Completed;
+        let mut error_detail: Option<String> = None;
+        let mut final_content = String::new();
+        let mut final_reasoning = String::new();
+
+        'turns: for step in 1..=self.cfg.max_turns.max(1) {
+            if *cancel_rx.borrow() {
+                final_status = ResponseStatus::Cancelled;
+                break 'turns;
+            }
+
+            let est_before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
+            let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
+            if est_before >= proactive_threshold && messages.len() > 6 {
+                let stage = compact_messages_tiered(&mut messages, &tools, effective_ctx_window, false);
+                let est_after = estimate_messages_tokens(&messages, &tools);
+                known_input_tokens = est_after;
+                last_clean_len = messages.len();
+                self.stamp_and_publish(
+                    Event::Log {
+                        level: "info".into(),
+                        msg: format!("alex compacted context ({stage}) · ~{est_before} -> ~{est_after} tokens"),
+                    },
+                    Some(decision_env_id.clone()),
+                );
+            }
+
+            let step_started = Instant::now();
+            let mut emergency_attempts = 0usize;
+            let turn_res = loop {
+                if *cancel_rx.borrow() {
+                    final_status = ResponseStatus::Cancelled;
+                    break 'turns;
+                }
+                let cur_known = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
+                let mut first_token_ms: Option<u64> = None;
+                let rid = response_id.as_str();
+                let dec = decision_env_id.as_str();
+                let stream_fut = client.stream_turn_with_budget(
+                    &messages,
+                    &tools,
+                    Some(cur_known),
+                    Some(effective_ctx_window),
+                    |ev| {
+                        if first_token_ms.is_none() {
+                            first_token_ms = Some(step_started.elapsed().as_millis() as u64);
+                        }
+                        match ev {
+                            StreamEvent::ReasoningDelta(delta) if !delta.is_empty() => {
+                                if let Some(tx) = &live_tx {
+                                    let _ = tx.send(LiveTurnEvent::ReasoningDelta(delta.to_string()));
+                                }
+                            }
+                            StreamEvent::ContentDelta(delta) if !delta.is_empty() => {
+                                if let Some(tx) = &live_tx {
+                                    let _ = tx.send(LiveTurnEvent::ContentDelta(delta.to_string()));
+                                }
+                                self.stamp_and_publish(
+                                    Event::AgentDelta {
+                                        response_id: rid.to_string(),
+                                        text: delta.to_string(),
+                                    },
+                                    Some(dec.to_string()),
+                                );
+                            }
+                            _ => {}
+                        }
+                    },
+                );
+
+                let res = tokio::select! {
+                    r = stream_fut => r,
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        final_status = ResponseStatus::Cancelled;
+                        break 'turns;
+                    }
+                };
+
+                match res {
+                    Ok(r) => {
+                        if first_token_ms.is_some() {
+                            last_ttft_ms = first_token_ms;
+                        }
+                        break r;
+                    }
+                    Err(err) => {
+                        if let Some(ov) = err.downcast_ref::<ContextOverflowError>()
+                            && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
+                        {
+                            emergency_attempts += 1;
+                            if let Some(max_ctx) = ov.max_context {
+                                effective_ctx_window = (max_ctx as u32).max(4_096);
+                            }
+                            let stage = compact_messages_tiered(
+                                &mut messages,
+                                &tools,
+                                effective_ctx_window,
+                                emergency_attempts >= 2,
+                            );
+                            let after = estimate_messages_tokens(&messages, &tools);
+                            known_input_tokens = after;
+                            last_clean_len = messages.len();
+                            self.stamp_and_publish(
+                                Event::Log {
+                                    level: "warn".into(),
+                                    msg: format!("alex emergency compaction ({stage}) · ~{after} tokens"),
+                                },
+                                Some(decision_env_id.clone()),
+                            );
+                            continue;
+                        }
+                        final_status = ResponseStatus::Failed;
+                        error_detail = Some(format!("{err:#}"));
+                        break 'turns;
+                    }
+                }
+            };
+
+            let wall_ms = step_started.elapsed().as_millis() as u64;
+            let u = &turn_res.usage;
+            if u.prompt_tokens > 0 || u.completion_tokens > 0 {
+                turn_usage.add(u);
+                known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
+                let decode_ms = last_ttft_ms.map(|t| wall_ms.saturating_sub(t)).unwrap_or(wall_ms);
+                last_decode_tok_s = compute_tok_s(u.completion_tokens, decode_ms);
+                self.stamp_and_publish(
+                    Event::Log {
+                        level: "info".into(),
+                        msg: format!(
+                            "alex turn {response_id} step {step} · model={model} thinking={} ttft_ms={} decode_tok_s={:.1} prompt={} cached={} completion={} reasoning={}",
+                            thinking.as_str(),
+                            last_ttft_ms.unwrap_or(0),
+                            last_decode_tok_s,
+                            u.prompt_tokens,
+                            u.cached_tokens,
+                            u.completion_tokens,
+                            u.reasoning_tokens,
+                        ),
+                    },
+                    Some(decision_env_id.clone()),
+                );
+            }
+
+            if !turn_res.content.is_empty() {
+                final_content.push_str(&turn_res.content);
+            }
+            if let Some(rc) = &turn_res.reasoning_content
+                && !rc.is_empty()
+            {
+                final_reasoning.push_str(rc);
+            }
+
+            messages.push(ChatMessage::Assistant {
+                content: if turn_res.content.is_empty() { None } else { Some(turn_res.content.clone()) },
+                reasoning_content: turn_res.reasoning_content.clone(),
+                tool_calls: turn_res.tool_calls.clone(),
+            });
+
+            if turn_res.tool_calls.is_empty() {
+                final_status = ResponseStatus::Completed;
+                break 'turns;
+            }
+
+            let mut cancelled_mid_tools = false;
+            let mut pending_pngs = Vec::new();
+            for tc in &turn_res.tool_calls {
+                if *cancel_rx.borrow() {
+                    cancelled_mid_tools = true;
+                    break;
+                }
+                self.stamp_and_publish(
+                    Event::Log {
+                        level: "info".into(),
+                        msg: format!("alex tool start · {} ({})", tc.name, summarize_args(&tc.arguments)),
+                    },
+                    Some(decision_env_id.clone()),
+                );
+                let exec = tokio::select! {
+                    out = self.tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                };
+                let Some(outcome) = exec else {
+                    cancelled_mid_tools = true;
+                    break;
+                };
+                self.stamp_and_publish(
+                    Event::Log {
+                        level: if outcome.ok { "info" } else { "warn" }.into(),
+                        msg: format!("alex tool done · {} ok={} bytes={}", tc.name, outcome.ok, outcome.output.len()),
+                    },
+                    Some(decision_env_id.clone()),
+                );
+                if let Some((label, png)) = outcome.attached_png {
+                    pending_pngs.push((label, png));
+                }
+                messages.push(ChatMessage::Tool {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content: outcome.output,
+                });
+            }
+
+            if cancelled_mid_tools {
+                messages.truncate(last_clean_len);
+                final_status = ResponseStatus::Cancelled;
+                break 'turns;
+            }
+            for (label, png) in pending_pngs {
+                let caption = format!("Inline lossless PNG `{label}` ({}x{}, {} bytes).", png.width, png.height, png.bytes);
+                messages.push(ChatMessage::user_png(caption, &png));
+            }
+            last_clean_len = messages.len();
+        }
+
+        let est_after = estimate_messages_tokens(&messages, &tools);
+        {
+            let mut s = self.session.lock().await;
+            if persist_messages {
+                s.messages = messages;
+            }
+            s.busy = false;
+            s.active_turn_id = None;
+            s.active_response_id = None;
+            s.telemetry.turns += 1;
+            if last_ttft_ms.is_some() {
+                s.telemetry.last_ttft_ms = last_ttft_ms;
+            }
+            if last_decode_tok_s > 0.0 {
+                s.telemetry.last_decode_tok_s = last_decode_tok_s;
+            }
+            s.telemetry.usage.add(&turn_usage);
+            s.telemetry.estimated_context_tokens = est_after;
+            s.telemetry.context_window = effective_ctx_window;
+        }
+        *self.cancel_tx.lock().await = None;
+
+        if let Some(tx) = &live_tx {
+            let _ = tx.send(LiveTurnEvent::Finished {
+                status: final_status,
+                content: final_content,
+                reasoning: final_reasoning,
+                usage: turn_usage,
+                error: error_detail.clone(),
+            });
+        }
+
+        let done_env = self.stamp_and_publish(
+            Event::AgentDone {
+                response_id: response_id.clone(),
+                status: final_status,
+            },
+            Some(decision_env_id.clone()),
+        );
+        if let Some(detail) = error_detail {
+            self.stamp_and_publish(
+                Event::ResponseDiagnostic {
+                    response_id,
+                    session_generation: 1,
+                    terminal_event_id: done_env.id,
+                    provider_status: None,
+                    provider_reason: Some(detail),
+                    terminal_status_mapped: final_status,
+                    outcome_source: "provider".into(),
+                    local_reason: None,
+                },
+                Some(decision_env_id),
+            );
+        }
+        let _ = turn_id;
+    }
+
+    async fn finish_turn_error(
+        &self,
+        _turn_id: &str,
+        response_id: &str,
+        decision_env_id: &str,
+        detail: String,
+        messages: Vec<ChatMessage>,
+        persist_messages: bool,
+    ) {
+        {
+            let mut s = self.session.lock().await;
+            if persist_messages {
+                s.messages = messages;
+            }
+            s.busy = false;
+            s.active_turn_id = None;
+            s.active_response_id = None;
+        }
+        *self.cancel_tx.lock().await = None;
+        let done_env = self.stamp_and_publish(
+            Event::AgentDone {
+                response_id: response_id.to_string(),
+                status: ResponseStatus::Failed,
+            },
+            Some(decision_env_id.to_string()),
+        );
+        self.stamp_and_publish(
+            Event::ResponseDiagnostic {
+                response_id: response_id.to_string(),
+                session_generation: 1,
+                terminal_event_id: done_env.id,
+                provider_status: None,
+                provider_reason: Some(detail),
+                terminal_status_mapped: ResponseStatus::Failed,
+                outcome_source: "local".into(),
+                local_reason: Some("client_init_failed".into()),
+            },
+            Some(decision_env_id.to_string()),
+        );
+    }
+}
+
+/// Start and serve `alex app-server` or `alex daemon` until SIGINT, SIGTERM, or `--lifeline-stdin` EOF.
+pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = start_daemon(cfg.clone(), shutdown_rx).await?;
+    if let Some(listen) = handle.listen_addr {
+        eprintln!(
+            "alex {} ready · http=http://{listen} socket={} observer={} session={}",
+            cfg.mode.as_str(),
+            cfg.socket_path.display(),
+            handle.observer_addr,
+            handle.session_id
+        );
+    } else {
+        eprintln!(
+            "alex {} ready · socket={} observer={} session={}",
+            cfg.mode.as_str(),
+            cfg.socket_path.display(),
+            handle.observer_addr,
+            handle.session_id
+        );
+    }
+
+    if cfg.lifeline_stdin {
+        let tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = [0u8; 256];
+            loop {
+                match stdin.read(&mut buf).await {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(true);
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+    }
+
+    let sig_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = term {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = sig_tx.send(true);
+    });
+
+    handle.wait().await;
+    Ok(())
+}
+
+pub struct DaemonHandle {
+    pub observer_addr: SocketAddr,
+    pub listen_addr: Option<SocketAddr>,
+    pub session_id: String,
+    pub boot_id: String,
+    pub token: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DaemonHandle {
+    pub async fn wait(self) {
+        let _ = self.task.await;
+    }
+}
+
+/// Start the daemon bound to its UDS + loopback TCP ports (testable with a `watch::Receiver<bool>` shutdown).
+pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bool>) -> Result<DaemonHandle> {
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("creating daemon data dir {}", cfg.data_dir.display()))?;
+    let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+    if let Some(p) = cfg.socket_path.parent() {
+        std::fs::create_dir_all(p)?;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+    }
+    if let Some(p) = cfg.observer_file.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+
+    let token = load_or_create_token(&cfg.token_file)?;
+    let _ = std::fs::remove_file(&cfg.socket_path);
+    let uds = UnixListener::bind(&cfg.socket_path)
+        .with_context(|| format!("binding UDS {}", cfg.socket_path.display()))?;
+    let _ = std::fs::set_permissions(&cfg.socket_path, std::fs::Permissions::from_mode(0o600));
+
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("binding protocol v2 observer listener on 127.0.0.1:0")?;
+    let observer_addr = tcp.local_addr()?;
+    write_file_0600_atomic(&cfg.observer_file, format!("{observer_addr}\n").as_bytes())?;
+
+    let http_tcp = match cfg.listen_addr {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding OpenAI HTTP listener on {addr}"))?,
+        ),
+        None => None,
+    };
+    let listen_addr = http_tcp.as_ref().and_then(|l| l.local_addr().ok());
+
+    let boot_id = format!("alex-b-{}-{}", utc_ms(), std::process::id());
+    let instance_id = load_or_create_id(&cfg.data_dir.join("instance.id"), "alex-i")?;
+    let session_id = load_or_create_id(&cfg.data_dir.join("session.id"), "alex-s")?;
+    let journal_path = cfg.data_dir.join("journal.jsonl");
+    let journal_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&journal_path)
+        .ok();
+
+    let spill_dir = cfg.data_dir.join("tool-outputs");
+    let media_dir = cfg.data_dir.join("media");
+    let media = MediaStore::open(&media_dir).ok().map(Arc::new);
+    let tool_ctx = Arc::new(ToolContext::new(cfg.cwd.clone(), spill_dir, media)?);
+
+    let catalog = alex_model_catalog(&cfg.model, cfg.thinking);
+    let spec = catalog.iter().find(|m| m.id == cfg.model).unwrap_or(&catalog[0]);
+    let start_model = spec.id.clone();
+    let start_thinking = if spec.efforts.contains(&cfg.thinking) {
+        cfg.thinking
+    } else {
+        spec.default_effort
+    };
+    let start_ctx_window = cfg
+        .context_window
+        .unwrap_or_else(|| default_context_window_for_model(&start_model));
+    let system_prompt = default_system_prompt(false, false);
+    let mut initial_messages = Vec::new();
+    if !system_prompt.trim().is_empty() {
+        initial_messages.push(ChatMessage::System(system_prompt));
+    }
+
+    let (bus, _) = broadcast::channel::<Arc<Envelope>>(2048);
+    let producer = producer_name("guest");
+    let daemon = Arc::new(Daemon {
+        cfg: cfg.clone(),
+        token: token.clone(),
+        boot_id: boot_id.clone(),
+        instance_id,
+        session_id: session_id.clone(),
+        utc_ms_at_origin: utc_ms(),
+        started: Instant::now(),
+        observer_addr,
+        listen_addr,
+        journal_path,
+        journal_file: std::sync::Mutex::new(journal_file),
+        stamper: std::sync::Mutex::new(Stamper::new(Source::Guest, producer, Box::new(MonotonicClock::start()))),
+        bus,
+        attachments: AtomicU64::new(0),
+        command_gen: AtomicU64::new(0),
+        turn_seq: AtomicU64::new(1),
+        session: Mutex::new(SessionState {
+            model: start_model.clone(),
+            thinking: start_thinking,
+            answer_rev: 1,
+            catalog,
+            messages: initial_messages,
+            busy: false,
+            active_turn_id: None,
+            active_response_id: None,
+            telemetry: TelemetryState {
+                context_window: start_ctx_window,
+                ..Default::default()
+            },
+        }),
+        cancel_tx: Mutex::new(None),
+        tool_ctx,
+    });
+
+    daemon.stamp_and_publish(
+        Event::Log {
+            level: "info".into(),
+            msg: format!(
+                "alex-llm ready · base_url={} model={} thinking={} tools={} workspace={}",
+                cfg.base_url,
+                start_model,
+                start_thinking.as_str(),
+                cfg.enable_tools,
+                cfg.cwd.display()
+            ),
+        },
+        None,
+    );
+
+    let d_loop = Arc::clone(&daemon);
+    let socket_cleanup = cfg.socket_path.clone();
+    let observer_cleanup = cfg.observer_file.clone();
+    let task = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = wait_cancelled(&mut shutdown_rx) => break,
+                _ = heartbeat.tick() => {
+                    let hb = d_loop.ephemeral_envelope(Event::Heartbeat {
+                        uptime_ms: d_loop.started.elapsed().as_millis() as u64,
+                        attachments: d_loop.attachments.load(Ordering::Relaxed),
+                    });
+                    let _ = d_loop.bus.send(Arc::new(hb));
+                }
+                accepted = tcp.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let d = Arc::clone(&d_loop);
+                        tokio::spawn(async move {
+                            serve_observer(d, stream).await;
+                        });
+                    }
+                }
+                accepted = uds.accept() => {
+                    if let Ok((stream, _)) = accepted {
+                        let d = Arc::clone(&d_loop);
+                        tokio::spawn(async move {
+                            serve_http(d, stream).await;
+                        });
+                    }
+                }
+                accepted = async {
+                    if let Some(ref listener) = http_tcp {
+                        listener.accept().await.ok()
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    if let Some((stream, _)) = accepted {
+                        let d = Arc::clone(&d_loop);
+                        tokio::spawn(async move {
+                            serve_http(d, stream).await;
+                        });
+                    }
+                }
+            }
+        }
+        // Cancel any active turn and clean up ephemeral runtime files.
+        let _ = d_loop.cancel_active().await;
+        let _ = std::fs::remove_file(&socket_cleanup);
+        let _ = std::fs::remove_file(&observer_cleanup);
+    });
+
+    Ok(DaemonHandle { observer_addr, listen_addr, session_id, boot_id, token, task })
+}
+
+async fn serve_observer(daemon: Arc<Daemon>, stream: TcpStream) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Send Hello first (exact alex-protocol v2 handshake).
+    let hello = daemon.ephemeral_envelope(daemon.hello_event());
+    if write_half.write_all(hello.to_line().as_bytes()).await.is_err() {
+        return;
+    }
+
+    // Expect Attach(role = Observer).
+    let mut buf = Vec::new();
+    let line = match tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader, &mut buf)).await {
+        Ok(Ok(l)) => l,
+        _ => return,
+    };
+    let Ok(Some(env)) = Envelope::parse_known(&line, Source::Host) else {
+        return;
+    };
+    let Event::Attach { protocol, attachment_id, role } = env.event else {
+        return;
+    };
+    if protocol != PROTOCOL_VERSION || role != Role::Observer {
+        let rej = daemon.ephemeral_envelope(Event::Rejected {
+            reason: format!("observer socket accepts only protocol v{PROTOCOL_VERSION} role=observer"),
+        });
+        let _ = write_half.write_all(rej.to_line().as_bytes()).await;
+        return;
+    }
+
+    let mut rx = daemon.bus.subscribe();
+    let ready = daemon.ephemeral_envelope(Event::Ready {
+        attachment_id,
+        role: Role::Observer,
+    });
+    if write_half.write_all(ready.to_line().as_bytes()).await.is_err() {
+        return;
+    }
+    daemon.attachments.fetch_add(1, Ordering::Relaxed);
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Ok(env) => {
+                    if write_half.write_all(env.to_line().as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let warn = daemon.ephemeral_envelope(Event::Log {
+                        level: "warn".into(),
+                        msg: format!("observer lagged and skipped {skipped} event(s)"),
+                    });
+                    if write_half.write_all(warn.to_line().as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = read_frame(&mut reader, &mut buf) => {
+                if incoming.is_err() {
+                    break;
+                }
+                let rej = daemon.ephemeral_envelope(Event::Rejected {
+                    reason: "observer attachment is read-only".into(),
+                });
+                if write_half.write_all(rej.to_line().as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    daemon.attachments.fetch_sub(1, Ordering::Relaxed);
+}
+
+async fn serve_http<S>(daemon: Arc<Daemon>, mut stream: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = match read_http_request(&mut stream).await {
+        Ok(r) => r,
+        Err((code, refused)) => {
+            let _ = write_http_json(&mut stream, code, &json!({ "refused": refused })).await;
+            return;
+        }
+    };
+
+    let expected = format!("Bearer {}", daemon.token);
+    if !req
+        .authorization
+        .as_deref()
+        .is_some_and(|auth| constant_time_eq(auth.as_bytes(), expected.as_bytes()))
+    {
+        let _ = write_http_json(
+            &mut stream,
+            401,
+            &json!({ "refused": "token", "error": { "message": "Invalid bearer token", "type": "authentication_error", "code": "invalid_api_key" } }),
+        )
+        .await;
+        return;
+    }
+
+    let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+    match (req.method.as_str(), path) {
+        ("GET", "/health") => {
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "runtime_mode": daemon.cfg.mode.as_str(),
+                    "sandbox": detect_sandbox_boundary(),
+                    "boot_id": daemon.boot_id,
+                    "session_id": daemon.session_id,
+                    "observer_addr": daemon.observer_addr.to_string(),
+                    "listen_addr": daemon.listen_addr.map(|a| a.to_string()),
+                }),
+            )
+            .await;
+        }
+        ("GET", "/v1/models") => {
+            let body = daemon.models_json().await;
+            let _ = write_http_json(&mut stream, 200, &body).await;
+        }
+        ("POST", "/v1/chat/completions") => {
+            handle_chat_completions(daemon, &req.body, &mut stream).await;
+        }
+        ("POST", "/v1/responses") => {
+            handle_responses(daemon, &req.body, &mut stream).await;
+        }
+        ("GET", "/v1/status") => {
+            let status = daemon.status_json().await;
+            let _ = write_http_json(&mut stream, 200, &status).await;
+        }
+        ("GET", "/answer-with") | ("GET", "/v1/answer-with") => {
+            let body = daemon.answer_with_json().await;
+            let _ = write_http_json(&mut stream, 200, &body).await;
+        }
+        ("POST", "/answer-with") | ("POST", "/v1/answer-with") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            match daemon.pick_answer_with(&parsed).await {
+                Ok(v) => {
+                    let _ = write_http_json(&mut stream, 200, &v).await;
+                }
+                Err((code, refused)) => {
+                    let _ = write_http_json(&mut stream, code, &json!({ "refused": refused })).await;
+                }
+            }
+        }
+        ("POST", "/submit") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            match daemon.submit_turn(&parsed).await {
+                Ok(v) => {
+                    let _ = write_http_json(&mut stream, 200, &v).await;
+                }
+                Err((code, refused)) => {
+                    let _ = write_http_json(&mut stream, code, &json!({ "refused": refused })).await;
+                }
+            }
+        }
+        ("POST", "/cancel") | ("POST", "/v1/cancel") => {
+            let v = daemon.cancel_active().await;
+            let _ = write_http_json(&mut stream, 200, &v).await;
+        }
+        _ => {
+            let _ = write_http_json(
+                &mut stream,
+                404,
+                &json!({ "refused": "not_found", "error": { "message": format!("Unknown route: {} {}", req.method, path), "type": "invalid_request_error", "code": "not_found" } }),
+            )
+            .await;
+        }
+    }
+}
+
+fn extract_openai_text(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn parse_openai_messages(val: &Value) -> Option<Vec<ChatMessage>> {
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+        let text = item.get("content").map(extract_openai_text).unwrap_or_default();
+        match role {
+            "system" | "developer" => {
+                if !text.is_empty() {
+                    out.push(ChatMessage::System(text));
+                }
+            }
+            "assistant" => {
+                let rc = item.get("reasoning_content").and_then(Value::as_str).map(str::to_string);
+                out.push(ChatMessage::Assistant {
+                    content: if text.is_empty() { None } else { Some(text) },
+                    reasoning_content: rc,
+                    tool_calls: vec![],
+                });
+            }
+            _ => {
+                out.push(ChatMessage::user_text(text));
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn openai_usage_json(u: &TokenUsage) -> Value {
+    let total = u.prompt_tokens.saturating_add(u.completion_tokens);
+    json!({
+        "prompt_tokens": u.prompt_tokens,
+        "completion_tokens": u.completion_tokens,
+        "total_tokens": total,
+        "prompt_tokens_details": { "cached_tokens": u.cached_tokens },
+        "completion_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
+    })
+}
+
+fn responses_usage_json(u: &TokenUsage) -> Value {
+    let total = u.prompt_tokens.saturating_add(u.completion_tokens);
+    json!({
+        "input_tokens": u.prompt_tokens,
+        "output_tokens": u.completion_tokens,
+        "total_tokens": total,
+        "input_tokens_details": { "cached_tokens": u.cached_tokens },
+        "output_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
+    })
+}
+
+async fn handle_chat_completions<S>(daemon: Arc<Daemon>, raw_body: &[u8], stream: &mut S)
+where
+    S: AsyncWrite + Unpin,
+{
+    let Ok(body) = serde_json::from_slice::<Value>(raw_body) else {
+        let _ = write_http_json(
+            stream,
+            400,
+            &json!({ "error": { "message": "Invalid JSON body", "type": "invalid_request_error", "code": "invalid_json" } }),
+        )
+        .await;
+        return;
+    };
+    let Some(messages) = body.get("messages").and_then(parse_openai_messages) else {
+        let _ = write_http_json(
+            stream,
+            400,
+            &json!({ "error": { "message": "`messages` must be a non-empty array", "type": "invalid_request_error", "code": "missing_messages" } }),
+        )
+        .await;
+        return;
+    };
+    let model_override = body.get("model").and_then(Value::as_str);
+    let effort_override = body
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str));
+    let max_tokens_override = body
+        .get("max_completion_tokens")
+        .or_else(|| body.get("max_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+
+    let (response_id, model, mut live_rx, cancel_tx) = match daemon
+        .start_openai_turn(model_override, effort_override, max_tokens_override, messages, persist)
+        .await
+    {
+        Ok(x) => x,
+        Err((code, reason)) => {
+            let _ = write_http_json(
+                stream,
+                code,
+                &json!({ "error": { "message": reason, "type": "api_error", "code": reason } }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let cmpl_id = format!("chatcmpl-{response_id}");
+    let created = utc_ms() / 1000;
+
+    if want_stream {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            let _ = cancel_tx.send(true);
+            return;
+        }
+        let mut sent_role = false;
+        while let Some(ev) = live_rx.recv().await {
+            match ev {
+                LiveTurnEvent::ReasoningDelta(rc) => {
+                    let delta = if !sent_role {
+                        sent_role = true;
+                        json!({ "role": "assistant", "reasoning_content": rc })
+                    } else {
+                        json!({ "reasoning_content": rc })
+                    };
+                    let chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
+                    });
+                    if write_sse_data(stream, &chunk).await.is_err() {
+                        let _ = cancel_tx.send(true);
+                        return;
+                    }
+                }
+                LiveTurnEvent::ContentDelta(text) => {
+                    let delta = if !sent_role {
+                        sent_role = true;
+                        json!({ "role": "assistant", "content": text })
+                    } else {
+                        json!({ "content": text })
+                    };
+                    let chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
+                    });
+                    if write_sse_data(stream, &chunk).await.is_err() {
+                        let _ = cancel_tx.send(true);
+                        return;
+                    }
+                }
+                LiveTurnEvent::Finished { status, usage, .. } => {
+                    let finish_reason = match status {
+                        ResponseStatus::Completed => "stop",
+                        ResponseStatus::Cancelled => "cancelled",
+                        ResponseStatus::Failed => "error",
+                    };
+                    let final_chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
+                        "usage": openai_usage_json(&usage),
+                    });
+                    let _ = write_sse_data(stream, &final_chunk).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    // Non-streaming JSON response.
+    while let Some(ev) = live_rx.recv().await {
+        if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
+            if status == ResponseStatus::Failed {
+                let _ = write_http_json(
+                    stream,
+                    502,
+                    &json!({ "error": { "message": error.unwrap_or_else(|| "turn failed".into()), "type": "api_error", "code": "turn_failed" } }),
+                )
+                .await;
+                return;
+            }
+            let finish_reason = if status == ResponseStatus::Cancelled { "cancelled" } else { "stop" };
+            let mut msg = json!({ "role": "assistant", "content": content });
+            if !reasoning.is_empty() {
+                msg["reasoning_content"] = json!(reasoning);
+            }
+            let out = json!({
+                "id": cmpl_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "message": msg, "finish_reason": finish_reason }],
+                "usage": openai_usage_json(&usage),
+            });
+            let _ = write_http_json(stream, 200, &out).await;
+            return;
+        }
+    }
+}
+
+async fn handle_responses<S>(daemon: Arc<Daemon>, raw_body: &[u8], stream: &mut S)
+where
+    S: AsyncWrite + Unpin,
+{
+    let Ok(body) = serde_json::from_slice::<Value>(raw_body) else {
+        let _ = write_http_json(
+            stream,
+            400,
+            &json!({ "error": { "message": "Invalid JSON body", "type": "invalid_request_error", "code": "invalid_json" } }),
+        )
+        .await;
+        return;
+    };
+    let mut messages = Vec::new();
+    if let Some(instr) = body.get("instructions").and_then(Value::as_str)
+        && !instr.trim().is_empty()
+    {
+        messages.push(ChatMessage::System(instr.to_string()));
+    }
+    match body.get("input") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            messages.push(ChatMessage::user_text(s.clone()));
+        }
+        Some(arr @ Value::Array(_)) => {
+            if let Some(parsed) = parse_openai_messages(arr) {
+                messages.extend(parsed);
+            }
+        }
+        _ => {}
+    }
+    if messages.is_empty() {
+        let _ = write_http_json(
+            stream,
+            400,
+            &json!({ "error": { "message": "`input` is required (string or message array)", "type": "invalid_request_error", "code": "missing_input" } }),
+        )
+        .await;
+        return;
+    }
+
+    let model_override = body.get("model").and_then(Value::as_str);
+    let effort_override = body
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str));
+    let max_tokens_override = body
+        .get("max_output_tokens")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+
+    let (response_id, model, mut live_rx, cancel_tx) = match daemon
+        .start_openai_turn(model_override, effort_override, max_tokens_override, messages, persist)
+        .await
+    {
+        Ok(x) => x,
+        Err((code, reason)) => {
+            let _ = write_http_json(
+                stream,
+                code,
+                &json!({ "error": { "message": reason, "type": "api_error", "code": reason } }),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let resp_id = format!("resp_{response_id}");
+    let item_id = format!("msg_{response_id}");
+    let created = utc_ms() / 1000;
+
+    if want_stream {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).await.is_err() {
+            let _ = cancel_tx.send(true);
+            return;
+        }
+        let created_ev = json!({
+            "type": "response.created",
+            "response": { "id": resp_id, "object": "response", "created_at": created, "status": "in_progress", "model": model, "output": [] },
+        });
+        if write_sse_event(stream, "response.created", &created_ev).await.is_err() {
+            let _ = cancel_tx.send(true);
+            return;
+        }
+        while let Some(ev) = live_rx.recv().await {
+            match ev {
+                LiveTurnEvent::ReasoningDelta(rc) => {
+                    let ev_json = json!({ "type": "response.reasoning_summary_text.delta", "item_id": item_id, "delta": rc });
+                    if write_sse_event(stream, "response.reasoning_summary_text.delta", &ev_json).await.is_err() {
+                        let _ = cancel_tx.send(true);
+                        return;
+                    }
+                }
+                LiveTurnEvent::ContentDelta(text) => {
+                    let ev_json = json!({ "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": text });
+                    if write_sse_event(stream, "response.output_text.delta", &ev_json).await.is_err() {
+                        let _ = cancel_tx.send(true);
+                        return;
+                    }
+                }
+                LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
+                    let status_str = match status {
+                        ResponseStatus::Completed => "completed",
+                        ResponseStatus::Cancelled => "cancelled",
+                        ResponseStatus::Failed => "failed",
+                    };
+                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
+                    let done_type = if status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
+                    let done_ev = json!({ "type": done_type, "response": resp_obj });
+                    let _ = write_sse_event(stream, done_type, &done_ev).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
+    while let Some(ev) = live_rx.recv().await {
+        if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
+            let status_str = match status {
+                ResponseStatus::Completed => "completed",
+                ResponseStatus::Cancelled => "cancelled",
+                ResponseStatus::Failed => "failed",
+            };
+            let code = if status == ResponseStatus::Failed { 502 } else { 200 };
+            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
+            let _ = write_http_json(stream, code, &resp_obj).await;
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_response_object(
+    resp_id: &str,
+    item_id: &str,
+    created: u64,
+    model: &str,
+    status: &str,
+    content: &str,
+    reasoning: &str,
+    usage: &TokenUsage,
+    error: Option<&str>,
+) -> Value {
+    let mut output = Vec::new();
+    if !reasoning.is_empty() {
+        output.push(json!({
+            "id": format!("rs_{resp_id}"),
+            "type": "reasoning",
+            "summary": [{ "type": "summary_text", "text": reasoning }],
+        }));
+    }
+    output.push(json!({
+        "id": item_id,
+        "type": "message",
+        "status": status,
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": content, "annotations": [] }],
+    }));
+    json!({
+        "id": resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": status,
+        "error": error.map(|m| json!({ "message": m, "code": "turn_failed" })),
+        "model": model,
+        "output": output,
+        "output_text": content,
+        "usage": responses_usage_json(usage),
+    })
+}
+
+async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) -> Result<()> {
+    let line = format!("data: {}\n\n", serde_json::to_string(payload)?);
+    stream.write_all(line.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn write_sse_event<S: AsyncWrite + Unpin>(stream: &mut S, event: &str, payload: &Value) -> Result<()> {
+    let frame = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(payload)?);
+    stream.write_all(frame.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result::Result<ParsedHttpRequest, (u16, &'static str)> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_crlf_crlf(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err((400, "request"));
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .map_err(|_| (400, "request"))?
+            .map_err(|_| (400, "request"))?;
+        if n == 0 {
+            return Err((400, "request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| (400, "request"))?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().ok_or((400, "request"))?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or((400, "request"))?.to_string();
+    let path = parts.next().ok_or((400, "request"))?.to_string();
+
+    let mut content_length: usize = 0;
+    let mut authorization: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse().map_err(|_| (400, "request"))?;
+                if content_length > MAX_HTTP_BODY_BYTES {
+                    return Err((400, "body"));
+                }
+            } else if key == "authorization" {
+                authorization = Some(val.to_string());
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .map_err(|_| (400, "request"))?
+            .map_err(|_| (400, "request"))?;
+        if n == 0 {
+            return Err((400, "request"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > MAX_HTTP_BODY_BYTES {
+            return Err((400, "body"));
+        }
+    }
+    body.truncate(content_length);
+
+    Ok(ParsedHttpRequest { method, path, authorization, body })
+}
+
+async fn write_http_json<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &Value) -> Result<()> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let payload = serde_json::to_vec(body)?;
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_file_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut f = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn load_or_create_id(path: &Path, prefix: &str) -> Result<String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let s = existing.trim();
+        if !s.is_empty() {
+            return Ok(s.to_string());
+        }
+    }
+    let id = format!("{prefix}-{}-{}", utc_ms(), std::process::id());
+    write_file_0600_atomic(path, format!("{id}\n").as_bytes())?;
+    Ok(id)
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host = rest.split('/').next().unwrap_or("");
+    let host_only = if let Some(h) = host.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn summarize_args(raw: &str) -> String {
+    let short: String = raw.chars().take(120).collect();
+    if raw.chars().count() > 120 { format!("{short}…") } else { short }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+    use tokio::net::UnixStream;
+
+    async fn uds_http(socket: &Path, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+        let mut s = UnixStream::connect(socket).await.expect("connect uds");
+        let payload = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: alex\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !payload.is_empty() {
+            s.write_all(&payload).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let pos = find_crlf_crlf(&resp).expect("http separator");
+        let head = std::str::from_utf8(&resp[..pos]).unwrap();
+        let code: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let json: Value = serde_json::from_slice(&resp[pos + 4..]).unwrap();
+        (code, json)
+    }
+
+    async fn spawn_mock_sse(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let q = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let q = Arc::clone(&q);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await;
+                    let body = q.lock().await.pop_front().unwrap_or_else(|| {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
+                    });
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn daemon_uds_control_and_protocol_v2_observer_round_trip() {
+        let tmp = std::env::temp_dir().join(format!("alex-daemon-test-{}", utc_ms()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Alex daemon!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":8,\"total_tokens\":50}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let base_url = spawn_mock_sse(vec![sse.into()]).await;
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.base_url = base_url;
+        cfg.allow_unauthenticated = true;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = start_daemon(cfg.clone(), shutdown_rx).await.unwrap();
+
+        // 1. Unauthorized request refused with 401 token
+        let (code, body) = uds_http(&cfg.socket_path, "GET", "/health", "wrong-token", None).await;
+        assert_eq!(code, 401);
+        assert_eq!(body["refused"], "token");
+
+        // 2. Observer file published with literal loopback address
+        let obs_text = std::fs::read_to_string(&cfg.observer_file).unwrap();
+        assert_eq!(obs_text.trim(), handle.observer_addr.to_string());
+
+        // 3. Connect protocol v2 observer (exact AgentdObserver handshake)
+        let tcp = TcpStream::connect(handle.observer_addr).await.unwrap();
+        let (r, mut w) = tcp.into_split();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let hello: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(hello["v"], 2);
+        assert_eq!(hello["kind"], "hello");
+        assert_eq!(hello["instance"]["session_id"], handle.session_id);
+
+        let attach = json!({
+            "v": 2, "id": "test:1", "producer": "test", "seq": 1, "t_ns": 1,
+            "source": "host", "kind": "attach", "protocol": 2,
+            "attachment_id": "test-a1", "role": "observer"
+        });
+        w.write_all(format!("{attach}\n").as_bytes()).await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ready["kind"], "ready");
+        assert_eq!(ready["role"], "observer");
+
+        // 4. GET/POST /answer-with matches unfold-session-dsh cleanFacts schema
+        let (code, aw) = uds_http(&cfg.socket_path, "GET", "/answer-with", &handle.token, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(aw["chosen"], "alex-swarm");
+        assert_eq!(aw["effort"]["chosen"], "high");
+
+        let (code, pick) = uds_http(
+            &cfg.socket_path,
+            "POST",
+            "/answer-with",
+            &handle.token,
+            Some(json!({ "choice": "alex-fast", "effort": "low" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(pick["rev"], 2);
+
+        // 5. POST /submit streams command_admitted -> response_started -> agent_delta -> agent_done
+        let (code, sub) = uds_http(
+            &cfg.socket_path,
+            "POST",
+            "/submit",
+            &handle.token,
+            Some(json!({ "session": handle.session_id, "text": "Say hi" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(sub["accepted"], true);
+        let turn_id = sub["turn_id"].as_str().unwrap().to_string();
+
+        let mut collected = String::new();
+        let mut saw_admitted = false;
+        let mut saw_started = false;
+        let mut saw_done = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_done {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            let ev: Value = serde_json::from_str(line.trim()).unwrap();
+            match ev["kind"].as_str() {
+                Some("command_admitted") if ev["command_id"] == turn_id => saw_admitted = true,
+                Some("response_started") if ev["request_id"] == turn_id => saw_started = true,
+                Some("agent_delta") => collected.push_str(ev["text"].as_str().unwrap_or("")),
+                Some("agent_done") => {
+                    assert_eq!(ev["status"], "completed");
+                    saw_done = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_admitted && saw_started && saw_done);
+        assert_eq!(collected, "Hello from Alex daemon!");
+
+        // 6. GET /v1/status reports real live telemetry
+        let (code, st) = uds_http(&cfg.socket_path, "GET", "/v1/status", &handle.token, None).await;
+        assert_eq!(code, 200);
+        assert_eq!(st["agent"]["model"], "alex-fast");
+        assert_eq!(st["agent"]["thinking"], "low");
+        assert_eq!(st["telemetry"]["turns"], 1);
+        assert_eq!(st["telemetry"]["total_tokens"], 50);
+
+        let _ = shutdown_tx.send(true);
+        handle.wait().await;
+        assert!(!cfg.socket_path.exists());
+        assert!(!cfg.observer_file.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn daemon_executes_workspace_tool_and_supports_live_cancel() {
+        let tmp = std::env::temp_dir().join(format!("alex-daemon-tool-{}", utc_ms()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse_tool = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"created by alex daemon\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let sse_done = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote note.txt.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let base_url = spawn_mock_sse(vec![sse_tool.into(), sse_done.into()]).await;
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws.clone());
+        cfg.base_url = base_url;
+        cfg.allow_unauthenticated = true;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = start_daemon(cfg.clone(), shutdown_rx).await.unwrap();
+
+        // Attach protocol v2 observer
+        let tcp = TcpStream::connect(handle.observer_addr).await.unwrap();
+        let (r, mut w) = tcp.into_split();
+        let mut reader = BufReader::new(r);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let attach = json!({
+            "v": 2, "id": "t2:1", "producer": "t2", "seq": 1, "t_ns": 1,
+            "source": "host", "kind": "attach", "protocol": 2,
+            "attachment_id": "t2-a1", "role": "observer"
+        });
+        w.write_all(format!("{attach}\n").as_bytes()).await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+
+        let (code, _) = uds_http(
+            &cfg.socket_path,
+            "POST",
+            "/submit",
+            &handle.token,
+            Some(json!({ "session": handle.session_id, "text": "Write note.txt" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        let mut saw_tool_log = false;
+        let mut saw_done = false;
+        let mut reply = String::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_done {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            let ev: Value = serde_json::from_str(line.trim()).unwrap();
+            match ev["kind"].as_str() {
+                Some("log") if ev["msg"].as_str().unwrap_or("").contains("alex tool done") => saw_tool_log = true,
+                Some("agent_delta") => reply.push_str(ev["text"].as_str().unwrap_or("")),
+                Some("agent_done") => {
+                    assert_eq!(ev["status"], "completed");
+                    saw_done = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_tool_log);
+        assert_eq!(reply, "Wrote note.txt.");
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "created by alex daemon");
+
+        // Cancel when idle returns 200 { cancelled: false }
+        let (code, cancel_res) = uds_http(&cfg.socket_path, "POST", "/cancel", &handle.token, Some(json!({}))).await;
+        assert_eq!(code, 200);
+        assert_eq!(cancel_res["cancelled"], false);
+
+        let _ = shutdown_tx.send(true);
+        handle.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn tcp_http_raw(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<Value>) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !payload.is_empty() {
+            s.write_all(&payload).await.unwrap();
+        }
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let split = find_crlf_crlf(&resp).unwrap();
+        let head = std::str::from_utf8(&resp[..split]).unwrap();
+        let code: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body_str = String::from_utf8_lossy(&resp[split + 4..]).to_string();
+        (code, body_str)
+    }
+
+    #[tokio::test]
+    async fn app_server_native_openai_models_chat_completions_and_responses() {
+        let tmp = std::env::temp_dir().join(format!("alex-app-server-openai-{}", utc_ms()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse_reply = |rc: &str, txt: &str| {
+            format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"role\":\"assistant\",\"reasoning_content\":\"{rc}\",\"content\":\"{txt}\"}},\"finish_reason\":null}}]}}\n\n\
+                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":10,\"prompt_tokens_details\":{{\"cached_tokens\":20}},\"completion_tokens_details\":{{\"reasoning_tokens\":4}}}}}}\n\n\
+                 data: [DONE]\n\n"
+            )
+        };
+        let base_url = spawn_mock_sse(vec![
+            sse_reply("step1", "Chat JSON ok"),
+            sse_reply("step2", "Chat SSE ok"),
+            sse_reply("step3", "Responses JSON ok"),
+            sse_reply("step4", "Responses SSE ok"),
+        ])
+        .await;
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.mode = ServerMode::AppServer;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.base_url = base_url;
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = start_daemon(cfg.clone(), shutdown_rx).await.unwrap();
+        let http_addr = handle.listen_addr.expect("listen_addr bound");
+
+        // 1. GET /v1/models lists all 12 canonical Alex models
+        let (code, body) = tcp_http_raw(http_addr, "GET", "/v1/models", &handle.token, None).await;
+        assert_eq!(code, 200);
+        let models: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(models["object"], "list");
+        let ids: Vec<&str> = models["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+        for want in ["alex-swarm", "alex-fast", "alex-eco", "alex-code", "alex-vision", "alex-voice", "alex-cx", "alex-translate", "alex-cyber-blue", "alex-cyber-red", "alex-free", "alex"] {
+            assert!(ids.contains(&want), "missing model {want} in {ids:?}");
+        }
+
+        // 2. POST /v1/chat/completions (non-streaming JSON)
+        let (code, body) = tcp_http_raw(
+            http_addr,
+            "POST",
+            "/v1/chat/completions",
+            &handle.token,
+            Some(json!({ "model": "alex-code", "messages": [{ "role": "user", "content": "hi" }] })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let chat: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(chat["object"], "chat.completion");
+        assert_eq!(chat["model"], "alex-code");
+        assert_eq!(chat["choices"][0]["message"]["content"], "Chat JSON ok");
+        assert_eq!(chat["choices"][0]["message"]["reasoning_content"], "step1");
+        assert_eq!(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 20);
+
+        // 3. POST /v1/chat/completions (stream: true SSE)
+        let (code, sse) = tcp_http_raw(
+            http_addr,
+            "POST",
+            "/v1/chat/completions",
+            &handle.token,
+            Some(json!({ "model": "alex-fast", "stream": true, "messages": [{ "role": "user", "content": "hi" }] })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(sse.contains("\"object\":\"chat.completion.chunk\""));
+        assert!(sse.contains("Chat SSE ok"));
+        assert!(sse.contains("step2"));
+        assert!(sse.contains("data: [DONE]"));
+
+        // 4. POST /v1/responses (non-streaming JSON)
+        let (code, body) = tcp_http_raw(
+            http_addr,
+            "POST",
+            "/v1/responses",
+            &handle.token,
+            Some(json!({ "model": "alex-swarm", "input": "ping" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let resp: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp["object"], "response");
+        assert_eq!(resp["status"], "completed");
+        assert_eq!(resp["output_text"], "Responses JSON ok");
+        assert_eq!(resp["usage"]["input_tokens"], 40);
+
+        // 5. POST /v1/responses (stream: true SSE)
+        let (code, sse) = tcp_http_raw(
+            http_addr,
+            "POST",
+            "/v1/responses",
+            &handle.token,
+            Some(json!({ "model": "alex-swarm", "stream": true, "input": "ping" })),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(sse.contains("event: response.created"));
+        assert!(sse.contains("event: response.reasoning_summary_text.delta"));
+        assert!(sse.contains("event: response.output_text.delta"));
+        assert!(sse.contains("Responses SSE ok"));
+        assert!(sse.contains("event: response.completed"));
+        assert!(sse.contains("data: [DONE]"));
+
+        // 6. Health & status report runtime_mode = "app-server"
+        let (code, body) = tcp_http_raw(http_addr, "GET", "/v1/status", &handle.token, None).await;
+        assert_eq!(code, 200);
+        let st: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["agent"]["runtime_mode"], "app-server");
+        assert_eq!(st["telemetry"]["turns"], 4);
+
+        let _ = shutdown_tx.send(true);
+        handle.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

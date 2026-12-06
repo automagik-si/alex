@@ -25,6 +25,7 @@ use alex_agentd::auth::{
     save_credentials, save_direct_api_key,
 };
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
+use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon};
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
 use alex_harness::session_log::default_sessions_root;
@@ -66,7 +67,10 @@ async fn main() -> Result<()> {
         }
         Some("login") => return run_login(&args[1..]).await,
         Some("whoami") => return run_whoami(&args[1..]),
+        Some("auth") if args.get(1).map(String::as_str) == Some("status") => return run_whoami(&args[2..]),
         Some("logout") => return run_logout(&args[1..]),
+        Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
+        Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
         Some("stop") => {
             let status = std::process::Command::new("msb").args(["stop", vm::VM_NAME]).status()?;
             std::process::exit(status.code().unwrap_or(1));
@@ -87,6 +91,8 @@ fn print_help() {
            alex whoami [--json]\n  \
            alex logout\n  \
            alex models [--base-url URL] [--json]\n  \
+           alex app-server [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--no-lifeline]\n  \
+           alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n  \
            alex [run] [OPTIONS] [PROMPT]\n  \
            alex tui [--restart]\n  \
            alex stop\n\n\
@@ -363,6 +369,7 @@ fn run_whoami(raw: &[String]) -> Result<()> {
     if as_json {
         let out = serde_json::json!({
             "authenticated": authenticated,
+            "loggedIn": authenticated,
             "source": source,
             "api_key_masked": masked_key,
             "user_id": user_id,
@@ -469,6 +476,137 @@ async fn run_models(raw: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir().context("current dir")?;
+    let default_runtime = alex_deploy::data_dir().join(mode.as_str());
+    let mut runtime_dir: Option<PathBuf> = None;
+    let mut socket_path: Option<PathBuf> = None;
+    let mut listen_addr: Option<std::net::SocketAddr> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut observer_file: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut work_cwd: Option<PathBuf> = None;
+    let mut base_url: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut thinking: Option<ThinkingLevel> = None;
+    let mut api_key_env: Option<String> = None;
+    let mut max_tokens: Option<u32> = None;
+    let mut context_window: Option<u32> = None;
+    let mut max_turns: Option<u64> = None;
+    let mut enable_tools = true;
+    // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
+    let mut lifeline_stdin = mode == ServerMode::AppServer;
+    let mut allow_unauthenticated = false;
+    let cmd_name = mode.as_str();
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  \
+                       alex {cmd_name} [OPTIONS]\n\n\
+                     Run the Alex Harness OpenAI-compatible HTTP/JSON/SSE + protocol v2 runtime\n\
+                     (native /v1/models, /v1/chat/completions, /v1/responses, /v1/status, /v1/answer-with).\n\n\
+                     OPTIONS:\n  \
+                       --listen <ADDR>        Optional loopback TCP HTTP listener (e.g. 127.0.0.1:0 or 127.0.0.1:8787)\n  \
+                       --runtime-dir <DIR>    Base 0700 runtime directory\n  \
+                       --socket <PATH>        Control Unix socket path (0600; default: <runtime-dir>/control.sock)\n  \
+                       --token-file <PATH>    Bearer token file path (0600; default: <runtime-dir>/token)\n  \
+                       --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
+                       --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
+                       --cwd <DIR>            Workspace directory for coding tools (default: current dir)\n  \
+                       -m, --model <ID>       Initial Alex model (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+                       --thinking <LEVEL>     off | low | high | xhigh (default: high)\n  \
+                       --base-url <URL>       Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
+                       --api-key-env <VAR>    Env var holding API key\n  \
+                       --max-tokens <N>       Override max completion tokens\n  \
+                       --context-window <N>   Override model context window\n  \
+                       --max-turns <N>        Max agent turns per submitted prompt\n  \
+                       --no-tools             Disable workspace coding tools\n  \
+                       --lifeline-stdin       Shut down cleanly when stdin hits EOF (default on for app-server)\n  \
+                       --no-lifeline          Keep running even if stdin is closed\n  \
+                       --allow-unauthenticated Allow requests without API key (for local testing)"
+                );
+                return Ok(());
+            }
+            "--listen" => {
+                let raw_addr = next(&mut i, arg)?;
+                let parsed: std::net::SocketAddr = raw_addr.parse().with_context(|| format!("--listen must be ip:port, got {raw_addr}"))?;
+                if !parsed.ip().is_loopback() {
+                    bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
+                }
+                listen_addr = Some(parsed);
+            }
+            "--runtime-dir" => runtime_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--socket" => socket_path = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--base-url" => base_url = Some(next(&mut i, arg)?),
+            "-m" | "--model" => model = Some(next(&mut i, arg)?),
+            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
+            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
+            "--max-tokens" => max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
+            "--context-window" => context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
+            "--max-turns" => max_turns = Some(next(&mut i, arg)?.parse().context("--max-turns must be u64")?),
+            "--no-tools" => enable_tools = false,
+            "--lifeline-stdin" => lifeline_stdin = true,
+            "--no-lifeline" => lifeline_stdin = false,
+            "--allow-unauthenticated" => allow_unauthenticated = true,
+            other => bail!("unknown flag for {cmd_name}: {other} (see `alex {cmd_name} --help`)"),
+        }
+        i += 1;
+    }
+
+    let rt_dir = runtime_dir.unwrap_or(default_runtime);
+    let mut cfg = DaemonConfig::from_defaults(rt_dir, work_cwd.unwrap_or(cwd));
+    cfg.mode = mode;
+    cfg.listen_addr = listen_addr;
+    if let Some(p) = socket_path {
+        cfg.socket_path = p;
+    }
+    if let Some(p) = token_file {
+        cfg.token_file = p;
+    }
+    if let Some(p) = observer_file {
+        cfg.observer_file = p;
+    }
+    if let Some(p) = data_dir {
+        cfg.data_dir = p;
+    }
+    if let Some(u) = base_url {
+        cfg.base_url = u;
+    }
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(t) = thinking {
+        cfg.thinking = t;
+    }
+    cfg.api_key_env = api_key_env;
+    if max_tokens.is_some() {
+        cfg.max_tokens = max_tokens;
+    }
+    if context_window.is_some() {
+        cfg.context_window = context_window;
+    }
+    if let Some(mt) = max_turns {
+        cfg.max_turns = mt;
+    }
+    cfg.enable_tools = enable_tools;
+    cfg.lifeline_stdin = lifeline_stdin;
+    cfg.allow_unauthenticated = allow_unauthenticated;
+
+    run_daemon(cfg).await
 }
 
 async fn run_headless(raw: &[String]) -> Result<()> {

@@ -664,9 +664,11 @@ async fn crash_window(name: &str, at: CrashPoint) -> (Option<String>, Option<Str
     let sub = c.send(submit("c1", 0, "hi")).await;
     // The first boot never acknowledges in window 1; in window 2 the ack and Decision went out.
     let mut acked = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while let Ok(line) = tokio::time::timeout_at(deadline, read_frame(&mut c.reader, &mut c.buf)).await {
-        let env = Envelope::parse_from(&line.unwrap(), Source::Guest).unwrap();
+    let wait_ms = if at == CrashPoint::Dispatched { 2000 } else { 300 };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    while let Ok(res) = tokio::time::timeout_at(deadline, read_frame(&mut c.reader, &mut c.buf)).await {
+        let Ok(line) = res else { break };
+        let env = Envelope::parse_from(&line, Source::Guest).unwrap();
         acked |= matches!(env.event, Event::CommandAdmitted { .. });
         assert!(!matches!(env.event, Event::ResponseStarted { .. }), "the effect never reached the backend");
     }

@@ -37,3 +37,36 @@ jobs:
 
       - name: Cargo test (workspace)
         run: cargo test --workspace
+
+  alex-harness-dsh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.94.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: plugins/alex-harness-dsh/package-lock.json
+
+      - name: Build alex binary for cross-language E2E
+        run: cargo build -p alex-harness --bin alex
+
+      - name: Install plugin dependencies
+        working-directory: plugins/alex-harness-dsh
+        run: npm ci
+
+      - name: Verify committed client.js matches esbuild output
+        working-directory: plugins/alex-harness-dsh
+        run: npm run build:check
+
+      - name: Run plugin E2E, bot, and PR #5 redaction test suite
+        working-directory: plugins/alex-harness-dsh
+        run: npm test
