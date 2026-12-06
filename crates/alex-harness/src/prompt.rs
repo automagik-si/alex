@@ -66,8 +66,8 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
         s.push_str(
             "\n\nMandatory Visual QC:\n\
              1. Render checkpoint PNG shots (e.g. `realism-bench shot --t ...`, including off-rail angles) after editing visual/scene code.\n\
-             2. Call `view_image` directly on the fresh rendered PNG files to inspect real lossless pixels and fix any dark frames, broken geometry, lighting/tone-mapping glitches, or missing reflections/transmission.\n\
-             3. When using Three.js `EffectComposer` with `OutputPass`, avoid duplicate `#include <tonemapping_fragment>` / `#include <colorspace_fragment>` inside custom `ShaderMaterial`s that already render into the composer.\n\
+             2. Call `view_image` on the fresh rendered PNGs and use `zoom_image` (normalized 0..1000 bbox) whenever fine details (droplets, glass refraction, aliasing, banding, reflections) need lossless pixel-level inspection.\n\
+             3. When using Three.js `EffectComposer` with `OutputPass`, avoid duplicate `#include <tonemapping_fragment>` / `#include <colorspace_fragment>` inside custom `ShaderMaterial`s that already render into the composer, and verify physical glass/liquid transmission stays intact.\n\
              4. Run `realism-bench check` after your final edit and confirm exit_code=0.\n\
              5. Time-box debugging: cap any single bisect to at most 5 turns, never leave temporary diagnostic bypasses active, and reserve your final 10 turns for holistic polish and a clean final check.",
         );

@@ -105,7 +105,8 @@ fn print_help() {
            --cwd <DIR>              Workspace directory (default: current dir)\n  \
            --sessions-dir <DIR>     Session JSONL output root (default: ~/.alex-harness/sessions)\n  \
            --output-json <PATH>     Write structured RunReport JSON to file\n  \
-           --visual-qc              Enforce fresh lossless PNG inspection + completion check before finishing\n  \
+           --visual-qc              Enforce fresh lossless PNG inspection + completion check + Visual Verifier\n  \
+           --no-visual-verifier     Disable the fresh-context Visual Verifier side query even with --visual-qc\n  \
            --check-cmd <CMD>        Explicit completion check command run by the harness before finishing\n  \
            --no-tools               Single-turn completion mode (Unfold Bench / Open AA-Mirror)\n  \
            --no-subagents           Disable parallel spawn_agent tool\n  \
@@ -134,6 +135,7 @@ struct HeadlessArgs {
     sessions_dir: Option<PathBuf>,
     output_json: Option<PathBuf>,
     visual_qc: bool,
+    no_visual_verifier: bool,
     check_cmd: Option<String>,
     enable_tools: bool,
     enable_subagents: bool,
@@ -186,6 +188,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         sessions_dir: None,
         output_json: None,
         visual_qc: false,
+        no_visual_verifier: false,
         check_cmd: None,
         enable_tools: true,
         enable_subagents: true,
@@ -222,6 +225,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--sessions-dir" => out.sessions_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--output-json" => out.output_json = Some(PathBuf::from(next(&mut i, arg)?)),
             "--visual-qc" => out.visual_qc = true,
+            "--no-visual-verifier" => out.no_visual_verifier = true,
             "--check-cmd" => out.check_cmd = Some(next(&mut i, arg)?),
             "--no-tools" => {
                 out.enable_tools = false;
@@ -529,6 +533,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
+        visual_verifier: parsed.visual_qc && !parsed.no_visual_verifier,
         check_cmd: parsed.check_cmd,
         in_realism_bench,
         max_turns: parsed.max_turns,

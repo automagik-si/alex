@@ -138,11 +138,22 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
+/// Per-request wire overrides (used for anti-spiral effort step-down, thinking-off Visual Verifier,
+/// and thinking-off Stage-2 compaction without mutating the shared client config).
+#[derive(Debug, Clone, Default)]
+pub struct RequestOverrides {
+    pub thinking_override: Option<ThinkingLevel>,
+    pub temperature_override: Option<f64>,
+    pub max_tokens_override: Option<u32>,
+    pub disable_tools: bool,
+}
+
 /// Per-call retry and budget controls for `stream_turn_with_opts`.
 #[derive(Debug, Clone)]
 pub struct StreamTurnOpts {
     pub known_input_tokens: Option<u64>,
     pub context_window_override: Option<u32>,
+    pub overrides: RequestOverrides,
     /// When `true` (headless agent loop), mid-stream drops and incomplete streams (no `finish_reason`
     /// and no `[DONE]`) are replayed cleanly within the retry budget. When `false` (`alex-agentd`
     /// live streaming), never replays once deltas were emitted.
@@ -158,6 +169,7 @@ impl Default for StreamTurnOpts {
         Self {
             known_input_tokens: None,
             context_window_override: None,
+            overrides: RequestOverrides::default(),
             replay_after_deltas: true,
             max_transient_attempts: MAX_TRANSIENT_RETRIES,
             retry_base_delay: Duration::from_millis(DEFAULT_RETRY_BASE_MS),
@@ -774,37 +786,64 @@ impl TurnResult {
 
 /// Build the exact OpenAI Chat Completions wire payload with Qwen4 sampling + Full-Think replay.
 pub fn build_request_body(cfg: &AlexLlmConfig, messages: &[ChatMessage], tools: &[ToolDef], stream: bool) -> Value {
+    build_request_body_with_overrides(cfg, messages, tools, stream, &RequestOverrides::default())
+}
+
+/// Build the OpenAI Chat Completions wire payload applying optional per-request `RequestOverrides`.
+/// Guarantees `chat_template_kwargs.reasoning_effort` is ALWAYS explicitly set (`off|low|high|xhigh`).
+pub fn build_request_body_with_overrides(
+    cfg: &AlexLlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolDef],
+    stream: bool,
+    overrides: &RequestOverrides,
+) -> Value {
+    let mut effective_cfg = cfg.clone();
+    if let Some(level) = overrides.thinking_override {
+        effective_cfg = effective_cfg.with_thinking(level);
+    }
+    if let Some(temp) = overrides.temperature_override {
+        effective_cfg.sampling.temperature = temp;
+    }
+    if let Some(mt) = overrides.max_tokens_override {
+        effective_cfg.max_tokens = mt;
+    }
+    let effective_tools: &[ToolDef] = if overrides.disable_tools { &[] } else { tools };
+
     let wire_msgs: Vec<Value> = messages.iter().map(ChatMessage::to_wire_json).collect();
     let mut obj = serde_json::Map::new();
-    obj.insert("model".into(), json!(cfg.model));
+    obj.insert("model".into(), json!(effective_cfg.model));
     obj.insert("messages".into(), Value::Array(wire_msgs));
     obj.insert("stream".into(), json!(stream));
     if stream {
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    obj.insert("max_tokens".into(), json!(cfg.max_tokens));
-    obj.insert("store".into(), json!(cfg.store));
-    obj.insert("temperature".into(), json!(cfg.sampling.temperature));
-    obj.insert("top_p".into(), json!(cfg.sampling.top_p));
-    obj.insert("top_k".into(), json!(cfg.sampling.top_k));
-    if let Some(pp) = cfg.sampling.presence_penalty {
+    obj.insert("max_tokens".into(), json!(effective_cfg.max_tokens));
+    obj.insert("store".into(), json!(effective_cfg.store));
+    obj.insert("temperature".into(), json!(effective_cfg.sampling.temperature));
+    obj.insert("top_p".into(), json!(effective_cfg.sampling.top_p));
+    obj.insert("top_k".into(), json!(effective_cfg.sampling.top_k));
+    if let Some(pp) = effective_cfg.sampling.presence_penalty {
         obj.insert("presence_penalty".into(), json!(pp));
     }
-    if let Some(effort) = cfg.sampling.reasoning_effort {
+    if let Some(effort) = effective_cfg.sampling.reasoning_effort {
         obj.insert("reasoning_effort".into(), json!(effort));
     }
     let mut ctk = serde_json::Map::new();
-    ctk.insert("enable_thinking".into(), json!(cfg.sampling.enable_thinking));
+    ctk.insert("enable_thinking".into(), json!(effective_cfg.sampling.enable_thinking));
     // Empirical SGLang Qwen4 Jinja contract (H2): `chat_template_kwargs.reasoning_effort`
-    // accepts ONLY `off | low | high | xhigh` (never `medium`, which raises a Jinja exception).
-    let ctk_effort = cfg.sampling.reasoning_effort.unwrap_or("off");
+    // is ALWAYS explicitly set to `off | low | high | xhigh` (never omitted, never `medium`).
+    let ctk_effort = effective_cfg.sampling.reasoning_effort.unwrap_or("off");
     ctk.insert("reasoning_effort".into(), json!(ctk_effort));
-    if cfg.sampling.enable_thinking {
-        ctk.insert("preserve_thinking".into(), json!(cfg.sampling.preserve_thinking));
+    if effective_cfg.sampling.enable_thinking {
+        ctk.insert("preserve_thinking".into(), json!(effective_cfg.sampling.preserve_thinking));
     }
     obj.insert("chat_template_kwargs".into(), Value::Object(ctk));
-    if !tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(tools.iter().map(ToolDef::to_wire_json).collect()));
+    if !effective_tools.is_empty() {
+        obj.insert(
+            "tools".into(),
+            Value::Array(effective_tools.iter().map(ToolDef::to_wire_json).collect()),
+        );
         obj.insert("tool_choice".into(), json!("auto"));
     }
     Value::Object(obj)
@@ -1072,17 +1111,25 @@ impl AlexLlmClient {
         let url = self.config.chat_completions_url();
         let headers = self.auth_headers()?;
         let ctx_win = opts.context_window_override.unwrap_or(self.config.context_window);
-        let est_input = estimate_messages_tokens(messages, tools).max(opts.known_input_tokens.unwrap_or(0));
-        let mut effective_max_tokens = clamp_max_tokens(self.config.max_tokens, ctx_win, est_input);
+        let effective_tools: &[ToolDef] = if opts.overrides.disable_tools { &[] } else { tools };
+        let est_input = estimate_messages_tokens(messages, effective_tools).max(opts.known_input_tokens.unwrap_or(0));
+        let configured_mt = opts.overrides.max_tokens_override.unwrap_or(self.config.max_tokens);
+        let mut effective_max_tokens = clamp_max_tokens(configured_mt, ctx_win, est_input);
         let mut shrink_retries = 0usize;
         let mut transient_retries = 0u64;
         let has_images = messages_have_images(messages);
         let overall_started = Instant::now();
 
         loop {
-            let mut turn_cfg = self.config.clone();
-            turn_cfg.max_tokens = effective_max_tokens;
-            let body_bytes = serde_json::to_vec(&build_request_body(&turn_cfg, messages, tools, true))?;
+            let mut turn_overrides = opts.overrides.clone();
+            turn_overrides.max_tokens_override = Some(effective_max_tokens);
+            let body_bytes = serde_json::to_vec(&build_request_body_with_overrides(
+                &self.config,
+                messages,
+                tools,
+                true,
+                &turn_overrides,
+            ))?;
             let attempt_started = Instant::now();
 
             let mut resp = match self.http.post(&url).headers(headers.clone()).body(body_bytes).send().await {

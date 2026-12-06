@@ -21,6 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::image_ops::crop_and_zoom_png;
+
 const DEFAULT_READ_LIMIT: usize = 250;
 const MAX_READ_LIMIT: usize = 1000;
 const BASH_SPILL_BYTES: usize = 16 * 1024;
@@ -105,11 +107,12 @@ impl ToolContext {
             "grep" => self.tool_grep(&args).await,
             "glob" => self.tool_glob(&args),
             "view_image" => self.tool_view_image(&args),
+            "zoom_image" => self.tool_zoom_image(&args),
             "spawn_agent" => Err(anyhow!(
-                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image"
+                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image, zoom_image"
             )),
             other => Err(anyhow!(
-                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image"
+                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, zoom_image"
             )),
         };
         match res {
@@ -187,6 +190,44 @@ impl ToolContext {
             mutated_workspace: false,
             realism_check_passed: false,
             attached_png: Some((raw_path.to_string(), png)),
+        })
+    }
+
+    fn tool_zoom_image(&self, args: &Value) -> Result<ToolOutcome> {
+        let raw_path = str_field(args, &["path", "file_path", "image_path"]).context("missing string field 'path'")?;
+        let x1 = arg_u64(args, "x1").context("missing integer field 'x1' (0..=1000)")? as u32;
+        let y1 = arg_u64(args, "y1").context("missing integer field 'y1' (0..=1000)")? as u32;
+        let x2 = arg_u64(args, "x2").context("missing integer field 'x2' (0..=1000)")? as u32;
+        let y2 = arg_u64(args, "y2").context("missing integer field 'y2' (0..=1000)")? as u32;
+        let scale = arg_u64(args, "scale").unwrap_or(2) as u32;
+
+        let path = self.resolve_readable(raw_path)?;
+        let bytes = std::fs::read(&path).with_context(|| format!("reading PNG {raw_path}"))?;
+        let zoomed = crop_and_zoom_png(&bytes, x1, y1, x2, y2, scale)?;
+        let png = match &self.media {
+            Some(store) => store.put_png(&zoomed.png_bytes).with_context(|| format!("storing zoomed PNG {raw_path}"))?,
+            None => StoredPng::from_bytes(zoomed.png_bytes).map_err(|e| anyhow!("{raw_path}: {e}"))?,
+        };
+        let label = format!("{raw_path}#zoom({x1},{y1}-{x2},{y2}@{}x)", zoomed.scale);
+        let meta = json!({
+            "status": "zoomed_png",
+            "path": raw_path,
+            "src_width": zoomed.src_width,
+            "src_height": zoomed.src_height,
+            "crop_px": [zoomed.crop_x, zoomed.crop_y, zoomed.crop_w, zoomed.crop_h],
+            "width": png.width,
+            "height": png.height,
+            "scale": zoomed.scale,
+            "bytes": png.bytes,
+            "sha256": png.sha256,
+            "note": "Nearest-neighbor 32px-aligned lossless PNG crop attached inline."
+        });
+        Ok(ToolOutcome {
+            output: meta.to_string(),
+            ok: true,
+            mutated_workspace: false,
+            realism_check_passed: false,
+            attached_png: Some((label, png)),
         })
     }
 
@@ -473,6 +514,22 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
                     "path": { "type": "string", "description": "Path to a `.png` file (e.g. from `realism-bench shot`)." }
                 },
                 "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "zoom_image".into(),
+            description: "Crop a normalized 0..1000 region of a PNG and nearest-neighbor zoom it (aligned to Qwen4VL's 32x32px patch grid) to inspect fine pixel artifacts, droplets, reflections, aliasing, or banding losslessly.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a `.png` file." },
+                    "x1": { "type": "integer", "description": "Left edge in 0..1000 normalized image coordinates." },
+                    "y1": { "type": "integer", "description": "Top edge in 0..1000 normalized image coordinates." },
+                    "x2": { "type": "integer", "description": "Right edge in 0..1000 normalized image coordinates (x2 > x1)." },
+                    "y2": { "type": "integer", "description": "Bottom edge in 0..1000 normalized image coordinates (y2 > y1)." },
+                    "scale": { "type": "integer", "description": "Nearest-neighbor integer zoom factor 1..4 (default 2)." }
+                },
+                "required": ["path", "x1", "y1", "x2", "y2"]
             }),
         },
     ];
