@@ -44,6 +44,7 @@ legacy-microvm = ["dep:microsandbox", "dep:alex-deploy"]
 alex-protocol.workspace = true
 alex-agentd = { path = "../alex-agentd" }
 alex-tasks = { path = "../alex-tasks" }
+alex-tui = { path = "../alex-tui" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "process", "io-std"] }
 serde.workspace = true

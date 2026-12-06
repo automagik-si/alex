@@ -12,6 +12,7 @@
 //!   alex tui [--restart]   legacy microVM TUI attach
 //!   alex stop              stop the legacy microVM
 
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 #[cfg(feature = "legacy-microvm")]
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon};
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
 use alex_harness::session_log::default_sessions_root;
+use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
 use alex_protocol::utc_ms;
 #[cfg(feature = "legacy-microvm")]
 use alex_protocol::io::read_frame;
@@ -86,7 +88,19 @@ async fn main() -> Result<()> {
             println!("alex {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        None | Some("-h") | Some("--help") | Some("help") => {
+        Some("-h") | Some("--help") | Some("help") => {
+            print_help();
+            return Ok(());
+        }
+        None => {
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                return run_tui(&[]).await;
+            }
+            let mut piped = String::new();
+            let _ = std::io::stdin().read_to_string(&mut piped);
+            if !piped.trim().is_empty() {
+                return run_headless(&["-p".to_string(), piped]).await;
+            }
             print_help();
             return Ok(());
         }
@@ -116,7 +130,7 @@ fn print_help() {
            alex app-server [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--no-lifeline]\n  \
            alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n  \
            alex [run] [OPTIONS] [PROMPT]\n  \
-           alex tui [--restart]\n  \
+           alex [tui] [OPTIONS]          interactive inline Ratatui TUI (default on interactive TTY)\n  \
            alex stop\n\n\
          RUN OPTIONS:\n  \
            -m, --model <ID>         Model alias or ID (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
@@ -712,15 +726,70 @@ fn run_stop_cmd() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "legacy-microvm"))]
-async fn run_tui(_args: &[String]) -> Result<()> {
-    println!("Legacy microVM TUI is disabled (Arca owns sandboxing).");
-    println!("Use `alex app-server` with Automagik, or `alex \"<prompt>\"` for headless runs.");
-    Ok(())
+async fn run_tui(args: &[String]) -> Result<()> {
+    #[cfg(feature = "legacy-microvm")]
+    if args.iter().any(|a| a == "--legacy-vm" || a == "--restart") {
+        return run_legacy_vm_tui(args).await;
+    }
+
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!(
+            "USAGE:\n  \
+               alex [tui] [OPTIONS]\n\n\
+             Interactive Codex-grade inline Ratatui terminal shell for the Alex harness.\n\
+             Uses native terminal scrollback (no alt-screen), fuzzy @file picker, streaming\n\
+             markdown, colored unified diffs, collapsible Qwen4 reasoning drawer (Ctrl+T),\n\
+             and live /model & /thinking pickers.\n\n\
+             OPTIONS:\n  \
+               -m, --model <ID>         Model alias or ID (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+               --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
+               --api-key-env <VAR>      Env var holding API key\n  \
+               --thinking, --effort <L> off | low | high | xhigh (default: high)\n  \
+               --max-tokens <N>         Max completion tokens per turn\n  \
+               --context-window <N>     Model context window\n  \
+               --max-turns <N>          Max agent turns per prompt (default: {DEFAULT_MAX_TURNS})\n  \
+               --max-parallel <N>       Max concurrent subagent workers (default: {DEFAULT_MAX_PARALLEL})\n  \
+               --cwd <DIR>              Workspace directory (default: current dir)\n  \
+               --sessions-dir <DIR>     Session JSONL output root\n  \
+               --system <TEXT>          Override system prompt\n  \
+               --visual-qc              Enable Visual QC gating\n  \
+               --no-tools               Disable local workspace coding tools\n  \
+               --no-subagents           Disable parallel spawn_agent tool"
+        );
+        return Ok(());
+    }
+
+    let parsed = parse_headless_args(args)?;
+    let workspace = match parsed.cwd {
+        Some(d) => d,
+        None => std::env::current_dir().context("current dir")?,
+    };
+    let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
+    let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
+    if let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
+    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
+
+    launch_interactive_tui(TuiSessionOptions {
+        llm,
+        workspace,
+        sessions_root,
+        system_prompt: parsed.system,
+        enable_tools: parsed.enable_tools,
+        enable_subagents: parsed.enable_subagents,
+        visual_qc: parsed.visual_qc,
+        max_turns: parsed.max_turns,
+        max_parallel: parsed.max_parallel,
+    })
+    .await
 }
 
 #[cfg(feature = "legacy-microvm")]
-async fn run_tui(args: &[String]) -> Result<()> {
+async fn run_legacy_vm_tui(args: &[String]) -> Result<()> {
     let restart = args.iter().any(|a| a == "--restart");
     // A controller-managed rth-core (after the council/27 migration) runs the recorded artifact,
     // so the legacy build-output dir is not required then.

@@ -10,6 +10,7 @@ pub mod host;
 pub mod live_view;
 pub mod session_log;
 pub mod tools;
+pub mod tui_session;
 pub mod voice;
 #[cfg(target_os = "macos")]
 pub mod vpio;
