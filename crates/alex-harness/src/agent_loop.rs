@@ -56,6 +56,10 @@ pub struct RunConfig {
     pub enable_subagents: bool,
     pub visual_qc: bool,
     pub visual_verifier: bool,
+    /// When true (default in `alex run`), inject a single non-blocking `<verification_reminder>`
+    /// if the agent edits files and tries to finish without a subsequent passing `bash` check
+    /// (Lab Job 37 P1-5; ignored when strict `--check-cmd`/`--visual-qc` gate is already active).
+    pub verify_after_edit: bool,
     pub check_cmd: Option<String>,
     pub in_realism_bench: bool,
     pub max_turns: u64,
@@ -199,6 +203,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             enable_tools: cfg.enable_tools,
             allow_subagents: cfg.enable_tools && cfg.enable_subagents,
             shared_tool_schema: cfg.enable_tools && cfg.enable_subagents,
+            verify_after_edit: cfg.verify_after_edit,
             gate: gate_cfg,
             verifier: verifier_cfg,
             max_turns: cfg.max_turns.max(1),
@@ -355,6 +360,8 @@ pub(crate) struct LoopOpts {
     /// all workers share 100% byte-identical tool schemas in RadixAttention (Lab Job 37 P1-2);
     /// runtime execution still guards `spawn_agent` strictly via `allow_subagents`.
     pub shared_tool_schema: bool,
+    /// Non-blocking verification reminder when workspace files were edited without a subsequent passing bash check (P1-5).
+    pub verify_after_edit: bool,
     pub gate: GateConfig,
     pub verifier: VerifierConfig,
     pub max_turns: u64,
@@ -441,6 +448,14 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut effective_ctx_window = client.config.context_window;
     let mut transport_retries: u64 = 0;
     let mut media_degraded = false;
+    // P1-5 non-blocking verification, stuck-failure, and turn-budget trackers (append-only, never hard-stop).
+    let mut unverified_edit_epoch: u64 = 0;
+    let mut last_verified_epoch: u64 = 0;
+    let mut last_reminded_epoch: u64 = 0;
+    let mut verification_reminders_sent: u32 = 0;
+    let mut last_fail_sig: Option<(String, u64, u64)> = None;
+    let mut consecutive_fail_streak: u32 = 0;
+    let mut budget_notice_sent = false;
 
     for turn in 1..=opts.max_turns {
         turns = turn;
@@ -666,6 +681,38 @@ pub(crate) fn run_loop_on_messages<'a>(
                 final_reasoning = result.reasoning_content.clone();
             }
             status = exhausted_status.to_string();
+            // P1-5: Non-blocking `verified_after_last_edit` reminder for hidden-verifier benchmarks
+            // (e.g. Terminal-Bench / SWE-bench where `--check-cmd` is not passed). Never blocks or loops:
+            // fires at most once per unique edit epoch (capped at 2 per run) and preserves KV prefix.
+            if opts.verify_after_edit
+                && opts.enable_tools
+                && !gate.config.enabled
+                && unverified_edit_epoch > last_verified_epoch
+                && unverified_edit_epoch > last_reminded_epoch
+                && verification_reminders_sent < 2
+                && turn < opts.max_turns
+            {
+                last_reminded_epoch = unverified_edit_epoch;
+                verification_reminders_sent += 1;
+                log.write_record(&json!({
+                    "type": "verification_reminder",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "edit_epoch": unverified_edit_epoch,
+                    "attempt": verification_reminders_sent,
+                }));
+                let msg = format_user_turn_with_context(
+                    &[format!(
+                        "<verification_reminder attempt=\"{verification_reminders_sent}/2\">\n\
+                         Workspace files were modified without a subsequent passing `bash` verification (`exit_code=0`).\n\
+                         </verification_reminder>"
+                    )],
+                    "Before concluding, run a decisive end-to-end verification command checking every requirement, output path, format, and edge case in the task. If no runtime check applies, inspect the final outputs on disk and then conclude.",
+                );
+                messages.push(ChatMessage::user_text(msg));
+                continue;
+            }
+
             break;
         }
 
@@ -817,6 +864,38 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                 }
             }
+            // P1-5: Non-blocking `verified_after_last_edit` reminder for hidden-verifier benchmarks
+            // (e.g. Terminal-Bench / SWE-bench where `--check-cmd` is not passed). Never blocks or loops:
+            // fires at most once per unique edit epoch (capped at 2 per run) and preserves KV prefix.
+            if opts.verify_after_edit
+                && opts.enable_tools
+                && !gate.config.enabled
+                && unverified_edit_epoch > last_verified_epoch
+                && unverified_edit_epoch > last_reminded_epoch
+                && verification_reminders_sent < 2
+                && turn < opts.max_turns
+            {
+                last_reminded_epoch = unverified_edit_epoch;
+                verification_reminders_sent += 1;
+                log.write_record(&json!({
+                    "type": "verification_reminder",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "edit_epoch": unverified_edit_epoch,
+                    "attempt": verification_reminders_sent,
+                }));
+                let msg = format_user_turn_with_context(
+                    &[format!(
+                        "<verification_reminder attempt=\"{verification_reminders_sent}/2\">\n\
+                         Workspace files were modified without a subsequent passing `bash` verification (`exit_code=0`).\n\
+                         </verification_reminder>"
+                    )],
+                    "Before concluding, run a decisive end-to-end verification command checking every requirement, output path, format, and edge case in the task. If no runtime check applies, inspect the final outputs on disk and then conclude.",
+                );
+                messages.push(ChatMessage::user_text(msg));
+                continue;
+            }
+
             break;
         }
 
@@ -950,6 +1029,11 @@ pub(crate) fn run_loop_on_messages<'a>(
             if tc.name == "edit" {
                 edit_stats.record(out.ok, out.match_kind, out.error_class);
             }
+            if out.ok && out.mutated_workspace {
+                unverified_edit_epoch = unverified_edit_epoch.saturating_add(1);
+            } else if tc.name == "bash" && out.ok {
+                last_verified_epoch = unverified_edit_epoch;
+            }
             let png_sha = out.attached_png.as_ref().map(|(_, p)| p.sha256.clone());
             log.record_tool_result(
                 turn,
@@ -972,10 +1056,41 @@ pub(crate) fn run_loop_on_messages<'a>(
             if !out.attached_media.is_empty() {
                 pending_media.extend(out.attached_media);
             }
+            let mut tool_content = out.output;
+            if out.ok {
+                last_fail_sig = None;
+                consecutive_fail_streak = 0;
+            } else {
+                let err_head = first_error_line(&tool_content);
+                let sig = (tc.name.clone(), fnv1a_64(tc.arguments.as_bytes()), fnv1a_64(err_head.as_bytes()));
+                if last_fail_sig.as_ref() == Some(&sig) {
+                    consecutive_fail_streak += 1;
+                } else {
+                    last_fail_sig = Some(sig);
+                    consecutive_fail_streak = 1;
+                }
+                // P1-5: Remind with fresh factual context on 3x repeated identical failure — NEVER hard-stop!
+                if consecutive_fail_streak >= 3 && consecutive_fail_streak % 3 == 0 {
+                    log.write_record(&json!({
+                        "type": "stuck_hint",
+                        "ts_utc_ms": utc_ms(),
+                        "turn": turn,
+                        "tool": tc.name,
+                        "streak": consecutive_fail_streak,
+                    }));
+                    tool_content.push_str(&format!(
+                        "\n\n<stuck_hint tool=\"{}\" streak=\"{consecutive_fail_streak}\">\n\
+                         This exact `{}` call has failed {consecutive_fail_streak} consecutive times with the same error.\n\
+                         Do not repeat the identical call again: inspect the current file contents, directory state, or command stderr directly and try a different approach.\n\
+                         </stuck_hint>",
+                        tc.name, tc.name
+                    ));
+                }
+            }
             let msg = ChatMessage::Tool {
                 tool_call_id: tc.id,
                 name: tc.name,
-                content: out.output,
+                content: tool_content,
             };
             *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&msg), &[]));
             messages.push(msg);
@@ -1014,6 +1129,17 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(media_msg);
         }
 
+        // P1-5: Non-blocking 10-turn budget notice on long runs so the agent finishes & verifies cleanly.
+        if opts.max_turns >= 25 && opts.max_turns.saturating_sub(turn) == 10 && !budget_notice_sent {
+            budget_notice_sent = true;
+            let notice = ChatMessage::user_text(format_user_turn_with_context(
+                &["<budget_notice remaining_turns=\"10\">\n10 turns remaining before max_turns.\n</budget_notice>".to_string()],
+                "Prioritize completing core requirements, verifying your final workspace state on disk, and delivering a concise final summary.",
+            ));
+            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&notice), &[]));
+            messages.push(notice);
+        }
+
         if turn == opts.max_turns {
             status = "max_turns_reached".to_string();
         }
@@ -1043,6 +1169,15 @@ pub(crate) fn run_loop_on_messages<'a>(
         turn_latencies,
     })
     })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option<(String, PathBuf, String)> {
@@ -1180,6 +1315,7 @@ async fn execute_spawn_agent(
                     enable_tools: true,
                     allow_subagents: false,
                     shared_tool_schema: true,
+                    verify_after_edit: false,
                     gate: GateConfig::disabled(),
                     verifier: VerifierConfig::disabled(),
                     max_turns,
@@ -1453,6 +1589,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: true,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: Some("grep -q 'export const x = 1' src/scene.js".into()),
             in_realism_bench: false,
             max_turns: 10,
@@ -1559,6 +1696,7 @@ mod tests {
             enable_subagents: true,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 6,
@@ -1682,6 +1820,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 6,
@@ -1768,6 +1907,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 4,
@@ -1834,6 +1974,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 10,
@@ -1927,6 +2068,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: Some("grep -q fixed scene.js".into()),
             in_realism_bench: true,
             max_turns: 8,
@@ -2129,6 +2271,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 4,
@@ -2222,6 +2365,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 6,
@@ -2287,6 +2431,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 4,
@@ -2419,6 +2564,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: true,
             visual_verifier: true,
+            verify_after_edit: false,
             check_cmd: Some("grep -q 'ok v' scene.js".into()),
             in_realism_bench: false,
             max_turns: 30,
@@ -2484,6 +2630,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: true,
             visual_verifier: true,
+            verify_after_edit: false,
             check_cmd: Some("grep -q 'ok v1' scene.js".into()),
             in_realism_bench: false,
             max_turns: 10,
@@ -2574,6 +2721,7 @@ mod tests {
             enable_subagents: false,
             visual_qc: false,
             visual_verifier: false,
+            verify_after_edit: false,
             check_cmd: None,
             in_realism_bench: false,
             max_turns: 12,
@@ -2586,6 +2734,162 @@ mod tests {
         server.await.unwrap();
         assert_eq!(report.status, "completed");
         assert!(report.turn_latencies.iter().all(|t| !t.compacted_before_turn));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_after_edit_reminds_once_without_blocking_when_bash_skipped_after_write() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-p15-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turn 1: model writes app.py
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"app.py\\\",\\\"content\\\":\\\"print(42)\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2: model tries to stop WITHOUT running bash verification!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote app.py.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Turn 3: harness injected non-blocking <verification_reminder> -> model runs python3 app.py!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req3 = read_body(&mut s).await;
+            let last3 = req3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(last3.contains("<verification_reminder attempt=\"1/2\">"), "expected P1-5 reminder: {last3}");
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"python3 app.py\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 4: after passing bash exit_code=0, model finishes cleanly!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s).await;
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Verified output 42.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "p15-verify".into(),
+            prompt: "Create app.py that prints 42.".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: true,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 8,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.turns, 4);
+        assert_eq!(report.final_answer, "Verified output 42.");
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"type\":\"verification_reminder\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn repeated_identical_tool_failures_inject_non_blocking_stuck_hint_without_hard_stop() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-p15-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("f.txt"), "actual content\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Turns 1..=3: model repeats the exact same failing edit 3 times in a row!
+            for i in 1..=3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_body(&mut s).await;
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"e{i}\",\"type\":\"function\",\"function\":{{\"name\":\"edit\",\"arguments\":\"{{\\\"path\\\":\\\"f.txt\\\",\\\"old_text\\\":\\\"MISSING\\\",\\\"new_text\\\":\\\"X\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                send_sse(&mut s, &sse).await;
+            }
+
+            // Turn 4: MUST NOT have hard-stopped! Tool result for e3 carries <stuck_hint> and model recovers cleanly!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req4 = read_body(&mut s).await;
+            let last_tool = req4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(
+                last_tool.contains("<stuck_hint tool=\"edit\" streak=\"3\">"),
+                "expected non-blocking stuck_hint on 3rd identical failure: {last_tool}"
+            );
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after stuck hint.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "p15-stuck".into(),
+            prompt: "Edit f.txt".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 8,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed", "P1-5 must NEVER hard-stop on repeated failures");
+        assert_eq!(report.turns, 4);
+        assert_eq!(report.final_answer, "Recovered after stuck hint.");
+        assert_eq!(report.edit_stats.failed, 3);
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"type\":\"stuck_hint\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

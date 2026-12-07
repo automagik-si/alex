@@ -256,6 +256,7 @@ pub async fn run_tui_backend(
                     enable_tools: opts.enable_tools,
                     allow_subagents: opts.enable_tools && opts.enable_subagents,
                     shared_tool_schema: opts.enable_tools && opts.enable_subagents,
+                    verify_after_edit: false,
                     gate: if opts.visual_qc {
                         GateConfig::for_run(opts.enable_tools, true, None, false)
                     } else {

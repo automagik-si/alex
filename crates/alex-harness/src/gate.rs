@@ -17,6 +17,8 @@ use tokio::process::Command;
 
 pub const DEFAULT_GATE_MAX_BLOCKS: u32 = 8;
 pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 180;
+/// Cap full-content hashing at 16 MiB so multi-GB datasets/checkpoints inside containers never stall digesting.
+const MAX_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -57,15 +59,23 @@ pub fn compute_workspace_digest(workspace: &Path) -> WorkspaceDigest {
     for (rel, full) in &files {
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
+        let mut file_len = 0u64;
         if let Ok(meta) = fs::metadata(full) {
+            file_len = meta.len();
             if let Ok(modified) = meta.modified()
                 && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
             {
-                newest_mtime_ms = newest_mtime_ms.max(dur.as_millis() as u64);
+                let ms = dur.as_millis() as u64;
+                newest_mtime_ms = newest_mtime_ms.max(ms);
+                if file_len > MAX_HASH_FILE_BYTES {
+                    hasher.update(ms.to_le_bytes());
+                }
             }
-            hasher.update(meta.len().to_le_bytes());
+            hasher.update(file_len.to_le_bytes());
         }
-        if let Ok(bytes) = fs::read(full) {
+        if file_len <= MAX_HASH_FILE_BYTES
+            && let Ok(bytes) = fs::read(full)
+        {
             hasher.update(&bytes);
         }
         hasher.update(b"\n");

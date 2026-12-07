@@ -189,6 +189,7 @@ struct HeadlessArgs {
     output_json: Option<PathBuf>,
     visual_qc: bool,
     no_visual_verifier: bool,
+    no_verify_reminder: bool,
     check_cmd: Option<String>,
     enable_tools: bool,
     enable_subagents: bool,
@@ -242,6 +243,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         output_json: None,
         visual_qc: false,
         no_visual_verifier: false,
+        no_verify_reminder: false,
         check_cmd: None,
         enable_tools: true,
         enable_subagents: true,
@@ -279,6 +281,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--output-json" => out.output_json = Some(PathBuf::from(next(&mut i, arg)?)),
             "--visual-qc" => out.visual_qc = true,
             "--no-visual-verifier" => out.no_visual_verifier = true,
+            "--no-verify-reminder" => out.no_verify_reminder = true,
             "--check-cmd" => out.check_cmd = Some(next(&mut i, arg)?),
             "--no-tools" => {
                 out.enable_tools = false;
@@ -1082,6 +1085,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
         visual_verifier: parsed.visual_qc && !parsed.no_visual_verifier,
+        verify_after_edit: !parsed.no_verify_reminder,
         check_cmd: parsed.check_cmd,
         in_realism_bench,
         max_turns: parsed.max_turns,
