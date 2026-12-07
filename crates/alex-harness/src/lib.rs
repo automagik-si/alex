@@ -19,6 +19,7 @@ pub mod host;
 pub mod image_ops;
 pub mod live_view;
 pub mod multimodal;
+pub mod plugins;
 pub mod prompt;
 pub mod pty_exec;
 pub mod runtime_token;

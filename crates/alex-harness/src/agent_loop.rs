@@ -25,6 +25,10 @@ use tokio::sync::Semaphore;
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
+use crate::plugins::{
+    format_available_capabilities_index, has_paired_mcp_tools, mcp_catalog_cache_path, plugins_dir,
+    resolve_plugin_binary,
+};
 use crate::prompt::{
     PromptProfile, REATTACH_BOUNDARY, build_initial_user_message_with_task_types, build_system_prompt,
     build_task_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
@@ -35,7 +39,7 @@ use crate::session_log::{
     TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview,
 };
 use crate::task_types::TaskTypeRegistry;
-use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
+use crate::tools::{ToolContext, ToolOutcome, tool_definitions_with_capabilities};
 use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
 };
@@ -233,16 +237,36 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
     );
 
     let task_types = Arc::new(TaskTypeRegistry::discover(&cfg.workspace));
-    let task_types_index = if cfg.enable_tools && cfg.enable_subagents {
-        task_types.format_available_index()
-    } else {
+    let mut extra_indices = Vec::new();
+    if cfg.enable_tools && cfg.enable_subagents
+        && let Some(idx) = task_types.format_available_index()
+    {
+        extra_indices.push(idx);
+    }
+    let cache_path = mcp_catalog_cache_path();
+    let plugins_locked = alex_agentd::auth::is_plugins_locked();
+    let include_capabilities = cfg.enable_tools
+        && (has_paired_mcp_tools(&cache_path)
+            || (!plugins_locked
+                && (resolve_plugin_binary("mcp").is_some()
+                    || std::env::var("ALEX_ENABLE_PLUGINS")
+                        .ok()
+                        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")))));
+    if include_capabilities
+        && let Some(cap_idx) = format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
+    {
+        extra_indices.push(cap_idx);
+    }
+    let combined_index = if extra_indices.is_empty() {
         None
+    } else {
+        Some(extra_indices.join("\n\n"))
     };
 
     let initial_user_prompt = build_initial_user_message_with_task_types(
         &cfg.workspace,
         cfg.enable_tools,
-        task_types_index.as_deref(),
+        combined_index.as_deref(),
         &cfg.prompt,
     );
 
@@ -262,6 +286,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             enable_tools: cfg.enable_tools,
             allow_subagents: cfg.enable_tools && cfg.enable_subagents,
             shared_tool_schema: cfg.enable_tools && cfg.enable_subagents,
+            include_capabilities,
             verify_after_edit: cfg.verify_after_edit,
             gate: gate_cfg,
             verifier: verifier_cfg,
@@ -550,6 +575,9 @@ pub(crate) struct LoopOpts {
     /// all workers share 100% byte-identical tool schemas in RadixAttention (Lab Job 37 P1-2);
     /// runtime execution still guards `task`/`spawn_agent` strictly via `allow_subagents`.
     pub shared_tool_schema: bool,
+    /// When true, include the 3 static KV-preserving plugin/MCP meta-tools (`unlock_plugin`,
+    /// `tool_search`, `tool_call`) in `tools[]`. Fixed at session start so `tools[]` never mutates.
+    pub include_capabilities: bool,
     /// Non-blocking verification reminder when workspace files were edited without a subsequent passing bash check (P1-5).
     pub verify_after_edit: bool,
     pub gate: GateConfig,
@@ -633,7 +661,10 @@ pub(crate) fn run_loop_on_messages<'a>(
 ) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
     Box::pin(async move {
     let tools = if opts.enable_tools {
-        tool_definitions(opts.allow_subagents || opts.shared_tool_schema)
+        tool_definitions_with_capabilities(
+            opts.allow_subagents || opts.shared_tool_schema,
+            opts.include_capabilities,
+        )
     } else {
         vec![]
     };
@@ -1260,19 +1291,21 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let allow_sub = opts.allow_subagents;
                 let fast_c = opts.fast;
                 let task_types_c = opts.task_types.clone();
+                let include_caps_c = opts.include_capabilities;
                 let run_id = opts.run_id.clone();
                 let ws = opts.workspace.clone();
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
                     let t0 = Instant::now();
                     let (out, bench_rows) = if is_task_tool(&tc.name) && allow_sub {
-                        execute_task_tool(
+                        execute_task_tool_with_caps(
                             &client_c,
                             ctx,
                             log_c,
                             sem_c,
                             effective_batch_parallel,
                             fast_c,
+                            include_caps_c,
                             task_types_c,
                             view_c.clone(),
                             &run_id,
@@ -1320,13 +1353,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                         Vec::new(),
                     )
                 } else if is_task_tool(&tc.name) && opts.allow_subagents {
-                    execute_task_tool(
+                    execute_task_tool_with_caps(
                         client,
                         tool_ctx.clone(),
                         log.clone(),
                         opts.sem.clone(),
                         effective_batch_parallel,
                         opts.fast,
+                        opts.include_capabilities,
                         opts.task_types.clone(),
                         opts.view.clone(),
                         &opts.run_id,
@@ -1707,7 +1741,7 @@ fn truncate_worker_summary_tail(raw: &str, max_chars: usize) -> String {
     format!("... [truncated {} leading chars] ...\n{tail}", total - max_chars)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 async fn execute_task_tool(
     client: &AlexLlmClient,
     tool_ctx: Arc<ToolContext>,
@@ -1715,6 +1749,38 @@ async fn execute_task_tool(
     sem: Arc<Semaphore>,
     batch_parallel_cap: usize,
     fast: bool,
+    task_types: Arc<TaskTypeRegistry>,
+    view: LiveView,
+    run_id: &str,
+    workspace: &PathBuf,
+    raw_args: &str,
+) -> (ToolOutcome, Vec<TaskBenchRecord>) {
+    execute_task_tool_with_caps(
+        client,
+        tool_ctx,
+        parent_log,
+        sem,
+        batch_parallel_cap,
+        fast,
+        false,
+        task_types,
+        view,
+        run_id,
+        workspace,
+        raw_args,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_task_tool_with_caps(
+    client: &AlexLlmClient,
+    tool_ctx: Arc<ToolContext>,
+    parent_log: SessionLog,
+    sem: Arc<Semaphore>,
+    batch_parallel_cap: usize,
+    fast: bool,
+    include_capabilities: bool,
     task_types: Arc<TaskTypeRegistry>,
     view: LiveView,
     run_id: &str,
@@ -2003,6 +2069,7 @@ async fn execute_task_tool(
                 enable_tools: true,
                 allow_subagents: false,
                 shared_tool_schema: true,
+                include_capabilities,
                 verify_after_edit: false,
                 gate: GateConfig::disabled(),
                 verifier: VerifierConfig::disabled(),

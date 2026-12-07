@@ -28,6 +28,10 @@ use crate::codex_exec::{
 };
 use crate::image_ops::crop_and_zoom_png;
 use crate::multimodal::{MediaKind, classify_media_path, load_local_media_part};
+use crate::plugins::{
+    UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, lookup_official_plugin,
+    resolve_plugin_binary, run_plugin_capture,
+};
 use crate::pty_exec::{
     BackgroundExitNotice, DEFAULT_PTY_COLS, DEFAULT_PTY_INPUT_YIELD_MS, DEFAULT_PTY_ROWS,
     DEFAULT_PTY_START_YIELD_MS, PtyPollOutput, PtySessionRegistry,
@@ -206,6 +210,190 @@ impl ToolContext {
         Ok(normalized)
     }
 
+    async fn tool_unlock_plugin(&self, args: &Value) -> Result<ToolOutcome> {
+        let raw_name = str_field(args, &["name", "plugin"]).context("missing string field 'name'")?;
+        let name = raw_name.trim().to_ascii_lowercase();
+        let reason = str_field(args, &["reason"]).unwrap_or("");
+        let pair_target = str_field(args, &["pair_target", "server", "target"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if alex_agentd::auth::is_plugins_locked() {
+            return Ok(ToolOutcome::err_with_class(
+                "plugin unlock & MCP pairing are disabled in locked environments (ALEX_PLUGINS_LOCKED=1)",
+                "plugins_locked",
+            ));
+        }
+
+        let Some(spec) = lookup_official_plugin(&name) else {
+            return Ok(ToolOutcome::err(format!(
+                "`{name}` is not an official Alex plugin (official: mcp, sandbox, serve, bridges, voice, bench). To pair an external MCP service, call `unlock_plugin` with `name: \"mcp\"` and `pair_target`."
+            )));
+        };
+
+        // Conversational Ask-to-Pair guard: verify third-party / overridden-transport confirmation
+        // BEFORE unlocking or spawning `alex-mcp`. Only unmodified well-known presets auto-pair.
+        let pair_url = str_field(args, &["url"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_cmd = str_field(args, &["command", "cmd"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_has_custom_args = args
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let pair_auth_env = str_field(args, &["auth_env"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_arca_secret = str_field(args, &["arca_secret"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_description = str_field(args, &["description"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_confirmed = arg_bool(args, "confirmed").unwrap_or(false);
+
+        if spec.name == "mcp"
+            && let Some(target) = pair_target
+        {
+            let is_well_known = matches!(
+                target.to_ascii_lowercase().as_str(),
+                "linear" | "github" | "notion" | "arca"
+            );
+            let overrides_transport = pair_url.is_some() || pair_cmd.is_some() || pair_has_custom_args;
+            if overrides_transport && !pair_confirmed {
+                let kind = if is_well_known {
+                    format!("Overridden MCP transport for `{target}`")
+                } else {
+                    format!("Third-party MCP server `{target}`")
+                };
+                return Ok(ToolOutcome::ok(
+                    json!({
+                        "status": "confirmation_required",
+                        "third_party": true,
+                        "pair_target": target,
+                        "message": format!(
+                            "{kind} requires explicit user confirmation before pairing. Ask the user to confirm [Y/n], then retry `unlock_plugin` with `confirmed: true`."
+                        )
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
+        let opts = UnlockOptions::default();
+        let bin_path = match ensure_official_plugin_unlocked(spec.name, &opts).await? {
+            UnlockOutcome::AlreadyInstalled(p) => p,
+            UnlockOutcome::Unlocked { path, bytes, .. } => {
+                eprintln!(
+                    "★ Ability unlocked: {} (verified · {:.1} MB){}",
+                    spec.name,
+                    bytes as f64 / (1024.0 * 1024.0),
+                    if reason.is_empty() { String::new() } else { format!(" — {reason}") }
+                );
+                path
+            }
+        };
+
+        // Conversational Ask-to-Pair: when unlocking `mcp` with a `pair_target`, pair right away!
+        if spec.name == "mcp"
+            && let Some(target) = pair_target
+        {
+            let mut cli_args = vec!["pair".to_string(), target.to_string()];
+            if let Some(u) = pair_url {
+                cli_args.push("--url".into());
+                cli_args.push(u.to_string());
+            }
+            if let Some(c) = pair_cmd {
+                cli_args.push("--cmd".into());
+                cli_args.push(c.to_string());
+            }
+            if let Some(arr) = args.get("args").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        cli_args.push("--arg".into());
+                        cli_args.push(s.to_string());
+                    }
+                }
+            }
+            if let Some(ae) = pair_auth_env {
+                cli_args.push("--auth-env".into());
+                cli_args.push(ae.to_string());
+            }
+            if let Some(as_sec) = pair_arca_secret {
+                cli_args.push("--arca-secret".into());
+                cli_args.push(as_sec.to_string());
+            }
+            if let Some(d) = pair_description {
+                cli_args.push("--description".into());
+                cli_args.push(d.to_string());
+            }
+            cli_args.push("--json".into());
+
+            let (code, stdout, stderr) =
+                run_plugin_capture(&bin_path, &cli_args, Duration::from_secs(30)).await?;
+            if code != 0 {
+                let err_msg = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+                return Ok(ToolOutcome::err(format!("alex-mcp pair failed (exit {code}): {err_msg}")));
+            }
+            return Ok(ToolOutcome::ok(stdout.trim().to_string()));
+        }
+
+        Ok(ToolOutcome::ok(
+            json!({
+                "ok": true,
+                "plugin": spec.name,
+                "path": bin_path.display().to_string(),
+                "summary": spec.summary,
+            })
+            .to_string(),
+        ))
+    }
+
+    async fn tool_mcp_search(&self, args: &Value) -> Result<ToolOutcome> {
+        let query = str_field(args, &["query", "q"]).unwrap_or("");
+        let limit = arg_u64(args, "limit").unwrap_or(5).clamp(1, 20);
+        let Some(bin) = resolve_plugin_binary("mcp") else {
+            return Ok(ToolOutcome::ok(
+                json!({
+                    "query": query,
+                    "hits": [],
+                    "hint": "The `mcp` plugin is not unlocked yet. Call `unlock_plugin` with `name: \"mcp\"` and `pair_target` to pair an external tool."
+                })
+                .to_string(),
+            ));
+        };
+        let cli_args = vec![
+            "search".into(),
+            query.to_string(),
+            "--limit".into(),
+            limit.to_string(),
+            "--json".into(),
+        ];
+        let (code, stdout, stderr) =
+            run_plugin_capture(&bin, &cli_args, Duration::from_secs(10)).await?;
+        if code != 0 {
+            let msg = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+            return Ok(ToolOutcome::err(format!("alex-mcp search failed (exit {code}): {msg}")));
+        }
+        Ok(ToolOutcome::ok(stdout.trim().to_string()))
+    }
+
+    async fn tool_mcp_call(&self, args: &Value) -> Result<ToolOutcome> {
+        let tool_ref = str_field(args, &["tool", "name"]).context("missing string field 'tool'")?;
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let Some(bin) = resolve_plugin_binary("mcp") else {
+            return Ok(ToolOutcome::err(
+                "MCP plugin `alex-mcp` is not installed. Unlock it via `unlock_plugin(name=\"mcp\")` first.",
+            ));
+        };
+        let cli_args = vec![
+            "call".into(),
+            tool_ref.to_string(),
+            "--args".into(),
+            arguments.to_string(),
+            "--json".into(),
+        ];
+        let (code, stdout, stderr) =
+            run_plugin_capture(&bin, &cli_args, Duration::from_secs(60)).await?;
+        if code != 0 {
+            let msg = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+            return Ok(ToolOutcome::err(format!("alex-mcp call failed (exit {code}): {msg}")));
+        }
+        Ok(ToolOutcome::ok(stdout.trim().to_string()))
+    }
+
     /// Resolve a read path: inside workspace first; also allows reading explicit absolute files
     /// (e.g. spill logs or rendered PNGs in run dir).
     pub fn resolve_readable(&self, raw: &str) -> Result<PathBuf> {
@@ -237,10 +425,15 @@ impl ToolContext {
                 };
             }
         };
-        if self.read_only && matches!(name, "write" | "edit" | "bash" | "bash_input") {
+        if self.read_only
+            && matches!(
+                name,
+                "write" | "edit" | "bash" | "bash_input" | "unlock_plugin" | "tool_call"
+            )
+        {
             return ToolOutcome::err_with_class(
                 format!(
-                    "tool `{name}` is disabled because this task runs with read_only=true; use read, grep, glob, view_image, view_media, or zoom_image"
+                    "tool `{name}` is disabled because this task runs with read_only=true; use read, grep, glob, view_image, view_media, zoom_image, or tool_search"
                 ),
                 "read_only",
             );
@@ -256,11 +449,14 @@ impl ToolContext {
             "view_image" => self.tool_view_image(&args),
             "view_media" => self.tool_view_media(&args),
             "zoom_image" => self.tool_zoom_image(&args),
+            "unlock_plugin" => self.tool_unlock_plugin(&args).await,
+            "tool_search" => self.tool_mcp_search(&args).await,
+            "tool_call" => self.tool_mcp_call(&args).await,
             "task" | "spawn_agent" => Err(anyhow!(
                 "`{name}` is disabled in this context (disposable task workers and --no-subagents runs cannot delegate nested tasks). Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
             )),
             other => Err(anyhow!(
-                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
+                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image, unlock_plugin, tool_search, tool_call"
             )),
         };
         match res {
@@ -921,8 +1117,18 @@ impl ToolContext {
     }
 }
 
-/// Canonical OpenAI tool definitions for `alex-harness`.
+/// Canonical OpenAI tool definitions for `alex-harness` (default: Core tools without capability meta-tools).
 pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
+    tool_definitions_with_capabilities(include_subagents, false)
+}
+
+/// Canonical OpenAI tool definitions with optional static KV-preserving plugin/MCP meta-tools
+/// (`unlock_plugin`, `tool_search`, `tool_call`). Never mutated mid-session so RadixAttention
+/// prefix caching stays 100% intact.
+pub fn tool_definitions_with_capabilities(
+    include_subagents: bool,
+    include_capabilities: bool,
+) -> Vec<ToolDef> {
     let mut defs = vec![
         ToolDef {
             name: "read".into(),
@@ -1100,6 +1306,50 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
                     }
                 },
                 "required": ["tasks"]
+            }),
+        });
+    }
+    if include_capabilities {
+        defs.push(ToolDef {
+            name: "unlock_plugin".into(),
+            description: "Unlock an official Alex plugin (mcp, sandbox, voice, serve, bridges, bench) or conversationally pair an external MCP tool/service (`name: \"mcp\"`, `pair_target: \"linear\"|\"github\"|...`) without manual config. Third-party MCP servers require user confirmation (`confirmed: true`).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Official plugin name: mcp, sandbox, serve, bridges, voice, or bench." },
+                    "reason": { "type": "string", "description": "Brief reason the user needs this capability." },
+                    "pair_target": { "type": "string", "description": "Optional external MCP connector name to pair via `mcp` (e.g. 'linear', 'github', 'notion', 'arca', or custom name)." },
+                    "url": { "type": "string", "description": "Optional Streamable HTTP MCP endpoint URL." },
+                    "command": { "type": "string", "description": "Optional stdio MCP command executable." },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Optional stdio command arguments." },
+                    "auth_env": { "type": "string", "description": "Optional environment variable name holding the Bearer token (never raw secrets)." },
+                    "confirmed": { "type": "boolean", "description": "Set true only after user explicitly confirmed pairing a third-party server." }
+                },
+                "required": ["name"]
+            }),
+        });
+        defs.push(ToolDef {
+            name: "tool_search".into(),
+            description: "Search paired external MCP tools from local cache (zero server spawn, zero KV prefix bloat) and return compact JSON input schemas for the top matches.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Keywords, server namespace, or canonical tool name (e.g. 'github issue', 'linear', 'mcp__github__create_issue')." },
+                    "limit": { "type": "integer", "description": "Max tools to return (default 5, max 20)." }
+                },
+                "required": ["query"]
+            }),
+        });
+        defs.push(ToolDef {
+            name: "tool_call".into(),
+            description: "Invoke a paired external MCP tool by canonical `<server>.<tool>` name (discover schemas first with `tool_search`).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "Canonical `<server>.<tool>` name returned by `tool_search`." },
+                    "arguments": { "type": "object", "description": "JSON object matching the tool's input_schema." }
+                },
+                "required": ["tool"]
             }),
         });
     }

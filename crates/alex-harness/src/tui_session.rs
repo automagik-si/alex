@@ -23,6 +23,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, run_loop_on_messages};
+use crate::plugins::{
+    format_available_capabilities_index, has_paired_mcp_tools, mcp_catalog_cache_path, plugins_dir,
+};
 use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
@@ -264,7 +267,23 @@ pub async fn run_tui_backend(
                 let rollback_messages = messages.clone();
                 let rollback_tokens = known_input_tokens;
                 let mut turn_messages = std::mem::take(&mut messages);
-                turn_messages.push(ChatMessage::user_text(prompt.clone()));
+                let cache_path = mcp_catalog_cache_path();
+                let plugins_locked = alex_agentd::auth::is_plugins_locked();
+                let include_capabilities =
+                    opts.enable_tools && (!plugins_locked || has_paired_mcp_tools(&cache_path));
+                let first_user_turn = !turn_messages.iter().any(|m| matches!(m, ChatMessage::User { .. }));
+                let user_text = if first_user_turn && include_capabilities {
+                    if let Some(cap_idx) =
+                        format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
+                    {
+                        format!("{cap_idx}\n\n{prompt}")
+                    } else {
+                        prompt.clone()
+                    }
+                } else {
+                    prompt.clone()
+                };
+                turn_messages.push(ChatMessage::user_text(user_text));
                 let mut turn_tokens = known_input_tokens;
 
                 let flexible_turns = opts.max_turns == 0;
@@ -277,6 +296,7 @@ pub async fn run_tui_backend(
                     enable_tools: opts.enable_tools,
                     allow_subagents: opts.enable_tools && opts.enable_subagents,
                     shared_tool_schema: opts.enable_tools && opts.enable_subagents,
+                    include_capabilities,
                     verify_after_edit: false,
                     gate: if opts.visual_qc {
                         GateConfig::for_run(opts.enable_tools, true, None, false)

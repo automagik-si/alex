@@ -24,6 +24,11 @@ use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon, start_daemon};
 #[cfg(feature = "legacy-microvm")]
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
+use alex_harness::plugins::{
+    UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, is_safe_plugin_name,
+    list_plugins_status, lookup_official_plugin, plugins_dir, remove_plugin_in,
+    resolve_plugin_binary, run_plugin_passthrough,
+};
 use alex_harness::session_log::default_sessions_root;
 use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
 use alex_protocol::utc_ms;
@@ -109,9 +114,9 @@ async fn main() -> Result<()> {
         Some("update") | Some("self-update") | Some("upgrade") => {
             return run_self_update(&args[1..]).await;
         }
-        Some("plugins") => {
-            println!("{}", render_help(&["plugins"]));
-            return Ok(());
+        Some("plugins") => return run_plugins_cmd(&args[1..]).await,
+        Some("mcp") | Some("sandbox") | Some("voice") | Some("bench") => {
+            return run_plugin_subcommand(&args[0], &args[1..]).await;
         }
         Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
@@ -121,7 +126,10 @@ async fn main() -> Result<()> {
         Some("tui") => return run_tui(&args[1..]).await,
         Some("models") => return run_models(&args[1..]).await,
         Some("run") => return run_headless(&args[1..]).await,
-        // Direct invocation (`alex "prompt"` or `alex --model ... -p "..."`) runs headless.
+        // Third-party installed plugin passthrough (`~/.alex/plugins/alex-<cmd>`), else headless prompt.
+        Some(cmd) if is_safe_plugin_name(cmd) && resolve_plugin_binary(cmd).is_some() => {
+            return run_plugin_subcommand(cmd, &args[1..]).await;
+        }
         _ => return run_headless(&args).await,
     }
 }
@@ -282,12 +290,16 @@ fn render_help(topics: &[&str]) -> String {
               alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]"
             .to_string(),
         ["plugins"] => "\
-            alex plugins — Monorepo capabilities & extensions (RFC 0001)\n\n\
-            TODAY:\n  \
-              Flat task plugins:   ~/.alex/tasks/<name>.md and <cwd>/.alex/tasks/<name>.md\n  \
+            alex plugins — Monorepo plugin registry & Ask-to-Pair capabilities (RFC 0001)\n\n\
+            COMMANDS:\n  \
+              alex plugins [list] [--json]   list official & installed plugins (~/.alex/plugins/)\n  \
+              alex plugins unlock <NAME>     download & verify an official plugin (Ed25519 + SHA-256)\n  \
+              alex plugins remove <NAME>     remove an installed plugin binary\n  \
+              alex mcp <pair|search|call|list|unpair>  zero-config Ask-to-Pair MCP v2 plugin\n\n\
+            BUILT-IN TRANSITIONAL COMMANDS:\n  \
               Host/IDE server:     alex daemon | alex app-server   (see `alex help serve`)\n  \
               External CLI proxy:  alex codex  | alex claude       (see `alex help bridges`)\n\n\
-            PLANNED UNLOCKABLE MONOREPO PLUGINS (plugins/):\n  \
+            OFFICIAL MONOREPO PLUGINS (plugins/):\n  \
               mcp       zero-config Ask-to-Pair external tools via rmcp 3.x (partial disclosure)\n  \
               sandbox   0ms OS guardrails + Arca-compatible portable microVM Living Boxes\n  \
               serve     daemon / app-server / Coworker & Fractal CX hosting\n  \
@@ -758,6 +770,95 @@ async fn run_self_update(raw: &[String]) -> Result<()> {
     }
     if let Some(link) = &outcome.compat_symlink {
         println!("  Linked    {link} -> alex");
+    }
+    Ok(())
+}
+
+async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
+    match raw.first().map(String::as_str) {
+        Some("-h") | Some("--help") | Some("help") => {
+            println!("{}", render_help(&["plugins"]));
+            return Ok(());
+        }
+        None | Some("list") | Some("--json") => {
+            let as_json = raw.iter().any(|a| a == "--json");
+            let items = list_plugins_status();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                println!("Alex plugins ({}):\n", plugins_dir().display());
+                for p in items {
+                    let badge = if p.installed {
+                        "★ unlocked"
+                    } else if p.builtin_transition {
+                        "• built-in"
+                    } else {
+                        "○ unlockable"
+                    };
+                    println!("  {:<10} {:<13} {}", p.name, badge, p.summary);
+                }
+                println!("\nTip: just run `alex <plugin>` or ask Alex in TUI to unlock & pair tools automatically.");
+            }
+            return Ok(());
+        }
+        Some("unlock") | Some("install") | Some("add") => {
+            let name = raw
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("usage: alex plugins unlock <NAME>"))?;
+            let outcome = ensure_official_plugin_unlocked(name, &UnlockOptions::default()).await?;
+            match outcome {
+                UnlockOutcome::AlreadyInstalled(p) => {
+                    println!("★ Ability already unlocked: {name} ({})", p.display());
+                }
+                UnlockOutcome::Unlocked { path, bytes, .. } => {
+                    println!(
+                        "★ Ability unlocked: {name} (verified · {:.1} MB → {})",
+                        bytes as f64 / (1024.0 * 1024.0),
+                        path.display()
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Some("remove") | Some("rm") | Some("uninstall") => {
+            let name = raw
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("usage: alex plugins remove <NAME>"))?;
+            let (path, removed) = remove_plugin_in(&plugins_dir(), name)?;
+            if removed {
+                println!("Removed plugin `{name}` ({}).", path.display());
+            } else {
+                println!("Plugin `{name}` is not installed in {}.", path.display());
+            }
+            return Ok(());
+        }
+        Some(other) => bail!("unknown `alex plugins` subcommand `{other}` (run `alex help plugins`)"),
+    }
+}
+
+async fn run_plugin_subcommand(cmd: &str, args: &[String]) -> Result<()> {
+    let bin = if let Some(existing) = resolve_plugin_binary(cmd) {
+        existing
+    } else if let Some(spec) = lookup_official_plugin(cmd) {
+        match ensure_official_plugin_unlocked(spec.name, &UnlockOptions::default()).await? {
+            UnlockOutcome::AlreadyInstalled(p) => p,
+            UnlockOutcome::Unlocked { path, bytes, .. } => {
+                eprintln!(
+                    "★ Ability unlocked: {} (verified · {:.1} MB)",
+                    spec.name,
+                    bytes as f64 / (1024.0 * 1024.0)
+                );
+                path
+            }
+        }
+    } else {
+        bail!("plugin `{cmd}` is not installed (see `alex plugins list`)");
+    };
+    let code = run_plugin_passthrough(&bin, args).await?;
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }

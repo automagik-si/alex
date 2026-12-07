@@ -7,7 +7,7 @@
 
 ### Architecture ([RFC 0001](docs/rfcs/0001-core-and-plugins.md))
 - **Small, substrate-agnostic Core (`alex`):** Static Rust binary (`~8–11 MiB`) containing the agent loop, inline Ratatui TUI, Automagik ID auth, canonical 3-tier model catalog (`alex`, `alex-eco`, `alex-free`), progressive self-driving `--help` tree, unified `~/.alex/` home, `SYSTEM.md` overrides, and flat `.alex/tasks/*.md` disposable worker plugins.
-- **Monorepo `plugins/` (RFC 0001 Phases 2–3):** [`plugins/alex-harness-dsh`](plugins/alex-harness-dsh/README.md) already lives under `plugins/`; on-demand capability plugins (`mcp`, `sandbox`, `serve`, `bridges`, `voice`, `bench`) are planned for Phase 2–3 extraction so `daemon`, `app-server`, `codex`, and `claude` remain built-in commands today while voice/audio host modules are opt-in via `--features voice`.
+- **Monorepo `plugins/` (RFC 0001):** [`plugins/mcp`](plugins/mcp/Cargo.toml) (`alex-mcp`, zero-config Ask-to-Pair MCP v2 on `rmcp 3.12`) and [`plugins/alex-harness-dsh`](plugins/alex-harness-dsh/README.md) already ship under `plugins/`, backed by Core's `~/.alex/plugins/` Ed25519/SHA-256 verified loader and KV-preserving partial disclosure (`unlock_plugin`, `tool_search`, `tool_call`). Remaining Phase 3 extractions (`sandbox`, `serve`, `bridges`, `voice`, `bench`) will follow while `daemon`, `app-server`, `codex`, and `claude` remain built-in today.
 - **Tight with Arca:** Runs identically bare on a laptop, inside an optional local sandbox, or scaled across Arca Firecracker / Incus containers (Disposable Meeseeks, Permanent Living Boxes, Coworker 1:Many, and hermetically isolated Fractal CX).
 
 ---
@@ -103,6 +103,7 @@ alex logout
 | `crates/alex-voice` | Device-independent voice core (`PlayQueue`, `SpeechOwner`, VAD, resampler, WAV) — target for `plugins/voice/` |
 | `crates/alex-bench` | Concurrent `Alex-Bench` eval runner (`eval.rs`) + deterministic voice-contract scorer — target for `plugins/bench/` |
 | `crates/alex-deploy` | Legacy pre-Arca microVM deployment controller (opt-in `--features legacy-microvm`; retiring when `plugins/sandbox/` lands) |
+| `plugins/mcp` | Zero-config Ask-to-Pair MCP v2 plugin (`alex-mcp` on `rmcp 3.12`, SEP-2575 stateless + SEP-2549 cache + delimiter-aware partial tool disclosure) |
 | `plugins/alex-harness-dsh` | Automagik / DSH UI plugin (Presence, Mind, 5-Lane Trajectory, Events, Setup, Capabilities) |
 | `benchmarks/harbor` | Harbor 0.28+ Terminal-Bench 4 adapter, `summarize_tb4.py`, and canonical zero-word-list `final_answer_slop.py` v2 |
 
