@@ -44,6 +44,10 @@ pub struct ToolOutcome {
     pub realism_check_passed: bool,
     pub attached_png: Option<(String, StoredPng)>,
     pub attached_media: Vec<(String, ContentPart)>,
+    /// Match tier for `edit` calls (e.g. `"exact"`, `"trimmed"`, `"normalized"`).
+    pub match_kind: Option<&'static str>,
+    /// Structured failure class for failed tool calls (especially `edit`).
+    pub error_class: Option<&'static str>,
 }
 
 impl ToolOutcome {
@@ -55,6 +59,8 @@ impl ToolOutcome {
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         }
     }
 
@@ -66,7 +72,37 @@ impl ToolOutcome {
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         }
+    }
+
+    pub fn err_with_class(msg: impl Into<String>, error_class: &'static str) -> Self {
+        let mut out = Self::err(msg);
+        out.error_class = Some(error_class);
+        out
+    }
+}
+
+/// Classify an `edit` error message into a stable failure class for P0-1 telemetry.
+pub fn classify_edit_error(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("invalid json") || lower.contains("missing string field") || lower.contains("missing ") {
+        "invalid_args"
+    } else if lower.contains("old_text must not be empty") {
+        "empty_old_text"
+    } else if lower.contains("matched ") && lower.contains("times") {
+        "ambiguous"
+    } else if lower.contains("not found in ") {
+        "not_found"
+    } else if lower.contains("modified on disk") || lower.contains("stale") {
+        "stale_file"
+    } else if lower.contains("outside workspace") {
+        "outside_workspace"
+    } else if lower.contains("no such file") || lower.contains("cannot find the file") || lower.contains("reading ") {
+        "file_not_found"
+    } else {
+        "other"
     }
 }
 
@@ -117,7 +153,14 @@ impl ToolContext {
     pub async fn execute(&self, name: &str, raw_args: &str) -> ToolOutcome {
         let args: Value = match serde_json::from_str(raw_args) {
             Ok(v) => v,
-            Err(e) => return ToolOutcome::err(format!("invalid JSON arguments for {name}: {e}")),
+            Err(e) => {
+                let msg = format!("invalid JSON arguments for {name}: {e}");
+                return if name == "edit" {
+                    ToolOutcome::err_with_class(msg, "invalid_args")
+                } else {
+                    ToolOutcome::err(msg)
+                };
+            }
         };
         let res = match name {
             "read" => self.tool_read(&args),
@@ -138,7 +181,15 @@ impl ToolContext {
         };
         match res {
             Ok(out) => out,
-            Err(e) => ToolOutcome::err(format!("{e:#}")),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if name == "edit" {
+                    let cls = classify_edit_error(&msg);
+                    ToolOutcome::err_with_class(msg, cls)
+                } else {
+                    ToolOutcome::err(msg)
+                }
+            }
         }
     }
 
@@ -169,6 +220,8 @@ impl ToolContext {
                 realism_check_passed: false,
                 attached_png: Some((raw_path.to_string(), png)),
                 attached_media: Vec::new(),
+                match_kind: None,
+                error_class: None,
             });
         }
         if classify_media_path(&path, &bytes).is_some()
@@ -187,6 +240,8 @@ impl ToolContext {
                 realism_check_passed: false,
                 attached_png: None,
                 attached_media: vec![(raw_path.to_string(), part)],
+                match_kind: None,
+                error_class: None,
             });
         }
 
@@ -242,6 +297,8 @@ impl ToolContext {
                 realism_check_passed: false,
                 attached_png: None,
                 attached_media: vec![(raw_path.to_string(), part)],
+                match_kind: None,
+                error_class: None,
             });
         }
         let png = self.load_png(&path, raw_path)?;
@@ -262,6 +319,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: Some((raw_path.to_string(), png)),
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         })
     }
 
@@ -297,6 +356,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: None,
             attached_media: vec![(raw_path.to_string(), part)],
+            match_kind: None,
+            error_class: None,
         })
     }
 
@@ -336,6 +397,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: Some((label, png)),
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         })
     }
 
@@ -361,6 +424,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         })
     }
 
@@ -387,6 +452,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
+            match_kind: Some(match_kind),
+            error_class: None,
         })
     }
 
@@ -443,6 +510,8 @@ impl ToolContext {
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
         })
     }
 

@@ -6,6 +6,7 @@
 //!   `<sessions_root>/<encoded-cwd>/<run_id>.jsonl`
 //!   `<sessions_root>/<encoded-cwd>/<run_id>/<subagent_id>.jsonl`
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,50 @@ pub struct OrchestrationStats {
     pub parallel_tool_batches: u64,
     pub subagents_spawned: u64,
     pub max_parallel_subagents: u64,
+}
+
+/// Structured `edit` tool telemetry broken down by match tier and failure class (Lab Job 37 P0-1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditStats {
+    pub attempts: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_match_kind: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_error_class: BTreeMap<String, u64>,
+}
+
+impl EditStats {
+    pub fn is_empty(&self) -> bool {
+        self.attempts == 0
+    }
+
+    pub fn record(&mut self, ok: bool, match_kind: Option<&str>, error_class: Option<&str>) {
+        self.attempts += 1;
+        if ok {
+            self.succeeded += 1;
+            let k = match_kind.unwrap_or("unknown").to_string();
+            *self.by_match_kind.entry(k).or_insert(0) += 1;
+        } else {
+            self.failed += 1;
+            let k = error_class.unwrap_or("other").to_string();
+            *self.by_error_class.entry(k).or_insert(0) += 1;
+        }
+    }
+}
+
+/// Per-turn KV-cache observability snapshot (Lab Job 37 P0-1).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnKvMetrics {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_hit_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_kv_hit_pct: Option<f64>,
+    pub compacted_before_turn: bool,
+    pub kv_thrash: bool,
 }
 
 /// Default sessions root: `ALEX_SESSIONS_DIR`, else `~/.alex-harness/sessions`.
@@ -142,6 +187,7 @@ impl SessionLog {
         tool_calls: &[ToolCall],
         usage: &TokenUsage,
         timing: &TurnTiming,
+        kv: &TurnKvMetrics,
         finish_reason: Option<&str>,
     ) {
         let mut blocks: Vec<Value> = Vec::new();
@@ -166,6 +212,7 @@ impl SessionLog {
             "turn": turn,
             "finish_reason": finish_reason,
             "latency": timing,
+            "kv_cache": kv,
             "message": {
                 "role": "assistant",
                 "content": blocks,
@@ -182,8 +229,19 @@ impl SessionLog {
         }));
     }
 
-    pub fn record_tool_result(&self, turn: u64, call_id: &str, name: &str, ok: bool, bytes: usize, png_sha256: Option<&str>) {
-        self.write_record(&json!({
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_result(
+        &self,
+        turn: u64,
+        call_id: &str,
+        name: &str,
+        ok: bool,
+        bytes: usize,
+        png_sha256: Option<&str>,
+        match_kind: Option<&str>,
+        error_class: Option<&str>,
+    ) {
+        let mut rec = json!({
             "type": "tool_result",
             "ts_utc_ms": utc_ms(),
             "turn": turn,
@@ -192,7 +250,14 @@ impl SessionLog {
             "ok": ok,
             "output_bytes": bytes,
             "png_sha256": png_sha256,
-        }));
+        });
+        if let Some(mk) = match_kind {
+            rec["match_kind"] = json!(mk);
+        }
+        if let Some(ec) = error_class {
+            rec["error_class"] = json!(ec);
+        }
+        self.write_record(&rec);
     }
 
     pub fn record_visual_qc(&self, turn: u64, passed: bool, reason: &str, check_passed: bool, pngs_inspected: u64) {
@@ -225,6 +290,7 @@ impl SessionLog {
     pub fn record_summary(
         &self,
         status: &str,
+        cap_exit_reason: Option<&str>,
         turns: u64,
         wall_ms: u64,
         ttft_ms: Option<u64>,
@@ -233,6 +299,9 @@ impl SessionLog {
         e2e_tok_s: f64,
         gateway_headers: &GatewayHeaders,
         usage: &TokenUsage,
+        kv_cache_hit_pct: Option<f64>,
+        kv_thrash_turns: u64,
+        edit_stats: &EditStats,
         orch: &OrchestrationStats,
     ) {
         let mut latency = json!({
@@ -244,13 +313,17 @@ impl SessionLog {
         if !gateway_headers.is_empty() {
             latency["gateway_headers"] = json!(gateway_headers);
         }
-        self.write_record(&json!({
+        let mut rec = json!({
             "type": "run_summary",
             "ts_utc_ms": utc_ms(),
             "status": status,
             "turns": turns,
             "wall_ms": wall_ms,
             "latency": latency,
+            "kv_cache": {
+                "hit_pct": kv_cache_hit_pct,
+                "thrash_turns": kv_thrash_turns,
+            },
             "usage": {
                 "prompt_tokens": usage.prompt_tokens,
                 "uncached_input_tokens": usage.uncached_input(),
@@ -259,7 +332,14 @@ impl SessionLog {
                 "reasoning_tokens": usage.reasoning_tokens,
             },
             "orchestration": orch,
-        }));
+        });
+        if let Some(reason) = cap_exit_reason {
+            rec["cap_exit_reason"] = json!(reason);
+        }
+        if !edit_stats.is_empty() {
+            rec["edit_stats"] = json!(edit_stats);
+        }
+        self.write_record(&rec);
     }
 }
 

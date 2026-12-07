@@ -111,6 +111,11 @@ pub enum RecoveryAction {
     },
     /// Execute read-only calls normally, but refuse every mutating call with `ERROR:` tool results.
     RefuseMutatingToolsFromCutTurn,
+    /// Recovery cap exhausted without producing a valid completion (never falsely mark `"completed"`).
+    Exhausted {
+        status: &'static str,
+        keep_assistant_turn: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -135,7 +140,10 @@ impl TurnGuardState {
             // and inject a concise action-forcing nudge.
             TurnVerdict::ThoughtOnly | TurnVerdict::LengthNoTools { has_content: false } => {
                 if (self.stats.spiral_recoveries as u32) >= MAX_SPIRAL_RECOVERIES {
-                    return RecoveryAction::Proceed;
+                    return RecoveryAction::Exhausted {
+                        status: "spiral_exhausted",
+                        keep_assistant_turn: false,
+                    };
                 }
                 self.stats.spiral_recoveries += 1;
                 let stepped = step_down_effort_for_recovery(base_thinking);
@@ -160,7 +168,10 @@ impl TurnGuardState {
 
             TurnVerdict::LengthNoTools { has_content: true } => {
                 if (self.stats.length_resumes as u32) >= MAX_LENGTH_RESUMES {
-                    return RecoveryAction::Proceed;
+                    return RecoveryAction::Exhausted {
+                        status: "length_resume_exhausted",
+                        keep_assistant_turn: true,
+                    };
                 }
                 self.stats.length_resumes += 1;
                 let nudge = format_user_turn_with_context(
@@ -182,7 +193,10 @@ impl TurnGuardState {
 
             TurnVerdict::Empty => {
                 if (self.stats.empty_nudges as u32) >= MAX_EMPTY_NUDGES {
-                    return RecoveryAction::Proceed;
+                    return RecoveryAction::Exhausted {
+                        status: "empty_turn_exhausted",
+                        keep_assistant_turn: false,
+                    };
                 }
                 self.stats.empty_nudges += 1;
                 let stepped = step_down_effort_for_recovery(base_thinking);
@@ -276,6 +290,42 @@ mod tests {
                 RecoveryAction::SteerAndContinue { .. }
             ));
         }
-        assert_eq!(guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High), RecoveryAction::Proceed);
+        assert_eq!(
+            guard.decide(TurnVerdict::ThoughtOnly, ThinkingLevel::High),
+            RecoveryAction::Exhausted {
+                status: "spiral_exhausted",
+                keep_assistant_turn: false,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_and_length_exhaustion_return_explicit_non_completed_statuses() {
+        let mut g1 = TurnGuardState::default();
+        for _ in 0..MAX_EMPTY_NUDGES {
+            assert!(matches!(g1.decide(TurnVerdict::Empty, ThinkingLevel::High), RecoveryAction::SteerAndContinue { .. }));
+        }
+        assert_eq!(
+            g1.decide(TurnVerdict::Empty, ThinkingLevel::High),
+            RecoveryAction::Exhausted {
+                status: "empty_turn_exhausted",
+                keep_assistant_turn: false,
+            }
+        );
+
+        let mut g2 = TurnGuardState::default();
+        for _ in 0..MAX_LENGTH_RESUMES {
+            assert!(matches!(
+                g2.decide(TurnVerdict::LengthNoTools { has_content: true }, ThinkingLevel::High),
+                RecoveryAction::SteerAndContinue { .. }
+            ));
+        }
+        assert_eq!(
+            g2.decide(TurnVerdict::LengthNoTools { has_content: true }, ThinkingLevel::High),
+            RecoveryAction::Exhausted {
+                status: "length_resume_exhausted",
+                keep_assistant_turn: true,
+            }
+        );
     }
 }
