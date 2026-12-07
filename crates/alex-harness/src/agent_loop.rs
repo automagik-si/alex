@@ -1,22 +1,24 @@
 //! Automagik-native append-only agent loop with Full-Think replay, native lossless PNG vision,
 //! parallel N-slot subagent orchestration, and mandatory Visual QC loop gating.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, GatewayHeaders, LlmError, RequestOverrides, StreamEvent,
-    StreamTurnOpts, TokenUsage, ToolCall, compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
+    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS, GatewayHeaders, LlmError,
+    RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall, ToolDef, clamp_max_tokens,
+    compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use alex_protocol::utc_ms;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::compaction::compact_messages_tiered_async;
@@ -26,7 +28,10 @@ use crate::prompt::{
     PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt,
     build_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
 };
-use crate::session_log::{EditStats, OrchestrationStats, SessionLog, TurnKvMetrics};
+use crate::session_log::{
+    EditStats, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TimeBreakdown, ToolExecStats,
+    TurnKvMetrics, bounded_tool_preview,
+};
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
 use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
@@ -125,6 +130,14 @@ pub struct RunReport {
     pub orchestration: OrchestrationStats,
     #[serde(default, skip_serializing_if = "EditStats::is_empty")]
     pub edit_stats: EditStats,
+    #[serde(default)]
+    pub time_breakdown: TimeBreakdown,
+    #[serde(default, skip_serializing_if = "IncidentStats::is_empty")]
+    pub incident_stats: IncidentStats,
+    #[serde(default, skip_serializing_if = "RecoveryStats::is_empty")]
+    pub recovery_stats: RecoveryStats,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_stats: BTreeMap<String, ToolExecStats>,
     pub visual_qc_passed: bool,
     #[serde(default)]
     pub gate_checked: bool,
@@ -237,6 +250,10 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         outcome.kv_thrash_turns,
         &outcome.edit_stats,
         &outcome.orch,
+        &outcome.time_breakdown,
+        &outcome.incident_stats,
+        &outcome.recovery_stats,
+        &outcome.tool_stats,
     );
 
     let report = RunReport {
@@ -261,6 +278,10 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         usage: outcome.usage,
         orchestration: outcome.orch,
         edit_stats: outcome.edit_stats,
+        time_breakdown: outcome.time_breakdown,
+        incident_stats: outcome.incident_stats,
+        recovery_stats: outcome.recovery_stats,
+        tool_stats: outcome.tool_stats,
         visual_qc_passed: outcome.visual_qc_passed,
         gate_checked: outcome.gate_checked,
         gate_blocks: outcome.gate_blocks,
@@ -293,12 +314,68 @@ fn cap_exit_reason_for_status(status: &str) -> Option<String> {
     }
 }
 
-/// Compute per-turn actual vs predicted KV-cache hit rate `(N - delta) / N` (Lab Job 37 P0-1).
-/// A non-compacted turn whose actual hit rate trails predicted by >5 percentage points flags `kv_thrash`.
+struct PrefixFingerprint {
+    msg_hashes: Vec<[u8; 32]>,
+    header_hash: [u8; 32],
+    inline_images: usize,
+    request_effort: String,
+    request_max_tokens: u32,
+}
+
+fn compute_prefix_fingerprint(
+    messages: &[ChatMessage],
+    tools: &[ToolDef],
+    cfg: &AlexLlmConfig,
+    thinking_override: Option<ThinkingLevel>,
+    request_max_tokens: u32,
+) -> PrefixFingerprint {
+    let eff_cfg = thinking_override.map(|lvl| cfg.clone().with_thinking(lvl)).unwrap_or_else(|| cfg.clone());
+    let effort_str = eff_cfg.sampling.reasoning_effort.unwrap_or("off").to_string();
+
+    let mut hdr = Sha256::new();
+    hdr.update(eff_cfg.model.as_bytes());
+    hdr.update(b"|");
+    hdr.update(effort_str.as_bytes());
+    hdr.update(b"|");
+    hdr.update(if eff_cfg.sampling.enable_thinking { b"1" } else { b"0" });
+    hdr.update(if eff_cfg.sampling.preserve_thinking { b"1" } else { b"0" });
+    for td in tools {
+        if let Ok(bytes) = serde_json::to_vec(&td.to_wire_json()) {
+            hdr.update(&bytes);
+        }
+    }
+    let header_hash: [u8; 32] = hdr.finalize().into();
+
+    let mut msg_hashes = Vec::with_capacity(messages.len());
+    let mut inline_images = 0usize;
+    for m in messages {
+        if let ChatMessage::User { parts } = m {
+            inline_images += parts.iter().filter(|p| p.is_multimodal()).count();
+        }
+        let mut h = Sha256::new();
+        if let Ok(bytes) = serde_json::to_vec(&m.to_wire_json()) {
+            h.update(&bytes);
+        }
+        msg_hashes.push(h.finalize().into());
+    }
+
+    PrefixFingerprint {
+        msg_hashes,
+        header_hash,
+        inline_images,
+        request_effort: effort_str,
+        request_max_tokens,
+    }
+}
+
+/// Compute per-turn actual vs predicted KV-cache hit rate `(N - delta) / N` plus mathematical
+/// prefix-mutation attribution (Telemetry v2 / P0-1).
 fn compute_turn_kv_metrics(
     usage: &TokenUsage,
     prev_prefix_tokens: Option<u64>,
     compacted_before_turn: bool,
+    prev_fp: Option<&PrefixFingerprint>,
+    cur_fp: &PrefixFingerprint,
 ) -> TurnKvMetrics {
     let kv_hit_pct = compute_overall_kv_hit_pct(usage);
     let predicted_kv_hit_pct = if !compacted_before_turn {
@@ -317,6 +394,24 @@ fn compute_turn_kv_metrics(
         (Some(actual), Some(pred)) if !compacted_before_turn => actual + 5.0 < pred,
         _ => false,
     };
+    let (prefix_mutated, first_diff_msg_idx, header_changed) = match prev_fp {
+        Some(prev) => {
+            let hdr_diff = prev.header_hash != cur_fp.header_hash;
+            let mut diff_idx = None;
+            let min_len = prev.msg_hashes.len().min(cur_fp.msg_hashes.len());
+            for i in 0..min_len {
+                if prev.msg_hashes[i] != cur_fp.msg_hashes[i] {
+                    diff_idx = Some(i);
+                    break;
+                }
+            }
+            if diff_idx.is_none() && cur_fp.msg_hashes.len() < prev.msg_hashes.len() {
+                diff_idx = Some(cur_fp.msg_hashes.len());
+            }
+            (diff_idx.is_some(), diff_idx, hdr_diff)
+        }
+        None => (false, None, false),
+    };
     TurnKvMetrics {
         prompt_tokens: usage.prompt_tokens,
         cached_tokens: usage.cached_tokens,
@@ -324,6 +419,12 @@ fn compute_turn_kv_metrics(
         predicted_kv_hit_pct,
         compacted_before_turn,
         kv_thrash,
+        prefix_mutated,
+        first_diff_msg_idx,
+        header_changed,
+        inline_images: cur_fp.inline_images,
+        request_effort: Some(cur_fp.request_effort.clone()),
+        request_max_tokens: Some(cur_fp.request_max_tokens),
     }
 }
 
@@ -383,6 +484,10 @@ pub(crate) struct LoopOutcome {
     pub usage: TokenUsage,
     pub orch: OrchestrationStats,
     pub edit_stats: EditStats,
+    pub time_breakdown: TimeBreakdown,
+    pub incident_stats: IncidentStats,
+    pub recovery_stats: RecoveryStats,
+    pub tool_stats: BTreeMap<String, ToolExecStats>,
     pub kv_thrash_turns: u64,
     pub visual_qc_passed: bool,
     pub gate_checked: bool,
@@ -434,6 +539,12 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut total_usage = TokenUsage::default();
     let mut orch = OrchestrationStats::default();
     let mut edit_stats = EditStats::default();
+    let mut time_breakdown = TimeBreakdown::default();
+    let mut incident_stats = IncidentStats::default();
+    let mut recovery_stats = RecoveryStats::default();
+    let mut tool_stats: BTreeMap<String, ToolExecStats> = BTreeMap::new();
+    let mut outage_budget_remaining = Duration::from_secs(DEFAULT_OUTAGE_BUDGET_SECS);
+    let mut prev_prefix_fp: Option<PrefixFingerprint> = None;
     let mut kv_thrash_turns: u64 = 0;
     let mut prev_prefix_tokens: Option<u64> = None;
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
@@ -468,6 +579,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
         if est_before >= proactive_threshold && messages.len() > 6 {
             let before_msgs = messages.len();
+            let comp_started = Instant::now();
             let stage = compact_messages_tiered_async(
                 client,
                 messages,
@@ -477,13 +589,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                 log.path(),
             )
             .await;
+            let comp_wall_ms = comp_started.elapsed().as_millis() as u64;
             let est_after = estimate_messages_tokens(messages, &tools);
             if est_after < est_before || messages.len() < before_msgs {
                 *known_input_tokens = est_after;
                 compacted_before_turn = true;
                 prev_prefix_tokens = None;
+                time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
+                recovery_stats.compactions += 1;
                 opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
-                log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len());
+                log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len(), comp_wall_ms);
             }
         }
 
@@ -495,6 +610,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             .map(|cap| cap.min(client.config.max_tokens));
         let mut emergency_attempts = 0usize;
         let mut tried_media_degrade = false;
+        let mut cur_prefix_fp: Option<PrefixFingerprint>;
         let turn_result = loop {
             let mut reasoning_chars = 0usize;
             let mut saw_reasoning = false;
@@ -502,6 +618,15 @@ pub(crate) fn run_loop_on_messages<'a>(
             let agent_label = opts.agent_label.as_str();
             let view = &opts.view;
             let cur_known = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
+            let configured_mt = max_tokens_override.unwrap_or(client.config.max_tokens);
+            let effective_mt = clamp_max_tokens(configured_mt, effective_ctx_window, cur_known);
+            cur_prefix_fp = Some(compute_prefix_fingerprint(
+                messages,
+                &tools,
+                &client.config,
+                thinking_override,
+                effective_mt,
+            ));
             let stream_opts = StreamTurnOpts {
                 known_input_tokens: Some(cur_known),
                 context_window_override: Some(effective_ctx_window),
@@ -512,8 +637,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                 },
                 session_id: Some(opts.session_id.clone()),
                 replay_after_deltas: true,
+                outage_budget: outage_budget_remaining,
                 ..StreamTurnOpts::default()
             };
+            let run_id_ref = opts.run_id.as_str();
             match client
                 .stream_turn_with_opts(messages, &tools, stream_opts, |ev| match ev {
                     StreamEvent::ReasoningDelta(chunk) => {
@@ -524,6 +651,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     StreamEvent::ContentDelta(chunk) => {
                         view.on_content_delta(agent_label, turn, chunk);
+                    }
+                    StreamEvent::RetryIncident(inc) => {
+                        log.record_retry_incident(run_id_ref, turn, inc);
+                        incident_stats.record(inc);
+                        if !inc.exhausted {
+                            outage_budget_remaining =
+                                outage_budget_remaining.saturating_sub(Duration::from_millis(inc.delay_ms));
+                        }
                     }
                 })
                 .await
@@ -543,6 +678,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         }
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
+                        let comp_started = Instant::now();
                         let stage = compact_messages_tiered_async(
                             client,
                             messages,
@@ -552,10 +688,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                             log.path(),
                         )
                         .await;
+                        let comp_wall_ms = comp_started.elapsed().as_millis() as u64;
                         let after_tokens = estimate_messages_tokens(messages, &tools);
                         *known_input_tokens = after_tokens;
                         compacted_before_turn = true;
                         prev_prefix_tokens = None;
+                        time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
+                        recovery_stats.compactions += 1;
                         opts.view.on_compaction(
                             &opts.agent_label,
                             turn,
@@ -564,7 +703,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             after_tokens,
                             "HTTP 400 context-overflow recovery",
                         );
-                        log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len());
+                        log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
                         continue;
                     }
                     if let Some(LlmError::MediaBadRequest { .. }) = err.downcast_ref::<LlmError>()
@@ -606,9 +745,24 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         };
         transport_retries = transport_retries.saturating_add(result.timing.transport_retries);
+        if result.timing.transport_retries > 0 {
+            incident_stats.recovered_turns += 1;
+        }
+        time_breakdown.llm_wall_ms = time_breakdown.llm_wall_ms.saturating_add(result.timing.wall_ms);
+        time_breakdown.retry_outage_ms = time_breakdown.retry_outage_ms.saturating_add(result.timing.retry_outage_ms);
 
-        // Ground-truth token accounting for next turn's dynamic max_tokens clamping & KV telemetry.
-        let kv_metrics = compute_turn_kv_metrics(&result.usage, prev_prefix_tokens, compacted_before_turn);
+        // Ground-truth token accounting + mathematical prefix-mutation attribution (Telemetry v2).
+        let cur_fp = cur_prefix_fp.unwrap_or_else(|| {
+            compute_prefix_fingerprint(messages, &tools, &client.config, thinking_override, client.config.max_tokens)
+        });
+        let kv_metrics = compute_turn_kv_metrics(
+            &result.usage,
+            prev_prefix_tokens,
+            compacted_before_turn,
+            prev_prefix_fp.as_ref(),
+            &cur_fp,
+        );
+        prev_prefix_fp = Some(cur_fp);
         if kv_metrics.kv_thrash {
             kv_thrash_turns += 1;
         }
@@ -905,7 +1059,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .iter()
                 .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "zoom_image" | "spawn_agent"));
 
-        let outcomes: Vec<(ToolCall, ToolOutcome)> = if all_parallel_safe && tool_calls.len() > 1 {
+        let outcomes: Vec<(ToolCall, ToolOutcome, u64)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
                 let ctx = tool_ctx.clone();
@@ -925,10 +1079,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                     } else {
                         ctx.execute(&tc.name, &tc.arguments).await
                     };
+                    let elapsed = t0.elapsed();
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                    view_c.on_tool_end(&agent_c, turn, &tc.name, t0.elapsed(), out.ok, out.output.len(), png_info, err_line.as_deref());
-                    (tc, out)
+                    view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
+                    (tc, out, elapsed.as_millis() as u64)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -939,7 +1094,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         } else {
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
-            let mut ordered_out: Vec<(ToolCall, ToolOutcome)> = Vec::with_capacity(tool_calls.len());
+            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64)> = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
                 let diff_before = if opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
@@ -974,20 +1129,21 @@ pub(crate) fn run_loop_on_messages<'a>(
                 } else {
                     None
                 };
+                let elapsed = t0.elapsed();
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
                 opts.view.on_tool_end_with_diff(
                     &opts.agent_label,
                     turn,
                     &tc.name,
-                    t0.elapsed(),
+                    elapsed,
                     out.ok,
                     out.output.len(),
                     png_info,
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out.push((tc, out));
+                ordered_out.push((tc, out, elapsed.as_millis() as u64));
             }
             ordered_out
         };
@@ -1001,7 +1157,19 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
-        for (tc, out) in outcomes {
+        for (tc, out, tool_wall_ms) in outcomes {
+            time_breakdown.tool_wall_ms = time_breakdown.tool_wall_ms.saturating_add(tool_wall_ms);
+            {
+                let entry = tool_stats.entry(tc.name.clone()).or_default();
+                entry.calls += 1;
+                if !out.ok {
+                    entry.errors += 1;
+                }
+                if out.timed_out {
+                    entry.timeouts += 1;
+                }
+                entry.total_wall_ms = entry.total_wall_ms.saturating_add(tool_wall_ms);
+            }
             if tc.name == "edit" {
                 edit_stats.record(out.ok, out.match_kind, out.error_class);
             }
@@ -1011,15 +1179,20 @@ pub(crate) fn run_loop_on_messages<'a>(
                 last_verified_epoch = unverified_edit_epoch;
             }
             let png_sha = out.attached_png.as_ref().map(|(_, p)| p.sha256.clone());
+            let preview = bounded_tool_preview(&out.output, 600);
             log.record_tool_result(
                 turn,
                 &tc.id,
                 &tc.name,
                 out.ok,
                 out.output.len(),
+                tool_wall_ms,
+                out.exit_code,
+                out.timed_out,
                 png_sha.as_deref(),
                 out.match_kind,
                 out.error_class,
+                preview.as_deref(),
             );
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
@@ -1047,6 +1220,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 // P1-5: Remind with fresh factual context on 3x repeated identical failure — NEVER hard-stop!
                 if consecutive_fail_streak >= 3 && consecutive_fail_streak % 3 == 0 {
+                    recovery_stats.stuck_hints += 1;
                     log.write_record(&json!({
                         "type": "stuck_hint",
                         "ts_utc_ms": utc_ms(),
@@ -1151,6 +1325,11 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
     }
 
+    recovery_stats.spiral_recoveries = turn_guard.stats.spiral_recoveries;
+    recovery_stats.length_resumes = turn_guard.stats.length_resumes;
+    recovery_stats.empty_nudges = turn_guard.stats.empty_nudges;
+    recovery_stats.verification_reminders = verification_reminders_sent as u64;
+
     let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
     Ok(LoopOutcome {
         status,
@@ -1160,6 +1339,10 @@ pub(crate) fn run_loop_on_messages<'a>(
         usage: total_usage,
         orch,
         edit_stats,
+        time_breakdown,
+        incident_stats,
+        recovery_stats,
+        tool_stats,
         kv_thrash_turns,
         visual_qc_passed,
         gate_checked: gate.gate_checked,
@@ -1357,6 +1540,10 @@ async fn execute_spawn_agent(
                         res.kv_thrash_turns,
                         &res.edit_stats,
                         &res.orch,
+                        &res.time_breakdown,
+                        &res.incident_stats,
+                        &res.recovery_stats,
+                        &res.tool_stats,
                     );
                     // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
                     let worker_ok = res.status == "completed";
@@ -1433,6 +1620,8 @@ async fn execute_spawn_agent(
         attached_media: Vec::new(),
         match_kind: None,
         error_class: None,
+        exit_code: None,
+        timed_out: false,
     }
 }
 

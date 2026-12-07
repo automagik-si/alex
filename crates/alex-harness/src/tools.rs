@@ -56,6 +56,10 @@ pub struct ToolOutcome {
     pub match_kind: Option<&'static str>,
     /// Structured failure class for failed tool calls (especially `edit`).
     pub error_class: Option<&'static str>,
+    /// Process exit code when reported by `bash` or `bash_input` (Telemetry v2).
+    pub exit_code: Option<i32>,
+    /// True when the tool hit its timeout budget (e.g. `bash` timeout).
+    pub timed_out: bool,
 }
 
 impl ToolOutcome {
@@ -69,6 +73,8 @@ impl ToolOutcome {
             attached_media: Vec::new(),
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         }
     }
 
@@ -82,6 +88,8 @@ impl ToolOutcome {
             attached_media: Vec::new(),
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         }
     }
 
@@ -266,6 +274,8 @@ impl ToolContext {
                 attached_media: Vec::new(),
                 match_kind: None,
                 error_class: None,
+                exit_code: None,
+                timed_out: false,
             });
         }
         if classify_media_path(&path, &bytes).is_some()
@@ -286,6 +296,8 @@ impl ToolContext {
                 attached_media: vec![(raw_path.to_string(), part)],
                 match_kind: None,
                 error_class: None,
+                exit_code: None,
+                timed_out: false,
             });
         }
 
@@ -344,6 +356,8 @@ impl ToolContext {
                 attached_media: vec![(raw_path.to_string(), part)],
                 match_kind: None,
                 error_class: None,
+                exit_code: None,
+                timed_out: false,
             });
         }
         let png = self.load_png(&path, raw_path)?;
@@ -366,6 +380,8 @@ impl ToolContext {
             attached_media: Vec::new(),
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         })
     }
 
@@ -403,6 +419,8 @@ impl ToolContext {
             attached_media: vec![(raw_path.to_string(), part)],
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         })
     }
 
@@ -444,6 +462,8 @@ impl ToolContext {
             attached_media: Vec::new(),
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         })
     }
 
@@ -472,6 +492,8 @@ impl ToolContext {
             attached_media: Vec::new(),
             match_kind: None,
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         })
     }
 
@@ -551,6 +573,8 @@ impl ToolContext {
                 attached_media: Vec::new(),
                 match_kind: Some("already_applied"),
                 error_class: None,
+                exit_code: None,
+                timed_out: false,
             });
         }
 
@@ -587,6 +611,8 @@ impl ToolContext {
             attached_media: Vec::new(),
             match_kind: Some(reported_kind),
             error_class: None,
+            exit_code: None,
+            timed_out: false,
         })
     }
 
@@ -655,7 +681,15 @@ impl ToolContext {
             attached_png: None,
             attached_media: Vec::new(),
             match_kind: None,
-            error_class: None,
+            error_class: if out.timed_out {
+                Some("timeout")
+            } else if code != 0 {
+                Some("nonzero_exit")
+            } else {
+                None
+            },
+            exit_code: Some(code),
+            timed_out: out.timed_out,
         })
     }
 
@@ -702,7 +736,9 @@ impl ToolContext {
             attached_png: None,
             attached_media: Vec::new(),
             match_kind: None,
-            error_class: None,
+            error_class: if !ok { Some("pty_nonzero_exit") } else { None },
+            exit_code: poll.exit_code,
+            timed_out: false,
         }
     }
 

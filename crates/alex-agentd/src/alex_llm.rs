@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use alex_protocol::ResponseStatus;
+use alex_protocol::{ResponseStatus, utc_ms};
 use anyhow::{Context, Result, bail};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -63,11 +63,12 @@ pub const MIN_OUTPUT_TOKENS: u32 = 2_048;
 /// Explicit User-Agent sent on every request (avoids CDN/WAF generic-UA blocks like Cloudflare 1010).
 pub const ALEX_USER_AGENT: &str = concat!("alex/", env!("CARGO_PKG_VERSION"));
 
-const MAX_TRANSIENT_RETRIES: usize = 6;
+/// Default dynamic retry policy: up to 10/10 attempts per turn and 30 minutes total outage budget.
+pub const MAX_TRANSIENT_RETRIES: usize = 10;
 const MAX_OVERFLOW_SHRINK_RETRIES: usize = 2;
-const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
-const DEFAULT_RETRY_MAX_MS: u64 = 30_000;
-const DEFAULT_OUTAGE_BUDGET_SECS: u64 = 600;
+pub const DEFAULT_RETRY_BASE_MS: u64 = 2_000;
+pub const DEFAULT_RETRY_MAX_MS: u64 = 360_000;
+pub const DEFAULT_OUTAGE_BUDGET_SECS: u64 = 1_800;
 
 /// Model-aware default `max_tokens` when the caller did not set `--max-tokens` / `ALEX_MAX_TOKENS`.
 pub fn default_max_tokens_for_model(model: &str) -> u32 {
@@ -784,10 +785,29 @@ impl TokenUsage {
     }
 }
 
+/// Structured incident record emitted on every transient LLM retry or outage exhaustion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryIncident {
+    pub ts_utc_ms: u64,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub delay_ms: u64,
+    pub elapsed_outage_ms: u64,
+    pub outage_budget_ms: u64,
+    pub endpoint: String,
+    pub model: String,
+    pub exhausted: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent<'a> {
     ReasoningDelta(&'a str),
     ContentDelta(&'a str),
+    RetryIncident(&'a RetryIncident),
 }
 
 /// Strictly allowlisted gateway/timing response headers (NEVER auth headers or secrets).
@@ -855,6 +875,10 @@ pub struct TurnTiming {
     pub e2e_tok_s: f64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub transport_retries: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retry_outage_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incidents: Vec<RetryIncident>,
     #[serde(default, skip_serializing_if = "GatewayHeaders::is_empty")]
     pub gateway_headers: GatewayHeaders,
 }
@@ -1095,13 +1119,15 @@ impl SseAccumulator {
 
     #[cfg(test)]
     fn finish(self) -> TurnResult {
-        self.finish_with_timing(0, 0, GatewayHeaders::default())
+        self.finish_with_timing(0, 0, 0, Vec::new(), GatewayHeaders::default())
     }
 
     fn finish_with_timing(
         self,
         http_headers_ms: u64,
         transport_retries: u64,
+        retry_outage_ms: u64,
+        incidents: Vec<RetryIncident>,
         gateway_headers: GatewayHeaders,
     ) -> TurnResult {
         static FALLBACK_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1132,6 +1158,8 @@ impl SseAccumulator {
                 decode_tok_s,
                 e2e_tok_s,
                 transport_retries,
+                retry_outage_ms,
+                incidents,
                 gateway_headers,
             },
         }
@@ -1226,8 +1254,38 @@ impl AlexLlmClient {
         let mut effective_max_tokens = clamp_max_tokens(configured_mt, ctx_win, est_input);
         let mut shrink_retries = 0usize;
         let mut transient_retries = 0u64;
+        let mut retry_outage_ms = 0u64;
+        let mut incidents: Vec<RetryIncident> = Vec::new();
         let has_images = messages_have_images(messages);
         let overall_started = Instant::now();
+        let outage_budget_ms = opts.outage_budget.as_millis() as u64;
+        let max_attempts_u32 = opts.max_transient_attempts as u32;
+        let sanitized_endpoint = url.split('?').next().unwrap_or(&url).to_string();
+        let model_name = self.config.model.clone();
+
+        let make_incident = |attempt: u64,
+                             kind: String,
+                             http_status: Option<u16>,
+                             delay_ms: u64,
+                             elapsed_ms: u64,
+                             exhausted: bool,
+                             detail: &str|
+         -> RetryIncident {
+            RetryIncident {
+                ts_utc_ms: utc_ms(),
+                attempt: attempt as u32,
+                max_attempts: max_attempts_u32,
+                kind,
+                http_status,
+                delay_ms,
+                elapsed_outage_ms: elapsed_ms,
+                outage_budget_ms,
+                endpoint: sanitized_endpoint.clone(),
+                model: model_name.clone(),
+                exhausted,
+                detail: detail.chars().take(240).collect(),
+            }
+        };
 
         loop {
             let mut turn_overrides = opts.overrides.clone();
@@ -1297,17 +1355,31 @@ impl AlexLlmClient {
                             && overall_started.elapsed() < opts.outage_budget
                         {
                             transient_retries += 1;
+                            let elapsed = overall_started.elapsed();
                             let delay = compute_retry_delay(
                                 transient_retries,
                                 retry_after,
                                 opts.retry_base_delay,
                                 opts.retry_max_delay,
-                                opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                                opts.outage_budget.saturating_sub(elapsed),
                             );
+                            let delay_ms = delay.as_millis() as u64;
+                            retry_outage_ms = retry_outage_ms.saturating_add(delay_ms);
+                            let inc = make_incident(
+                                transient_retries,
+                                format!("http_{code}"),
+                                Some(code),
+                                delay_ms,
+                                elapsed.as_millis() as u64,
+                                false,
+                                &snippet,
+                            );
+                            on_event(StreamEvent::RetryIncident(&inc));
+                            incidents.push(inc);
                             eprintln!(
                                 "[alex-llm] HTTP {code} from {url}: {snippet}; retrying ({transient_retries}/{}) in {}ms",
                                 opts.max_transient_attempts,
-                                delay.as_millis()
+                                delay_ms
                             );
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
@@ -1315,6 +1387,16 @@ impl AlexLlmClient {
                             continue;
                         }
                         if is_retryable_http_status(code) {
+                            let inc = make_incident(
+                                transient_retries,
+                                format!("http_{code}"),
+                                Some(code),
+                                0,
+                                overall_started.elapsed().as_millis() as u64,
+                                true,
+                                &snippet,
+                            );
+                            on_event(StreamEvent::RetryIncident(&inc));
                             return Err(anyhow::Error::new(LlmError::Transient {
                                 status: Some(code),
                                 detail: format!("{url}: {snippet}"),
@@ -1327,30 +1409,55 @@ impl AlexLlmClient {
                     }
                 }
                 Err(e) => {
+                    let err_text = format!("HTTP send to {url}: {e}");
                     if (transient_retries as usize) < opts.max_transient_attempts
                         && overall_started.elapsed() < opts.outage_budget
                     {
                         transient_retries += 1;
+                        let elapsed = overall_started.elapsed();
                         let delay = compute_retry_delay(
                             transient_retries,
                             None,
                             opts.retry_base_delay,
                             opts.retry_max_delay,
-                            opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                            opts.outage_budget.saturating_sub(elapsed),
                         );
+                        let delay_ms = delay.as_millis() as u64;
+                        retry_outage_ms = retry_outage_ms.saturating_add(delay_ms);
+                        let inc = make_incident(
+                            transient_retries,
+                            "transport".into(),
+                            None,
+                            delay_ms,
+                            elapsed.as_millis() as u64,
+                            false,
+                            &err_text,
+                        );
+                        on_event(StreamEvent::RetryIncident(&inc));
+                        incidents.push(inc);
                         eprintln!(
-                            "[alex-llm] HTTP send to {url}: {e}; retrying ({transient_retries}/{}) in {}ms",
+                            "[alex-llm] {err_text}; retrying ({transient_retries}/{}) in {}ms",
                             opts.max_transient_attempts,
-                            delay.as_millis()
+                            delay_ms
                         );
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
                         continue;
                     }
+                    let inc = make_incident(
+                        transient_retries,
+                        "transport".into(),
+                        None,
+                        0,
+                        overall_started.elapsed().as_millis() as u64,
+                        true,
+                        &err_text,
+                    );
+                    on_event(StreamEvent::RetryIncident(&inc));
                     return Err(anyhow::Error::new(LlmError::Transient {
                         status: None,
-                        detail: format!("HTTP send to {url}: {e}"),
+                        detail: err_text,
                     }));
                 }
             };
@@ -1376,44 +1483,99 @@ impl AlexLlmClient {
                                 && overall_started.elapsed() < opts.outage_budget
                             {
                                 transient_retries += 1;
+                                let elapsed = overall_started.elapsed();
                                 let delay = compute_retry_delay(
                                     transient_retries,
                                     None,
                                     opts.retry_base_delay,
                                     opts.retry_max_delay,
-                                    opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                                    opts.outage_budget.saturating_sub(elapsed),
                                 );
+                                let delay_ms = delay.as_millis() as u64;
+                                retry_outage_ms = retry_outage_ms.saturating_add(delay_ms);
+                                let inc = make_incident(
+                                    transient_retries,
+                                    "json_error".into(),
+                                    None,
+                                    delay_ms,
+                                    elapsed.as_millis() as u64,
+                                    false,
+                                    &detail,
+                                );
+                                on_event(StreamEvent::RetryIncident(&inc));
+                                incidents.push(inc);
                                 if !delay.is_zero() {
                                     tokio::time::sleep(delay).await;
                                 }
                                 continue;
                             }
+                            let inc = make_incident(
+                                transient_retries,
+                                "json_error".into(),
+                                None,
+                                0,
+                                overall_started.elapsed().as_millis() as u64,
+                                true,
+                                &detail,
+                            );
+                            on_event(StreamEvent::RetryIncident(&inc));
                             return Err(anyhow::Error::new(LlmError::Transient { status: None, detail }));
                         }
                         let mut acc = SseAccumulator::with_start(attempt_started);
                         acc.feed_json(&v, &mut on_event);
-                        return Ok(acc.finish_with_timing(http_headers_ms, transient_retries, gateway_headers));
+                        return Ok(acc.finish_with_timing(
+                            http_headers_ms,
+                            transient_retries,
+                            retry_outage_ms,
+                            incidents,
+                            gateway_headers,
+                        ));
                     }
                     Err(e) => {
+                        let detail = format!("reading JSON completion body: {e}");
                         if (transient_retries as usize) < opts.max_transient_attempts
                             && overall_started.elapsed() < opts.outage_budget
                         {
                             transient_retries += 1;
+                            let elapsed = overall_started.elapsed();
                             let delay = compute_retry_delay(
                                 transient_retries,
                                 None,
                                 opts.retry_base_delay,
                                 opts.retry_max_delay,
-                                opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                                opts.outage_budget.saturating_sub(elapsed),
                             );
+                            let delay_ms = delay.as_millis() as u64;
+                            retry_outage_ms = retry_outage_ms.saturating_add(delay_ms);
+                            let inc = make_incident(
+                                transient_retries,
+                                "body_read".into(),
+                                None,
+                                delay_ms,
+                                elapsed.as_millis() as u64,
+                                false,
+                                &detail,
+                            );
+                            on_event(StreamEvent::RetryIncident(&inc));
+                            incidents.push(inc);
                             if !delay.is_zero() {
                                 tokio::time::sleep(delay).await;
                             }
                             continue;
                         }
+                        let inc = make_incident(
+                            transient_retries,
+                            "body_read".into(),
+                            None,
+                            0,
+                            overall_started.elapsed().as_millis() as u64,
+                            true,
+                            &detail,
+                        );
+                        on_event(StreamEvent::RetryIncident(&inc));
                         return Err(anyhow::Error::new(LlmError::Transient {
                             status: None,
-                            detail: format!("reading JSON completion body: {e}"),
+                            detail,
                         }));
                     }
                 }
@@ -1465,27 +1627,57 @@ impl AlexLlmClient {
                     && overall_started.elapsed() < opts.outage_budget
                 {
                     transient_retries += 1;
+                    let elapsed = overall_started.elapsed();
                     let delay = compute_retry_delay(
                         transient_retries,
                         None,
                         opts.retry_base_delay,
                         opts.retry_max_delay,
-                        opts.outage_budget.saturating_sub(overall_started.elapsed()),
+                        opts.outage_budget.saturating_sub(elapsed),
                     );
+                    let delay_ms = delay.as_millis() as u64;
+                    retry_outage_ms = retry_outage_ms.saturating_add(delay_ms);
+                    let inc = make_incident(
+                        transient_retries,
+                        "stream_incomplete".into(),
+                        None,
+                        delay_ms,
+                        elapsed.as_millis() as u64,
+                        false,
+                        &detail,
+                    );
+                    on_event(StreamEvent::RetryIncident(&inc));
+                    incidents.push(inc);
                     eprintln!(
                         "[alex-llm] {detail}; replaying turn ({transient_retries}/{}) in {}ms",
                         opts.max_transient_attempts,
-                        delay.as_millis()
+                        delay_ms
                     );
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
                     continue;
                 }
+                let inc = make_incident(
+                    transient_retries,
+                    "stream_incomplete".into(),
+                    None,
+                    0,
+                    overall_started.elapsed().as_millis() as u64,
+                    true,
+                    &detail,
+                );
+                on_event(StreamEvent::RetryIncident(&inc));
                 return Err(anyhow::Error::new(LlmError::StreamIncomplete { detail }));
             }
 
-            return Ok(acc.finish_with_timing(http_headers_ms, transient_retries, gateway_headers));
+            return Ok(acc.finish_with_timing(
+                http_headers_ms,
+                transient_retries,
+                retry_outage_ms,
+                incidents,
+                gateway_headers,
+            ));
         }
     }
 
@@ -1521,7 +1713,7 @@ fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     raw.parse::<u64>().ok()
 }
 
-fn compute_retry_delay(
+pub fn compute_retry_delay(
     attempt: u64,
     retry_after_secs: Option<u64>,
     base: Duration,
@@ -1531,13 +1723,13 @@ fn compute_retry_delay(
     if let Some(secs) = retry_after_secs {
         return Duration::from_secs(secs).min(max).min(remaining_budget);
     }
-    let shift = attempt.saturating_sub(1).min(5);
+    let shift = attempt.saturating_sub(1).min(8);
     let exp_ms = (base.as_millis() as u64).saturating_mul(1u64 << shift);
     let capped_ms = exp_ms.min(max.as_millis() as u64);
     // Deterministic lightweight jitter (±15%) avoiding extra RNG dependencies on hot path.
     let jitter_div = ((attempt.wrapping_mul(37)) % 7) as i64 - 3;
     let jittered = ((capped_ms as i64) + ((capped_ms as i64) * jitter_div) / 20).max(0) as u64;
-    Duration::from_millis(jittered).min(remaining_budget)
+    Duration::from_millis(jittered).min(max).min(remaining_budget)
 }
 
 fn process_sse_line(line: &str, acc: &mut SseAccumulator, on_event: &mut impl FnMut(StreamEvent<'_>)) -> Result<()> {
@@ -1856,6 +2048,7 @@ mod tests {
             process_sse_line(l, &mut acc, &mut |ev| match ev {
                 StreamEvent::ReasoningDelta(s) => seen_r.push_str(s),
                 StreamEvent::ContentDelta(s) => seen_c.push_str(s),
+                StreamEvent::RetryIncident(_) => {}
             })
             .unwrap();
         }
@@ -2191,12 +2384,24 @@ mod tests {
             retry_max_delay: Duration::from_millis(20),
             ..StreamTurnOpts::default()
         };
+        let mut seen_incidents = Vec::new();
         let turn = client
-            .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], fast_opts.clone(), |_| {})
+            .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], fast_opts.clone(), |ev| {
+                if let StreamEvent::RetryIncident(inc) = ev {
+                    seen_incidents.push(inc.clone());
+                }
+            })
             .await
             .unwrap();
         assert_eq!(turn.content, "complete!");
         assert_eq!(turn.timing.transport_retries, 2);
+        assert_eq!(turn.timing.incidents.len(), 2);
+        assert_eq!(seen_incidents.len(), 2);
+        assert_eq!(seen_incidents[0].kind, "http_500");
+        assert_eq!(seen_incidents[0].http_status, Some(500));
+        assert!(!seen_incidents[0].exhausted);
+        assert_eq!(seen_incidents[1].kind, "stream_incomplete");
+        assert!(turn.timing.retry_outage_ms > 0);
 
         let no_replay_opts = StreamTurnOpts {
             replay_after_deltas: false,
@@ -2235,5 +2440,30 @@ mod tests {
         assert_eq!(stub_images_in_messages(&mut msgs), 1);
         assert!(!messages_have_images(&msgs));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn dynamic_retry_defaults_reach_10_attempts_and_30m_budget() {
+        let opts = StreamTurnOpts::default();
+        assert_eq!(opts.max_transient_attempts, 10);
+        assert_eq!(opts.outage_budget, Duration::from_secs(1_800));
+
+        // Simulate 10 consecutive transient failures with full 30-minute outage budget.
+        let mut remaining = opts.outage_budget;
+        let mut total_wait = Duration::ZERO;
+        for attempt in 1..=10u64 {
+            let d = compute_retry_delay(attempt, None, opts.retry_base_delay, opts.retry_max_delay, remaining);
+            assert!(d > Duration::ZERO, "attempt {attempt} must sleep >0");
+            assert!(d <= opts.retry_max_delay);
+            total_wait += d;
+            remaining = remaining.saturating_sub(d);
+        }
+        // 10 dynamic retries span ~15-25 min, staying strictly under the 30-min total outage budget.
+        assert!(total_wait >= Duration::from_secs(900), "expected >=15m total backoff, got {total_wait:?}");
+        assert!(total_wait <= Duration::from_secs(1_800), "must never exceed 30m budget, got {total_wait:?}");
+
+        // Tight remaining budget always clamps both exponential and Retry-After delays.
+        let clamped = compute_retry_delay(9, Some(300), opts.retry_base_delay, opts.retry_max_delay, Duration::from_secs(12));
+        assert_eq!(clamped, Duration::from_secs(12));
     }
 }

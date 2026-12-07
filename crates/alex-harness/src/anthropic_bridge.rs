@@ -439,6 +439,7 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
                     StreamEvent::ContentDelta(t) => {
                         let _ = tx.send(BridgeDelta::Text(t.to_string()));
                     }
+                    StreamEvent::RetryIncident(_) => {}
                 })
                 .await
         });

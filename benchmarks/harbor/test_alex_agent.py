@@ -59,6 +59,9 @@ def test_atif_conversion_produces_valid_harbor_trajectory() -> None:
                 "name": "bash",
                 "ok": True,
                 "output_bytes": 128,
+                "wall_ms": 42,
+                "exit_code": 0,
+                "output_preview": "exit_code=0\nREADME.md",
             },
             {
                 "type": "message",
@@ -111,6 +114,8 @@ def test_atif_conversion_produces_valid_harbor_trajectory() -> None:
         assert validated.steps[1].tool_calls[0].function_name == "bash"
         assert validated.steps[1].observation is not None
         assert validated.steps[1].observation.results[0].source_call_id == "c1"
+        obs_text = validated.steps[1].observation.results[0].content or ""
+        assert "42ms" in obs_text and "exit=0" in obs_text and "README.md" in obs_text
         assert validated.steps[2].metrics is not None
         assert validated.steps[2].metrics.cached_tokens == 1240
         assert validated.final_metrics is not None

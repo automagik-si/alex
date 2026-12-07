@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use alex_agentd::alex_llm::{AlexLlmConfig, GatewayHeaders, TokenUsage, ToolCall, TurnTiming};
+use alex_agentd::alex_llm::{AlexLlmConfig, GatewayHeaders, RetryIncident, TokenUsage, ToolCall, TurnTiming};
 use alex_protocol::utc_ms;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ impl EditStats {
     }
 }
 
-/// Per-turn KV-cache observability snapshot (Lab Job 37 P0-1).
+/// Per-turn KV-cache & prefix-fingerprint observability snapshot (Telemetry v2 / P0-1).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TurnKvMetrics {
     pub prompt_tokens: u64,
@@ -68,6 +68,132 @@ pub struct TurnKvMetrics {
     pub predicted_kv_hit_pct: Option<f64>,
     pub compacted_before_turn: bool,
     pub kv_thrash: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefix_mutated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_diff_msg_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub header_changed: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub inline_images: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_max_tokens: Option<u32>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Aggregated LLM transient outage & retry incident telemetry across a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentStats {
+    pub total_retries: u64,
+    pub recovered_turns: u64,
+    pub fatal_incidents: u64,
+    pub total_outage_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_kind: BTreeMap<String, u64>,
+}
+
+impl IncidentStats {
+    pub fn is_empty(&self) -> bool {
+        self.total_retries == 0 && self.fatal_incidents == 0
+    }
+
+    pub fn record(&mut self, inc: &RetryIncident) {
+        if inc.exhausted {
+            self.fatal_incidents += 1;
+        } else {
+            self.total_retries += 1;
+            self.total_outage_ms = self.total_outage_ms.saturating_add(inc.delay_ms);
+        }
+        *self.by_kind.entry(inc.kind.clone()).or_insert(0) += 1;
+    }
+}
+
+/// Per-tool execution counts, failures, timeouts, and cumulative wall time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecStats {
+    pub calls: u64,
+    pub errors: u64,
+    pub timeouts: u64,
+    pub total_wall_ms: u64,
+}
+
+/// Run-level wall-clock attribution across LLM streaming, tools, compaction, and retry outages.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeBreakdown {
+    pub llm_wall_ms: u64,
+    pub tool_wall_ms: u64,
+    pub compaction_wall_ms: u64,
+    pub retry_outage_ms: u64,
+}
+
+/// Run-level counts of compaction, spiral/length/empty recovery, and non-blocking reminders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryStats {
+    pub compactions: u64,
+    pub spiral_recoveries: u64,
+    pub length_resumes: u64,
+    pub empty_nudges: u64,
+    pub stuck_hints: u64,
+    pub verification_reminders: u64,
+}
+
+impl RecoveryStats {
+    pub fn is_empty(&self) -> bool {
+        self.compactions == 0
+            && self.spiral_recoveries == 0
+            && self.length_resumes == 0
+            && self.empty_nudges == 0
+            && self.stuck_hints == 0
+            && self.verification_reminders == 0
+    }
+}
+
+/// Default fleet telemetry directory: `ALEX_TELEMETRY_DIR`, else `~/.alex/telemetry`.
+pub fn default_telemetry_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ALEX_TELEMETRY_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".alex").join("telemetry")
+}
+
+/// Format UTC epoch milliseconds as `YYYY-MM-DD` (exact Howard Hinnant civil-from-days algorithm).
+pub fn utc_date_slug(ts_utc_ms: u64) -> String {
+    let z = (ts_utc_ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Build a UTF-8-safe bounded head+tail preview of tool output for Telemetry v2 / ATIF logs.
+pub fn bounded_tool_preview(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_string());
+    }
+    let head_budget = (max_bytes * 55) / 100;
+    let tail_budget = max_bytes.saturating_sub(head_budget + 12);
+    let head_end = trimmed.floor_char_boundary(head_budget.min(trimmed.len()));
+    let tail_start = trimmed.ceil_char_boundary(trimmed.len().saturating_sub(tail_budget));
+    if tail_start <= head_end {
+        return Some(trimmed[..trimmed.floor_char_boundary(max_bytes)].to_string());
+    }
+    Some(format!("{}\n... [truncated]\n{}", &trimmed[..head_end], &trimmed[tail_start..]))
 }
 
 /// Default sessions root: `ALEX_SESSIONS_DIR`, else `~/.alex-harness/sessions`.
@@ -237,9 +363,13 @@ impl SessionLog {
         name: &str,
         ok: bool,
         bytes: usize,
+        wall_ms: u64,
+        exit_code: Option<i32>,
+        timed_out: bool,
         png_sha256: Option<&str>,
         match_kind: Option<&str>,
         error_class: Option<&str>,
+        output_preview: Option<&str>,
     ) {
         let mut rec = json!({
             "type": "tool_result",
@@ -249,15 +379,57 @@ impl SessionLog {
             "name": name,
             "ok": ok,
             "output_bytes": bytes,
+            "wall_ms": wall_ms,
             "png_sha256": png_sha256,
         });
+        if let Some(code) = exit_code {
+            rec["exit_code"] = json!(code);
+        }
+        if timed_out {
+            rec["timed_out"] = json!(true);
+        }
         if let Some(mk) = match_kind {
             rec["match_kind"] = json!(mk);
         }
         if let Some(ec) = error_class {
             rec["error_class"] = json!(ec);
         }
+        if let Some(prev) = output_preview {
+            rec["output_preview"] = json!(prev);
+        }
         self.write_record(&rec);
+    }
+
+    pub fn record_retry_incident(&self, run_id: &str, turn: u64, inc: &RetryIncident) {
+        let rec = json!({
+            "type": "llm_retry_incident",
+            "ts_utc_ms": inc.ts_utc_ms,
+            "run_id": run_id,
+            "turn": turn,
+            "attempt": inc.attempt,
+            "max_attempts": inc.max_attempts,
+            "kind": inc.kind,
+            "http_status": inc.http_status,
+            "delay_ms": inc.delay_ms,
+            "elapsed_outage_ms": inc.elapsed_outage_ms,
+            "outage_budget_ms": inc.outage_budget_ms,
+            "endpoint": inc.endpoint,
+            "model": inc.model,
+            "exhausted": inc.exhausted,
+            "detail": inc.detail,
+        });
+        self.write_record(&rec);
+
+        // Best-effort append to the daily fleet incident ledger for day-to-day SLA observability.
+        let dir = default_telemetry_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let file_path = dir.join(format!("incidents-{}.jsonl", utc_date_slug(inc.ts_utc_ms)));
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&file_path)
+                && let Ok(line) = serde_json::to_string(&rec)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+        }
     }
 
     pub fn record_visual_qc(&self, turn: u64, passed: bool, reason: &str, check_passed: bool, pngs_inspected: u64) {
@@ -272,7 +444,18 @@ impl SessionLog {
         }));
     }
 
-    pub fn record_compaction(&self, turn: u64, reason: &str, stage: &str, before_tokens: u64, after_tokens: u64, before_msgs: usize, after_msgs: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_compaction(
+        &self,
+        turn: u64,
+        reason: &str,
+        stage: &str,
+        before_tokens: u64,
+        after_tokens: u64,
+        before_msgs: usize,
+        after_msgs: usize,
+        wall_ms: u64,
+    ) {
         self.write_record(&json!({
             "type": "compaction",
             "ts_utc_ms": utc_ms(),
@@ -283,6 +466,7 @@ impl SessionLog {
             "after_tokens": after_tokens,
             "before_messages": before_msgs,
             "after_messages": after_msgs,
+            "wall_ms": wall_ms,
         }));
     }
 
@@ -303,6 +487,10 @@ impl SessionLog {
         kv_thrash_turns: u64,
         edit_stats: &EditStats,
         orch: &OrchestrationStats,
+        time_breakdown: &TimeBreakdown,
+        incident_stats: &IncidentStats,
+        recovery_stats: &RecoveryStats,
+        tool_stats: &BTreeMap<String, ToolExecStats>,
     ) {
         let mut latency = json!({
             "ttft_ms": ttft_ms,
@@ -319,6 +507,7 @@ impl SessionLog {
             "status": status,
             "turns": turns,
             "wall_ms": wall_ms,
+            "time_breakdown": time_breakdown,
             "latency": latency,
             "kv_cache": {
                 "hit_pct": kv_cache_hit_pct,
@@ -338,6 +527,15 @@ impl SessionLog {
         }
         if !edit_stats.is_empty() {
             rec["edit_stats"] = json!(edit_stats);
+        }
+        if !incident_stats.is_empty() {
+            rec["incident_stats"] = json!(incident_stats);
+        }
+        if !recovery_stats.is_empty() {
+            rec["recovery_stats"] = json!(recovery_stats);
+        }
+        if !tool_stats.is_empty() {
+            rec["tool_stats"] = json!(tool_stats);
         }
         self.write_record(&rec);
     }
@@ -363,6 +561,55 @@ mod tests {
         let sub = log.open_subagent("rain/glass").unwrap();
         assert!(sub.path().exists());
         assert_eq!(sub.path().file_name().and_then(|n| n.to_str()), Some("rain_glass.jsonl"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utc_date_slug_and_bounded_preview_are_exact_and_utf8_safe() {
+        // 2026-12-07T00:00:00Z = 1796601600000 ms
+        assert_eq!(utc_date_slug(1_796_601_600_000), "2026-12-07");
+        assert_eq!(utc_date_slug(0), "1970-01-01");
+        assert_eq!(bounded_tool_preview("   ", 200), None);
+        assert_eq!(bounded_tool_preview("ok\n", 200).as_deref(), Some("ok"));
+        let cjk = "你好世界测试数据".repeat(60);
+        let prev = bounded_tool_preview(&cjk, 200).unwrap();
+        assert!(prev.contains("... [truncated]"));
+        assert!(prev.len() <= 220);
+    }
+
+    #[test]
+    fn incident_stats_and_session_incident_record_capture_retries_and_exhaustion() {
+        let root = std::env::temp_dir().join(format!("alex-inc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let log = SessionLog::open_parent(&root, &ws, "inc-run").unwrap();
+
+        let inc = RetryIncident {
+            ts_utc_ms: 1_796_601_600_000,
+            attempt: 1,
+            max_attempts: 10,
+            kind: "http_502".into(),
+            http_status: Some(502),
+            delay_ms: 2_000,
+            elapsed_outage_ms: 50,
+            outage_budget_ms: 1_800_000,
+            endpoint: "https://llm.automagik.si/v1/chat/completions".into(),
+            model: "alex-bench-nvfp4".into(),
+            exhausted: false,
+            detail: "502 Bad Gateway".into(),
+        };
+        let mut stats = IncidentStats::default();
+        stats.record(&inc);
+        assert_eq!(stats.total_retries, 1);
+        assert_eq!(stats.fatal_incidents, 0);
+        assert_eq!(stats.total_outage_ms, 2_000);
+        assert_eq!(stats.by_kind.get("http_502"), Some(&1));
+
+        log.record_retry_incident("inc-run", 5, &inc);
+        let raw = std::fs::read_to_string(log.path()).unwrap();
+        assert!(raw.contains("\"type\":\"llm_retry_incident\""));
+        assert!(raw.contains("\"kind\":\"http_502\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
