@@ -35,6 +35,11 @@ use crate::backend::{Cap, Capabilities, Command, Evidence, Flags, Output, Sessio
 use crate::context::Turn;
 use crate::media::StoredPng;
 
+/// Install the ring rustls CryptoProvider once (idempotent; safe for WS + HTTPS clients).
+pub fn ensure_rustls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Canonical Automagik Alex inference endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
 /// Default Alex model alias on `https://llm.automagik.si/v1`.
@@ -179,26 +184,51 @@ impl Default for StreamTurnOpts {
     }
 }
 
-/// Returns true if any message currently carries an inline PNG image block.
+/// Returns true if any message currently carries an inline multimodal media attachment
+/// (image, audio, video, or media file).
 pub fn messages_have_images(messages: &[ChatMessage]) -> bool {
     messages.iter().any(|m| match m {
-        ChatMessage::User { parts } => parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })),
+        ChatMessage::User { parts } => parts.iter().any(ContentPart::is_multimodal),
         _ => false,
     })
 }
 
-/// Replace all inline PNG parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
+/// Replace all inline media parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
 pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
     let mut replaced = 0usize;
     for m in messages.iter_mut() {
         if let ChatMessage::User { parts } = m {
             for p in parts.iter_mut() {
-                if let ContentPart::ImagePng { sha256, width, height, .. } = p {
-                    let short = &sha256[..sha256.len().min(12)];
-                    *p = ContentPart::Text(format!(
-                        "[image omitted due to HTTP 400 media rejection: {width}x{height} sha256={short}]"
-                    ));
-                    replaced += 1;
+                match p {
+                    ContentPart::ImagePng { sha256, width, height, .. } => {
+                        let short = &sha256[..sha256.len().min(12)];
+                        *p = ContentPart::Text(format!(
+                            "[image omitted due to HTTP 400 media rejection: {width}x{height} sha256={short}]"
+                        ));
+                        replaced += 1;
+                    }
+                    ContentPart::ImageUrl { url, .. } => {
+                        let kind = if url.starts_with("data:") { "inline-image" } else { "remote-image" };
+                        *p = ContentPart::Text(format!(
+                            "[{kind} omitted due to HTTP 400 media rejection]"
+                        ));
+                        replaced += 1;
+                    }
+                    ContentPart::InputAudio { format, data_base64 } => {
+                        let bytes = data_base64.len() * 3 / 4;
+                        *p = ContentPart::Text(format!(
+                            "[audio omitted due to HTTP 400 media rejection: format={format}, ~{bytes} bytes]"
+                        ));
+                        replaced += 1;
+                    }
+                    ContentPart::MediaFile { mime_type, filename, .. } => {
+                        let label = filename.as_deref().unwrap_or("attachment");
+                        *p = ContentPart::Text(format!(
+                            "[media omitted due to HTTP 400 media rejection: {label} ({mime_type})]"
+                        ));
+                        replaced += 1;
+                    }
+                    ContentPart::Text(_) => {}
                 }
             }
         }
@@ -223,6 +253,18 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> 
                         ContentPart::ImagePng { width, height, .. } => {
                             let patches = ((*width as u64).div_ceil(32) * (*height as u64).div_ceil(32)).max(64);
                             fixed += patches.clamp(64, 4_096);
+                        }
+                        ContentPart::ImageUrl { .. } => {
+                            fixed += 1_024;
+                        }
+                        ContentPart::InputAudio { data_base64, .. } => {
+                            // ~32 KB/s PCM/compressed audio -> ~25 tokens/sec conservative budget.
+                            let raw_bytes = (data_base64.len() as u64 * 3) / 4;
+                            fixed += (raw_bytes / 1_024).clamp(64, 8_192);
+                        }
+                        ContentPart::MediaFile { url_or_data, .. } => {
+                            let raw_bytes = (url_or_data.len() as u64 * 3) / 4;
+                            fixed += (raw_bytes / 1_024).clamp(128, 8_192);
                         }
                     }
                 }
@@ -528,6 +570,22 @@ pub enum ContentPart {
         width: u32,
         height: u32,
     },
+    /// General image URL or inline data URL (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `https://...`).
+    ImageUrl {
+        url: String,
+        detail: Option<String>,
+    },
+    /// Native audio input (`wav`, `mp3`, `ogg`, `webm`, `flac`, `pcm16` base64 payload — OpenAI `input_audio` wire contract).
+    InputAudio {
+        data_base64: String,
+        format: String,
+    },
+    /// Native video / document / binary media payload (`video/mp4`, `video/webm`, `application/pdf`, etc.).
+    MediaFile {
+        mime_type: String,
+        filename: Option<String>,
+        url_or_data: String,
+    },
 }
 
 impl ContentPart {
@@ -538,6 +596,10 @@ impl ContentPart {
             width: png.width,
             height: png.height,
         }
+    }
+
+    pub fn is_multimodal(&self) -> bool {
+        !matches!(self, Self::Text(_))
     }
 }
 
@@ -573,11 +635,20 @@ impl ChatMessage {
         Self::User { parts: vec![ContentPart::Text(text.into())] }
     }
 
+    pub fn user_parts(parts: Vec<ContentPart>) -> Self {
+        if parts.is_empty() {
+            Self::user_text("")
+        } else {
+            Self::User { parts }
+        }
+    }
+
     pub fn user_png(caption: impl Into<String>, png: &StoredPng) -> Self {
         Self::User { parts: vec![ContentPart::Text(caption.into()), ContentPart::from_png(png)] }
     }
 
-    /// Serialize to OpenAI Chat Completions wire JSON while strictly enforcing Full-Think replay.
+    /// Serialize to OpenAI Chat Completions wire JSON while strictly enforcing Full-Think replay
+    /// and preserving native omnipresent multimodal parts (image, audio, video, file).
     pub fn to_wire_json(&self) -> Value {
         match self {
             ChatMessage::System(text) => json!({
@@ -598,6 +669,36 @@ impl ChatMessage {
                             "type": "image_url",
                             "image_url": { "url": data_url }
                         }),
+                        ContentPart::ImageUrl { url, detail } => {
+                            let mut img = serde_json::Map::new();
+                            img.insert("url".into(), json!(url));
+                            if let Some(d) = detail {
+                                img.insert("detail".into(), json!(d));
+                            }
+                            json!({ "type": "image_url", "image_url": Value::Object(img) })
+                        }
+                        ContentPart::InputAudio { data_base64, format } => json!({
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": data_base64,
+                                "format": format,
+                            }
+                        }),
+                        ContentPart::MediaFile { mime_type, filename, url_or_data } => {
+                            if mime_type.starts_with("video/") {
+                                json!({
+                                    "type": "video_url",
+                                    "video_url": { "url": url_or_data }
+                                })
+                            } else {
+                                let mut f = serde_json::Map::new();
+                                f.insert("file_data".into(), json!(url_or_data));
+                                if let Some(name) = filename {
+                                    f.insert("filename".into(), json!(name));
+                                }
+                                json!({ "type": "file", "file": Value::Object(f) })
+                            }
+                        }
                     })
                     .collect();
                 json!({ "role": "user", "content": arr })

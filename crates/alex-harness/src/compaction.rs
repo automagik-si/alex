@@ -379,6 +379,16 @@ fn summarize_middle_slice(middle: &[ChatMessage]) -> (String, Vec<String>, Strin
                         ContentPart::ImagePng { .. } => {
                             reattach_pngs.push((last_caption.clone(), p.clone()));
                         }
+                        ContentPart::ImageUrl { .. } => {
+                            push_bounded(&mut transcript, "USER: [attached image]\n", MAX_COMPRESSION_INPUT_CHARS);
+                        }
+                        ContentPart::InputAudio { format, .. } => {
+                            push_bounded(&mut transcript, &format!("USER: [attached audio ({format})]\n"), MAX_COMPRESSION_INPUT_CHARS);
+                        }
+                        ContentPart::MediaFile { mime_type, filename, .. } => {
+                            let label = filename.as_deref().unwrap_or(mime_type.as_str());
+                            push_bounded(&mut transcript, &format!("USER: [attached media {label}]\n"), MAX_COMPRESSION_INPUT_CHARS);
+                        }
                     }
                 }
             }

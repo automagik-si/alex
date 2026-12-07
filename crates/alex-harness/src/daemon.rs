@@ -46,12 +46,14 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::agent_loop::{DEFAULT_MAX_TURNS, default_system_prompt};
+use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::compaction::compact_messages_tiered_async;
 use crate::host::token as load_or_create_token;
+use crate::multimodal::parse_openai_content_parts;
 use crate::tools::{ToolContext, tool_definitions};
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBMIT_CHARS: usize = 32_768;
 const PROACTIVE_COMPACT_PCT: u64 = 78;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
@@ -93,6 +95,9 @@ pub struct DaemonConfig {
     pub enable_tools: bool,
     pub lifeline_stdin: bool,
     pub allow_unauthenticated: bool,
+    /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
+    /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
+    pub ws_auth_token: Option<String>,
 }
 
 impl DaemonConfig {
@@ -132,6 +137,7 @@ impl DaemonConfig {
             enable_tools: true,
             lifeline_stdin: false,
             allow_unauthenticated: false,
+            ws_auth_token: None,
         }
     }
 }
@@ -251,6 +257,7 @@ struct Daemon {
     session: Mutex<SessionState>,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     tool_ctx: Arc<ToolContext>,
+    codex_rpc: Arc<CodexRpcServer>,
 }
 
 impl Daemon {
@@ -947,6 +954,7 @@ impl Daemon {
 
             let mut cancelled_mid_tools = false;
             let mut pending_pngs = Vec::new();
+            let mut pending_media = Vec::new();
             for tc in &turn_res.tool_calls {
                 if *cancel_rx.borrow() {
                     cancelled_mid_tools = true;
@@ -977,6 +985,9 @@ impl Daemon {
                 if let Some((label, png)) = outcome.attached_png {
                     pending_pngs.push((label, png));
                 }
+                if !outcome.attached_media.is_empty() {
+                    pending_media.extend(outcome.attached_media);
+                }
                 messages.push(ChatMessage::Tool {
                     tool_call_id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -992,6 +1003,12 @@ impl Daemon {
             for (label, png) in pending_pngs {
                 let caption = format!("Inline lossless PNG `{label}` ({}x{}, {} bytes).", png.width, png.height, png.bytes);
                 messages.push(ChatMessage::user_png(caption, &png));
+            }
+            for (label, part) in pending_media {
+                messages.push(ChatMessage::user_parts(vec![
+                    alex_agentd::alex_llm::ContentPart::Text(format!("Inline multimodal attachment `{label}`:")),
+                    part,
+                ]));
             }
             last_clean_len = messages.len();
         }
@@ -1245,6 +1262,19 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
     }
 
     let (bus, _) = broadcast::channel::<Arc<Envelope>>(2048);
+    let codex_rpc = CodexRpcServer::new(CodexRpcConfig {
+        cwd: cfg.cwd.clone(),
+        data_dir: cfg.data_dir.clone(),
+        base_url: cfg.base_url.clone(),
+        model: start_model.clone(),
+        thinking: start_thinking,
+        api_key_env: cfg.api_key_env.clone(),
+        max_tokens: cfg.max_tokens,
+        context_window: Some(start_ctx_window),
+        max_turns: cfg.max_turns,
+        enable_tools: cfg.enable_tools,
+        allow_unauthenticated: cfg.allow_unauthenticated,
+    });
     let producer = producer_name("guest");
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
@@ -1279,6 +1309,7 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
         }),
         cancel_tx: Mutex::new(None),
         tool_ctx,
+        codex_rpc,
     });
 
     daemon.stamp_and_publish(
@@ -1430,7 +1461,7 @@ async fn serve_observer(daemon: Arc<Daemon>, stream: TcpStream) {
 
 async fn serve_http<S>(daemon: Arc<Daemon>, mut stream: S)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let req = match read_http_request(&mut stream).await {
         Ok(r) => r,
@@ -1439,6 +1470,30 @@ where
             return;
         }
     };
+
+    // Codex `app-server` JSON-RPC 2.0 WebSocket upgrade (`codex --remote ws://...` / `unix://...`).
+    if req.upgrade.as_deref().is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+        && let Some(ws_key) = req.sec_websocket_key.as_deref()
+    {
+        if let Some(ws_tok) = daemon.cfg.ws_auth_token.as_deref() {
+            let expected = format!("Bearer {ws_tok}");
+            let ok = req
+                .authorization
+                .as_deref()
+                .is_some_and(|a| constant_time_eq(a.as_bytes(), expected.as_bytes()));
+            if !ok {
+                let _ = write_http_json(
+                    &mut stream,
+                    401,
+                    &json!({ "refused": "token", "error": { "message": "Invalid WebSocket bearer token" } }),
+                )
+                .await;
+                return;
+            }
+        }
+        serve_upgraded_websocket(Arc::clone(&daemon.codex_rpc), stream, ws_key).await;
+        return;
+    }
 
     let expected = format!("Bearer {}", daemon.token);
     if !req
@@ -1558,14 +1613,15 @@ fn parse_openai_messages(val: &Value) -> Option<Vec<ChatMessage>> {
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-        let text = item.get("content").map(extract_openai_text).unwrap_or_default();
         match role {
             "system" | "developer" => {
+                let text = item.get("content").map(extract_openai_text).unwrap_or_default();
                 if !text.is_empty() {
                     out.push(ChatMessage::System(text));
                 }
             }
             "assistant" => {
+                let text = item.get("content").map(extract_openai_text).unwrap_or_default();
                 let rc = item.get("reasoning_content").and_then(Value::as_str).map(str::to_string);
                 out.push(ChatMessage::Assistant {
                     content: if text.is_empty() { None } else { Some(text) },
@@ -1574,7 +1630,13 @@ fn parse_openai_messages(val: &Value) -> Option<Vec<ChatMessage>> {
                 });
             }
             _ => {
-                out.push(ChatMessage::user_text(text));
+                let parts = item.get("content").map(parse_openai_content_parts).unwrap_or_default();
+                if parts.is_empty() {
+                    let text = item.get("content").map(extract_openai_text).unwrap_or_default();
+                    out.push(ChatMessage::user_text(text));
+                } else {
+                    out.push(ChatMessage::user_parts(parts));
+                }
             }
         }
     }
@@ -1956,6 +2018,8 @@ struct ParsedHttpRequest {
     method: String,
     path: String,
     authorization: Option<String>,
+    upgrade: Option<String>,
+    sec_websocket_key: Option<String>,
     body: Vec<u8>,
 }
 
@@ -1988,6 +2052,8 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
 
     let mut content_length: usize = 0;
     let mut authorization: Option<String> = None;
+    let mut upgrade: Option<String> = None;
+    let mut sec_websocket_key: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -1999,6 +2065,10 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                 }
             } else if key == "authorization" {
                 authorization = Some(val.to_string());
+            } else if key == "upgrade" {
+                upgrade = Some(val.to_string());
+            } else if key == "sec-websocket-key" {
+                sec_websocket_key = Some(val.to_string());
             }
         }
     }
@@ -2019,7 +2089,14 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     }
     body.truncate(content_length);
 
-    Ok(ParsedHttpRequest { method, path, authorization, body })
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        authorization,
+        upgrade,
+        sec_websocket_key,
+        body,
+    })
 }
 
 async fn write_http_json<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &Value) -> Result<()> {

@@ -3,6 +3,7 @@
 pub mod agent_loop;
 pub mod audio;
 pub mod call;
+pub mod codex_rpc;
 pub mod compaction;
 pub mod crash;
 pub mod daemon;
@@ -11,6 +12,7 @@ pub mod gate;
 pub mod host;
 pub mod image_ops;
 pub mod live_view;
+pub mod multimodal;
 pub mod prompt;
 pub mod session_log;
 pub mod tools;

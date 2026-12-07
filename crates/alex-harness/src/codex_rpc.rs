@@ -1,0 +1,2573 @@
+//! Native Codex `app-server` JSON-RPC 2.0 parity server (`ws://`, `unix://`, `stdio://`).
+//!
+//! Lets unmodified official `codex` clients (`codex --remote ws://127.0.0.1:<port>`,
+//! `codex --remote unix://<path>`, VS Code / IDE / Desktop via `--stdio`) drive our
+//! faster, leaner Qwen4 + omnipresent multimodal Rust `alex-harness` runtime directly.
+//!
+//! Wire schema verified against `codex-cli 0.172.0` (`codex app-server generate-json-schema`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use alex_agentd::alex_llm::{
+    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, LlmError, StreamEvent, StreamTurnOpts,
+    ThinkingLevel, TokenUsage, default_context_window_for_model, default_max_tokens_for_model,
+    estimate_messages_tokens, resolve_api_key_with_source,
+};
+use alex_agentd::media::Store as MediaStore;
+use alex_protocol::utc_ms;
+use alex_tui::file_search::WorkspaceFileIndex;
+use anyhow::Result;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
+
+use crate::agent_loop::default_system_prompt;
+use crate::compaction::compact_messages_tiered_async;
+use crate::multimodal::{load_local_media_part, parse_codex_user_inputs};
+use crate::tools::{ToolContext, tool_definitions};
+
+const PROACTIVE_COMPACT_PCT: u64 = 78;
+const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
+
+/// Runtime configuration shared by the Codex JSON-RPC server.
+#[derive(Debug, Clone)]
+pub struct CodexRpcConfig {
+    pub cwd: PathBuf,
+    pub data_dir: PathBuf,
+    pub base_url: String,
+    pub model: String,
+    pub thinking: ThinkingLevel,
+    pub api_key_env: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub context_window: Option<u32>,
+    pub max_turns: u64,
+    pub enable_tools: bool,
+    pub allow_unauthenticated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ThreadAttachment {
+    id: String,
+    path: String,
+    mime_type: String,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct ThreadTurnRecord {
+    id: String,
+    status: String,
+    items: Vec<Value>,
+    error: Option<Value>,
+    started_at: i64,
+    completed_at: Option<i64>,
+    duration_ms: Option<i64>,
+}
+
+struct RealtimeSession {
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    timeline: Vec<Value>,
+}
+
+struct ThreadState {
+    id: String,
+    name: Option<String>,
+    cwd: PathBuf,
+    model: String,
+    thinking: ThinkingLevel,
+    ephemeral: bool,
+    archived: bool,
+    preview: String,
+    created_at: i64,
+    updated_at: i64,
+    status: String, // "idle" | "active"
+    messages: Vec<ChatMessage>,
+    turns: Vec<ThreadTurnRecord>,
+    total_usage: TokenUsage,
+    context_window: u32,
+    attachments: Vec<ThreadAttachment>,
+    active_turn_id: Option<String>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    realtime: Option<RealtimeSession>,
+    realtime_history: Vec<Value>,
+    tool_ctx: Arc<ToolContext>,
+}
+
+impl ThreadState {
+    fn to_thread_json(&self, include_turns: bool) -> Value {
+        let status_json = if self.status == "active" {
+            json!({ "type": "active", "activeFlags": [] })
+        } else {
+            json!({ "type": "idle" })
+        };
+        let turns_json: Vec<Value> = if include_turns {
+            self.turns.iter().map(ThreadTurnRecord::to_json).collect()
+        } else {
+            Vec::new()
+        };
+        json!({
+            "id": self.id,
+            "sessionId": self.id,
+            "projectId": "proj_alex_default",
+            "name": self.name,
+            "preview": self.preview,
+            "ephemeral": self.ephemeral,
+            "modelProvider": "alex",
+            "model": self.model,
+            "reasoningEffort": self.thinking.as_str(),
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "status": status_json,
+            "cwd": self.cwd.display().to_string(),
+            "cliVersion": env!("CARGO_PKG_VERSION"),
+            "source": "cli",
+            "turns": turns_json,
+        })
+    }
+}
+
+impl ThreadTurnRecord {
+    fn to_json(&self) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(self.id));
+        obj.insert("status".into(), json!(self.status));
+        obj.insert("items".into(), Value::Array(self.items.clone()));
+        obj.insert("startedAt".into(), json!(self.started_at));
+        if let Some(c) = self.completed_at {
+            obj.insert("completedAt".into(), json!(c));
+        }
+        if let Some(d) = self.duration_ms {
+            obj.insert("durationMs".into(), json!(d));
+        }
+        if let Some(err) = &self.error {
+            obj.insert("error".into(), err.clone());
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Shared multi-thread Codex `app-server` JSON-RPC 2.0 hub.
+pub struct CodexRpcServer {
+    cfg: Mutex<CodexRpcConfig>,
+    threads: Mutex<HashMap<String, Arc<Mutex<ThreadState>>>>,
+    notify_tx: broadcast::Sender<Value>,
+    seq: AtomicU64,
+    media: Option<Arc<MediaStore>>,
+    file_index: WorkspaceFileIndex,
+}
+
+impl CodexRpcServer {
+    pub fn new(cfg: CodexRpcConfig) -> Arc<Self> {
+        let _ = std::fs::create_dir_all(&cfg.data_dir);
+        let media = MediaStore::open(&cfg.data_dir.join("media")).ok().map(Arc::new);
+        let file_index = WorkspaceFileIndex::spawn(cfg.cwd.clone());
+        let (notify_tx, _) = broadcast::channel(2048);
+        Arc::new(Self {
+            cfg: Mutex::new(cfg),
+            threads: Mutex::new(HashMap::new()),
+            notify_tx,
+            seq: AtomicU64::new(1),
+            media,
+            file_index,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.notify_tx.subscribe()
+    }
+
+    fn emit(&self, method: &str, params: Value) {
+        let _ = self.notify_tx.send(json!({
+            "method": method,
+            "params": params,
+        }));
+    }
+
+    fn next_item_id(&self) -> String {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        format!("item_{n}")
+    }
+
+    fn new_uuid(&self) -> String {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        generate_uuid_v4(n)
+    }
+
+    /// Dispatch a single incoming Codex JSON-RPC message (request or notification).
+    /// Returns `Some(response_json)` for requests (with `id`), or `None` for notifications.
+    pub async fn handle_message(self: &Arc<Self>, msg: Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            return None;
+        };
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Client notifications carry no `id`.
+        let req_id = id?;
+
+        match self.dispatch_request(method, params).await {
+            Ok(result) => Some(json!({
+                "id": req_id,
+                "result": result,
+            })),
+            Err((code, message)) => Some(json!({
+                "id": req_id,
+                "error": {
+                    "code": code,
+                    "message": message,
+                }
+            })),
+        }
+    }
+
+    async fn dispatch_request(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(self.handle_initialize().await),
+            "account/read" => Ok(json!({
+                "account": { "type": "apiKey" },
+                "requiresOpenaiAuth": false,
+            })),
+            "account/rateLimits/read" => Ok(json!({ "rateLimits": {} })),
+            "account/bedrock/checkGovCloudRequirements" => Ok(json!({ "requiresGovCloud": false })),
+            "account/securitySetup/read" => Ok(json!({ "configured": true })),
+            "account/usage/read" | "account/workspaceMessages/read" | "account/gatewayOAuth/read" => {
+                Ok(json!({}))
+            }
+            "model/list" => Ok(self.handle_model_list().await),
+            "modelProvider/list" => Ok(json!({
+                "canChangeDefault": false,
+                "defaultProviderId": "alex",
+                "data": [{
+                    "id": "alex",
+                    "name": "Automagik Alex",
+                    "baseUrl": self.cfg.lock().await.base_url.clone(),
+                }],
+            })),
+            "modelProvider/capabilities/read" => Ok(json!({
+                "supportsReasoning": true,
+                "supportsVision": true,
+                "supportsAudio": true,
+            })),
+            "config/read" => Ok(self.handle_config_read().await),
+            "config/value/write" => Ok(self.handle_config_write(&params).await),
+            "config/batchWrite" => {
+                if let Some(edits) = params.get("edits").and_then(Value::as_array) {
+                    for edit in edits {
+                        let _ = self.handle_config_write(edit).await;
+                    }
+                }
+                Ok(json!({ "version": "1" }))
+            }
+            "configRequirements/read" => Ok(json!({ "requirements": Value::Null })),
+            "thread/start" => self.handle_thread_start(&params).await,
+            "thread/list" => Ok(self.handle_thread_list(&params).await),
+            "thread/loaded/list" => Ok(self.handle_thread_loaded_list().await),
+            "thread/read" => self.handle_thread_read(&params).await,
+            "thread/resume" => self.handle_thread_resume(&params).await,
+            "thread/fork" => self.handle_thread_fork(&params).await,
+            "thread/name/set" => self.handle_thread_name_set(&params).await,
+            "thread/archive" => self.handle_thread_archive(&params, true).await,
+            "thread/unarchive" => self.handle_thread_archive(&params, false).await,
+            "thread/delete" => self.handle_thread_delete(&params).await,
+            "thread/unsubscribe" => Ok(json!({ "status": "unsubscribed" })),
+            "thread/compact/start" => self.handle_thread_compact(&params).await,
+            "thread/turns/list" => self.handle_thread_turns_list(&params).await,
+            "thread/items/list" => self.handle_thread_items_list(&params).await,
+            "thread/attachment/add" => self.handle_attachment_add(&params).await,
+            "thread/attachment/list" => self.handle_attachment_list(&params).await,
+            "thread/attachment/remove" => self.handle_attachment_remove(&params).await,
+            // Codex Realtime Voice API (`thread/realtime/*`) backed by Alex's FramelessBidi `/v1/live` pipeline:
+            "thread/realtime/listVoices" => Ok(self.handle_realtime_list_voices()),
+            "thread/realtime/start" => self.handle_realtime_start(&params).await,
+            "thread/realtime/appendAudio" => self.handle_realtime_append_audio(&params).await,
+            "thread/realtime/appendText" => self.handle_realtime_append_text(&params, "commentary").await,
+            "thread/realtime/appendSpeech" => self.handle_realtime_append_text(&params, "speakable").await,
+            "thread/realtime/stop" => self.handle_realtime_stop(&params).await,
+            "thread/realtime/list" => self.handle_realtime_list(&params).await,
+            "turn/start" => self.handle_turn_start(&params).await,
+            "turn/interrupt" => self.handle_turn_interrupt(&params).await,
+            "turn/steer" => self.handle_turn_steer(&params).await,
+            "fuzzyFileSearch" => Ok(self.handle_fuzzy_file_search(&params).await),
+            "fs/readFile" => self.handle_fs_read_file(&params).await,
+            "fs/readDirectory" => self.handle_fs_read_dir(&params).await,
+            "fs/getMetadata" => self.handle_fs_metadata(&params).await,
+            "plugin/list" => Ok(json!({
+                "marketplaces": [],
+                "featuredPluginIds": [],
+                "marketplaceLoadErrors": [],
+            })),
+            // Read-only catalog endpoints Codex TUI queries during startup:
+            "hooks/list"
+            | "skills/list"
+            | "app/list"
+            | "app/installed"
+            | "plugin/installed"
+            | "mcpServerStatus/list"
+            | "experimentalFeature/list"
+            | "permissionProfile/list"
+            | "collaborationMode/list"
+            | "threadSection/list"
+            | "thread/attachmentOwner/list" => Ok(json!({ "data": [], "nextCursor": Value::Null })),
+            // Graceful no-op acknowledgements for optional client housekeeping RPCs:
+            "thread/metadata/update"
+            | "thread/goal/get"
+            | "thread/goal/set"
+            | "thread/goal/clear"
+            | "windowsSandbox/readiness" => Ok(json!({})),
+            other => {
+                // Unknown method -> standard JSON-RPC -32601 so clients fall back cleanly.
+                Err((-32601, format!("Method not implemented by alex app-server: {other}")))
+            }
+        }
+    }
+
+    async fn handle_initialize(&self) -> Value {
+        let cfg = self.cfg.lock().await;
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+            .unwrap_or_else(|| cfg.data_dir.clone());
+        let platform_os = match std::env::consts::OS {
+            "macos" => "macos",
+            "windows" => "windows",
+            _ => "linux",
+        };
+        let platform_family = if cfg!(windows) { "windows" } else { "unix" };
+        json!({
+            "userAgent": format!("alex-app-server/{}", env!("CARGO_PKG_VERSION")),
+            "codexHome": home.display().to_string(),
+            "platformFamily": platform_family,
+            "platformOs": platform_os,
+        })
+    }
+
+    async fn handle_model_list(&self) -> Value {
+        let cfg = self.cfg.lock().await;
+        let current = cfg.model.clone();
+        let all_efforts = json!([
+            { "reasoningEffort": "low", "description": "Fast responses with concise reasoning" },
+            { "reasoningEffort": "medium", "description": "Balanced reasoning depth" },
+            { "reasoningEffort": "high", "description": "Deep Qwen4 reasoning for complex engineering" },
+            { "reasoningEffort": "xhigh", "description": "Maximum reasoning budget for hard problems" },
+        ]);
+        let fast_efforts = json!([
+            { "reasoningEffort": "low", "description": "Low latency" },
+            { "reasoningEffort": "medium", "description": "Balanced" },
+            { "reasoningEffort": "high", "description": "Deep reasoning" },
+        ]);
+        let catalog: &[(&str, &str, &str, &str, bool)] = &[
+            ("alex-swarm", "Alex Swarm", "Flagship multi-agent Qwen4 coding & swarm model (131k ctx)", "high", false),
+            ("alex", "Alex", "General-purpose auto-routed Qwen4 model (131k ctx)", "high", false),
+            ("alex-code", "Alex Code", "Code generation & refactoring specialist (131k ctx)", "high", false),
+            ("alex-fast", "Alex Fast", "Low-latency interactive coding (131k ctx)", "low", false),
+            ("alex-eco", "Alex Eco", "High-efficiency model for subagents & bulk work (131k ctx)", "high", false),
+            ("alex-vision", "Alex Vision", "Multimodal vision & lossless PNG/UI analysis (65k ctx)", "high", false),
+            ("alex-voice", "Alex Voice", "Ultra-low-latency voice & audio interaction (8k ctx)", "low", false),
+            ("alex-cx", "Alex CX", "Customer experience & conversational workflows (131k ctx)", "low", false),
+            ("alex-translate", "Alex Translate", "Multilingual translation & localization (131k ctx)", "low", false),
+            ("alex-free", "Alex Free", "Community free tier (131k ctx)", "low", false),
+            ("alex-cyber-blue", "Alex Cyber Blue", "Defensive security & code auditing (131k ctx)", "high", true),
+            ("alex-cyber-red", "Alex Cyber Red", "Authorized offensive security analysis (131k ctx)", "high", true),
+        ];
+
+        let mut models: Vec<Value> = catalog
+            .iter()
+            .map(|(id, name, desc, def_effort, hidden)| {
+                let efforts = if *id == "alex-voice" { &fast_efforts } else { &all_efforts };
+                json!({
+                    "id": id,
+                    "model": id,
+                    "displayName": name,
+                    "description": desc,
+                    "hidden": hidden,
+                    "isDefault": *id == current,
+                    "defaultReasoningEffort": def_effort,
+                    "supportedReasoningEfforts": efforts,
+                    "inputModalities": ["text", "image", "audio"],
+                })
+            })
+            .collect();
+
+        if !catalog.iter().any(|(id, ..)| *id == current) {
+            models.insert(
+                0,
+                json!({
+                    "id": current,
+                    "model": current,
+                    "displayName": current,
+                    "description": "Custom configured Alex model",
+                    "hidden": false,
+                    "isDefault": true,
+                    "defaultReasoningEffort": cfg.thinking.as_str(),
+                    "supportedReasoningEfforts": all_efforts,
+                    "inputModalities": ["text", "image", "audio"],
+                }),
+            );
+        }
+
+        json!({ "data": models, "nextCursor": Value::Null })
+    }
+
+    async fn handle_config_read(&self) -> Value {
+        let cfg = self.cfg.lock().await;
+        json!({
+            "config": {
+                "model": cfg.model,
+                "model_provider": "alex",
+                "model_reasoning_effort": cfg.thinking.as_str(),
+                "approval_policy": "never",
+                "sandbox_mode": "danger-full-access",
+            },
+            "origins": {},
+            "layers": [],
+        })
+    }
+
+    async fn handle_config_write(&self, params: &Value) -> Value {
+        let key = params.get("keyPath").and_then(Value::as_str).unwrap_or("");
+        let val = params.get("value");
+        let mut cfg = self.cfg.lock().await;
+        if key == "model"
+            && let Some(m) = val.and_then(Value::as_str)
+            && !m.trim().is_empty()
+        {
+            cfg.model = m.trim().to_string();
+        } else if (key == "model_reasoning_effort" || key == "reasoning_effort")
+            && let Some(e) = val.and_then(Value::as_str)
+            && let Ok(t) = ThinkingLevel::parse(e)
+        {
+            cfg.thinking = t;
+        }
+        json!({ "version": "1" })
+    }
+
+    async fn handle_thread_start(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let cfg = self.cfg.lock().await.clone();
+        let thread_id = self.new_uuid();
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .map(|p| if p.is_absolute() { p } else { cfg.cwd.join(p) })
+            .unwrap_or_else(|| cfg.cwd.clone());
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| cfg.model.clone());
+        let thinking = params
+            .get("reasoningEffort")
+            .or_else(|| params.get("effort"))
+            .and_then(Value::as_str)
+            .and_then(|s| ThinkingLevel::parse(s).ok())
+            .unwrap_or(cfg.thinking);
+        let ephemeral = params.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut system_prompt = default_system_prompt(false, false);
+        if let Some(extra) = params.get("developerInstructions").and_then(Value::as_str)
+            && !extra.trim().is_empty()
+        {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(extra.trim());
+        }
+        if let Some(base) = params.get("baseInstructions").and_then(Value::as_str)
+            && !base.trim().is_empty()
+        {
+            system_prompt = base.trim().to_string();
+        }
+
+        let spill_dir = cfg.data_dir.join("tool-outputs").join(&thread_id);
+        let tool_ctx = Arc::new(
+            ToolContext::new(cwd.clone(), spill_dir, self.media.clone())
+                .map_err(|e| (-32000, format!("initializing tool workspace: {e}")))?,
+        );
+        let ctx_window = cfg
+            .context_window
+            .unwrap_or_else(|| default_context_window_for_model(&model));
+        let now_s = (utc_ms() / 1000) as i64;
+        let state = ThreadState {
+            id: thread_id.clone(),
+            name: None,
+            cwd: cwd.clone(),
+            model: model.clone(),
+            thinking,
+            ephemeral,
+            archived: false,
+            preview: String::new(),
+            created_at: now_s,
+            updated_at: now_s,
+            status: "idle".into(),
+            messages: vec![ChatMessage::System(system_prompt)],
+            turns: Vec::new(),
+            total_usage: TokenUsage::default(),
+            context_window: ctx_window,
+            attachments: Vec::new(),
+            active_turn_id: None,
+            cancel_tx: None,
+            realtime: None,
+            realtime_history: Vec::new(),
+            tool_ctx,
+        };
+        let thread_json = state.to_thread_json(true);
+        self.threads
+            .lock()
+            .await
+            .insert(thread_id.clone(), Arc::new(Mutex::new(state)));
+
+        self.emit("thread/started", json!({ "thread": thread_json }));
+
+        Ok(json!({
+            "thread": thread_json,
+            "model": model,
+            "modelProvider": "alex",
+            "cwd": cwd.display().to_string(),
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user",
+            "sandbox": { "type": "dangerFullAccess" },
+            "reasoningEffort": thinking.as_str(),
+        }))
+    }
+
+    async fn handle_thread_list(&self, params: &Value) -> Value {
+        let want_archived = params.get("archived").and_then(Value::as_bool);
+        let threads = self.threads.lock().await;
+        let mut out = Vec::new();
+        for t in threads.values() {
+            let guard = t.lock().await;
+            if let Some(arch) = want_archived
+                && guard.archived != arch
+            {
+                continue;
+            }
+            if guard.ephemeral {
+                continue;
+            }
+            out.push(guard.to_thread_json(false));
+        }
+        out.sort_by(|a, b| {
+            let ta = a.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+            let tb = b.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        json!({ "data": out, "nextCursor": Value::Null })
+    }
+
+    async fn handle_thread_loaded_list(&self) -> Value {
+        let threads = self.threads.lock().await;
+        let ids: Vec<String> = threads.keys().cloned().collect();
+        json!({ "data": ids, "nextCursor": Value::Null })
+    }
+
+    async fn get_thread(&self, thread_id: &str) -> std::result::Result<Arc<Mutex<ThreadState>>, (i64, String)> {
+        self.threads
+            .lock()
+            .await
+            .get(thread_id)
+            .cloned()
+            .ok_or_else(|| (-32004, format!("thread not found: {thread_id}")))
+    }
+
+    async fn handle_thread_read(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let include_turns = params.get("includeTurns").and_then(Value::as_bool).unwrap_or(true);
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        Ok(json!({ "thread": g.to_thread_json(include_turns) }))
+    }
+
+    async fn handle_thread_resume(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let mut g = t.lock().await;
+        if let Some(m) = params.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            g.model = m.to_string();
+        }
+        if let Some(e) = params
+            .get("reasoningEffort")
+            .and_then(Value::as_str)
+            .and_then(|s| ThinkingLevel::parse(s).ok())
+        {
+            g.thinking = e;
+        }
+        Ok(json!({
+            "thread": g.to_thread_json(true),
+            "model": g.model,
+            "modelProvider": "alex",
+            "cwd": g.cwd.display().to_string(),
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user",
+            "sandbox": { "type": "dangerFullAccess" },
+            "reasoningEffort": g.thinking.as_str(),
+        }))
+    }
+
+    async fn handle_thread_fork(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let src_id = req_str(params, "threadId")?;
+        let src = self.get_thread(src_id).await?;
+        let sg = src.lock().await;
+        let new_id = self.new_uuid();
+        let now_s = (utc_ms() / 1000) as i64;
+        let cloned = ThreadState {
+            id: new_id.clone(),
+            name: sg.name.clone(),
+            cwd: sg.cwd.clone(),
+            model: sg.model.clone(),
+            thinking: sg.thinking,
+            ephemeral: false,
+            archived: false,
+            preview: sg.preview.clone(),
+            created_at: now_s,
+            updated_at: now_s,
+            status: "idle".into(),
+            messages: sg.messages.clone(),
+            turns: sg.turns.clone(),
+            total_usage: sg.total_usage.clone(),
+            context_window: sg.context_window,
+            attachments: sg.attachments.clone(),
+            active_turn_id: None,
+            cancel_tx: None,
+            realtime: None,
+            realtime_history: Vec::new(),
+            tool_ctx: Arc::clone(&sg.tool_ctx),
+        };
+        let thread_json = cloned.to_thread_json(true);
+        let model = cloned.model.clone();
+        let cwd = cloned.cwd.display().to_string();
+        let effort = cloned.thinking.as_str().to_string();
+        drop(sg);
+
+        self.threads
+            .lock()
+            .await
+            .insert(new_id, Arc::new(Mutex::new(cloned)));
+        self.emit("thread/started", json!({ "thread": thread_json }));
+        Ok(json!({
+            "thread": thread_json,
+            "model": model,
+            "modelProvider": "alex",
+            "cwd": cwd,
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user",
+            "sandbox": { "type": "dangerFullAccess" },
+            "reasoningEffort": effort,
+        }))
+    }
+
+    async fn handle_thread_name_set(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let name = req_str(params, "name")?.to_string();
+        let t = self.get_thread(tid).await?;
+        t.lock().await.name = Some(name.clone());
+        self.emit("thread/name/updated", json!({ "threadId": tid, "threadName": name }));
+        Ok(json!({}))
+    }
+
+    async fn handle_thread_archive(
+        &self,
+        params: &Value,
+        archived: bool,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        t.lock().await.archived = archived;
+        self.emit(
+            if archived { "thread/archived" } else { "thread/unarchived" },
+            json!({ "threadId": tid }),
+        );
+        Ok(json!({}))
+    }
+
+    async fn handle_thread_delete(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        if let Some(t) = self.threads.lock().await.remove(tid) {
+            if let Some(tx) = t.lock().await.cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            self.emit("thread/deleted", json!({ "threadId": tid }));
+        }
+        Ok(json!({}))
+    }
+
+    async fn handle_thread_turns_list(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        let data: Vec<Value> = g.turns.iter().map(ThreadTurnRecord::to_json).collect();
+        Ok(json!({ "data": data, "nextCursor": Value::Null }))
+    }
+
+    async fn handle_thread_items_list(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        let items: Vec<Value> = g.turns.iter().flat_map(|turn| turn.items.clone()).collect();
+        Ok(json!({ "data": items, "nextCursor": Value::Null }))
+    }
+
+    async fn handle_attachment_add(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let path = params
+            .get("path")
+            .or_else(|| params.get("url"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing `path` or `url`".into()))?
+            .to_string();
+        let mime_type = params
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let label = params
+            .get("label")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(&path)
+            .to_string();
+        let att_id = self.next_item_id();
+        let t = self.get_thread(tid).await?;
+        t.lock().await.attachments.push(ThreadAttachment {
+            id: att_id.clone(),
+            path: path.clone(),
+            mime_type: mime_type.clone(),
+            label: label.clone(),
+        });
+        let att_json = json!({ "id": att_id, "path": path, "mimeType": mime_type, "label": label });
+        self.emit("thread/attachment/updated", json!({ "threadId": tid, "attachment": att_json }));
+        Ok(json!({ "attachment": att_json }))
+    }
+
+    async fn handle_attachment_list(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        let data: Vec<Value> = g
+            .attachments
+            .iter()
+            .map(|a| json!({ "id": a.id, "path": a.path, "mimeType": a.mime_type, "label": a.label }))
+            .collect();
+        Ok(json!({ "data": data }))
+    }
+
+    async fn handle_attachment_remove(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let aid = req_str(params, "attachmentId")?;
+        let t = self.get_thread(tid).await?;
+        t.lock().await.attachments.retain(|a| a.id != aid);
+        Ok(json!({}))
+    }
+
+    fn handle_realtime_list_voices(&self) -> Value {
+        json!({
+            "voices": [
+                {
+                    "id": "alex-ptbr",
+                    "name": "Alex (PT-BR)",
+                    "language": "pt-BR",
+                    "description": "Alex assistant voice (Portuguese - Brazil; Built with Fish Audio)",
+                },
+                {
+                    "id": "alex-en",
+                    "name": "Alex (EN)",
+                    "language": "en-US",
+                    "description": "Alex assistant voice (English; Built with Fish Audio)",
+                }
+            ]
+        })
+    }
+
+    async fn handle_realtime_start(
+        self: &Arc<Self>,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?.to_string();
+        let thread = self.get_thread(&tid).await?;
+        let session_id = self.new_uuid();
+        let live_url = params
+            .get("liveUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("ALEX_LIVE_VOICE_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+
+        let instructions = params
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("You are Alex, a concise voice-first coding assistant.");
+        let ack_filler = params
+            .get("delegationAckFiller")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let initial_items = params
+            .get("initialItems")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        {
+            let mut g = thread.lock().await;
+            if let Some(old) = g.realtime.take() {
+                let _ = old.outbound_tx.send(json!({ "type": "session.close" }));
+            }
+            g.realtime = Some(RealtimeSession {
+                outbound_tx: out_tx.clone(),
+                timeline: Vec::new(),
+            });
+        }
+
+        // Send initial FramelessBidi `session.update` frame once connected.
+        let _ = out_tx.send(json!({
+            "type": "session.update",
+            "session": {
+                "instructions": instructions,
+                "delegation": { "type": "client", "ack_filler": ack_filler },
+                "initial_items": initial_items,
+            }
+        }));
+
+        if let Some(url) = live_url {
+            let srv = Arc::clone(self);
+            let tid_bg = tid.clone();
+            let sid_bg = session_id.clone();
+            let thread_bg = Arc::clone(&thread);
+            let out_tx_delegation = out_tx.clone();
+            tokio::spawn(async move {
+                alex_agentd::alex_llm::ensure_rustls_provider();
+                let ws_conn = match tokio_tungstenite::connect_async(&url).await {
+                    Ok((ws, _)) => ws,
+                    Err(e) => {
+                        srv.emit(
+                            "thread/realtime/error",
+                            json!({
+                                "threadId": tid_bg,
+                                "message": format!("failed to connect to Alex /v1/live pipeline ({url}): {e}"),
+                            }),
+                        );
+                        srv.emit(
+                            "thread/realtime/closed",
+                            json!({ "threadId": tid_bg, "reason": "upstream_connect_failed" }),
+                        );
+                        thread_bg.lock().await.realtime = None;
+                        return;
+                    }
+                };
+                let (mut ws_tx, mut ws_rx) = ws_conn.split();
+
+                // Upstream writer task (forwards FramelessBidi JSON frames to `/v1/live`).
+                let writer = tokio::spawn(async move {
+                    while let Some(frame) = out_rx.recv().await {
+                        let is_close = frame.get("type").and_then(Value::as_str) == Some("session.close");
+                        if let Ok(s) = serde_json::to_string(&frame)
+                            && ws_tx.send(WsMessage::Text(s.into())).await.is_err()
+                        {
+                            break;
+                        }
+                        if is_close {
+                            let _ = ws_tx.close().await;
+                            break;
+                        }
+                    }
+                });
+
+                let mut announced_started = false;
+                while let Some(Ok(frame)) = ws_rx.next().await {
+                    let WsMessage::Text(txt) = frame else {
+                        if matches!(frame, WsMessage::Close(_)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    let Ok(ev) = serde_json::from_str::<Value>(&txt) else { continue };
+                    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ev_type {
+                        "session.started" | "session.updated" => {
+                            if !announced_started {
+                                announced_started = true;
+                                let remote_sid = ev
+                                    .get("session")
+                                    .and_then(|s| s.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(&sid_bg);
+                                srv.emit(
+                                    "thread/realtime/started",
+                                    json!({
+                                        "threadId": tid_bg,
+                                        "realtimeSessionId": remote_sid,
+                                        "version": "v3",
+                                    }),
+                                );
+                            }
+                        }
+                        "input_transcript.added" => {
+                            let delta = ev
+                                .get("item")
+                                .and_then(|i| i.get("text"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !delta.is_empty() {
+                                srv.emit(
+                                    "thread/realtime/transcript/delta",
+                                    json!({
+                                        "threadId": tid_bg,
+                                        "role": "user",
+                                        "delta": delta,
+                                    }),
+                                );
+                            }
+                        }
+                        "output_transcript.added" => {
+                            let delta = ev
+                                .get("item")
+                                .and_then(|i| i.get("text"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !delta.is_empty() {
+                                srv.emit(
+                                    "thread/realtime/transcript/delta",
+                                    json!({
+                                        "threadId": tid_bg,
+                                        "role": "assistant",
+                                        "delta": delta,
+                                    }),
+                                );
+                            }
+                        }
+                        "output_audio.delta" => {
+                            if let Some(audio_b64) = ev.get("audio").and_then(Value::as_str) {
+                                srv.emit(
+                                    "thread/realtime/outputAudio/delta",
+                                    json!({
+                                        "threadId": tid_bg,
+                                        "audio": {
+                                            "data": audio_b64,
+                                            "sampleRate": 24000,
+                                            "numChannels": 1,
+                                            "samplesPerChannel": Value::Null,
+                                            "itemId": Value::Null,
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        "turn.done" => {
+                            let role = ev
+                                .get("turn")
+                                .and_then(|t| t.get("role"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("assistant");
+                            let text = ev
+                                .get("turn")
+                                .and_then(|t| t.get("transcript"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            srv.emit(
+                                "thread/realtime/transcript/done",
+                                json!({
+                                    "threadId": tid_bg,
+                                    "role": role,
+                                    "text": text,
+                                }),
+                            );
+                            let record = json!({
+                                "id": srv.next_item_id(),
+                                "type": "transcript",
+                                "role": role,
+                                "text": text,
+                                "timestampMs": utc_ms() as i64,
+                            });
+                            {
+                                let mut g = thread_bg.lock().await;
+                                if let Some(rt) = g.realtime.as_mut() {
+                                    rt.timeline.push(record.clone());
+                                }
+                                g.realtime_history.push(record.clone());
+                            }
+                            srv.emit(
+                                "thread/realtime/itemAdded",
+                                json!({ "threadId": tid_bg, "item": record }),
+                            );
+                        }
+                        "delegation.created" => {
+                            let item = ev.get("item").cloned().unwrap_or_else(|| json!({}));
+                            let del_id = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| srv.next_item_id());
+                            let prompt = item
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
+                            srv.emit(
+                                "thread/realtime/item/started",
+                                json!({ "threadId": tid_bg, "item": item }),
+                            );
+                            if !prompt.trim().is_empty() {
+                                let srv_del = Arc::clone(&srv);
+                                let tid_del = tid_bg.clone();
+                                let tx_del = out_tx_delegation.clone();
+                                let del_id_c = del_id.clone();
+                                tokio::spawn(async move {
+                                    let _ = tx_del.send(json!({
+                                        "type": "delegation.context.append",
+                                        "delegation_item_id": del_id_c,
+                                        "channel": "commentary",
+                                        "content": [{ "type": "input_text", "text": "Alex coding agent started the delegated task." }],
+                                    }));
+                                    let start_res = srv_del
+                                        .handle_turn_start(&json!({
+                                            "threadId": tid_del,
+                                            "input": [{ "type": "text", "text": prompt }],
+                                        }))
+                                        .await;
+                                    if let Err((_, msg)) = start_res {
+                                        let _ = tx_del.send(json!({
+                                            "type": "delegation.context.append",
+                                            "delegation_item_id": del_id_c,
+                                            "channel": "speakable",
+                                            "content": [{ "type": "input_text", "text": format!("Could not start delegated turn: {msg}") }],
+                                        }));
+                                    }
+                                });
+                            }
+                        }
+                        "error" => {
+                            let msg = ev
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("realtime pipeline error");
+                            srv.emit(
+                                "thread/realtime/error",
+                                json!({ "threadId": tid_bg, "message": msg }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+
+                writer.abort();
+                thread_bg.lock().await.realtime = None;
+                srv.emit(
+                    "thread/realtime/closed",
+                    json!({ "threadId": tid_bg, "reason": "closed" }),
+                );
+            });
+        } else {
+            // No upstream `/v1/live` configured: emit local ready notification cleanly.
+            self.emit(
+                "thread/realtime/started",
+                json!({
+                    "threadId": tid,
+                    "realtimeSessionId": session_id,
+                    "version": "v3",
+                }),
+            );
+        }
+
+        Ok(json!({
+            "realtimeSessionId": session_id,
+            "version": "v3",
+        }))
+    }
+
+    async fn handle_realtime_append_audio(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let audio = params
+            .get("audio")
+            .and_then(|a| a.get("data").and_then(Value::as_str).or_else(|| a.as_str()))
+            .ok_or_else(|| (-32602, "missing `audio.data` base64 PCM16 payload".into()))?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        let rt = g
+            .realtime
+            .as_ref()
+            .ok_or_else(|| (-32009, "no active realtime voice session on thread".into()))?;
+        let _ = rt.outbound_tx.send(json!({
+            "type": "input_audio.append",
+            "audio": audio,
+        }));
+        Ok(json!({}))
+    }
+
+    async fn handle_realtime_append_text(
+        &self,
+        params: &Value,
+        channel: &str,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let text = req_str(params, "text")?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        let rt = g
+            .realtime
+            .as_ref()
+            .ok_or_else(|| (-32009, "no active realtime voice session on thread".into()))?;
+        // FramelessBidi chunks context appends cleanly (<= 500 bytes per frame).
+        for chunk in text.as_bytes().chunks(480) {
+            let piece = String::from_utf8_lossy(chunk);
+            let _ = rt.outbound_tx.send(json!({
+                "type": "session.context.append",
+                "channel": channel,
+                "content": [{ "type": "input_text", "text": piece }],
+            }));
+        }
+        Ok(json!({}))
+    }
+
+    async fn handle_realtime_stop(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let prev = t.lock().await.realtime.take();
+        if let Some(rt) = prev {
+            let _ = rt.outbound_tx.send(json!({ "type": "session.close" }));
+            self.emit(
+                "thread/realtime/closed",
+                json!({ "threadId": tid, "reason": "stopped_by_client" }),
+            );
+        }
+        Ok(json!({}))
+    }
+
+    async fn handle_realtime_list(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let g = t.lock().await;
+        Ok(json!({ "data": g.realtime_history }))
+    }
+
+    async fn handle_thread_compact(
+        self: &Arc<Self>,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?.to_string();
+        let thread = self.get_thread(&tid).await?;
+        let cfg = self.cfg.lock().await.clone();
+        let (model, thinking, ctx_window, mut messages) = {
+            let g = thread.lock().await;
+            (g.model.clone(), g.thinking, g.context_window, g.messages.clone())
+        };
+        let client = self
+            .build_client(&cfg, &model, thinking, ctx_window)
+            .map_err(|e| (-32000, format!("{e}")))?;
+        let tools = if cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let turn_id = self.new_uuid();
+        let item_id = self.next_item_id();
+        let started_ms = utc_ms() as i64;
+        self.emit(
+            "item/started",
+            json!({
+                "threadId": tid,
+                "turnId": turn_id,
+                "startedAtMs": started_ms,
+                "item": { "type": "contextCompaction", "id": item_id },
+            }),
+        );
+        let _stage = compact_messages_tiered_async(
+            &client,
+            &mut messages,
+            &tools,
+            ctx_window,
+            true,
+            &cfg.data_dir.join("compact.jsonl"),
+        )
+        .await;
+        thread.lock().await.messages = messages;
+        self.emit(
+            "item/completed",
+            json!({
+                "threadId": tid,
+                "turnId": turn_id,
+                "completedAtMs": utc_ms() as i64,
+                "item": { "type": "contextCompaction", "id": item_id },
+            }),
+        );
+        self.emit("thread/compacted", json!({ "threadId": tid, "turnId": turn_id }));
+        Ok(json!({}))
+    }
+
+    async fn handle_turn_interrupt(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let mut g = t.lock().await;
+        if let Some(tx) = g.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        Ok(json!({}))
+    }
+
+    async fn handle_turn_steer(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?;
+        let t = self.get_thread(tid).await?;
+        let mut g = t.lock().await;
+        let cwd = g.cwd.clone();
+        if let Some(inputs) = params.get("input").and_then(Value::as_array) {
+            let (_, parts) = parse_codex_user_inputs(inputs, &cwd);
+            if !parts.is_empty() {
+                g.messages.push(ChatMessage::user_parts(parts));
+            }
+        }
+        let turn_id = g.active_turn_id.clone().unwrap_or_else(|| self.new_uuid());
+        Ok(json!({ "turnId": turn_id }))
+    }
+
+    async fn handle_turn_start(
+        self: &Arc<Self>,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        let tid = req_str(params, "threadId")?.to_string();
+        let raw_inputs = params
+            .get("input")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| (-32602, "missing `input` array".into()))?;
+
+        let thread = self.get_thread(&tid).await?;
+        let turn_id = self.new_uuid();
+        let started_s = (utc_ms() / 1000) as i64;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let (cwd, model, thinking, pending_attachments) = {
+            let mut g = thread.lock().await;
+            if g.status == "active" {
+                return Err((-32009, "thread already has an active turn in progress".into()));
+            }
+            if let Some(m) = params.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                g.model = m.to_string();
+            }
+            if let Some(e) = params
+                .get("effort")
+                .and_then(Value::as_str)
+                .and_then(|s| ThinkingLevel::parse(s).ok())
+            {
+                g.thinking = e;
+            }
+            if let Some(c) = params.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let p = PathBuf::from(c);
+                g.cwd = if p.is_absolute() { p } else { g.cwd.join(p) };
+            }
+            g.status = "active".into();
+            g.active_turn_id = Some(turn_id.clone());
+            g.cancel_tx = Some(cancel_tx);
+            g.updated_at = started_s;
+            let atts = std::mem::take(&mut g.attachments);
+            (g.cwd.clone(), g.model.clone(), g.thinking, atts)
+        };
+
+        let (preview, mut parts) = parse_codex_user_inputs(&raw_inputs, &cwd);
+        for att in pending_attachments {
+            let p = PathBuf::from(&att.path);
+            let resolved = if p.is_absolute() { p } else { cwd.join(p) };
+            if let Ok(part) = load_local_media_part(&resolved, None) {
+                parts.push(ContentPart::Text(format!("Attached media `{}`:", att.label)));
+                parts.push(part);
+            }
+        }
+        if parts.is_empty() {
+            parts.push(ContentPart::Text(String::new()));
+        }
+
+        let user_item_id = self.next_item_id();
+        let user_item = json!({
+            "type": "userMessage",
+            "id": user_item_id,
+            "content": raw_inputs,
+        });
+
+        let initial_turn = ThreadTurnRecord {
+            id: turn_id.clone(),
+            status: "inProgress".into(),
+            items: vec![user_item.clone()],
+            error: None,
+            started_at: started_s,
+            completed_at: None,
+            duration_ms: None,
+        };
+        let initial_turn_json = initial_turn.to_json();
+
+        {
+            let mut g = thread.lock().await;
+            if g.preview.is_empty() && !preview.is_empty() {
+                g.preview = preview.chars().take(120).collect();
+            }
+            g.messages.push(ChatMessage::user_parts(parts));
+            g.turns.push(initial_turn);
+        }
+
+        // Emit standard Codex turn-start lifecycle notifications.
+        self.emit(
+            "thread/status/changed",
+            json!({ "threadId": tid, "status": { "type": "active", "activeFlags": [] } }),
+        );
+        self.emit("turn/started", json!({ "threadId": tid, "turn": initial_turn_json }));
+        let now_ms = utc_ms() as i64;
+        self.emit(
+            "item/started",
+            json!({ "threadId": tid, "turnId": turn_id, "startedAtMs": now_ms, "item": user_item }),
+        );
+        self.emit(
+            "item/completed",
+            json!({ "threadId": tid, "turnId": turn_id, "completedAtMs": now_ms, "item": user_item }),
+        );
+
+        let server = Arc::clone(self);
+        let tid_bg = tid.clone();
+        let turn_id_bg = turn_id.clone();
+        tokio::spawn(async move {
+            server
+                .execute_turn(tid_bg, turn_id_bg, thread, model, thinking, cancel_rx)
+                .await;
+        });
+
+        Ok(json!({ "turn": initial_turn_json }))
+    }
+
+    fn build_client(
+        &self,
+        cfg: &CodexRpcConfig,
+        model: &str,
+        thinking: ThinkingLevel,
+        ctx_window: u32,
+    ) -> Result<AlexLlmClient> {
+        let api_key = resolve_api_key_with_source(None, cfg.api_key_env.as_deref()).map(|(k, _)| k);
+        let mut llm_cfg = AlexLlmConfig::new(cfg.base_url.clone(), model.to_string(), thinking);
+        llm_cfg.api_key = api_key;
+        llm_cfg.max_tokens = cfg
+            .max_tokens
+            .unwrap_or_else(|| default_max_tokens_for_model(model));
+        llm_cfg.context_window = ctx_window;
+        AlexLlmClient::new(llm_cfg)
+    }
+
+    async fn execute_turn(
+        self: Arc<Self>,
+        tid: String,
+        turn_id: String,
+        thread: Arc<Mutex<ThreadState>>,
+        model: String,
+        thinking: ThinkingLevel,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let turn_started = Instant::now();
+        let cfg = self.cfg.lock().await.clone();
+        let (mut messages, tool_ctx, mut effective_ctx_window) = {
+            let g = thread.lock().await;
+            (g.messages.clone(), Arc::clone(&g.tool_ctx), g.context_window)
+        };
+
+        let client = match self.build_client(&cfg, &model, thinking, effective_ctx_window) {
+            Ok(c) => c,
+            Err(e) => {
+                self.finish_turn(&tid, &turn_id, &thread, messages, "failed", Some(format!("{e:#}")), vec![], TokenUsage::default(), turn_started)
+                    .await;
+                return;
+            }
+        };
+
+        let tools = if cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let mut turn_items: Vec<Value> = Vec::new();
+        let mut turn_usage = TokenUsage::default();
+        let mut known_input_tokens = estimate_messages_tokens(&messages, &tools);
+        let mut last_clean_len = messages.len();
+        let mut turn_diffs: Vec<String> = Vec::new();
+        let mut final_status = "completed";
+        let mut error_msg: Option<String> = None;
+
+        'steps: for _step in 1..=cfg.max_turns {
+            if *cancel_rx.borrow() {
+                final_status = "interrupted";
+                break 'steps;
+            }
+
+            let est = known_input_tokens.max(estimate_messages_tokens(&messages, &tools));
+            if est.saturating_mul(100) >= (effective_ctx_window as u64).saturating_mul(PROACTIVE_COMPACT_PCT) {
+                let compact_id = self.next_item_id();
+                self.emit(
+                    "item/started",
+                    json!({
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "startedAtMs": utc_ms() as i64,
+                        "item": { "type": "contextCompaction", "id": compact_id },
+                    }),
+                );
+                let _ = compact_messages_tiered_async(
+                    &client,
+                    &mut messages,
+                    &tools,
+                    effective_ctx_window,
+                    false,
+                    &cfg.data_dir.join("compact.jsonl"),
+                )
+                .await;
+                let item = json!({ "type": "contextCompaction", "id": compact_id });
+                self.emit(
+                    "item/completed",
+                    json!({
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": utc_ms() as i64,
+                        "item": item,
+                    }),
+                );
+                turn_items.push(item);
+                known_input_tokens = estimate_messages_tokens(&messages, &tools);
+                last_clean_len = messages.len();
+            }
+
+            let mut emergency_attempts = 0usize;
+            let turn_res = loop {
+                let mut reasoning_id: Option<String> = None;
+                let mut reasoning_buf = String::new();
+                let mut msg_id: Option<String> = None;
+                let mut msg_buf = String::new();
+                let mut step_items: Vec<Value> = Vec::new();
+
+                let mut opts = StreamTurnOpts::default();
+                opts.known_input_tokens = Some(known_input_tokens);
+                opts.context_window_override = Some(effective_ctx_window);
+
+                let stream_res = {
+                    let srv_stream = Arc::clone(&self);
+                    let tid_s = tid.clone();
+                    let turn_id_s = turn_id.clone();
+                    let stream_fut = client.stream_turn_with_opts(&messages, &tools, opts, |ev| {
+                        match ev {
+                            StreamEvent::ReasoningDelta(rc) => {
+                                let rid = match &reasoning_id {
+                                    Some(id) => id.clone(),
+                                    None => {
+                                        let id = srv_stream.next_item_id();
+                                        srv_stream.emit(
+                                            "item/started",
+                                            json!({
+                                                "threadId": tid_s,
+                                                "turnId": turn_id_s,
+                                                "startedAtMs": utc_ms() as i64,
+                                                "item": {
+                                                    "type": "reasoning",
+                                                    "id": id,
+                                                    "summary": [],
+                                                    "content": [],
+                                                }
+                                            }),
+                                        );
+                                        srv_stream.emit(
+                                            "item/reasoning/summaryPartAdded",
+                                            json!({
+                                                "threadId": tid_s,
+                                                "turnId": turn_id_s,
+                                                "itemId": id,
+                                                "summaryIndex": 0,
+                                            }),
+                                        );
+                                        reasoning_id = Some(id.clone());
+                                        id
+                                    }
+                                };
+                                reasoning_buf.push_str(rc);
+                                srv_stream.emit(
+                                    "item/reasoning/summaryTextDelta",
+                                    json!({
+                                        "threadId": tid_s,
+                                        "turnId": turn_id_s,
+                                        "itemId": rid,
+                                        "summaryIndex": 0,
+                                        "delta": rc,
+                                    }),
+                                );
+                                srv_stream.emit(
+                                    "item/reasoning/textDelta",
+                                    json!({
+                                        "threadId": tid_s,
+                                        "turnId": turn_id_s,
+                                        "itemId": rid,
+                                        "contentIndex": 0,
+                                        "delta": rc,
+                                    }),
+                                );
+                            }
+                            StreamEvent::ContentDelta(text) => {
+                                if let Some(rid) = reasoning_id.take() {
+                                    let r_item = json!({
+                                        "type": "reasoning",
+                                        "id": rid,
+                                        "summary": [reasoning_buf.clone()],
+                                        "content": [reasoning_buf.clone()],
+                                    });
+                                    srv_stream.emit(
+                                        "item/completed",
+                                        json!({
+                                            "threadId": tid_s,
+                                            "turnId": turn_id_s,
+                                            "completedAtMs": utc_ms() as i64,
+                                            "item": r_item,
+                                        }),
+                                    );
+                                    step_items.push(r_item);
+                                    reasoning_buf.clear();
+                                }
+                                let mid = match &msg_id {
+                                    Some(id) => id.clone(),
+                                    None => {
+                                        let id = srv_stream.next_item_id();
+                                        srv_stream.emit(
+                                            "item/started",
+                                            json!({
+                                                "threadId": tid_s,
+                                                "turnId": turn_id_s,
+                                                "startedAtMs": utc_ms() as i64,
+                                                "item": {
+                                                    "type": "agentMessage",
+                                                    "id": id,
+                                                    "text": "",
+                                                }
+                                            }),
+                                        );
+                                        msg_id = Some(id.clone());
+                                        id
+                                    }
+                                };
+                                msg_buf.push_str(text);
+                                srv_stream.emit(
+                                    "item/agentMessage/delta",
+                                    json!({
+                                        "threadId": tid_s,
+                                        "turnId": turn_id_s,
+                                        "itemId": mid,
+                                        "delta": text,
+                                    }),
+                                );
+                            }
+                        }
+                    });
+                    tokio::select! {
+                        r = stream_fut => Some(r),
+                        _ = wait_cancelled(&mut cancel_rx) => None,
+                    }
+                };
+
+                if let Some(rid) = reasoning_id.take() {
+                    let r_item = json!({
+                        "type": "reasoning",
+                        "id": rid,
+                        "summary": [reasoning_buf.clone()],
+                        "content": [reasoning_buf.clone()],
+                    });
+                    self.emit(
+                        "item/completed",
+                        json!({
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "completedAtMs": utc_ms() as i64,
+                            "item": r_item,
+                        }),
+                    );
+                    step_items.push(r_item);
+                }
+                if let Some(mid) = msg_id.take() {
+                    let a_item = json!({
+                        "type": "agentMessage",
+                        "id": mid,
+                        "text": msg_buf,
+                    });
+                    self.emit(
+                        "item/completed",
+                        json!({
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "completedAtMs": utc_ms() as i64,
+                            "item": a_item,
+                        }),
+                    );
+                    step_items.push(a_item);
+                }
+                turn_items.extend(step_items);
+
+                let Some(res) = stream_res else {
+                    messages.truncate(last_clean_len);
+                    final_status = "interrupted";
+                    break 'steps;
+                };
+
+                match res {
+                    Ok(r) => break r,
+                    Err(err) => {
+                        if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
+                            && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
+                        {
+                            emergency_attempts += 1;
+                            if let Some(max_ctx) = ov.max_context {
+                                effective_ctx_window = (max_ctx as u32).max(4_096);
+                            }
+                            let _ = compact_messages_tiered_async(
+                                &client,
+                                &mut messages,
+                                &tools,
+                                effective_ctx_window,
+                                emergency_attempts >= 2,
+                                &cfg.data_dir.join("compact.jsonl"),
+                            )
+                            .await;
+                            known_input_tokens = estimate_messages_tokens(&messages, &tools);
+                            last_clean_len = messages.len();
+                            continue;
+                        }
+                        final_status = "failed";
+                        error_msg = Some(format!("{err:#}"));
+                        break 'steps;
+                    }
+                }
+            };
+
+            let u = &turn_res.usage;
+            if u.prompt_tokens > 0 || u.completion_tokens > 0 {
+                turn_usage.add(u);
+                known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
+                let cumulative = {
+                    let mut g = thread.lock().await;
+                    g.total_usage.add(u);
+                    g.total_usage.clone()
+                };
+                self.emit(
+                    "thread/tokenUsage/updated",
+                    json!({
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "tokenUsage": {
+                            "total": usage_breakdown_json(&cumulative),
+                            "last": usage_breakdown_json(u),
+                            "modelContextWindow": effective_ctx_window as i64,
+                        }
+                    }),
+                );
+            }
+
+            messages.push(ChatMessage::Assistant {
+                content: if turn_res.content.is_empty() { None } else { Some(turn_res.content.clone()) },
+                reasoning_content: turn_res.reasoning_content.clone(),
+                tool_calls: turn_res.tool_calls.clone(),
+            });
+
+            if turn_res.tool_calls.is_empty() {
+                final_status = "completed";
+                break 'steps;
+            }
+
+            let mut cancelled_tools = false;
+            let mut pending_pngs = Vec::new();
+            let mut pending_media = Vec::new();
+            for tc in &turn_res.tool_calls {
+                if *cancel_rx.borrow() {
+                    cancelled_tools = true;
+                    break;
+                }
+                let parsed_args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let tool_item_id = self.next_item_id();
+                let tool_t0 = Instant::now();
+                let cwd_str = tool_ctx.workspace.display().to_string();
+
+                // Snapshot file content before edit/write so we emit authentic Codex fileChange diffs!
+                let target_file_rel = parsed_args
+                    .get("path")
+                    .or_else(|| parsed_args.get("file_path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let before_file = if matches!(tc.name.as_str(), "edit" | "write") {
+                    target_file_rel.as_deref().map(|rel| {
+                        let p = resolve_in(&tool_ctx.workspace, rel);
+                        let existed = p.exists();
+                        let text = std::fs::read_to_string(&p).unwrap_or_default();
+                        (p, existed, text)
+                    })
+                } else {
+                    None
+                };
+
+                let start_item = build_tool_start_item(&tool_item_id, &tc.name, &parsed_args, &cwd_str);
+                self.emit(
+                    "item/started",
+                    json!({
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "startedAtMs": utc_ms() as i64,
+                        "item": start_item,
+                    }),
+                );
+
+                let exec = tokio::select! {
+                    out = tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                };
+                let Some(outcome) = exec else {
+                    cancelled_tools = true;
+                    break;
+                };
+                let dur_ms = tool_t0.elapsed().as_millis() as i64;
+
+                if tc.name == "bash" && !outcome.output.is_empty() {
+                    let preview: String = outcome.output.chars().take(8_000).collect();
+                    self.emit(
+                        "item/commandExecution/outputDelta",
+                        json!({
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "itemId": tool_item_id,
+                            "delta": preview,
+                        }),
+                    );
+                }
+
+                let (done_item, maybe_diff) = build_tool_completed_item(
+                    &tool_item_id,
+                    &tc.name,
+                    &parsed_args,
+                    &cwd_str,
+                    &outcome.output,
+                    outcome.ok,
+                    dur_ms,
+                    before_file.as_ref(),
+                );
+                if let Some(diff) = maybe_diff {
+                    turn_diffs.push(diff);
+                    self.emit(
+                        "turn/diff/updated",
+                        json!({
+                            "threadId": tid,
+                            "turnId": turn_id,
+                            "diff": turn_diffs.join("\n"),
+                        }),
+                    );
+                }
+                self.emit(
+                    "item/completed",
+                    json!({
+                        "threadId": tid,
+                        "turnId": turn_id,
+                        "completedAtMs": utc_ms() as i64,
+                        "item": done_item,
+                    }),
+                );
+                turn_items.push(done_item);
+
+                if let Some((label, png)) = outcome.attached_png {
+                    pending_pngs.push((label, png));
+                }
+                if !outcome.attached_media.is_empty() {
+                    pending_media.extend(outcome.attached_media);
+                }
+                messages.push(ChatMessage::Tool {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    content: outcome.output,
+                });
+            }
+
+            if cancelled_tools {
+                messages.truncate(last_clean_len);
+                final_status = "interrupted";
+                break 'steps;
+            }
+            for (label, png) in pending_pngs {
+                let caption = format!(
+                    "Inline lossless PNG `{label}` ({}x{}, {} bytes).",
+                    png.width, png.height, png.bytes
+                );
+                messages.push(ChatMessage::user_png(caption, &png));
+            }
+            for (label, part) in pending_media {
+                messages.push(ChatMessage::user_parts(vec![
+                    ContentPart::Text(format!("Inline multimodal attachment `{label}`:")),
+                    part,
+                ]));
+            }
+            last_clean_len = messages.len();
+        }
+
+        self.finish_turn(
+            &tid,
+            &turn_id,
+            &thread,
+            messages,
+            final_status,
+            error_msg,
+            turn_items,
+            turn_usage,
+            turn_started,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn(
+        &self,
+        tid: &str,
+        turn_id: &str,
+        thread: &Arc<Mutex<ThreadState>>,
+        messages: Vec<ChatMessage>,
+        status: &str,
+        error_msg: Option<String>,
+        new_items: Vec<Value>,
+        _usage: TokenUsage,
+        started: Instant,
+    ) {
+        let now_s = (utc_ms() / 1000) as i64;
+        let dur_ms = started.elapsed().as_millis() as i64;
+        let error_json = error_msg.as_ref().map(|m| {
+            json!({
+                "message": m,
+                "codexErrorInfo": "other",
+            })
+        });
+
+        let turn_json = {
+            let mut g = thread.lock().await;
+            g.messages = messages;
+            g.status = "idle".into();
+            g.active_turn_id = None;
+            g.cancel_tx = None;
+            g.updated_at = now_s;
+            if let Some(rec) = g.turns.iter_mut().rev().find(|t| t.id == turn_id) {
+                rec.status = status.to_string();
+                rec.items.extend(new_items);
+                rec.completed_at = Some(now_s);
+                rec.duration_ms = Some(dur_ms);
+                rec.error = error_json.clone();
+                rec.to_json()
+            } else {
+                json!({
+                    "id": turn_id,
+                    "status": status,
+                    "items": new_items,
+                    "completedAt": now_s,
+                    "durationMs": dur_ms,
+                    "error": error_json,
+                })
+            }
+        };
+
+        if let Some(err) = error_json {
+            self.emit(
+                "error",
+                json!({
+                    "threadId": tid,
+                    "turnId": turn_id,
+                    "willRetry": false,
+                    "error": err,
+                }),
+            );
+        }
+        self.emit("turn/completed", json!({ "threadId": tid, "turn": turn_json }));
+        self.emit(
+            "thread/status/changed",
+            json!({ "threadId": tid, "status": { "type": "idle" } }),
+        );
+    }
+
+    async fn handle_fuzzy_file_search(&self, params: &Value) -> Value {
+        let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+        let roots: Vec<String> = params
+            .get("roots")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let root_str = roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.file_index.root().display().to_string());
+        let hits = self.file_index.search(query, 40);
+        let files: Vec<Value> = hits
+            .into_iter()
+            .map(|h| {
+                let file_name = Path::new(&h.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&h.path)
+                    .to_string();
+                json!({
+                    "root": root_str,
+                    "path": h.path,
+                    "file_name": file_name,
+                    "score": h.score.max(0) as u32,
+                    "indices": Value::Null,
+                    "match_type": "file",
+                })
+            })
+            .collect();
+        json!({ "files": files })
+    }
+
+    async fn handle_fs_read_file(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let raw = req_str(params, "path")?;
+        let cwd = self.cfg.lock().await.cwd.clone();
+        let path = resolve_in(&cwd, raw);
+        let bytes = std::fs::read(&path).map_err(|e| (-32000, format!("reading {}: {e}", path.display())))?;
+        use base64::Engine;
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(json!({ "dataBase64": data_b64 }))
+    }
+
+    async fn handle_fs_read_dir(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let raw = req_str(params, "path")?;
+        let cwd = self.cfg.lock().await.cwd.clone();
+        let path = resolve_in(&cwd, raw);
+        let rd = std::fs::read_dir(&path).map_err(|e| (-32000, format!("reading {}: {e}", path.display())))?;
+        let mut entries = Vec::new();
+        for ent in rd.flatten().take(500) {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let ft = ent.file_type().ok();
+            let is_dir = ft.as_ref().is_some_and(|t| t.is_dir());
+            let is_file = ft.as_ref().is_some_and(|t| t.is_file());
+            entries.push(json!({
+                "fileName": name,
+                "isDirectory": is_dir,
+                "isFile": is_file,
+            }));
+        }
+        Ok(json!({ "entries": entries }))
+    }
+
+    async fn handle_fs_metadata(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
+        let raw = req_str(params, "path")?;
+        let cwd = self.cfg.lock().await.cwd.clone();
+        let path = resolve_in(&cwd, raw);
+        let meta = std::fs::metadata(&path).map_err(|e| (-32000, format!("stat {}: {e}", path.display())))?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(json!({
+            "isDirectory": meta.is_dir(),
+            "isFile": meta.is_file(),
+            "createdAtMs": mtime,
+            "modifiedAtMs": mtime,
+        }))
+    }
+}
+
+fn usage_breakdown_json(u: &TokenUsage) -> Value {
+    let total = u.prompt_tokens.saturating_add(u.completion_tokens);
+    json!({
+        "totalTokens": total as i64,
+        "inputTokens": u.prompt_tokens as i64,
+        "cachedInputTokens": u.cached_tokens as i64,
+        "outputTokens": u.completion_tokens as i64,
+        "reasoningOutputTokens": u.reasoning_tokens as i64,
+        "cacheWriteInputTokens": 0,
+    })
+}
+
+fn build_tool_start_item(item_id: &str, name: &str, args: &Value, cwd: &str) -> Value {
+    match name {
+        "bash" => {
+            let cmd = args.get("command").or_else(|| args.get("cmd")).and_then(Value::as_str).unwrap_or("");
+            json!({
+                "type": "commandExecution",
+                "id": item_id,
+                "command": cmd,
+                "cwd": cwd,
+                "commandActions": [],
+                "status": "inProgress",
+            })
+        }
+        "read" => {
+            let path = args.get("path").or_else(|| args.get("file_path")).and_then(Value::as_str).unwrap_or("");
+            let cmd = format!("read {path}");
+            let fname = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+            json!({
+                "type": "commandExecution",
+                "id": item_id,
+                "command": cmd,
+                "cwd": cwd,
+                "commandActions": [{
+                    "type": "read",
+                    "command": cmd,
+                    "name": fname,
+                    "path": path,
+                }],
+                "status": "inProgress",
+            })
+        }
+        "glob" => {
+            let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("*");
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let cmd = format!("glob {pat} {path}");
+            json!({
+                "type": "commandExecution",
+                "id": item_id,
+                "command": cmd,
+                "cwd": cwd,
+                "commandActions": [{
+                    "type": "listFiles",
+                    "command": cmd,
+                    "path": path,
+                }],
+                "status": "inProgress",
+            })
+        }
+        "grep" => {
+            let pat = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            let cmd = format!("grep {pat} {path}");
+            json!({
+                "type": "commandExecution",
+                "id": item_id,
+                "command": cmd,
+                "cwd": cwd,
+                "commandActions": [{
+                    "type": "search",
+                    "command": cmd,
+                    "path": path,
+                    "query": pat,
+                }],
+                "status": "inProgress",
+            })
+        }
+        "edit" | "write" => {
+            let path = args.get("path").or_else(|| args.get("file_path")).and_then(Value::as_str).unwrap_or("");
+            let kind = if name == "write" { json!({ "type": "add" }) } else { json!({ "type": "update" }) };
+            json!({
+                "type": "fileChange",
+                "id": item_id,
+                "changes": [{ "path": path, "kind": kind, "diff": "" }],
+                "status": "inProgress",
+            })
+        }
+        "view_image" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            json!({
+                "type": "imageView",
+                "id": item_id,
+                "path": path,
+            })
+        }
+        _ => json!({
+            "type": "dynamicToolCall",
+            "id": item_id,
+            "tool": name,
+            "arguments": args,
+            "status": "inProgress",
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tool_completed_item(
+    item_id: &str,
+    name: &str,
+    args: &Value,
+    cwd: &str,
+    output: &str,
+    ok: bool,
+    duration_ms: i64,
+    before_file: Option<&(PathBuf, bool, String)>,
+) -> (Value, Option<String>) {
+    let status = if ok { "completed" } else { "failed" };
+    let clipped: String = output.chars().take(16_000).collect();
+
+    match name {
+        "bash" | "read" | "glob" | "grep" => {
+            let mut item = build_tool_start_item(item_id, name, args, cwd);
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("status".into(), json!(status));
+                obj.insert("exitCode".into(), json!(if ok { 0 } else { 1 }));
+                obj.insert("durationMs".into(), json!(duration_ms));
+                obj.insert("aggregatedOutput".into(), json!(clipped));
+            }
+            (item, None)
+        }
+        "edit" | "write" => {
+            let rel = args.get("path").or_else(|| args.get("file_path")).and_then(Value::as_str).unwrap_or("");
+            let (kind, diff) = if let Some((path, existed, before)) = before_file {
+                let after = std::fs::read_to_string(path).unwrap_or_default();
+                let diff = simple_unified_diff(rel, before, &after);
+                let kind = if *existed { json!({ "type": "update" }) } else { json!({ "type": "add" }) };
+                (kind, diff)
+            } else {
+                (json!({ "type": "update" }), String::new())
+            };
+            let item = json!({
+                "type": "fileChange",
+                "id": item_id,
+                "changes": [{ "path": rel, "kind": kind, "diff": diff }],
+                "status": status,
+            });
+            let maybe_diff = (!diff.is_empty()).then_some(diff);
+            (item, maybe_diff)
+        }
+        "view_image" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+            (json!({ "type": "imageView", "id": item_id, "path": path }), None)
+        }
+        _ => (
+            json!({
+                "type": "dynamicToolCall",
+                "id": item_id,
+                "tool": name,
+                "arguments": args,
+                "status": status,
+                "success": ok,
+                "durationMs": duration_ms,
+                "contentItems": [{ "type": "inputText", "text": clipped }],
+            }),
+            None,
+        ),
+    }
+}
+
+fn simple_unified_diff(path: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+    let b_lines: Vec<&str> = before.lines().collect();
+    let a_lines: Vec<&str> = after.lines().collect();
+    let mut prefix = 0usize;
+    while prefix < b_lines.len() && prefix < a_lines.len() && b_lines[prefix] == a_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < b_lines.len()
+        && suffix + prefix < a_lines.len()
+        && b_lines[b_lines.len() - 1 - suffix] == a_lines[a_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let b_end = b_lines.len().saturating_sub(suffix);
+    let a_end = a_lines.len().saturating_sub(suffix);
+    let ctx_start = prefix.saturating_sub(2);
+    let b_ctx_end = (b_end + 2).min(b_lines.len());
+    let a_ctx_end = (a_end + 2).min(a_lines.len());
+    let mut out = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n",
+        ctx_start + 1,
+        b_ctx_end.saturating_sub(ctx_start),
+        ctx_start + 1,
+        a_ctx_end.saturating_sub(ctx_start),
+    );
+    for l in &b_lines[ctx_start..prefix] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &b_lines[prefix..b_end] {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &a_lines[prefix..a_end] {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &b_lines[b_end..b_ctx_end] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+fn resolve_in(cwd: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() { p } else { cwd.join(p) }
+}
+
+fn req_str<'a>(params: &'a Value, key: &str) -> std::result::Result<&'a str, (i64, String)> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| (-32602, format!("missing required string parameter `{key}`")))
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Generate a valid RFC 4122 UUIDv4 string (strictly required by `codex-cli` thread ID parser).
+pub fn generate_uuid_v4(seq: u64) -> String {
+    let mut hasher = Sha256::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let mut rnd = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut rnd);
+    }
+    hasher.update(rnd);
+    let digest = hasher.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 4 and variant 10xx bits.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Upgrade an already-read HTTP WebSocket Upgrade request (`Sec-WebSocket-Key`) in-place
+/// and serve the Codex JSON-RPC 2.0 protocol over RFC 6455 frames.
+pub async fn serve_upgraded_websocket<S>(
+    rpc: Arc<CodexRpcServer>,
+    mut stream: S,
+    sec_websocket_key: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_websocket_key.as_bytes());
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(resp.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        return;
+    }
+    let ws = WebSocketStream::from_raw_socket(stream, WsRole::Server, None).await;
+    serve_ws_stream(rpc, ws).await;
+}
+
+/// Serve Codex JSON-RPC 2.0 over an established `WebSocketStream`.
+pub async fn serve_ws_stream<S>(rpc: Arc<CodexRpcServer>, ws: WebSocketStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    let mut notify_rx = rpc.subscribe();
+
+    // Writer task serializes both direct JSON-RPC responses and broadcast notifications.
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                msg = out_rx.recv() => {
+                    let Some(m) = msg else { break };
+                    if ws_tx.send(m).await.is_err() {
+                        break;
+                    }
+                }
+                note = notify_rx.recv() => {
+                    match note {
+                        Ok(val) => {
+                            if let Ok(text) = serde_json::to_string(&val)
+                                && ws_tx.send(WsMessage::Text(text.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(frame) = ws_rx.next().await {
+        let Ok(msg) = frame else { break };
+        match msg {
+            WsMessage::Text(text) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    let rpc_c = Arc::clone(&rpc);
+                    let out_c = out_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(reply) = rpc_c.handle_message(val).await
+                            && let Ok(s) = serde_json::to_string(&reply)
+                        {
+                            let _ = out_c.send(WsMessage::Text(s.into()));
+                        }
+                    });
+                }
+            }
+            WsMessage::Ping(payload) => {
+                let _ = out_tx.send(WsMessage::Pong(payload));
+            }
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+}
+
+/// Serve Codex JSON-RPC 2.0 over stdio (`alex app-server --stdio` / `--listen stdio://`).
+pub async fn serve_stdio(rpc: Arc<CodexRpcServer>) -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let mut notify_rx = rpc.subscribe();
+
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                line = out_rx.recv() => {
+                    let Some(mut s) = line else { break };
+                    s.push('\n');
+                    if stdout.write_all(s.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                        break;
+                    }
+                }
+                note = notify_rx.recv() => {
+                    match note {
+                        Ok(val) => {
+                            if let Ok(mut s) = serde_json::to_string(&val) {
+                                s.push('\n');
+                                if stdout.write_all(s.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let mut lines = BufReader::new(stdin).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let rpc_c = Arc::clone(&rpc);
+            let out_c = out_tx.clone();
+            tokio::spawn(async move {
+                if let Some(reply) = rpc_c.handle_message(val).await
+                    && let Ok(s) = serde_json::to_string(&reply)
+                {
+                    let _ = out_c.send(s);
+                }
+            });
+        }
+    }
+
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_v4_has_valid_rfc4122_format() {
+        let a = generate_uuid_v4(1);
+        let b = generate_uuid_v4(2);
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        let parts: Vec<&str> = a.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0].len(), 8);
+        assert_eq!(parts[1].len(), 4);
+        assert!(parts[2].starts_with('4'));
+        assert!(matches!(parts[3].chars().next(), Some('8' | '9' | 'a' | 'b')));
+    }
+
+    #[tokio::test]
+    async fn codex_rpc_handshake_models_and_thread_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("alex-codex-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: dir.clone(),
+            data_dir: dir.join("data"),
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            model: "alex-swarm".into(),
+            thinking: ThinkingLevel::High,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: None,
+            max_turns: 4,
+            enable_tools: true,
+            allow_unauthenticated: true,
+        });
+
+        let init = rpc
+            .handle_message(json!({ "id": "initialize", "method": "initialize", "params": {} }))
+            .await
+            .unwrap();
+        assert!(init["result"]["userAgent"].as_str().unwrap().starts_with("alex-app-server/"));
+
+        let models = rpc
+            .handle_message(json!({ "id": 2, "method": "model/list", "params": {} }))
+            .await
+            .unwrap();
+        let data = models["result"]["data"].as_array().unwrap();
+        assert!(data.len() >= 12);
+        assert_eq!(data[0]["id"], "alex-swarm");
+        assert_eq!(data[0]["inputModalities"], json!(["text", "image", "audio"]));
+
+        let started = rpc
+            .handle_message(json!({ "id": 3, "method": "thread/start", "params": {} }))
+            .await
+            .unwrap();
+        let tid = started["result"]["thread"]["id"].as_str().unwrap();
+        assert_eq!(tid.len(), 36);
+
+        let listed = rpc
+            .handle_message(json!({ "id": 4, "method": "thread/list", "params": {} }))
+            .await
+            .unwrap();
+        assert_eq!(listed["result"]["data"].as_array().unwrap().len(), 1);
+
+        let voices = rpc
+            .handle_message(json!({ "id": 5, "method": "thread/realtime/listVoices", "params": {} }))
+            .await
+            .unwrap();
+        assert!(voices["result"]["voices"].as_array().unwrap().len() >= 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_realtime_voice_bridges_frameless_bidi_v1_live() {
+        let dir = std::env::temp_dir().join(format!("alex-codex-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Spin up an in-process mock `/v1/live` FramelessBidi WebSocket server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            // Expect session.update -> respond session.started
+            if let Some(Ok(WsMessage::Text(msg))) = ws.next().await {
+                let v: Value = serde_json::from_str(&msg).unwrap();
+                assert_eq!(v["type"], "session.update");
+                ws.send(WsMessage::Text(json!({ "type": "session.started", "session": { "id": "live_s1" } }).to_string().into())).await.unwrap();
+            }
+            // Expect input_audio.append -> emit input transcript + output transcript + 24kHz PCM16 audio + turn.done
+            if let Some(Ok(WsMessage::Text(msg))) = ws.next().await {
+                let v: Value = serde_json::from_str(&msg).unwrap();
+                assert_eq!(v["type"], "input_audio.append");
+                assert_eq!(v["audio"], "AAAA");
+                ws.send(WsMessage::Text(json!({ "type": "input_transcript.added", "item": { "text": "oi alex" } }).to_string().into())).await.unwrap();
+                ws.send(WsMessage::Text(json!({ "type": "output_transcript.added", "item": { "text": "hello from alex live!" } }).to_string().into())).await.unwrap();
+                ws.send(WsMessage::Text(json!({ "type": "output_audio.delta", "audio": "BBBB" }).to_string().into())).await.unwrap();
+                ws.send(WsMessage::Text(json!({ "type": "turn.done", "turn": { "role": "assistant", "transcript": "hello from alex live!" } }).to_string().into())).await.unwrap();
+            }
+            // Wait briefly for session.close
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        });
+
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: dir.clone(),
+            data_dir: dir.join("data"),
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            model: "alex-swarm".into(),
+            thinking: ThinkingLevel::High,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: None,
+            max_turns: 4,
+            enable_tools: true,
+            allow_unauthenticated: true,
+        });
+        let mut rx = rpc.subscribe();
+
+        let thr = rpc
+            .handle_message(json!({ "id": 1, "method": "thread/start", "params": {} }))
+            .await
+            .unwrap();
+        let tid = thr["result"]["thread"]["id"].as_str().unwrap().to_string();
+
+        let _ = rpc
+            .handle_message(json!({
+                "id": 2,
+                "method": "thread/realtime/start",
+                "params": {
+                    "threadId": tid,
+                    "liveUrl": format!("ws://{addr}/v1/live?model=gpt-live-1.1-codex"),
+                }
+            }))
+            .await
+            .unwrap();
+
+        let _ = rpc
+            .handle_message(json!({
+                "id": 3,
+                "method": "thread/realtime/appendAudio",
+                "params": {
+                    "threadId": tid,
+                    "audio": { "data": "AAAA", "sampleRate": 24000, "numChannels": 1 }
+                }
+            }))
+            .await
+            .unwrap();
+
+        let mut saw_started = false;
+        let mut saw_audio = false;
+        let mut saw_done = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_started && saw_audio && saw_done) {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                match ev["method"].as_str() {
+                    Some("thread/realtime/started") => saw_started = ev["params"]["version"] == "v3",
+                    Some("thread/realtime/outputAudio/delta") => {
+                        saw_audio = ev["params"]["audio"]["data"] == "BBBB"
+                            && ev["params"]["audio"]["sampleRate"] == 24000;
+                    }
+                    Some("thread/realtime/transcript/done") => {
+                        saw_done = ev["params"]["text"] == "hello from alex live!";
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_started, "expected thread/realtime/started (v3)");
+        assert!(saw_audio, "expected 24kHz thread/realtime/outputAudio/delta");
+        assert!(saw_done, "expected thread/realtime/transcript/done");
+
+        let _ = rpc
+            .handle_message(json!({ "id": 4, "method": "thread/realtime/stop", "params": { "threadId": tid } }))
+            .await
+            .unwrap();
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

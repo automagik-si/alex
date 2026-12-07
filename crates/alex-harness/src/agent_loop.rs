@@ -705,6 +705,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         // Execute tool calls: parallel for read-only/subagent batches, sequential if mutating calls coexist.
         // If this turn hit `finish_reason=length`, refuse every mutating call with an ERROR tool result!
         let mut pending_pngs: Vec<(String, StoredPng)> = Vec::new();
+        let mut pending_media: Vec<(String, ContentPart)> = Vec::new();
         let all_parallel_safe = !refuse_mutating_from_cut
             && tool_calls
                 .iter()
@@ -822,6 +823,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 pending_pngs.push((label, png));
             }
+            if !out.attached_media.is_empty() {
+                pending_media.extend(out.attached_media);
+            }
             let msg = ChatMessage::Tool {
                 tool_call_id: tc.id,
                 name: tc.name,
@@ -852,6 +856,16 @@ pub(crate) fn run_loop_on_messages<'a>(
             let png_msg = ChatMessage::User { parts };
             *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&png_msg), &[]));
             messages.push(png_msg);
+        }
+        if !pending_media.is_empty() {
+            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_media.len() * 2);
+            for (label, part) in pending_media {
+                parts.push(ContentPart::Text(format!("Inline multimodal attachment `{label}`:")));
+                parts.push(part);
+            }
+            let media_msg = ChatMessage::User { parts };
+            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&media_msg), &[]));
+            messages.push(media_msg);
         }
 
         if turn == opts.max_turns {
@@ -1116,6 +1130,7 @@ async fn execute_spawn_agent(
         mutated_workspace,
         realism_check_passed: false,
         attached_png: None,
+        attached_media: Vec::new(),
     }
 }
 

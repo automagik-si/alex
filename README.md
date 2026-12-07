@@ -54,6 +54,13 @@ alex whoami
 # Discover live models on https://llm.automagik.si/v1
 alex models
 
+# Use the official Codex TUI pointed directly at Alex (powered by Qwen4 + native multimodal)
+alex codex
+
+# Or run `alex app-server` standalone (Codex JSON-RPC 2.0 ws:// / unix:// / stdio:// + OpenAI /v1/*)
+alex app-server --listen ws://127.0.0.1:8787
+# Then connect any Codex client: codex --remote ws://127.0.0.1:8787
+
 # Run a coding task directly with streamed dimmed thoughts & latency metrics
 alex -m alex-swarm --thinking high --show-thinking \
   "Inspect Cargo.toml and summarize the workspace crates in 3 bullets."
