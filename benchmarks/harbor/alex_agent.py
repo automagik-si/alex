@@ -67,8 +67,12 @@ class AlexOptions(InstalledAgentOptions):
     ] = None
     max_turns: int | None = Field(
         default=None,
-        ge=1,
-        description="Maximum agent turns per task (default: 200).",
+        ge=0,
+        description="Maximum agent turns per task (default: 400; 0 = flexible up to 1000).",
+    )
+    fast: bool = Field(
+        default=False,
+        description="Enable paid fast speed mode (`--fast` -> `X-Alex-Speed: fast`; requires `alex` tier).",
     )
     local_bin: str | None = Field(
         default=None,
@@ -357,7 +361,7 @@ class AlexHarnessAgent(BaseInstalledAgent):
         await self.exec_as_root(environment, command=cmd)
 
     def _resolved_model(self) -> str:
-        raw = (self.model_name or self._get_env("ALEX_MODEL") or "alex-swarm").strip()
+        raw = (self.model_name or self._get_env("ALEX_MODEL") or "alex").strip()
         if "/" in raw:
             prefix, rest = raw.split("/", 1)
             if prefix in ("openai", "litellm", "automagik", "alex"):
@@ -372,12 +376,18 @@ class AlexHarnessAgent(BaseInstalledAgent):
         ).strip() or "high"
 
     def _resolved_max_turns(self) -> int:
-        if self.options and self.options.max_turns:
+        if self.options and self.options.max_turns is not None:
             return self.options.max_turns
         raw = self._get_env("ALEX_MAX_TURNS")
-        if raw and raw.isdigit() and int(raw) >= 1:
+        if raw is not None and raw.isdigit():
             return int(raw)
-        return 200
+        return 400
+
+    def _resolved_fast(self) -> bool:
+        if self.options and self.options.fast:
+            return True
+        raw = (self._get_env("ALEX_FAST") or "").strip().lower()
+        return raw in ("1", "true", "yes")
 
     @override
     @with_prompt_template
@@ -412,7 +422,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
             run_env["ALEX_API_KEY"] = api_key
 
         extra_flags = (self._get_env("ALEX_EXTRA_FLAGS") or "").strip()
-        flag_suffix = f" {extra_flags}" if extra_flags else ""
+        fast_flag = " --fast" if self._resolved_fast() else ""
+        flag_suffix = f"{fast_flag} {extra_flags}" if extra_flags else fast_flag
 
         # Prefer Harbor's bind-mounted `/logs/agent` so partial sessions survive mid-run timeouts;
         # fall back cleanly to `/tmp` on environments where `/logs/agent` is read-only or absent.
@@ -508,6 +519,11 @@ class AlexHarnessAgent(BaseInstalledAgent):
             context.metadata["alex_report"] = {
                 "status": report.get("status"),
                 "cap_exit_reason": report.get("cap_exit_reason"),
+                "fast": report.get("fast"),
+                "delivery_attempt": report.get("delivery_attempt"),
+                "single_window_solved": report.get("single_window_solved"),
+                "peak_context_tokens": report.get("peak_context_tokens"),
+                "peak_context_pct": report.get("peak_context_pct"),
                 "turns": report.get("turns"),
                 "wall_ms": report.get("wall_ms"),
                 "ttft_ms": report.get("ttft_ms"),
@@ -519,6 +535,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 "incident_stats": report.get("incident_stats"),
                 "recovery_stats": report.get("recovery_stats"),
                 "tool_stats": report.get("tool_stats"),
+                "task_bench": report.get("task_bench"),
+                "economics": report.get("economics"),
             }
         elif trajectory is not None and trajectory.final_metrics is not None:
             fm = trajectory.final_metrics

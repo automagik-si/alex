@@ -3,6 +3,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlashKind {
     Model,
+    Fast,
     Thinking,
     ToggleThought,
     Compact,
@@ -27,8 +28,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "model",
         aliases: &["m"],
         args_hint: "[id]",
-        description: "Switch Alex model (opens picker across all 12 Alex models)",
+        description: "Switch Alex tier (opens picker: alex, alex-eco, alex-free)",
         kind: SlashKind::Model,
+    },
+    SlashCommand {
+        name: "fast",
+        aliases: &["speed"],
+        args_hint: "[on|off]",
+        description: "Toggle paid fast speed mode (X-Alex-Speed: fast; requires `alex` tier)",
+        kind: SlashKind::Fast,
     },
     SlashCommand {
         name: "thinking",
@@ -128,7 +136,8 @@ mod tests {
 
     #[test]
     fn filters_and_parses_slash_commands_and_aliases() {
-        assert_eq!(parse_slash_line("/model alex-code"), Some((SlashKind::Model, "alex-code".into())));
+        assert_eq!(parse_slash_line("/model alex-eco"), Some((SlashKind::Model, "alex-eco".into())));
+        assert_eq!(parse_slash_line("/fast on"), Some((SlashKind::Fast, "on".into())));
         assert_eq!(parse_slash_line("/effort xhigh"), Some((SlashKind::Thinking, "xhigh".into())));
         assert_eq!(parse_slash_line("/q"), Some((SlashKind::Quit, String::new())));
         assert_eq!(parse_slash_line("not a command"), None);

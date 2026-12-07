@@ -51,6 +51,7 @@ dependencies = [
  "tar",
  "tokio",
  "tokio-tungstenite",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ pub mod multimodal;
 pub mod prompt;
 pub mod pty_exec;
 pub mod session_log;
+pub mod task_types;
 pub mod tools;
 pub mod tui_session;
 pub mod turn_guard;

@@ -131,6 +131,147 @@ pub struct TimeBreakdown {
     pub retry_outage_ms: u64,
 }
 
+/// Structured `Task Bench` telemetry record emitted per delegated disposable `task` worker.
+/// Privacy-scrubbed by design (zero prompt text, zero file paths, zero secrets) so aggregate
+/// metrics can publish straight into Alexandria's Public Metrics DB (`ALEXANDRIA_METRICS_DB`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskBenchRecord {
+    pub task_id: String,
+    pub task_type: String,
+    pub parent_model: String,
+    pub worker_model: String,
+    pub fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_applied: Option<String>,
+    pub batch_size: usize,
+    pub read_only: bool,
+    pub wall_ms: u64,
+    pub turns: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_hit_pct: Option<f64>,
+    pub peak_ctx_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub energy_wh: Option<f64>,
+    pub ok: bool,
+    pub exit_reason: String,
+    pub mutated_workspace: bool,
+}
+
+/// Per-operation (`read`, `edit`, `write`, `bash`, `grep`, `glob`, `task`, `compaction`, ...)
+/// context-injection, KV-carriage, cost (`USD`), and sustainability (`Wh`) attribution row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OperationCostStats {
+    pub calls: u64,
+    pub wall_ms: u64,
+    pub output_bytes: u64,
+    /// Exact tokens injected into prompt history by this operation's outputs (prefilled uncached once).
+    pub injected_tokens: u64,
+    /// Cumulative token-turns those injected tokens lived in KV cache across subsequent turns before compaction/exit.
+    pub carried_kv_token_turns: u64,
+    /// Share of weighted context cost (`injected + carried_kv / 10`) across all operations in this run.
+    #[serde(default)]
+    pub context_share_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributed_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributed_energy_wh: Option<f64>,
+}
+
+/// Complete serverless/ephemeral mission economics & sustainability bill of materials.
+/// Gateway-measured `USD` and `Wh` come strictly from `X-Alex-Cost-USD` / `X-Alex-Energy-Wh` headers
+/// (never fabricated when absent), while token injection & KV carriage are always 100% exact.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EconomicsLedger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_applied: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtasks_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_energy_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtasks_energy_wh: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_energy_wh: Option<f64>,
+    /// Total tokens served straight from KV cache (avoided fresh prefill compute & energy).
+    pub kv_cache_avoided_prefill_tokens: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_operation: BTreeMap<String, OperationCostStats>,
+}
+
+impl EconomicsLedger {
+    pub fn is_empty(&self) -> bool {
+        self.speed_applied.is_none()
+            && self.total_cost_usd.is_none()
+            && self.total_energy_wh.is_none()
+            && self.kv_cache_avoided_prefill_tokens == 0
+            && self.by_operation.is_empty()
+    }
+
+    /// Compute exact normalized `context_share_pct` and proportionally attribute measured `USD` / `Wh`
+    /// across operations (plus adding delegated subtask measured `USD` / `Wh` directly to `"task"`).
+    pub fn finalize(&mut self, subtasks: &[TaskBenchRecord]) {
+        let mut sub_cost = 0.0f64;
+        let mut has_sub_cost = false;
+        let mut sub_wh = 0.0f64;
+        let mut has_sub_wh = false;
+        for t in subtasks {
+            if let Some(c) = t.cost_usd {
+                sub_cost += c;
+                has_sub_cost = true;
+            }
+            if let Some(w) = t.energy_wh {
+                sub_wh += w;
+                has_sub_wh = true;
+            }
+        }
+        self.subtasks_cost_usd = has_sub_cost.then_some(sub_cost);
+        self.subtasks_energy_wh = has_sub_wh.then_some(sub_wh);
+        self.total_cost_usd = match (self.parent_cost_usd, self.subtasks_cost_usd) {
+            (Some(p), Some(s)) => Some(p + s),
+            (Some(p), None) => Some(p),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+        self.total_energy_wh = match (self.parent_energy_wh, self.subtasks_energy_wh) {
+            (Some(p), Some(s)) => Some(p + s),
+            (Some(p), None) => Some(p),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
+        let weight = |op: &OperationCostStats| -> f64 {
+            (op.injected_tokens as f64) + (op.carried_kv_token_turns as f64) * 0.1
+        };
+        let total_weight: f64 = self.by_operation.values().map(weight).sum();
+        for (op_name, row) in &mut self.by_operation {
+            let share = if total_weight > 0.0 { weight(row) / total_weight } else { 0.0 };
+            row.context_share_pct = (share * 10000.0).round() / 100.0;
+            if let Some(pc) = self.parent_cost_usd {
+                let extra = if op_name == "task" { sub_cost } else { 0.0 };
+                row.attributed_cost_usd = Some(pc * share + extra);
+            } else if op_name == "task" && has_sub_cost {
+                row.attributed_cost_usd = Some(sub_cost);
+            }
+            if let Some(pw) = self.parent_energy_wh {
+                let extra = if op_name == "task" { sub_wh } else { 0.0 };
+                row.attributed_energy_wh = Some(pw * share + extra);
+            } else if op_name == "task" && has_sub_wh {
+                row.attributed_energy_wh = Some(sub_wh);
+            }
+        }
+    }
+}
+
 /// Run-level counts of compaction, spiral/length/empty recovery, and non-blocking reminders.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStats {
@@ -444,6 +585,15 @@ impl SessionLog {
         }));
     }
 
+    pub fn record_task_bench(&self, turn: u64, rec: &TaskBenchRecord) {
+        self.write_record(&json!({
+            "type": "task_bench",
+            "ts_utc_ms": utc_ms(),
+            "turn": turn,
+            "task": rec,
+        }));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_compaction(
         &self,
@@ -491,6 +641,13 @@ impl SessionLog {
         incident_stats: &IncidentStats,
         recovery_stats: &RecoveryStats,
         tool_stats: &BTreeMap<String, ToolExecStats>,
+        fast: bool,
+        delivery_attempt: u32,
+        peak_context_tokens: u64,
+        peak_context_pct: f64,
+        single_window_solved: bool,
+        task_bench: &[TaskBenchRecord],
+        economics: &EconomicsLedger,
     ) {
         let mut latency = json!({
             "ttft_ms": ttft_ms,
@@ -507,6 +664,11 @@ impl SessionLog {
             "status": status,
             "turns": turns,
             "wall_ms": wall_ms,
+            "fast": fast,
+            "delivery_attempt": delivery_attempt,
+            "peak_context_tokens": peak_context_tokens,
+            "peak_context_pct": peak_context_pct,
+            "single_window_solved": single_window_solved,
             "time_breakdown": time_breakdown,
             "latency": latency,
             "kv_cache": {
@@ -536,6 +698,12 @@ impl SessionLog {
         }
         if !tool_stats.is_empty() {
             rec["tool_stats"] = json!(tool_stats);
+        }
+        if !task_bench.is_empty() {
+            rec["task_bench"] = json!(task_bench);
+        }
+        if !economics.is_empty() {
+            rec["economics"] = json!(economics);
         }
         self.write_record(&rec);
     }

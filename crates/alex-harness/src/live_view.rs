@@ -723,18 +723,18 @@ pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             let p = get_str(&["path", "file_path", "image_path"]).unwrap_or("?");
             format!("view_image({p})")
         }
-        "spawn_agent" => {
+        "task" | "spawn_agent" => {
             let ids: Vec<String> = v
                 .get("tasks")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .enumerate()
-                        .map(|(i, t)| t.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("w{}", i + 1)))
+                        .map(|(i, t)| t.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("t{}", i + 1)))
                         .collect()
                 })
                 .unwrap_or_default();
-            format!("spawn_agent ×{} [{}]", ids.len(), ids.join(", "))
+            format!("{name} ×{} [{}]", ids.len(), ids.join(", "))
         }
         _ => format!("{name}({})", truncate_single_line(raw_args, 80)),
     }
@@ -793,6 +793,10 @@ mod tests {
     fn summarizes_coding_and_swarm_tools_compactly() {
         assert_eq!(summarize_tool_args("read", r#"{"path":"src/scene.js","offset":10,"limit":80}"#), "read(src/scene.js, L10+80)");
         assert_eq!(summarize_tool_args("view_image", r#"{"path":"shots/t05.png"}"#), "view_image(shots/t05.png)");
+        assert_eq!(
+            summarize_tool_args("task", r#"{"tasks":[{"id":"sky","objective":"a"},{"id":"rain","objective":"b"}]}"#),
+            "task ×2 [sky, rain]"
+        );
         assert_eq!(
             summarize_tool_args("spawn_agent", r#"{"tasks":[{"id":"sky","prompt":"a"},{"id":"rain","prompt":"b"}]}"#),
             "spawn_agent ×2 [sky, rain]"

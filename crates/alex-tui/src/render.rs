@@ -419,11 +419,16 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     // Build priority-ordered telemetry segments that cleanly drop trailing segments if narrow
     // so the footer NEVER clips mid-word!
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
-    segments.push(vec![
-        Span::styled(format!(" {}", app.config.model), Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
-        Span::styled(" · ", muted),
-        Span::styled(app.config.thinking.as_str().to_string(), Style::default().fg(accent_cyan())),
-    ]);
+    let mut model_seg = vec![Span::styled(
+        format!(" {}", app.config.model),
+        Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+    )];
+    if app.config.fast {
+        model_seg.push(Span::styled(" ⚡fast", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+    }
+    model_seg.push(Span::styled(" · ", muted));
+    model_seg.push(Span::styled(app.config.thinking.as_str().to_string(), Style::default().fg(accent_cyan())));
+    segments.push(model_seg);
     if let Some(ttft) = app.telemetry.last_ttft_ms {
         segments.push(vec![Span::styled(format!(" · ttft {ttft}ms"), muted)]);
     }

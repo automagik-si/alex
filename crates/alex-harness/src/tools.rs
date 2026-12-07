@@ -126,6 +126,9 @@ pub struct ToolContext {
     pub workspace: PathBuf,
     pub spill_dir: PathBuf,
     pub media: Option<Arc<MediaStore>>,
+    /// When `true` (e.g. `read_only: true` task call),
+    /// mutating tools (`write`, `edit`, `bash`, `bash_input`) are refused cleanly.
+    pub read_only: bool,
     spill_seq: AtomicU64,
     /// SHA-256 digests recorded on `read`/`write`/`edit` for stale-file protection (Lab Job 37 P1-3).
     read_digests: Mutex<HashMap<PathBuf, [u8; 32]>>,
@@ -135,16 +138,37 @@ pub struct ToolContext {
 
 impl ToolContext {
     pub fn new(workspace: PathBuf, spill_dir: PathBuf, media: Option<Arc<MediaStore>>) -> Result<Self> {
+        Self::new_with_mode(workspace, spill_dir, media, false)
+    }
+
+    pub fn new_with_mode(
+        workspace: PathBuf,
+        spill_dir: PathBuf,
+        media: Option<Arc<MediaStore>>,
+        read_only: bool,
+    ) -> Result<Self> {
         let workspace = workspace.canonicalize().unwrap_or(workspace);
         std::fs::create_dir_all(&spill_dir).with_context(|| format!("creating spill dir {}", spill_dir.display()))?;
         Ok(Self {
             workspace,
             spill_dir,
             media,
+            read_only,
             spill_seq: AtomicU64::new(1),
             read_digests: Mutex::new(HashMap::new()),
             pty_sessions: PtySessionRegistry::new(),
         })
+    }
+
+    /// Spawn a scoped child `ToolContext` for a disposable `task` worker with its own isolated
+    /// PTY registry (so worker subprocesses clean up on drop) and optional `read_only` enforcement.
+    pub fn child_context(&self, read_only: bool) -> Result<Self> {
+        Self::new_with_mode(
+            self.workspace.clone(),
+            self.spill_dir.clone(),
+            self.media.clone(),
+            self.read_only || read_only,
+        )
     }
 
     pub fn drain_background_exits(&self) -> Vec<BackgroundExitNotice> {
@@ -213,6 +237,14 @@ impl ToolContext {
                 };
             }
         };
+        if self.read_only && matches!(name, "write" | "edit" | "bash" | "bash_input") {
+            return ToolOutcome::err_with_class(
+                format!(
+                    "tool `{name}` is disabled because this task runs with read_only=true; use read, grep, glob, view_image, view_media, or zoom_image"
+                ),
+                "read_only",
+            );
+        }
         let res = match name {
             "read" => self.tool_read(&args),
             "write" => self.tool_write(&args),
@@ -224,8 +256,8 @@ impl ToolContext {
             "view_image" => self.tool_view_image(&args),
             "view_media" => self.tool_view_media(&args),
             "zoom_image" => self.tool_zoom_image(&args),
-            "spawn_agent" => Err(anyhow!(
-                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
+            "task" | "spawn_agent" => Err(anyhow!(
+                "`{name}` is disabled in this context (disposable task workers and --no-subagents runs cannot delegate nested tasks). Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
             )),
             other => Err(anyhow!(
                 "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
@@ -1041,22 +1073,29 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
     ];
     if include_subagents {
         defs.push(ToolDef {
-            name: "spawn_agent".into(),
-            description: "Spawn one or more scoped coding/research subagents in PARALLEL with fresh isolated contexts. Prefer passing multiple independent tasks in one batched `tasks` array so workers run concurrently and keep the orchestrator context lean.".into(),
+            name: "task".into(),
+            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (default task_type='standard'; custom .alex/tasks/<name>.md prompts are also supported). Use situationally: execute small surgical edits directly, and batch independent modules or noisy investigations into one `tasks` array so workers run concurrently and keep the orchestrator context clean.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "tasks": {
                         "type": "array",
-                        "description": "Independent tasks to run concurrently in parallel workers.",
+                        "description": "Independent disposable tasks to run concurrently (each gets one bounded single-window context without compaction).",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": { "type": "string", "description": "Short unique worker id (e.g. 'shader-rain', 'lighting')." },
-                                "role": { "type": "string", "description": "Scoped role title." },
-                                "prompt": { "type": "string", "description": "Exact self-contained assignment and files owned." }
+                                "id": { "type": "string", "description": "Short unique task id (e.g. 'auth-fix', 'explore-tests')." },
+                                "task_type": { "type": "string", "description": "Task plugin type name (default: 'standard', or any name listed in <available_task_types>)." },
+                                "objective": { "type": "string", "description": "Exact self-contained objective, acceptance check, and expected report." },
+                                "files": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "Optional non-overlapping file or directory paths owned by this task."
+                                },
+                                "read_only": { "type": "boolean", "description": "Optional override to restrict this task strictly to read/search/inspection tools." },
+                                "max_turns": { "type": "integer", "description": "Optional per-task turn cap (default from task_type, typically 40)." }
                             },
-                            "required": ["id", "prompt"]
+                            "required": ["id", "objective"]
                         }
                     }
                 },

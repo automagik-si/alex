@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS, GatewayHeaders, LlmError,
-    RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall, ToolDef, clamp_max_tokens,
-    compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
+    AlexLlmClient, AlexLlmConfig, CONTEXT_SAFETY_MARGIN, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS,
+    GatewayHeaders, LlmError, RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall,
+    ToolDef, WORKER_DEFAULT_MAX_TOKENS, WORKER_HARD_CONTEXT_WINDOW, clamp_max_tokens, compute_tok_s,
+    estimate_messages_tokens, resolve_worker_model, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use alex_protocol::utc_ms;
@@ -25,13 +26,14 @@ use crate::compaction::compact_messages_tiered_async;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
 use crate::prompt::{
-    PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt,
-    build_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
+    PromptProfile, REATTACH_BOUNDARY, build_initial_user_message_with_task_types, build_system_prompt,
+    build_task_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
 };
 use crate::session_log::{
-    EditStats, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TimeBreakdown, ToolExecStats,
-    TurnKvMetrics, bounded_tool_preview,
+    EditStats, EconomicsLedger, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord,
+    TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview,
 };
+use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
 use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
@@ -40,9 +42,12 @@ use crate::verifier::{
     MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierState, run_visual_verifier,
 };
 
-pub const DEFAULT_MAX_TURNS: u64 = 120;
+pub const DEFAULT_MAX_TURNS: u64 = 300;
+/// Hard safety ceiling when `--max-turns 0` (flexible progress-bounded mode) is requested.
+pub const FLEXIBLE_MAX_TURNS_CEILING: u64 = 1_000;
 pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
-pub const DEFAULT_MAX_PARALLEL: usize = 6;
+/// Silicon-derived optimal default concurrency `X` on standard `alex` / `alex-eco` pools.
+pub const DEFAULT_MAX_PARALLEL: usize = 4;
 const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
 /// Trigger proactive context compaction when estimated/measured input reaches 78% of context window
 /// (staying strictly append-only below 78% so RadixAttention keeps 99-100% KV cache hit).
@@ -69,6 +74,10 @@ pub struct RunConfig {
     pub in_realism_bench: bool,
     pub max_turns: u64,
     pub max_parallel: usize,
+    /// Paid speed mode (`--fast` -> `X-Alex-Speed: fast`; Charter-honest guard refuses on free/eco).
+    pub fast: bool,
+    /// Delivery attempt counter (1 = zero-shot Mr. Meeseeks attempt, 2+ = follow-up retry).
+    pub delivery_attempt: u32,
     pub view_mode: ViewMode,
 }
 
@@ -108,8 +117,18 @@ pub struct RunReport {
     pub model: String,
     pub base_url: String,
     pub thinking: String,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default = "default_delivery_attempt")]
+    pub delivery_attempt: u32,
     pub turns: u64,
     pub wall_ms: u64,
+    #[serde(default)]
+    pub peak_context_tokens: u64,
+    #[serde(default)]
+    pub peak_context_pct: f64,
+    #[serde(default)]
+    pub single_window_solved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +157,10 @@ pub struct RunReport {
     pub recovery_stats: RecoveryStats,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_stats: BTreeMap<String, ToolExecStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_bench: Vec<TaskBenchRecord>,
+    #[serde(default, skip_serializing_if = "EconomicsLedger::is_empty")]
+    pub economics: EconomicsLedger,
     pub visual_qc_passed: bool,
     #[serde(default)]
     pub gate_checked: bool,
@@ -159,6 +182,10 @@ pub struct RunReport {
     pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
     pub session_log: String,
+}
+
+fn default_delivery_attempt() -> u32 {
+    1
 }
 
 pub fn default_system_prompt(visual_qc: bool, enable_subagents: bool) -> String {
@@ -202,9 +229,25 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         })
     });
 
-    let initial_user_prompt = build_initial_user_message(&cfg.workspace, cfg.enable_tools, &cfg.prompt);
+    let task_types = Arc::new(TaskTypeRegistry::discover(&cfg.workspace));
+    let task_types_index = if cfg.enable_tools && cfg.enable_subagents {
+        task_types.format_available_index()
+    } else {
+        None
+    };
 
-    let sem = Arc::new(Semaphore::new(cfg.max_parallel.max(1)));
+    let initial_user_prompt = build_initial_user_message_with_task_types(
+        &cfg.workspace,
+        cfg.enable_tools,
+        task_types_index.as_deref(),
+        &cfg.prompt,
+    );
+
+    let delivery_attempt = cfg.delivery_attempt.max(1);
+    let flexible_turns = cfg.max_turns == 0;
+    let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { cfg.max_turns };
+    let effective_max_parallel = clamp_parallel_for_model(&cfg.llm.model, cfg.max_parallel.max(1));
+    let sem = Arc::new(Semaphore::new(effective_max_parallel));
     let outcome = run_loop(
         &client,
         tool_ctx,
@@ -219,7 +262,14 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             verify_after_edit: cfg.verify_after_edit,
             gate: gate_cfg,
             verifier: verifier_cfg,
-            max_turns: cfg.max_turns.max(1),
+            max_turns: effective_max_turns,
+            flexible_turns,
+            max_parallel: effective_max_parallel,
+            fast: cfg.fast,
+            alex_role: "orchestrator",
+            parent_session_id: None,
+            single_window_budget: None,
+            task_types,
             agent_label: "orchestrator".to_string(),
             view: view.clone(),
             sem,
@@ -235,6 +285,8 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         summarize_run_latency(&outcome.turn_latencies, &outcome.usage, wall_ms);
     let kv_cache_hit_pct = compute_overall_kv_hit_pct(&outcome.usage);
     let cap_exit_reason = cap_exit_reason_for_status(&outcome.status);
+    let peak_context_pct = compute_context_pct(outcome.peak_context_tokens, cfg.llm.context_window);
+    let single_window_solved = outcome.recovery_stats.compactions == 0 && outcome.status == "completed";
     session_log.record_summary(
         &outcome.status,
         cap_exit_reason.as_deref(),
@@ -254,6 +306,13 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         &outcome.incident_stats,
         &outcome.recovery_stats,
         &outcome.tool_stats,
+        cfg.fast,
+        delivery_attempt,
+        outcome.peak_context_tokens,
+        peak_context_pct,
+        single_window_solved,
+        &outcome.task_bench,
+        &outcome.economics,
     );
 
     let report = RunReport {
@@ -263,8 +322,13 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         model: cfg.llm.model,
         base_url: cfg.llm.base_url,
         thinking: cfg.llm.thinking.as_str().to_string(),
+        fast: cfg.fast,
+        delivery_attempt,
         turns: outcome.turns,
         wall_ms,
+        peak_context_tokens: outcome.peak_context_tokens,
+        peak_context_pct,
+        single_window_solved,
         ttft_ms,
         first_answer_ms,
         decode_tok_s,
@@ -282,6 +346,8 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         incident_stats: outcome.incident_stats,
         recovery_stats: outcome.recovery_stats,
         tool_stats: outcome.tool_stats,
+        task_bench: outcome.task_bench,
+        economics: outcome.economics,
         visual_qc_passed: outcome.visual_qc_passed,
         gate_checked: outcome.gate_checked,
         gate_blocks: outcome.gate_blocks,
@@ -297,6 +363,26 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
     };
     view.on_run_end(&report);
     Ok(report)
+}
+
+fn is_free_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m == "alex-free" || m.ends_with("/alex-free")
+}
+
+fn clamp_parallel_for_model(model: &str, requested: usize) -> usize {
+    if is_free_model(model) {
+        requested.clamp(1, 2)
+    } else {
+        requested.max(1)
+    }
+}
+
+fn compute_context_pct(tokens: u64, context_window: u32) -> f64 {
+    if context_window == 0 {
+        return 0.0;
+    }
+    ((tokens as f64 / context_window as f64) * 100.0).clamp(0.0, 100.0)
 }
 
 fn compute_overall_kv_hit_pct(usage: &TokenUsage) -> Option<f64> {
@@ -457,20 +543,30 @@ pub(crate) struct LoopOpts {
     pub raw_task_prompt: String,
     pub enable_tools: bool,
     pub allow_subagents: bool,
-    /// When true, include `spawn_agent` in the declared tool list even in workers so parent and
+    /// When true, include `task` in the declared tool list even in workers so parent and
     /// all workers share 100% byte-identical tool schemas in RadixAttention (Lab Job 37 P1-2);
-    /// runtime execution still guards `spawn_agent` strictly via `allow_subagents`.
+    /// runtime execution still guards `task`/`spawn_agent` strictly via `allow_subagents`.
     pub shared_tool_schema: bool,
     /// Non-blocking verification reminder when workspace files were edited without a subsequent passing bash check (P1-5).
     pub verify_after_edit: bool,
     pub gate: GateConfig,
     pub verifier: VerifierConfig,
     pub max_turns: u64,
+    /// When `true` (`--max-turns 0`), runs flexibly up to `FLEXIBLE_MAX_TURNS_CEILING` while guarding pure infinite fail loops.
+    pub flexible_turns: bool,
+    pub max_parallel: usize,
+    pub fast: bool,
+    pub alex_role: &'static str,
+    pub parent_session_id: Option<String>,
+    /// Disposable single-window worker budget: `Some((soft_tokens, hard_window))` disables compaction completely,
+    /// sends one wrap-up notice at `soft_tokens`, and exits cleanly as `worker_window_exhausted` at `hard_window`.
+    pub single_window_budget: Option<(u64, u32)>,
+    pub task_types: Arc<TaskTypeRegistry>,
     pub agent_label: String,
     pub view: LiveView,
     pub sem: Arc<Semaphore>,
     pub run_id: String,
-    /// Stable session identifier sent via `X-Session-ID` for KV replica affinity (Lab Job 37 P1-4).
+    /// Stable session identifier sent via `X-Alex-Session-ID` (+ `X-Session-ID`) for KV replica affinity.
     pub session_id: String,
     pub workspace: PathBuf,
 }
@@ -479,6 +575,7 @@ pub(crate) struct LoopOpts {
 pub(crate) struct LoopOutcome {
     pub status: String,
     pub turns: u64,
+    pub peak_context_tokens: u64,
     pub final_answer: String,
     pub final_reasoning: Option<String>,
     pub usage: TokenUsage,
@@ -488,6 +585,8 @@ pub(crate) struct LoopOutcome {
     pub incident_stats: IncidentStats,
     pub recovery_stats: RecoveryStats,
     pub tool_stats: BTreeMap<String, ToolExecStats>,
+    pub task_bench: Vec<TaskBenchRecord>,
+    pub economics: EconomicsLedger,
     pub kv_thrash_turns: u64,
     pub visual_qc_passed: bool,
     pub gate_checked: bool,
@@ -543,10 +642,15 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut incident_stats = IncidentStats::default();
     let mut recovery_stats = RecoveryStats::default();
     let mut tool_stats: BTreeMap<String, ToolExecStats> = BTreeMap::new();
+    let mut task_bench: Vec<TaskBenchRecord> = Vec::new();
+    let mut economics = EconomicsLedger::default();
+    let mut active_op_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut outage_budget_remaining = Duration::from_secs(DEFAULT_OUTAGE_BUDGET_SECS);
     let mut prev_prefix_fp: Option<PrefixFingerprint> = None;
     let mut kv_thrash_turns: u64 = 0;
     let mut prev_prefix_tokens: Option<u64> = None;
+    let mut peak_context_tokens: u64 = 0;
+    let mut dynamic_recommended_workers: Option<usize> = None;
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
     let mut verifier = VerifierState::new(opts.verifier.clone());
     let mut turn_guard = TurnGuardState::default();
@@ -556,7 +660,10 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut status = "completed".to_string();
     let mut turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
-    let mut effective_ctx_window = client.config.context_window;
+    let mut effective_ctx_window = opts
+        .single_window_budget
+        .map(|(_, hard)| hard)
+        .unwrap_or(client.config.context_window);
     let mut transport_retries: u64 = 0;
     let mut media_degraded = false;
     // P1-5 non-blocking verification, stuck-failure, and turn-budget trackers (append-only, never hard-stop).
@@ -567,38 +674,67 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut last_fail_sig: Option<(String, u64, u64)> = None;
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
+    let mut worker_soft_notice_sent = false;
 
     for turn in 1..=opts.max_turns {
         turns = turn;
         let mut compacted_before_turn = false;
 
-        // Strictly append-only below 78% of context window (Lab Job 37 P0-4/P0-5):
-        // NEVER fold images in-place between compactions; let Stage-2 compaction with a
-        // 30K-60K verbatim token tail handle both history & excess image folding in one clean event.
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
-        let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
-        if est_before >= proactive_threshold && messages.len() > 6 {
-            let before_msgs = messages.len();
-            let comp_started = Instant::now();
-            let stage = compact_messages_tiered_async(
-                client,
-                messages,
-                &tools,
-                effective_ctx_window,
-                false,
-                log.path(),
-            )
-            .await;
-            let comp_wall_ms = comp_started.elapsed().as_millis() as u64;
-            let est_after = estimate_messages_tokens(messages, &tools);
-            if est_after < est_before || messages.len() < before_msgs {
-                *known_input_tokens = est_after;
-                compacted_before_turn = true;
-                prev_prefix_tokens = None;
-                time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
-                recovery_stats.compactions += 1;
-                opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
-                log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len(), comp_wall_ms);
+        if let Some((soft_tokens, hard_window)) = opts.single_window_budget {
+            // Disposable single-window worker contract: ZERO compaction!
+            // Wrap up at `soft_tokens` (48K default) and exit cleanly at `hard_window` (64K).
+            let hard_cutoff = (hard_window as u64).saturating_sub(CONTEXT_SAFETY_MARGIN);
+            if est_before >= hard_cutoff {
+                status = "worker_window_exhausted".to_string();
+                final_answer = format!(
+                    "Disposable task reached its single-window context limit ({est_before}/{hard_window} tokens) without compaction; split into smaller scoped tasks or summarize partial progress."
+                );
+                break;
+            }
+            if est_before >= soft_tokens && !worker_soft_notice_sent {
+                worker_soft_notice_sent = true;
+                let notice = ChatMessage::user_text(format_user_turn_with_context(
+                    &[format!(
+                        "<worker_budget used_tokens=\"{est_before}\" soft_tokens=\"{soft_tokens}\" hard_window=\"{hard_window}\">\n\
+                         You have reached your single-window soft context budget (disposable task workers do not compact).\n\
+                         </worker_budget>"
+                    )],
+                    "Finish any remaining minimal check and deliver your concise final report now before hitting the hard window limit.",
+                ));
+                *known_input_tokens =
+                    known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&notice), &[]));
+                messages.push(notice);
+            }
+        } else {
+            // Strictly append-only below 78% of context window (Lab Job 37 P0-4/P0-5):
+            // NEVER fold images in-place between compactions; let Stage-2 compaction with a
+            // 30K-60K verbatim token tail handle both history & excess image folding in one clean event.
+            let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
+            if est_before >= proactive_threshold && messages.len() > 6 {
+                let before_msgs = messages.len();
+                let comp_started = Instant::now();
+                let stage = compact_messages_tiered_async(
+                    client,
+                    messages,
+                    &tools,
+                    effective_ctx_window,
+                    false,
+                    log.path(),
+                )
+                .await;
+                let comp_wall_ms = comp_started.elapsed().as_millis() as u64;
+                let est_after = estimate_messages_tokens(messages, &tools);
+                if est_after < est_before || messages.len() < before_msgs {
+                    *known_input_tokens = est_after;
+                    compacted_before_turn = true;
+                    prev_prefix_tokens = None;
+                    time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
+                    recovery_stats.compactions += 1;
+                    record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, est_before, est_after);
+                    opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
+                    log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len(), comp_wall_ms);
+                }
             }
         }
 
@@ -636,6 +772,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                     ..RequestOverrides::default()
                 },
                 session_id: Some(opts.session_id.clone()),
+                parent_session_id: opts.parent_session_id.clone(),
+                alex_role: Some(opts.alex_role),
+                alex_speed: Some(if opts.fast { "fast" } else { "standard" }),
+                context_budget_hint: Some(
+                    opts.single_window_budget
+                        .map(|(_, hard)| hard as u64)
+                        .unwrap_or(effective_ctx_window as u64),
+                ),
                 replay_after_deltas: true,
                 outage_budget: outage_budget_remaining,
                 ..StreamTurnOpts::default()
@@ -666,6 +810,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 Ok(r) => break Ok(r),
                 Err(err) => {
                     if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
+                        && opts.single_window_budget.is_none()
                         && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
                         && messages.len() > 3
                     {
@@ -695,6 +840,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         prev_prefix_tokens = None;
                         time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                         recovery_stats.compactions += 1;
+                        record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, before_tokens, after_tokens);
                         opts.view.on_compaction(
                             &opts.agent_label,
                             turn,
@@ -733,12 +879,20 @@ pub(crate) fn run_loop_on_messages<'a>(
         let result = match turn_result {
             Ok(r) => r,
             Err(err) => {
-                status = "llm_error".to_string();
-                final_answer = format!("LLM error on turn {turn}: {err:#}");
+                if opts.single_window_budget.is_some()
+                    && matches!(err.downcast_ref::<LlmError>(), Some(LlmError::ContextOverflow(_)))
+                {
+                    status = "worker_window_exhausted".to_string();
+                    final_answer = format!("Disposable task exceeded single-window context limit on turn {turn}: {err:#}");
+                } else {
+                    status = "llm_error".to_string();
+                    final_answer = format!("LLM error on turn {turn}: {err:#}");
+                }
                 log.write_record(&json!({
                     "type": "llm_error",
                     "ts_utc_ms": utc_ms(),
                     "turn": turn,
+                    "status": status,
                     "error": format!("{err:#}"),
                 }));
                 break;
@@ -750,6 +904,29 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
         time_breakdown.llm_wall_ms = time_breakdown.llm_wall_ms.saturating_add(result.timing.wall_ms);
         time_breakdown.retry_outage_ms = time_breakdown.retry_outage_ms.saturating_add(result.timing.retry_outage_ms);
+        if let Some(rec_w) = result.timing.gateway_headers.x_alex_recommended_workers
+            && rec_w >= 1
+        {
+            dynamic_recommended_workers = Some(rec_w);
+        }
+        if let Some(sa) = &result.timing.gateway_headers.x_alex_speed_applied {
+            economics.speed_applied = Some(sa.clone());
+        }
+        if let Some(c) = result.timing.gateway_headers.x_alex_cost_usd {
+            *economics.parent_cost_usd.get_or_insert(0.0) += c;
+        }
+        if let Some(w) = result.timing.gateway_headers.x_alex_energy_wh {
+            *economics.parent_energy_wh.get_or_insert(0.0) += w;
+        }
+        economics.kv_cache_avoided_prefill_tokens =
+            economics.kv_cache_avoided_prefill_tokens.saturating_add(result.usage.cached_tokens);
+        for (op_name, live_tokens) in &active_op_tokens {
+            if *live_tokens > 0 {
+                let row = economics.by_operation.entry(op_name.clone()).or_default();
+                row.carried_kv_token_turns = row.carried_kv_token_turns.saturating_add(*live_tokens);
+            }
+        }
+        peak_context_tokens = peak_context_tokens.max(result.usage.prompt_tokens);
 
         // Ground-truth token accounting + mathematical prefix-mutation attribution (Telemetry v2).
         let cur_fp = cur_prefix_fp.unwrap_or_else(|| {
@@ -1033,7 +1210,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         orch.tool_calls_total += tool_calls.len() as u64;
         let mut subagents_in_turn = 0u64;
         for tc in &tool_calls {
-            if tc.name == "spawn_agent" {
+            if is_task_tool(&tc.name) {
                 let n = serde_json::from_str::<Value>(&tc.arguments)
                     .ok()
                     .and_then(|v| v.get("tasks").and_then(Value::as_array).map(|a| a.len() as u64))
@@ -1050,16 +1227,25 @@ pub(crate) fn run_loop_on_messages<'a>(
             orch.parallel_tool_batches += 1;
         }
 
-        // Execute tool calls: parallel for read-only/subagent batches, sequential if mutating calls coexist.
+        // Execute tool calls: parallel for read-only/task batches, sequential if mutating calls coexist.
         // If this turn hit `finish_reason=length`, refuse every mutating call with an ERROR tool result!
         let mut pending_pngs: Vec<(String, StoredPng)> = Vec::new();
         let mut pending_media: Vec<(String, ContentPart)> = Vec::new();
         let all_parallel_safe = !refuse_mutating_from_cut
             && tool_calls
                 .iter()
-                .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "zoom_image" | "spawn_agent"));
+                .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "zoom_image" | "task" | "spawn_agent"));
 
-        let outcomes: Vec<(ToolCall, ToolOutcome, u64)> = if all_parallel_safe && tool_calls.len() > 1 {
+        let effective_batch_parallel = {
+            let base = clamp_parallel_for_model(&client.config.model, opts.max_parallel.max(1));
+            if let Some(rec) = dynamic_recommended_workers {
+                base.min(rec.max(1))
+            } else {
+                base
+            }
+        };
+
+        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
                 let ctx = tool_ctx.clone();
@@ -1069,21 +1255,36 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let view_c = opts.view.clone();
                 let agent_c = opts.agent_label.clone();
                 let allow_sub = opts.allow_subagents;
+                let fast_c = opts.fast;
+                let task_types_c = opts.task_types.clone();
                 let run_id = opts.run_id.clone();
                 let ws = opts.workspace.clone();
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
                     let t0 = Instant::now();
-                    let out = if tc.name == "spawn_agent" && allow_sub {
-                        execute_spawn_agent(&client_c, ctx, log_c, sem_c, view_c.clone(), &run_id, &ws, &tc.arguments).await
+                    let (out, bench_rows) = if is_task_tool(&tc.name) && allow_sub {
+                        execute_task_tool(
+                            &client_c,
+                            ctx,
+                            log_c,
+                            sem_c,
+                            effective_batch_parallel,
+                            fast_c,
+                            task_types_c,
+                            view_c.clone(),
+                            &run_id,
+                            &ws,
+                            &tc.arguments,
+                        )
+                        .await
                     } else {
-                        ctx.execute(&tc.name, &tc.arguments).await
+                        (ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
                     };
                     let elapsed = t0.elapsed();
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
                     view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
-                    (tc, out, elapsed.as_millis() as u64)
+                    (tc, out, elapsed.as_millis() as u64, bench_rows)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -1094,7 +1295,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         } else {
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
-            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64)> = Vec::with_capacity(tool_calls.len());
+            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
                 let diff_before = if opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
@@ -1103,19 +1304,35 @@ pub(crate) fn run_loop_on_messages<'a>(
                     None
                 };
                 let t0 = Instant::now();
-                let out = if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
+                let (out, bench_rows) = if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
                     turn_guard.stats.truncated_mutating_refusals += 1;
-                    ToolOutcome::err_with_class(
-                        format!(
-                            "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
-                            tc.name
+                    (
+                        ToolOutcome::err_with_class(
+                            format!(
+                                "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
+                                tc.name
+                            ),
+                            "truncated_turn",
                         ),
-                        "truncated_turn",
+                        Vec::new(),
                     )
-                } else if tc.name == "spawn_agent" && opts.allow_subagents {
-                    execute_spawn_agent(client, tool_ctx.clone(), log.clone(), opts.sem.clone(), opts.view.clone(), &opts.run_id, &opts.workspace, &tc.arguments).await
+                } else if is_task_tool(&tc.name) && opts.allow_subagents {
+                    execute_task_tool(
+                        client,
+                        tool_ctx.clone(),
+                        log.clone(),
+                        opts.sem.clone(),
+                        effective_batch_parallel,
+                        opts.fast,
+                        opts.task_types.clone(),
+                        opts.view.clone(),
+                        &opts.run_id,
+                        &opts.workspace,
+                        &tc.arguments,
+                    )
+                    .await
                 } else {
-                    tool_ctx.execute(&tc.name, &tc.arguments).await
+                    (tool_ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
                 };
                 let diff_text = if out.ok {
                     diff_before.and_then(|(rel, path, before)| {
@@ -1143,7 +1360,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out.push((tc, out, elapsed.as_millis() as u64));
+                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows));
             }
             ordered_out
         };
@@ -1157,7 +1374,11 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
-        for (tc, out, tool_wall_ms) in outcomes {
+        for (tc, out, tool_wall_ms, bench_rows) in outcomes {
+            for rec in bench_rows {
+                log.record_task_bench(turn, &rec);
+                task_bench.push(rec);
+            }
             time_breakdown.tool_wall_ms = time_breakdown.tool_wall_ms.saturating_add(tool_wall_ms);
             {
                 let entry = tool_stats.entry(tc.name.clone()).or_default();
@@ -1194,6 +1415,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                 out.error_class,
                 preview.as_deref(),
             );
+            let raw_output_bytes = out.output.len() as u64;
+            let op_key = if tc.name == "spawn_agent" { "task".to_string() } else { tc.name.clone() };
+            let attached_media_tokens: u64 = out
+                .attached_png
+                .as_ref()
+                .map(|(_, p)| alex_agentd::alex_llm::estimate_image_tokens(p.width, p.height))
+                .unwrap_or(0);
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
@@ -1242,7 +1470,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                 name: tc.name,
                 content: tool_content,
             };
-            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&msg), &[]));
+            let msg_tokens = estimate_messages_tokens(std::slice::from_ref(&msg), &[]);
+            let injected = msg_tokens.saturating_add(attached_media_tokens);
+            {
+                let op_row = economics.by_operation.entry(op_key.clone()).or_default();
+                op_row.calls += 1;
+                op_row.wall_ms = op_row.wall_ms.saturating_add(tool_wall_ms);
+                op_row.output_bytes = op_row.output_bytes.saturating_add(raw_output_bytes);
+                op_row.injected_tokens = op_row.injected_tokens.saturating_add(injected);
+                let active_entry = active_op_tokens.entry(op_key).or_insert(0);
+                *active_entry = active_entry.saturating_add(injected);
+            }
+            *known_input_tokens = known_input_tokens.saturating_add(msg_tokens);
             messages.push(msg);
         }
 
@@ -1320,6 +1559,15 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(notice);
         }
 
+        // Under `--max-turns 0` (flexible mode), guard only against a pure infinite identical-failure loop.
+        if opts.flexible_turns && consecutive_fail_streak >= 15 {
+            status = "flexible_fail_loop".to_string();
+            final_answer = format!(
+                "Stopped flexible-turn loop on turn {turn} after {consecutive_fail_streak} consecutive identical tool failures."
+            );
+            break;
+        }
+
         if turn == opts.max_turns {
             status = "max_turns_reached".to_string();
         }
@@ -1330,10 +1578,12 @@ pub(crate) fn run_loop_on_messages<'a>(
     recovery_stats.empty_nudges = turn_guard.stats.empty_nudges;
     recovery_stats.verification_reminders = verification_reminders_sent as u64;
 
+    economics.finalize(&task_bench);
     let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
     Ok(LoopOutcome {
         status,
         turns,
+        peak_context_tokens,
         final_answer,
         final_reasoning,
         usage: total_usage,
@@ -1343,6 +1593,8 @@ pub(crate) fn run_loop_on_messages<'a>(
         incident_stats,
         recovery_stats,
         tool_stats,
+        task_bench,
+        economics,
         kv_thrash_turns,
         visual_qc_passed,
         gate_checked: gate.gate_checked,
@@ -1358,6 +1610,24 @@ pub(crate) fn run_loop_on_messages<'a>(
         turn_latencies,
     })
     })
+}
+
+fn record_compaction_in_economics(
+    economics: &mut EconomicsLedger,
+    active_op_tokens: &mut BTreeMap<String, u64>,
+    wall_ms: u64,
+    before_tokens: u64,
+    after_tokens: u64,
+) {
+    let row = economics.by_operation.entry("compaction".to_string()).or_default();
+    row.calls += 1;
+    row.wall_ms = row.wall_ms.saturating_add(wall_ms);
+    if before_tokens > 0 {
+        let retain = (after_tokens as f64 / before_tokens as f64).clamp(0.0, 1.0);
+        for v in active_op_tokens.values_mut() {
+            *v = ((*v as f64) * retain).round() as u64;
+        }
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1394,12 +1664,35 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
     Some((rel, candidate, before))
 }
 
+fn is_task_tool(name: &str) -> bool {
+    matches!(name, "task" | "spawn_agent")
+}
+
+fn should_fallback_worker_model(status: &str, turns: u64, prompt_tokens: u64, answer: &str) -> bool {
+    if status != "llm_error" || turns > 1 || prompt_tokens > 0 {
+        return false;
+    }
+    let lower = answer.to_ascii_lowercase();
+    lower.contains("403")
+        || lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("unauthorized")
+        || lower.contains("allowlist")
+        || lower.contains("invalid model")
+        || lower.contains("does not exist")
+}
+
 #[derive(Debug)]
 struct ValidatedWorkerTask {
     id: String,
-    role: String,
-    prompt: String,
+    task_type_name: String,
+    task_type_prompt: String,
+    display_role: String,
+    objective: String,
+    owned_files: Vec<String>,
+    read_only: bool,
     max_turns: u64,
+    soft_context_tokens: u64,
 }
 
 fn truncate_worker_summary_tail(raw: &str, max_chars: usize) -> String {
@@ -1412,25 +1705,28 @@ fn truncate_worker_summary_tail(raw: &str, max_chars: usize) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_spawn_agent(
+async fn execute_task_tool(
     client: &AlexLlmClient,
     tool_ctx: Arc<ToolContext>,
     parent_log: SessionLog,
     sem: Arc<Semaphore>,
+    batch_parallel_cap: usize,
+    fast: bool,
+    task_types: Arc<TaskTypeRegistry>,
     view: LiveView,
     run_id: &str,
     workspace: &PathBuf,
     raw_args: &str,
-) -> ToolOutcome {
+) -> (ToolOutcome, Vec<TaskBenchRecord>) {
     let args: Value = match serde_json::from_str(raw_args) {
         Ok(v) => v,
-        Err(e) => return ToolOutcome::err(format!("spawn_agent invalid JSON: {e}")),
+        Err(e) => return (ToolOutcome::err(format!("task invalid JSON: {e}")), Vec::new()),
     };
     let Some(tasks) = args.get("tasks").and_then(Value::as_array) else {
-        return ToolOutcome::err("spawn_agent requires non-empty `tasks` array");
+        return (ToolOutcome::err("task requires non-empty `tasks` array"), Vec::new());
     };
     if tasks.is_empty() {
-        return ToolOutcome::err("spawn_agent `tasks` array must not be empty");
+        return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
     }
 
     // Validate ALL tasks BEFORE spawning any worker (fixes B2 leaked workers + B4 duplicate IDs).
@@ -1443,81 +1739,309 @@ async fn execute_spawn_agent(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("worker-{}", idx + 1));
+            .unwrap_or_else(|| format!("task-{}", idx + 1));
         if !seen_ids.insert(id.clone()) {
-            return ToolOutcome::err(format!(
-                "spawn_agent duplicate task id {id:?}; every worker in a batch must have a unique id"
-            ));
+            return (
+                ToolOutcome::err(format!(
+                    "task duplicate task id {id:?}; every task in a batch must have a unique id"
+                )),
+                Vec::new(),
+            );
         }
-        let role = item
+        let requested_type = item.get("task_type").and_then(Value::as_str);
+        let spec = match task_types.resolve(requested_type) {
+            Ok(s) => s,
+            Err(err) => return (ToolOutcome::err(format!("task {id:?}: {err}")), Vec::new()),
+        };
+        let legacy_role = item
             .get("role")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Scoped Worker")
-            .to_string();
-        let prompt = match item.get("prompt").and_then(Value::as_str) {
-            Some(p) if !p.trim().is_empty() => p.to_string(),
-            _ => return ToolOutcome::err(format!("spawn_agent task {id:?} missing non-empty `prompt`")),
+            .filter(|s| !s.is_empty());
+        let display_role = legacy_role
+            .map(str::to_string)
+            .unwrap_or_else(|| spec.name.clone());
+        let task_type_prompt = match legacy_role {
+            Some(r) if spec.name == "standard" => format!("{}\n\nAssigned focus role: {r}.", spec.prompt),
+            _ => spec.prompt.clone(),
         };
+        // Accept canonical `objective` OR legacy `prompt` field cleanly.
+        let objective = match item
+            .get("objective")
+            .or_else(|| item.get("prompt"))
+            .and_then(Value::as_str)
+        {
+            Some(p) if !p.trim().is_empty() => p.to_string(),
+            _ => {
+                return (
+                    ToolOutcome::err(format!("task {id:?} missing non-empty `objective`")),
+                    Vec::new(),
+                );
+            }
+        };
+        let owned_files: Vec<String> = item
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read_only = item
+            .get("read_only")
+            .and_then(|v| {
+                v.as_bool().or_else(|| {
+                    v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    })
+                })
+            })
+            .unwrap_or(false);
         let max_turns = item
             .get("max_turns")
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
-            .map(|n| n.clamp(1, DEFAULT_SUBAGENT_MAX_TURNS))
-            .unwrap_or(DEFAULT_SUBAGENT_MAX_TURNS);
-        validated.push(ValidatedWorkerTask { id, role, prompt, max_turns });
+            .map(|n| n.clamp(1, 200))
+            .unwrap_or(spec.max_turns);
+        validated.push(ValidatedWorkerTask {
+            id,
+            task_type_name: spec.name.clone(),
+            task_type_prompt,
+            display_role,
+            objective,
+            owned_files,
+            read_only,
+            max_turns,
+            soft_context_tokens: spec.soft_context_tokens,
+        });
     }
 
+    let batch_size = validated.len();
+    let batch_sem = Arc::new(Semaphore::new(batch_parallel_cap.max(1)));
     let before_digest = compute_workspace_digest(workspace);
-    let mut handles = Vec::with_capacity(validated.len());
+    let mut handles = Vec::with_capacity(batch_size);
     for task in validated {
-        let ValidatedWorkerTask { id, role, prompt, max_turns } = task;
-        let c = client.clone();
-        let ctx = tool_ctx.clone();
+        let ValidatedWorkerTask {
+            id,
+            task_type_name,
+            task_type_prompt,
+            display_role,
+            objective,
+            owned_files,
+            read_only,
+            max_turns,
+            soft_context_tokens,
+        } = task;
+        let parent_cfg = client.config.clone();
+        let parent_model = parent_cfg.model.clone();
+        let target_worker_model = resolve_worker_model(&parent_model);
+        let parent_ctx = tool_ctx.clone();
         let plog = parent_log.clone();
-        let sem_c = sem.clone();
+        let sem_global = sem.clone();
+        let sem_batch = batch_sem.clone();
+        let task_types_c = task_types.clone();
         let view_c = view.clone();
         let rid = format!("{run_id}-{id}-{}", utc_ms() % 100_000);
         let parent_session_id = run_id.to_string();
         let ws = workspace.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = sem_c.acquire_owned().await.expect("semaphore open");
-            view_c.on_subagent_start(&id, &role);
+            let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
+            let _global_permit = sem_global.acquire_owned().await.expect("semaphore open");
+            view_c.on_subagent_start(&id, &display_role);
             let sub_log = match plog.open_subagent(&id) {
                 Ok(l) => l,
-                Err(e) => return (id, false, "log_error".to_string(), format!("failed to open subagent log: {e}"), String::new()),
+                Err(e) => {
+                    let rec = TaskBenchRecord {
+                        task_id: id.clone(),
+                        task_type: task_type_name.clone(),
+                        parent_model,
+                        worker_model: target_worker_model.clone(),
+                        fast,
+                        speed_applied: None,
+                        batch_size,
+                        read_only,
+                        wall_ms: 0,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        cached_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        kv_hit_pct: None,
+                        peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
+                        ok: false,
+                        exit_reason: "log_error".to_string(),
+                        mutated_workspace: false,
+                    };
+                    return (
+                        id,
+                        task_type_name,
+                        target_worker_model,
+                        false,
+                        "log_error".to_string(),
+                        format!("failed to open task log: {e}"),
+                        String::new(),
+                        rec,
+                    );
+                }
             };
             let log_path = sub_log.path().display().to_string();
-            sub_log.record_meta(&rid, &ws, &c.config, false, &role);
-            // P1-2: byte-identical worker system prompt + shared tool schema; identity sits in tail.
+            let child_ctx = match parent_ctx.child_context(read_only) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    let rec = TaskBenchRecord {
+                        task_id: id.clone(),
+                        task_type: task_type_name.clone(),
+                        parent_model,
+                        worker_model: target_worker_model.clone(),
+                        fast,
+                        speed_applied: None,
+                        batch_size,
+                        read_only,
+                        wall_ms: 0,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        cached_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        kv_hit_pct: None,
+                        peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
+                        ok: false,
+                        exit_reason: "ctx_error".to_string(),
+                        mutated_workspace: false,
+                    };
+                    return (
+                        id,
+                        task_type_name,
+                        target_worker_model,
+                        false,
+                        "ctx_error".to_string(),
+                        format!("failed to init task tool context: {e}"),
+                        log_path,
+                        rec,
+                    );
+                }
+            };
+
+            let make_worker_client = |model_id: &str| -> Result<AlexLlmClient> {
+                let mut wcfg = parent_cfg.clone();
+                wcfg.model = model_id.to_string();
+                wcfg.context_window = WORKER_HARD_CONTEXT_WINDOW;
+                wcfg.max_tokens = parent_cfg.max_tokens.min(WORKER_DEFAULT_MAX_TOKENS);
+                AlexLlmClient::new(wcfg)
+            };
+
+            let mut effective_worker_model = target_worker_model.clone();
+            let worker_client = match make_worker_client(&effective_worker_model) {
+                Ok(c) => c,
+                Err(e) => {
+                    let rec = TaskBenchRecord {
+                        task_id: id.clone(),
+                        task_type: task_type_name.clone(),
+                        parent_model,
+                        worker_model: effective_worker_model.clone(),
+                        fast,
+                        speed_applied: None,
+                        batch_size,
+                        read_only,
+                        wall_ms: 0,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        cached_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        kv_hit_pct: None,
+                        peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
+                        ok: false,
+                        exit_reason: "client_error".to_string(),
+                        mutated_workspace: false,
+                    };
+                    return (
+                        id,
+                        task_type_name,
+                        effective_worker_model,
+                        false,
+                        "client_error".to_string(),
+                        format!("failed to init task LLM client: {e}"),
+                        log_path,
+                        rec,
+                    );
+                }
+            };
+
+            sub_log.record_meta(&rid, &ws, &worker_client.config, false, &display_role);
+            // P1-2: byte-identical worker system prompt + shared tool schema; task_type & identity sit in tail.
             let sys = build_worker_system_prompt();
-            let worker_prompt = build_worker_initial_user_message(&ws, &id, &role, &prompt);
+            let worker_prompt = build_task_worker_initial_user_message(
+                &ws,
+                &id,
+                &task_type_name,
+                &task_type_prompt,
+                read_only,
+                &owned_files,
+                &objective,
+            );
+            let task_before_digest = compute_workspace_digest(&ws);
             let started = Instant::now();
-            match run_loop(
-                &c,
-                ctx,
-                sub_log.clone(),
-                LoopOpts {
-                    system_prompt: sys,
-                    user_prompt: worker_prompt,
-                    raw_task_prompt: prompt,
-                    enable_tools: true,
-                    allow_subagents: false,
-                    shared_tool_schema: true,
-                    verify_after_edit: false,
-                    gate: GateConfig::disabled(),
-                    verifier: VerifierConfig::disabled(),
-                    max_turns,
-                    agent_label: format!("sub:{id}"),
-                    view: view_c.clone(),
-                    sem: Arc::new(Semaphore::new(1)),
-                    run_id: rid,
-                    session_id: parent_session_id,
-                    workspace: ws,
-                },
-            )
-            .await
+            let make_opts = || LoopOpts {
+                system_prompt: sys.clone(),
+                user_prompt: worker_prompt.clone(),
+                raw_task_prompt: objective.clone(),
+                enable_tools: true,
+                allow_subagents: false,
+                shared_tool_schema: true,
+                verify_after_edit: false,
+                gate: GateConfig::disabled(),
+                verifier: VerifierConfig::disabled(),
+                max_turns,
+                flexible_turns: false,
+                max_parallel: 1,
+                fast,
+                alex_role: "subagent",
+                parent_session_id: Some(parent_session_id.clone()),
+                single_window_budget: Some((soft_context_tokens, WORKER_HARD_CONTEXT_WINDOW)),
+                task_types: task_types_c.clone(),
+                agent_label: format!("task:{id}"),
+                view: view_c.clone(),
+                sem: Arc::new(Semaphore::new(1)),
+                run_id: rid.clone(),
+                session_id: parent_session_id.clone(),
+                workspace: ws.clone(),
+            };
+
+            let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
+
+            // Graceful fallback when virtual key does not allowlist internal `alex-swarm` (t41h contract).
+            if let Ok(ref res) = loop_res
+                && effective_worker_model != parent_model
+                && should_fallback_worker_model(&res.status, res.turns, res.usage.prompt_tokens, &res.final_answer)
+                && let Ok(fallback_client) = make_worker_client(&parent_model)
             {
+                effective_worker_model = parent_model.clone();
+                sub_log.write_record(&json!({
+                    "type": "worker_model_fallback",
+                    "ts_utc_ms": utc_ms(),
+                    "from": target_worker_model,
+                    "to": effective_worker_model,
+                    "reason": res.final_answer,
+                }));
+                loop_res = run_loop(&fallback_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
+            }
+
+            let task_after_digest = compute_workspace_digest(&ws);
+            let task_mutated = task_before_digest.digest != task_after_digest.digest;
+
+            match loop_res {
                 Ok(res) => {
                     let elapsed = started.elapsed();
                     let wall_ms = elapsed.as_millis() as u64;
@@ -1525,6 +2049,8 @@ async fn execute_spawn_agent(
                         summarize_run_latency(&res.turn_latencies, &res.usage, wall_ms);
                     let kv_hit = compute_overall_kv_hit_pct(&res.usage);
                     let cap_reason = cap_exit_reason_for_status(&res.status);
+                    let peak_pct = compute_context_pct(res.peak_context_tokens, WORKER_HARD_CONTEXT_WINDOW);
+                    let single_win = res.recovery_stats.compactions == 0 && res.status == "completed";
                     sub_log.record_summary(
                         &res.status,
                         cap_reason.as_deref(),
@@ -1544,6 +2070,13 @@ async fn execute_spawn_agent(
                         &res.incident_stats,
                         &res.recovery_stats,
                         &res.tool_stats,
+                        fast,
+                        1,
+                        res.peak_context_tokens,
+                        peak_pct,
+                        single_win,
+                        &[],
+                        &res.economics,
                     );
                     // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
                     let worker_ok = res.status == "completed";
@@ -1551,13 +2084,15 @@ async fn execute_spawn_agent(
                     let reason_line = if worker_ok {
                         String::new()
                     } else {
-                        format!("reason=worker did not complete cleanly (status={})\n", res.status)
+                        format!("reason=task did not complete cleanly (status={})\n", res.status)
                     };
                     let bounded_answer = truncate_worker_summary_tail(&res.final_answer, MAX_WORKER_SUMMARY_CHARS);
                     let summary = format!(
-                        "status={} ok={} turns={} wall_ms={} tokens(in={},cached={},out={}) session={}\n{}{}",
+                        "status={} ok={} task_type={} worker_model={} turns={} wall_ms={} tokens(in={},cached={},out={}) session={}\n{}{}",
                         res.status,
                         worker_ok,
+                        task_type_name,
+                        effective_worker_model,
                         res.turns,
                         wall_ms,
                         res.usage.uncached_input(),
@@ -1567,26 +2102,77 @@ async fn execute_spawn_agent(
                         reason_line,
                         bounded_answer,
                     );
-                    (id, worker_ok, res.status, summary, log_path)
+                    let bench_rec = TaskBenchRecord {
+                        task_id: id.clone(),
+                        task_type: task_type_name.clone(),
+                        parent_model,
+                        worker_model: effective_worker_model.clone(),
+                        fast,
+                        speed_applied: res.economics.speed_applied.clone(),
+                        batch_size,
+                        read_only,
+                        wall_ms,
+                        turns: res.turns,
+                        prompt_tokens: res.usage.prompt_tokens,
+                        cached_tokens: res.usage.cached_tokens,
+                        completion_tokens: res.usage.completion_tokens,
+                        reasoning_tokens: res.usage.reasoning_tokens,
+                        kv_hit_pct: kv_hit,
+                        peak_ctx_tokens: res.peak_context_tokens,
+                        cost_usd: res.economics.total_cost_usd,
+                        energy_wh: res.economics.total_energy_wh,
+                        ok: worker_ok,
+                        exit_reason: res.status.clone(),
+                        mutated_workspace: task_mutated,
+                    };
+                    (id, task_type_name, effective_worker_model, worker_ok, res.status, summary, log_path, bench_rec)
                 }
                 Err(e) => {
+                    let wall_ms = started.elapsed().as_millis() as u64;
                     view_c.on_subagent_end(&id, false, 0, started.elapsed(), &TokenUsage::default());
-                    (id, false, "error".to_string(), format!("worker error: {e:#}"), log_path)
+                    let bench_rec = TaskBenchRecord {
+                        task_id: id.clone(),
+                        task_type: task_type_name.clone(),
+                        parent_model,
+                        worker_model: effective_worker_model.clone(),
+                        fast,
+                        speed_applied: None,
+                        batch_size,
+                        read_only,
+                        wall_ms,
+                        turns: 0,
+                        prompt_tokens: 0,
+                        cached_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        kv_hit_pct: None,
+                        peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
+                        ok: false,
+                        exit_reason: "error".to_string(),
+                        mutated_workspace: task_mutated,
+                    };
+                    (id, task_type_name, effective_worker_model, false, "error".to_string(), format!("task error: {e:#}"), log_path, bench_rec)
                 }
             }
         }));
     }
 
     let mut report_rows = Vec::with_capacity(handles.len());
+    let mut bench_records = Vec::with_capacity(handles.len());
     let mut all_ok = true;
     for h in handles {
         match h.await {
-            Ok((id, ok, st, summary, session_log)) => {
+            Ok((id, task_type, worker_model, ok, st, summary, session_log, bench_rec)) => {
                 if !ok {
                     all_ok = false;
                 }
+                bench_records.push(bench_rec);
                 report_rows.push(json!({
                     "id": id,
+                    "task_type": task_type,
+                    "worker_model": worker_model,
                     "ok": ok,
                     "status": st,
                     "session_log": session_log,
@@ -1598,7 +2184,7 @@ async fn execute_spawn_agent(
                 report_rows.push(json!({
                     "ok": false,
                     "status": "join_error",
-                    "summary": format!("worker join error: {e}"),
+                    "summary": format!("task join error: {e}"),
                 }));
             }
         }
@@ -1606,7 +2192,7 @@ async fn execute_spawn_agent(
     let after_digest = compute_workspace_digest(workspace);
     let mutated_workspace = before_digest.digest != after_digest.digest;
 
-    ToolOutcome {
+    let outcome = ToolOutcome {
         output: serde_json::to_string_pretty(&json!({
             "ok": all_ok,
             "mutated_workspace": mutated_workspace,
@@ -1622,7 +2208,8 @@ async fn execute_spawn_agent(
         error_class: None,
         exit_code: None,
         timed_out: false,
-    }
+    };
+    (outcome, bench_records)
 }
 
 
@@ -1789,6 +2376,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 10,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -1896,6 +2485,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 6,
             max_parallel: 4,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2020,6 +2611,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 6,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2107,6 +2700,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 4,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2174,6 +2769,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 10,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2268,6 +2865,8 @@ mod tests {
             in_realism_bench: true,
             max_turns: 8,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2298,29 +2897,36 @@ mod tests {
         llm.api_key = Some("test-key".into());
         let client = AlexLlmClient::new(llm).unwrap();
         let sem = Arc::new(Semaphore::new(4));
+        let task_types = Arc::new(TaskTypeRegistry::default());
         let view = LiveView::new(ViewMode::Quiet);
 
         // B2: second task has empty prompt -> rejected BEFORE spawning worker 1 (zero subagent JSONLs!)
-        let empty_res = execute_spawn_agent(
+        let (empty_res, _) = execute_task_tool(
             &client,
             tool_ctx.clone(),
             parent_log.clone(),
             sem.clone(),
+            4,
+            false,
+            task_types.clone(),
             view.clone(),
             "b1b4",
             &ws,
             r#"{"tasks":[{"id":"w1","prompt":"ok"},{"id":"w2","prompt":"   "}]}"#,
         )
         .await;
-        assert!(!empty_res.ok && empty_res.output.contains("missing non-empty `prompt`"));
+        assert!(!empty_res.ok && empty_res.output.contains("missing non-empty `objective`"));
         assert!(!parent_log.subagents_dir().join("w1.jsonl").exists(), "B2: w1 must not spawn when w2 fails validation");
 
         // B4: duplicate task ids rejected before spawning
-        let dup_res = execute_spawn_agent(
+        let (dup_res, _) = execute_task_tool(
             &client,
             tool_ctx.clone(),
             parent_log.clone(),
             sem.clone(),
+            4,
+            false,
+            task_types.clone(),
             view.clone(),
             "b1b4",
             &ws,
@@ -2351,11 +2957,14 @@ mod tests {
             .await;
         });
 
-        let ro_res = execute_spawn_agent(
+        let (ro_res, ro_bench) = execute_task_tool(
             &client,
             tool_ctx,
             parent_log,
             sem,
+            4,
+            false,
+            task_types.clone(),
             view,
             "b1b4",
             &ws,
@@ -2365,6 +2974,8 @@ mod tests {
         server.await.unwrap();
         assert!(ro_res.ok, "{}", ro_res.output);
         assert!(!ro_res.mutated_workspace, "B3: read-only worker must report mutated_workspace=false");
+        assert_eq!(ro_bench.len(), 1);
+        assert!(ro_bench[0].ok && !ro_bench[0].mutated_workspace);
         let parsed: Value = serde_json::from_str(&ro_res.output).unwrap();
         assert_eq!(parsed["workers"][0]["status"], "completed");
         assert_eq!(parsed["workers"][0]["ok"], true);
@@ -2385,11 +2996,14 @@ mod tests {
         let mut llm2 = AlexLlmConfig::new(format!("http://{addr2}/v1"), "alex-swarm", ThinkingLevel::High);
         llm2.api_key = Some("test-key".into());
         let client2 = AlexLlmClient::new(llm2).unwrap();
-        let mt_res = execute_spawn_agent(
+        let (mt_res, mt_bench) = execute_task_tool(
             &client2,
             Arc::new(ToolContext::new(ws.clone(), dir.join("spill"), None).unwrap()),
             SessionLog::open_parent(&dir.join("sessions"), &ws, "b1-maxturns").unwrap(),
             Arc::new(Semaphore::new(2)),
+            2,
+            false,
+            task_types,
             LiveView::new(ViewMode::Quiet),
             "b1-maxturns",
             &ws,
@@ -2398,11 +3012,13 @@ mod tests {
         .await;
         server2.await.unwrap();
         assert!(!mt_res.ok, "B1: aggregate ok must be false when worker hits max_turns: {}", mt_res.output);
+        assert_eq!(mt_bench.len(), 1);
+        assert!(!mt_bench[0].ok && mt_bench[0].exit_reason == "max_turns_reached");
         let parsed2: Value = serde_json::from_str(&mt_res.output).unwrap();
         assert_eq!(parsed2["ok"], false);
         assert_eq!(parsed2["workers"][0]["ok"], false);
         assert_eq!(parsed2["workers"][0]["status"], "max_turns_reached");
-        assert!(parsed2["workers"][0]["summary"].as_str().unwrap().contains("reason=worker did not complete cleanly"));
+        assert!(parsed2["workers"][0]["summary"].as_str().unwrap().contains("reason=task did not complete cleanly"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2471,6 +3087,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 4,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2562,6 +3180,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 6,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2628,6 +3248,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 4,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2761,6 +3383,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 30,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2827,6 +3451,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 10,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -2918,6 +3544,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 12,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -3002,6 +3630,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 8,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -3070,6 +3700,8 @@ mod tests {
             in_realism_bench: false,
             max_turns: 8,
             max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
         })
         .await
@@ -3082,6 +3714,345 @@ mod tests {
         assert_eq!(report.edit_stats.failed, 3);
         let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
         assert!(jsonl.contains("\"type\":\"stuck_hint\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_tool_discovers_plugin_enforces_read_only_falls_back_from_swarm_and_emits_task_bench() {
+        let dir = std::env::temp_dir().join(format!("alex-task-plugin-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".alex/tasks")).unwrap();
+        std::fs::write(
+            ws.join(".alex/tasks/auditor.md"),
+            "# Read-only security auditor\nAudit files strictly without modifying the workspace.\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Parent turn: receives <available_task_types> in user message, sends X-Alex-Speed: fast, delegates `task`.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (h1, b1) = read_request_headers_and_body(&mut s1).await;
+            let h1_low = h1.to_ascii_lowercase();
+            assert!(h1_low.contains("x-alex-role: orchestrator"), "{h1}");
+            assert!(h1_low.contains("x-alex-speed: fast"), "{h1}");
+            assert_eq!(b1["model"], "alex");
+            let parent_user = b1["messages"][1]["content"].as_str().unwrap_or("");
+            assert!(parent_user.contains("<available_task_types>"), "missing plugin index:\n{parent_user}");
+            assert!(parent_user.contains("`auditor` (project): Read-only security auditor"), "{parent_user}");
+            send_sse(
+                &mut s1,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"audit1\\\",\\\"task_type\\\":\\\"auditor\\\",\\\"read_only\\\":true,\\\"objective\\\":\\\"Try writing foo.txt then report\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // 2. Worker attempt 1 hits `alex-swarm` with `X-Alex-Role: subagent` -> return 404 to test key-lack fallback!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (h2, b2) = read_request_headers_and_body(&mut s2).await;
+            let h2_low = h2.to_ascii_lowercase();
+            assert!(h2_low.contains("x-alex-role: subagent"), "{h2}");
+            assert!(h2_low.contains("x-alex-parent-session-id: task-e2e"), "{h2}");
+            assert!(h2_low.contains("x-alex-context-budget: 65536"), "{h2}");
+            assert_eq!(b2["model"], "alex-swarm", "parent `alex` must route worker to `alex-swarm`");
+            let err_body = r#"{"error":{"message":"model alex-swarm not found for key"}}"#;
+            let resp_404 = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            );
+            s2.write_all(resp_404.as_bytes()).await.unwrap();
+
+            // 3. Worker automatic fallback hits `alex`, injects custom `.alex/tasks/auditor.md` body in tail, attempts `write` (blocked!).
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let (_h3, b3) = read_request_headers_and_body(&mut s3).await;
+            assert_eq!(b3["model"], "alex", "fallback must run on parent model `alex`");
+            let w_user = b3["messages"][1]["content"].as_str().unwrap_or("");
+            assert!(w_user.contains("Audit files strictly without modifying"), "{w_user}");
+            send_sse(
+                &mut s3,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"foo.txt\\\",\\\"content\\\":\\\"illegal\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // 4. Worker sees read_only refusal and finishes cleanly!
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let b4 = read_body(&mut s4).await;
+            let tool_msg = b4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(tool_msg.contains("read_only=true"), "expected read_only refusal, got: {tool_msg}");
+            send_sse(
+                &mut s4,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Audit clean: read-only enforced.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":160,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":120}}}\n\n\
+                 data: [DONE]\n\n",
+            )
+            .await;
+
+            // 5. Parent finishes with final answer.
+            let (mut s5, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s5).await;
+            send_sse(
+                &mut s5,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"All tasks verified.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":220,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":100}}}\n\n\
+                 data: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "task-e2e".into(),
+            prompt: "Run auditor task.".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 0, // also exercises flexible turns!
+            max_parallel: 6,
+            fast: true,
+            delivery_attempt: 1,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.fast);
+        assert!(report.single_window_solved);
+        assert!(!ws.join("foo.txt").exists(), "read_only worker MUST NOT write files");
+        assert_eq!(report.task_bench.len(), 1);
+        let tb = &report.task_bench[0];
+        assert_eq!(tb.task_id, "audit1");
+        assert_eq!(tb.task_type, "auditor");
+        assert_eq!(tb.parent_model, "alex");
+        assert_eq!(tb.worker_model, "alex"); // fell back cleanly from alex-swarm
+        assert!(tb.read_only);
+        assert!(tb.fast);
+        assert!(tb.ok);
+        assert_eq!(tb.exit_reason, "completed");
+        assert_eq!(tb.peak_ctx_tokens, 160);
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"type\":\"task_bench\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disposable_eco_worker_stays_on_eco_and_exits_without_compaction_on_overflow() {
+        let dir = std::env::temp_dir().join(format!("alex-task-singlewin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // 1. Parent (`alex-eco`) delegates one `task`
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s1).await;
+            send_sse(
+                &mut s1,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"big1\\\",\\\"objective\\\":\\\"Huge scope\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // 2. Worker MUST stay on `alex-eco` (never silently upgrade to `alex-swarm`); server returns 400 overflow.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let b2 = read_body(&mut s2).await;
+            assert_eq!(b2["model"], "alex-eco", "alex-eco worker MUST remain on alex-eco");
+            let err_body = r#"{"error":{"message":"This model's maximum context length is 65536 tokens. However, you requested 70000 tokens (66000 in the messages, 4000 in the completion)."}}"#;
+            let resp_400 = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            );
+            s2.write_all(resp_400.as_bytes()).await.unwrap();
+
+            // 3. Parent receives honest `worker_window_exhausted` without worker ever compacting!
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let b3 = read_body(&mut s3).await;
+            let tool_msg = b3["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+            assert!(tool_msg.contains("worker_window_exhausted"), "expected worker_window_exhausted, got: {tool_msg}");
+            send_sse(
+                &mut s3,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Need to split scope.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":10}}\n\n\
+                 data: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "eco-singlewin".into(),
+            prompt: "Run eco task.".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 6,
+            max_parallel: 4,
+            fast: false,
+            delivery_attempt: 1,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.task_bench.len(), 1);
+        let tb = &report.task_bench[0];
+        assert_eq!(tb.worker_model, "alex-eco");
+        assert!(!tb.ok);
+        assert_eq!(tb.exit_reason, "worker_window_exhausted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost_energy() {
+        let dir = std::env::temp_dir().join(format!("alex-econ-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.txt"), "hello world ".repeat(120)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let send_sse_with_econ = |sse: &'static str, speed: &'static str, usd: f64, wh: f64| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Speed-Applied: {speed}\r\nX-Alex-Cost-USD: {usd}\r\nX-Alex-Energy-Wh: {wh}\r\nConnection: close\r\n\r\n{sse}"
+                )
+            };
+
+            // Turn 1: agent calls `read` on big.txt
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s1).await;
+            let r1 = send_sse_with_econ(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "fast",
+                0.0010,
+                0.050,
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            // Turn 2: read output sits in context, agent calls `glob`
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s2).await;
+            let r2 = send_sse_with_econ(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"g1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":650,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":500}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "fast-tasks-only",
+                0.0015,
+                0.075,
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+
+            // Turn 3: both read + glob sit in KV cache; agent finishes cleanly
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s3).await;
+            let r3 = send_sse_with_econ(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":720,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":660}}}\n\n\
+                 data: [DONE]\n\n",
+                "fast-tasks-only",
+                0.0005,
+                0.025,
+            );
+            s3.write_all(r3.as_bytes()).await.unwrap();
+            let _ = s3.shutdown().await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "econ-test".into(),
+            prompt: "Inspect big.txt".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 8,
+            max_parallel: 4,
+            fast: true,
+            delivery_attempt: 1,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        let econ = &report.economics;
+        assert_eq!(econ.speed_applied.as_deref(), Some("fast-tasks-only"));
+        assert!((econ.total_cost_usd.unwrap() - 0.0030).abs() < 1e-9);
+        assert!((econ.total_energy_wh.unwrap() - 0.150).abs() < 1e-9);
+        assert_eq!(econ.kv_cache_avoided_prefill_tokens, 1_160);
+
+        let read_op = econ.by_operation.get("read").expect("read op in economics ledger");
+        let glob_op = econ.by_operation.get("glob").expect("glob op in economics ledger");
+        assert_eq!(read_op.calls, 1);
+        assert!(read_op.injected_tokens > 400, "big.txt read should inject >400 tokens, got {}", read_op.injected_tokens);
+        // `read` output was carried in KV across turns 2 and 3 (2x its injected_tokens!)
+        assert_eq!(read_op.carried_kv_token_turns, read_op.injected_tokens * 2);
+        // `glob` output was carried in KV only on turn 3 (1x its injected_tokens)
+        assert_eq!(glob_op.carried_kv_token_turns, glob_op.injected_tokens);
+        assert!(read_op.context_share_pct > glob_op.context_share_pct);
+        assert!(read_op.attributed_cost_usd.unwrap() > glob_op.attributed_cost_usd.unwrap());
+        assert!(read_op.attributed_energy_wh.unwrap() > glob_op.attributed_energy_wh.unwrap());
+        let sum_cost = read_op.attributed_cost_usd.unwrap() + glob_op.attributed_cost_usd.unwrap();
+        assert!((sum_cost - 0.0030).abs() < 1e-6);
+
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"economics\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

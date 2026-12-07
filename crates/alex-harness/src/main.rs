@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel,
-    resolve_api_key, resolve_api_key_with_source,
+    default_max_parallel_for_model, resolve_api_key, resolve_api_key_with_source, validate_fast_mode_for_model,
 };
 use alex_agentd::auth::{
     DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
@@ -144,14 +144,16 @@ fn print_help() {
            alex [tui] [OPTIONS]          interactive inline Ratatui TUI (default on interactive TTY)\n  \
            alex stop\n\n\
          RUN OPTIONS:\n  \
-           -m, --model <ID>         Model alias or ID (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+           -m, --model <ID>         Tier or model ID: alex (default), alex-eco, alex-free (or ALEX_MODEL)\n  \
+           --fast                   Enable paid fast speed mode (X-Alex-Speed: fast; requires `alex` tier)\n  \
            --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
            --api-key-env <VAR>      Env var holding API key (default: AUTOMAGIK_LLM_API_KEY / ~/.config/alex/credentials.json)\n  \
            --thinking, --effort <L> off | low | medium | high | xhigh (default: high)\n  \
            --max-tokens <N>         Max completion tokens per turn (auto-clamped to context window; default: {DEFAULT_MAX_TOKENS})\n  \
            --context-window <N>     Model context window for dynamic clamping & compaction (default: 131072; ALEX_CONTEXT_WINDOW)\n  \
-           --max-turns <N>          Max agent turns (default: {DEFAULT_MAX_TURNS})\n  \
-           --max-parallel <N>       Max concurrent subagent workers (default: {DEFAULT_MAX_PARALLEL})\n  \
+           --max-turns <N>          Max agent turns (default: {DEFAULT_MAX_TURNS}; 0 = flexible up to 1000)\n  \
+           --max-parallel <N>       Max concurrent disposable `task` workers (default: tier-tuned, 4 on alex / 6 on --fast / 2 on alex-free)\n  \
+           --attempt <N>            Delivery attempt counter for telemetry (default: 1)\n  \
            -p, --prompt <TEXT>      Prompt text (or positional arg; auto-reads REALISM_BENCH_PROMPT_FILE / LMARK_PROMPT_FILE)\n  \
            --prompt-file <PATH>     Read prompt from file\n  \
            --system <TEXT>          Override system prompt\n  \
@@ -162,7 +164,7 @@ fn print_help() {
            --no-visual-verifier     Disable the fresh-context Visual Verifier side query even with --visual-qc\n  \
            --check-cmd <CMD>        Explicit completion check command run by the harness before finishing\n  \
            --no-tools               Single-turn completion mode (Unfold Bench / Open AA-Mirror)\n  \
-           --no-subagents           Disable parallel spawn_agent tool\n  \
+           --no-subagents           Disable parallel `task` delegation tool\n  \
            --yolo, --headless       Headless autonomous flags (accepted for realism-bench parity)\n  \
            --show-thinking          Stream dimmed Qwen4 reasoning_content live to stderr (or ALEX_SHOW_THINKING=1)\n  \
            --events-jsonl           Emit structured live NDJSON events on stdout (for Automagik)\n  \
@@ -181,6 +183,8 @@ struct HeadlessArgs {
     context_window: Option<u32>,
     max_turns: u64,
     max_parallel: usize,
+    fast: bool,
+    delivery_attempt: u32,
     prompt: Option<String>,
     prompt_file: Option<PathBuf>,
     system: Option<String>,
@@ -225,7 +229,11 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     let env_show_thinking = std::env::var("ALEX_SHOW_THINKING")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let env_fast = std::env::var("ALEX_FAST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
+    let mut explicit_max_parallel: Option<usize> = None;
     let mut out = HeadlessArgs {
         model: env_model,
         base_url: env_base,
@@ -235,6 +243,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         context_window: env_context_window,
         max_turns: DEFAULT_MAX_TURNS,
         max_parallel: DEFAULT_MAX_PARALLEL,
+        fast: env_fast,
+        delivery_attempt: 1,
         prompt: None,
         prompt_file: None,
         system: None,
@@ -266,13 +276,20 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
                 std::process::exit(0);
             }
             "-m" | "--model" => out.model = next(&mut i, arg)?,
+            "--fast" => out.fast = true,
+            "--no-fast" => out.fast = false,
             "--base-url" => out.base_url = next(&mut i, arg)?,
             "--api-key-env" => out.api_key_env = Some(next(&mut i, arg)?),
             "--thinking" | "--effort" => out.thinking = ThinkingLevel::parse(&next(&mut i, arg)?)?,
             "--max-tokens" => out.max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
             "--context-window" => out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
             "--max-turns" => out.max_turns = next(&mut i, arg)?.parse().context("--max-turns must be u64")?,
-            "--max-parallel" => out.max_parallel = next(&mut i, arg)?.parse().context("--max-parallel must be usize")?,
+            "--max-parallel" => {
+                explicit_max_parallel = Some(next(&mut i, arg)?.parse().context("--max-parallel must be usize")?);
+            }
+            "--attempt" => {
+                out.delivery_attempt = next(&mut i, arg)?.parse::<u32>().context("--attempt must be u32")?.max(1);
+            }
             "-p" | "--prompt" => out.prompt = Some(next(&mut i, arg)?),
             "--prompt-file" => out.prompt_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--system" => out.system = Some(next(&mut i, arg)?),
@@ -297,6 +314,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         }
         i += 1;
     }
+    validate_fast_mode_for_model(&out.model, out.fast)?;
+    out.max_parallel = explicit_max_parallel.unwrap_or_else(|| default_max_parallel_for_model(&out.model, out.fast));
     if out.prompt.is_none() && !positional.is_empty() {
         out.prompt = Some(positional.join(" "));
     }
@@ -1090,6 +1109,8 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         in_realism_bench,
         max_turns: parsed.max_turns,
         max_parallel: parsed.max_parallel,
+        fast: parsed.fast,
+        delivery_attempt: parsed.delivery_attempt,
         view_mode,
     })
     .await?;
@@ -1131,20 +1152,21 @@ async fn run_tui(args: &[String]) -> Result<()> {
              markdown, colored unified diffs, collapsible Qwen4 reasoning drawer (Ctrl+T),\n\
              and live /model & /thinking pickers.\n\n\
              OPTIONS:\n  \
-               -m, --model <ID>         Model alias or ID (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+               -m, --model <ID>         Tier or model ID: alex (default), alex-eco, alex-free\n  \
+               --fast                   Enable paid fast speed mode (requires `alex` tier)\n  \
                --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
                --api-key-env <VAR>      Env var holding API key\n  \
                --thinking, --effort <L> off | low | high | xhigh (default: high)\n  \
                --max-tokens <N>         Max completion tokens per turn\n  \
                --context-window <N>     Model context window\n  \
-               --max-turns <N>          Max agent turns per prompt (default: {DEFAULT_MAX_TURNS})\n  \
-               --max-parallel <N>       Max concurrent subagent workers (default: {DEFAULT_MAX_PARALLEL})\n  \
+               --max-turns <N>          Max agent turns per prompt (default: {DEFAULT_MAX_TURNS}; 0 = flexible)\n  \
+               --max-parallel <N>       Max concurrent `task` workers (default: tier-tuned)\n  \
                --cwd <DIR>              Workspace directory (default: current dir)\n  \
                --sessions-dir <DIR>     Session JSONL output root\n  \
                --system <TEXT>          Override system prompt\n  \
                --visual-qc              Enable Visual QC gating\n  \
                --no-tools               Disable local workspace coding tools\n  \
-               --no-subagents           Disable parallel spawn_agent tool"
+               --no-subagents           Disable parallel `task` delegation tool"
         );
         return Ok(());
     }
@@ -1174,6 +1196,7 @@ async fn run_tui(args: &[String]) -> Result<()> {
         visual_qc: parsed.visual_qc,
         max_turns: parsed.max_turns,
         max_parallel: parsed.max_parallel,
+        fast: parsed.fast,
     })
     .await
 }
@@ -1515,5 +1538,32 @@ mod cli_tests {
         assert!(!eval.enable_tools && !eval.enable_subagents);
         assert!(eval.show_thinking && eval.events_jsonl);
         assert_eq!(eval.prompt.as_deref(), Some("Oi!"));
+
+        // 3-tier defaults, --fast scaling, flexible --max-turns 0, and Charter-honest guards
+        let def = parse_headless_args(&[]).unwrap();
+        assert_eq!(def.model, "alex");
+        assert!(!def.fast);
+        assert_eq!(def.max_turns, DEFAULT_MAX_TURNS);
+        assert_eq!(def.max_parallel, 4);
+        assert_eq!(def.delivery_attempt, 1);
+
+        let fast_args: Vec<String> = ["--model", "alex", "--fast", "--max-turns", "0", "--attempt", "2"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let fast_parsed = parse_headless_args(&fast_args).unwrap();
+        assert!(fast_parsed.fast);
+        assert_eq!(fast_parsed.max_turns, 0);
+        assert_eq!(fast_parsed.max_parallel, 6);
+        assert_eq!(fast_parsed.delivery_attempt, 2);
+
+        let free_args: Vec<String> = ["--model", "alex-free"].into_iter().map(String::from).collect();
+        assert_eq!(parse_headless_args(&free_args).unwrap().max_parallel, 2);
+
+        let illegal_free: Vec<String> = ["--model", "alex-free", "--fast"].into_iter().map(String::from).collect();
+        assert!(parse_headless_args(&illegal_free).is_err());
+
+        let illegal_eco: Vec<String> = ["--model", "alex-eco", "--fast"].into_iter().map(String::from).collect();
+        assert!(parse_headless_args(&illegal_eco).is_err());
     }
 }
