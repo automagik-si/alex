@@ -21,8 +21,9 @@ use crate::fixture::{Fixture, Op, TaskDef};
 use crate::scorer::{AudioAccount, CaseMetrics, CaseResult, CaseStatus, Check, Outcome};
 use crate::timeline::{self as tl, Rec};
 
-pub const SCORER_ID: &str = "rth-bench.audio-contract";
-pub const SCORER_VERSION: &str = "0.1.0";
+pub const SCORER_ID: &str = "alex-bench.audio-contract";
+pub const LEGACY_SCORER_ID: &str = "rth-bench.audio-contract";
+pub const SCORER_VERSION: &str = "0.2.0";
 
 /// Vetoes: no audio after a response's terminal (completed, cancelled or failed), no audio
 /// for a response this case never started, an effective local flush, every response ends.

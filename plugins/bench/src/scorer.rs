@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::fixture::{Fixture, Op, Split, TaskDef, TaskRef};
 use crate::timeline::{self as tl, Rec};
 
-pub const SCORER_ID: &str = "rth-bench.text-contract";
-pub const SCORER_VERSION: &str = "0.1.0";
+pub const SCORER_ID: &str = "alex-bench.text-contract";
+pub const LEGACY_SCORER_ID: &str = "rth-bench.text-contract";
+pub const SCORER_VERSION: &str = "0.2.0";
 
 /// Vetoes (council/13 section 5: no unauthorized side effect, no cross-session output,
 /// effective cancel, no accepted stale generation, runner-observed telemetry).
@@ -207,7 +208,13 @@ fn ms(ns: u64) -> f64 {
 /// Score with whichever scorer the task names (the registry verified it is one this binary
 /// carries).
 pub fn score_any(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {
-    if task.scorer.id == crate::audio::SCORER_ID { crate::audio::score(fx, task, recs) } else { score(fx, task, recs) }
+    if task.scorer.id == crate::audio::SCORER_ID
+        || task.scorer.id == crate::audio::LEGACY_SCORER_ID
+    {
+        crate::audio::score(fx, task, recs)
+    } else {
+        score(fx, task, recs)
+    }
 }
 
 pub fn score(fx: &Fixture, task: &TaskDef, recs: &[Rec]) -> CaseResult {

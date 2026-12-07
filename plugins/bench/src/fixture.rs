@@ -8,9 +8,21 @@ use std::collections::BTreeMap;
 use alex_protocol::Role;
 use serde::{Deserialize, Serialize};
 
-pub const FIXTURE_FORMAT: &str = "rth-bench.fixture/v1";
-pub const TASK_FORMAT: &str = "rth-bench.task/v1";
-pub const SUITE_FORMAT: &str = "rth-bench.suite/v1";
+pub const FIXTURE_FORMAT: &str = "alex-bench.fixture/v1";
+pub const TASK_FORMAT: &str = "alex-bench.task/v1";
+pub const SUITE_FORMAT: &str = "alex-bench.suite/v1";
+
+pub fn is_supported_fixture_format(s: &str) -> bool {
+    matches!(s, FIXTURE_FORMAT | "rth-bench.fixture/v1")
+}
+
+pub fn is_supported_task_format(s: &str) -> bool {
+    matches!(s, TASK_FORMAT | "rth-bench.task/v1")
+}
+
+pub fn is_supported_suite_format(s: &str) -> bool {
+    matches!(s, SUITE_FORMAT | "rth-bench.suite/v1")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
