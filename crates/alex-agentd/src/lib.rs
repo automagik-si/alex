@@ -13,3 +13,4 @@ pub mod journal;
 pub mod media;
 pub mod openai_realtime;
 pub mod persona;
+pub mod updater;

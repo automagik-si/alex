@@ -1,62 +1,71 @@
-//! Pure Ratatui rendering for the Codex-grade inline viewport.
+//! Codex-style borderless inline viewport renderer.
 //!
-//! Renders strictly inside a compact inline viewport (no alt-screen takeover):
-//! 1. Live activity strip (shimmer phase + collapsible reasoning drawer + live markdown tail + active tools)
-//! 2. Inline `@file` / `/slash` popup OR `/model` / `/thinking` modal picker
-//! 3. Multi-line composer with cursor positioning
-//! 4. Live Alex telemetry footer bar (model, effort, TTFT, decode tok/s, KV cache %, context %)
+//! Renders cleanly inside our vendored `CustomTerminal` inline viewport (zero alt-screen):
+//! 1. Live activity strip: partial-line stream tail + Codex cosine shimmer + collapsible
+//!    Qwen4 reasoning drawer (`Ctrl+T`) + active tools
+//! 2. Minimal overlay when open: `@file` fuzzy picker, `/slash` menu, or `/model` / `/thinking` picker
+//! 3. Borderless subtle-shaded multi-line composer (`› `)
+//! 4. Width-aware single-line telemetry footer (never truncates mid-word!)
 
-use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use crate::color::{accent_cyan, accent_violet, muted_gray};
+use crate::color::{accent_cyan, accent_violet, hairline_gray, muted_gray, surface_bg};
+use crate::custom_terminal::Frame;
 use crate::shimmer::shimmer_spans;
 use crate::state::{ActivePopup, TuiApp, fmt_count};
 
-/// Compute desired height (rows) for the live inline viewport given terminal height.
+/// Compute desired height (rows) for the bottom inline viewport.
 pub fn desired_viewport_height(app: &TuiApp, term_height: u16) -> u16 {
-    let max_h = term_height.saturating_sub(2).max(6);
+    let max_h = term_height.saturating_sub(2).max(4);
     let activity = activity_height(app);
     let overlay = overlay_height(app);
     let composer = composer_height(app);
     let footer = 1u16;
-    (activity + overlay + composer + footer).clamp(4, max_h)
+    (activity + overlay + composer + footer).clamp(3, max_h)
 }
 
 fn activity_height(app: &TuiApp) -> u16 {
     if !app.busy {
         return 0;
     }
-    let mut rows = 1u16; // shimmer status line
-    if !app.active_reasoning.is_empty() {
-        rows += if app.reasoning_expanded { 6 } else { 1 };
+    let mut rows = 0u16;
+    let tail_lines = app.stream.live_tail_lines(app.viewport_width.max(24)).len();
+    if tail_lines > 0 {
+        rows += (tail_lines.min(3)) as u16;
+        rows += 1; // clean separation between live transcript line and spinner
+    }
+    rows += 1; // shimmer status line ("• Working (1.2s · esc to interrupt)")
+    let show_reasoning =
+        !app.active_reasoning.is_empty() && (app.reasoning_expanded || app.stream.is_empty());
+    if show_reasoning {
+        rows += if app.reasoning_expanded { 5 } else { 1 };
     }
     rows += (app.active_tools.len().min(3)) as u16;
     rows += (app.active_subagents.len().min(2)) as u16;
-    let tail_lines = app.md_stream.preview_tail(app.viewport_width.saturating_sub(2).max(20)).len();
-    rows += (tail_lines.min(6)) as u16;
-    rows.min(14)
+    rows += 1; // clean 1-line breathing gap between activity and composer
+    rows.min(12)
 }
 
 fn overlay_height(app: &TuiApp) -> u16 {
     if let Some(modal) = &app.modal {
         let count = modal.filtered_items().len().clamp(1, 10) as u16;
-        return count + 3; // border + filter line
+        return count + 3;
     }
     match &app.popup {
-        Some(ActivePopup::Slash { items, .. }) => (items.len().min(8) as u16) + 2,
-        Some(ActivePopup::File { items, .. }) => (items.len().min(8) as u16) + 2,
+        Some(ActivePopup::Slash { items, .. }) => (items.len().min(7) as u16) + 2,
+        Some(ActivePopup::File { items, .. }) => (items.len().min(7) as u16) + 2,
         None => 0,
     }
 }
 
 fn composer_height(app: &TuiApp) -> u16 {
+    // 1 subtle top hairline + content lines (1..=6) + 1 subtle bottom hairline = lines + 2.
     let lines = app.composer.line_count().clamp(1, 6) as u16;
-    lines + 2 // top & bottom borders
+    lines + 2
 }
 
 /// Render the entire live inline viewport into `frame`.
@@ -71,7 +80,6 @@ pub fn render_viewport(frame: &mut Frame<'_>, app: &TuiApp) {
     let comp_h = composer_height(app);
     let footer_h = 1u16;
 
-    // Fit proportionally if terminal is tiny.
     let available = area.height;
     let comp_clamped = comp_h.min(available.saturating_sub(footer_h).max(1));
     let rem_after_comp = available.saturating_sub(comp_clamped + footer_h);
@@ -100,34 +108,47 @@ pub fn render_viewport(frame: &mut Frame<'_>, app: &TuiApp) {
 
 fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let elapsed_s = app.turn_started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let w = usize::from(area.width).max(24);
 
-    // Line 1: Codex cosine shimmer indicator + elapsed timer + Esc/Ctrl+C cancel hint.
-    let mut status_spans = vec![Span::styled("● ", Style::default().fg(accent_cyan()))];
+    // 1. Live partial-line stream preview (strictly above the status shimmer so text flows seamlessly
+    //    into scrollback right above it!).
+    let tail = app.stream.live_tail_lines(w);
+    if !tail.is_empty() {
+        let take_from = tail.len().saturating_sub(3);
+        lines.extend(tail.into_iter().skip(take_from));
+        lines.push(Line::default());
+    }
+
+    // 2. Codex cosine shimmer status line: "• Working (1.2s · esc to interrupt)".
+    let elapsed_s = app.turn_started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let mut status_spans = vec![Span::styled("• ", Style::default().fg(accent_cyan()))];
     status_spans.extend(shimmer_spans(&app.active_phase));
     status_spans.push(Span::styled(
-        format!("  ({elapsed_s:.1}s · Ctrl+C cancel · Ctrl+T thought)"),
+        format!(" ({elapsed_s:.1}s · esc to interrupt)"),
         Style::default().fg(muted_gray()),
     ));
     lines.push(Line::from(status_spans));
 
-    // Collapsible live reasoning_content drawer.
-    if !app.active_reasoning.is_empty() {
+    // 3. Collapsible Qwen4 reasoning_content drawer (Ctrl+T).
+    // Auto-hides the collapsed preview once answer tokens are streaming so the stream stays calm.
+    if !app.active_reasoning.is_empty() && (app.reasoning_expanded || app.stream.is_empty()) {
         let chars = app.active_reasoning.chars().count();
         if app.reasoning_expanded {
             lines.push(Line::from(Span::styled(
-                format!("  ▼ 💭 reasoning ({} chars, live):", fmt_count(chars as u64)),
+                format!("  └ reasoning ({} chars · Ctrl+T to fold)", fmt_count(chars as u64)),
                 Style::default().fg(accent_violet()).add_modifier(Modifier::ITALIC),
             )));
             let rlines: Vec<&str> = app.active_reasoning.lines().collect();
-            let start = rlines.len().saturating_sub(5);
+            let start = rlines.len().saturating_sub(4);
             for rl in &rlines[start..] {
+                let clipped: String = rl.chars().take(w.saturating_sub(6)).collect();
                 lines.push(Line::from(Span::styled(
-                    format!("    │ {rl}"),
+                    format!("    {clipped}"),
                     Style::default().fg(muted_gray()),
                 )));
             }
         } else {
+            let preview_budget = w.saturating_sub(36).max(12);
             let preview: String = app
                 .active_reasoning
                 .lines()
@@ -136,11 +157,11 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 .unwrap_or("")
                 .trim()
                 .chars()
-                .take(72)
+                .take(preview_budget)
                 .collect();
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("  ▸ 💭 thinking ({} chars) ", fmt_count(chars as u64)),
+                    format!("  └ thinking ({} chars) ", fmt_count(chars as u64)),
                     Style::default().fg(accent_violet()),
                 ),
                 Span::styled(preview, Style::default().fg(muted_gray()).add_modifier(Modifier::ITALIC)),
@@ -148,42 +169,41 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
     }
 
-    // Active tools & subagents.
+    // 4. Active tools & subagents.
+    let tool_budget = w.saturating_sub(16).max(16);
     for tool in app.active_tools.iter().take(3) {
         let secs = tool.started_at.elapsed().as_secs_f64();
+        let summary = if tool.summary.chars().count() > tool_budget {
+            let clipped: String = tool.summary.chars().take(tool_budget.saturating_sub(1)).collect();
+            format!("{clipped}…")
+        } else {
+            tool.summary.clone()
+        };
         lines.push(Line::from(vec![
-            Span::styled("  ⚙ ", Style::default().fg(Color::Yellow)),
-            Span::styled(tool.summary.clone(), Style::default().fg(Color::Reset)),
+            Span::styled("  └ ", Style::default().fg(muted_gray())),
+            Span::styled(summary, Style::default().fg(Color::Yellow)),
             Span::styled(format!(" ({secs:.1}s)"), Style::default().fg(muted_gray())),
         ]));
     }
     for sub in app.active_subagents.iter().take(2) {
         let secs = sub.started_at.elapsed().as_secs_f64();
         lines.push(Line::from(vec![
-            Span::styled("  ▸ subagent ", Style::default().fg(accent_violet())),
+            Span::styled("  └ subagent ", Style::default().fg(accent_violet())),
             Span::styled(format!("[{}] {}", sub.id, sub.role), Style::default().fg(accent_cyan())),
             Span::styled(format!(" ({secs:.1}s)"), Style::default().fg(muted_gray())),
         ]));
     }
 
-    // Live streaming uncommitted markdown preview tail.
-    let preview_w = usize::from(area.width).saturating_sub(2).max(20);
-    let tail = app.md_stream.preview_tail(preview_w);
-    if !tail.is_empty() {
-        let take_from = tail.len().saturating_sub(6);
-        lines.extend(tail.into_iter().skip(take_from));
-    }
-
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
 fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(Clear, area);
+    let border_style = Style::default().fg(hairline_gray());
     if let Some(modal) = &app.modal {
         let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(accent_violet()))
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(border_style)
             .title(Span::styled(
                 format!(" {} ", modal.title),
                 Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
@@ -195,7 +215,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         let mut lines = Vec::new();
         if !modal.filter.is_empty() {
             lines.push(Line::from(vec![
-                Span::styled("filter: ", Style::default().fg(muted_gray())),
+                Span::styled("  filter: ", Style::default().fg(muted_gray())),
                 Span::styled(modal.filter.clone(), Style::default().fg(accent_cyan())),
             ]));
         }
@@ -205,9 +225,10 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         } else {
             0
         };
+        let desc_budget = usize::from(inner.width).saturating_sub(30);
         for (idx, it) in items.iter().enumerate().skip(scroll).take(visible_cap) {
             let is_sel = idx == modal.selected;
-            let marker = if is_sel { "❯ " } else if it.active { "● " } else { "  " };
+            let marker = if is_sel { "› " } else if it.active { "• " } else { "  " };
             let title_style = if is_sel {
                 Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)
             } else if it.active {
@@ -215,10 +236,11 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             } else {
                 Style::default()
             };
+            let desc: String = it.subtitle.chars().take(desc_budget).collect();
             lines.push(Line::from(vec![
                 Span::styled(marker, title_style),
                 Span::styled(format!("{:<26}", it.title), title_style),
-                Span::styled(it.subtitle.clone(), Style::default().fg(muted_gray())),
+                Span::styled(desc, Style::default().fg(muted_gray())),
             ]));
         }
         if items.is_empty() {
@@ -231,19 +253,20 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     match &app.popup {
         Some(ActivePopup::Slash { items, .. }) => {
             let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(accent_cyan()))
-                .title(Span::styled(" Slash Commands (↑/↓ · Tab/Enter) ", Style::default().fg(muted_gray())));
+                .borders(Borders::TOP)
+                .border_style(border_style)
+                .title(Span::styled(" Commands  (↑/↓ · Tab/Enter) ", Style::default().fg(muted_gray())));
             let inner = block.inner(area);
             frame.render_widget(block, area);
 
+            let desc_budget = usize::from(inner.width).saturating_sub(26);
             let lines: Vec<Line<'static>> = items
                 .iter()
                 .enumerate()
                 .take(usize::from(inner.height))
                 .map(|(idx, cmd)| {
                     let is_sel = idx == app.popup_selected;
-                    let prefix = if is_sel { "❯ " } else { "  " };
+                    let prefix = if is_sel { "› " } else { "  " };
                     let name_style = if is_sel {
                         Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)
                     } else {
@@ -254,10 +277,11 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     } else {
                         format!("/{} {}", cmd.name, cmd.args_hint)
                     };
+                    let desc: String = cmd.description.chars().take(desc_budget).collect();
                     Line::from(vec![
                         Span::styled(prefix, name_style),
                         Span::styled(format!("{label:<22}"), name_style),
-                        Span::styled(cmd.description, Style::default().fg(muted_gray())),
+                        Span::styled(desc, Style::default().fg(muted_gray())),
                     ])
                 })
                 .collect();
@@ -265,11 +289,13 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
         Some(ActivePopup::File { items, .. }) => {
             let total = app.file_index.file_count();
-            let title = format!(" Workspace Files ({total} indexed · ↑/↓ · Tab/Enter) ");
             let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(accent_cyan()))
-                .title(Span::styled(title, Style::default().fg(muted_gray())));
+                .borders(Borders::TOP)
+                .border_style(border_style)
+                .title(Span::styled(
+                    format!(" Files ({total} indexed · ↑/↓ · Tab/Enter) "),
+                    Style::default().fg(muted_gray()),
+                ));
             let inner = block.inner(area);
             frame.render_widget(block, area);
 
@@ -280,7 +306,7 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 .map(|(idx, hit)| {
                     let is_sel = idx == app.popup_selected;
                     let mut spans = vec![Span::styled(
-                        if is_sel { "❯ @" } else { "  @" },
+                        if is_sel { "› @" } else { "  @" },
                         if is_sel {
                             Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)
                         } else {
@@ -307,16 +333,15 @@ fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
-    let border_color = if app.busy { Color::Yellow } else { accent_cyan() };
-    let title = if app.busy {
-        " Alex (streaming — Ctrl+C / Esc to cancel) "
-    } else {
-        " Alex "
-    };
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let bg = surface_bg();
+    let rule_color = if app.busy { Color::Yellow } else { hairline_gray() };
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
-        .title(Span::styled(title, Style::default().fg(border_color).add_modifier(Modifier::BOLD)));
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(rule_color))
+        .style(Style::default().bg(bg));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -324,25 +349,32 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     }
 
+    let prompt_fg = if app.busy { Color::Yellow } else { accent_cyan() };
     let lines: Vec<Line<'static>> = if app.composer.is_empty() {
         vec![Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
+            Span::styled(" › ", Style::default().fg(prompt_fg).bg(bg).add_modifier(Modifier::BOLD)),
             Span::styled(
-                "Ask Alex anything… (@file, /model, /thinking, /help)",
-                Style::default().fg(muted_gray()),
+                if app.busy {
+                    "Streaming… (Esc / Ctrl+C to interrupt)"
+                } else {
+                    "Ask Alex anything… (@file, /model, /thinking, /help)"
+                },
+                Style::default().fg(muted_gray()).bg(bg),
             ),
-        ])]
+        ])
+        .style(Style::default().bg(bg))]
     } else {
         app.composer
             .text()
             .split('\n')
             .enumerate()
             .map(|(idx, line)| {
-                let prefix = if idx == 0 { "❯ " } else { "· " };
+                let prefix = if idx == 0 { " › " } else { "   " };
                 Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
-                    Span::raw(line.to_string()),
+                    Span::styled(prefix, Style::default().fg(prompt_fg).bg(bg).add_modifier(Modifier::BOLD)),
+                    Span::styled(line.to_string(), Style::default().bg(bg)),
                 ])
+                .style(Style::default().bg(bg))
             })
             .collect()
     };
@@ -355,13 +387,13 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         0
     };
 
-    let paragraph = Paragraph::new(lines).scroll((scroll_y, 0));
+    let paragraph = Paragraph::new(lines).style(Style::default().bg(bg)).scroll((scroll_y, 0));
     frame.render_widget(paragraph, inner);
 
     if app.modal.is_none() {
         let cur_line = app.composer.text().split('\n').nth(cur_row).unwrap_or("");
         let prefix_chars: String = cur_line.chars().take(cur_col).collect();
-        let col_x = 2 + UnicodeWidthStr::width(prefix_chars.as_str());
+        let col_x = 3 + UnicodeWidthStr::width(prefix_chars.as_str());
         let cursor_x = inner.x.saturating_add(col_x as u16).min(inner.x + inner.width.saturating_sub(1));
         let cursor_y = inner.y.saturating_add((cur_row as u16).saturating_sub(scroll_y)).min(inner.y + inner.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
@@ -369,52 +401,65 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let max_w = usize::from(area.width);
+    if max_w == 0 {
+        return;
+    }
     let muted = Style::default().fg(muted_gray());
     if let Some(flash) = app.active_flash() {
+        let msg: String = flash.chars().take(max_w.saturating_sub(4)).collect();
         let line = Line::from(vec![
             Span::styled(" ✦ ", Style::default().fg(accent_cyan())),
-            Span::styled(flash.to_string(), Style::default().fg(Color::Yellow)),
+            Span::styled(msg, Style::default().fg(Color::Yellow)),
         ]);
         frame.render_widget(Paragraph::new(line), area);
         return;
     }
 
-    let mut spans = vec![
+    // Build priority-ordered telemetry segments that cleanly drop trailing segments if narrow
+    // so the footer NEVER clips mid-word!
+    let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
+    segments.push(vec![
         Span::styled(format!(" {}", app.config.model), Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
         Span::styled(" · ", muted),
         Span::styled(app.config.thinking.as_str().to_string(), Style::default().fg(accent_cyan())),
-    ];
-
+    ]);
     if let Some(ttft) = app.telemetry.last_ttft_ms {
-        spans.push(Span::styled(format!(" · ttft {ttft}ms"), muted));
+        segments.push(vec![Span::styled(format!(" · ttft {ttft}ms"), muted)]);
     }
     if app.telemetry.last_decode_tok_s > 0.0 {
-        spans.push(Span::styled(format!(" · {:.1} t/s", app.telemetry.last_decode_tok_s), muted));
+        segments.push(vec![Span::styled(format!(" · {:.1} t/s", app.telemetry.last_decode_tok_s), muted)]);
     }
     if let Some(kv) = app.telemetry.kv_cache_pct() {
         let kv_color = if kv >= 70.0 { Color::Green } else { Color::Yellow };
-        spans.push(Span::styled(" · kv ", muted));
-        spans.push(Span::styled(format!("{kv:.0}%"), Style::default().fg(kv_color)));
+        segments.push(vec![
+            Span::styled(" · kv ", muted),
+            Span::styled(format!("{kv:.0}%"), Style::default().fg(kv_color)),
+        ]);
     }
     if app.telemetry.last_prompt_tokens > 0 {
         let pct = app.telemetry.context_pct();
         let ctx_color = if pct >= 75.0 { Color::Yellow } else { muted_gray() };
-        spans.push(Span::styled(
-            format!(
-                " · ctx {}/{} ({pct:.0}%)",
-                fmt_count(app.telemetry.last_prompt_tokens),
-                fmt_count(app.telemetry.context_window as u64),
-            ),
+        segments.push(vec![Span::styled(
+            format!(" · ctx {pct:.0}%"),
             Style::default().fg(ctx_color),
-        ));
+        )]);
     }
-    spans.push(Span::styled(
-        format!(
-            " · thought:{} · /model · @file",
-            if app.reasoning_expanded { "open" } else { "fold" }
-        ),
+    segments.push(vec![Span::styled(
+        format!(" · Ctrl+T thought:{}", if app.reasoning_expanded { "on" } else { "off" }),
         muted,
-    ));
+    )]);
+    segments.push(vec![Span::styled(" · /model · @file", muted)]);
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    let mut final_spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for seg in segments {
+        let seg_w: usize = seg.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
+        if used + seg_w <= max_w {
+            final_spans.extend(seg);
+            used += seg_w;
+        }
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(final_spans)), area);
 }

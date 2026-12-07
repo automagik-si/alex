@@ -126,9 +126,12 @@ impl WorkspaceFileIndex {
 
 fn scan_workspace_files(root: &Path, cap: usize) -> Vec<String> {
     let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
+        .follow_links(false)
+        .max_depth(Some(12))
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -137,12 +140,24 @@ fn scan_workspace_files(root: &Path, cap: usize) -> Vec<String> {
             let name = entry.file_name().to_string_lossy();
             !matches!(
                 name.as_ref(),
-                ".git" | "node_modules" | "target" | ".next" | "__pycache__" | ".venv" | ".alex-spill"
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".next"
+                    | "__pycache__"
+                    | ".venv"
+                    | ".alex-spill"
+                    | ".cache"
+                    | ".cargo"
+                    | ".rustup"
+                    | ".npm"
+                    | ".pnpm-store"
+                    | ".local"
             )
         });
 
-    for entry in builder.build().flatten() {
-        if out.len() >= cap {
+    for (idx, entry) in builder.build().flatten().enumerate() {
+        if out.len() >= cap || ((idx & 255) == 0 && std::time::Instant::now() >= deadline) {
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {

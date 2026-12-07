@@ -1,35 +1,43 @@
 //! `alex-tui`: Codex-grade inline Ratatui terminal shell for the Alex harness.
 //!
-//! Architecture highlights:
-//! - Non-alt-screen `Viewport::Inline` + native terminal scrollback (`insert_before`)
-//! - Vendored Codex `ignore` + `nucleo` fuzzy `@file` picker, cosine shimmer, & streaming markdown
-//! - Collapsible live Qwen4 `reasoning_content` drawer (`Ctrl+T`)
-//! - Interactive `/model` (all 12 Alex models) & `/thinking` (`off|low|high|xhigh`) modal pickers
-//! - Live TTFT / `decode_tok_s` / KV-cache % / context occupancy footer bar
-//! - Real `Ctrl+C` / `Esc` cancellation preserving conversation state cleanly
+//! Architecture (vendored core from `openai/codex` @ `57a86aa4`, Apache-2.0):
+//! - `CustomTerminal` + DEC Mode 2026 Synchronized Updates (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate`)
+//!   with ZERO runtime `ESC[6n]` cursor queries (zero stdin races, zero flicker!)
+//! - DECSTBM scroll-region `insert_history_lines` + hanging-indent line pre-wrapping
+//! - Codex two-region `StreamController` + `AdaptiveChunkingPolicy` (smooth 30fps line glide + burst catch-up)
+//! - `.gitignore`-aware `ignore` + `nucleo` fuzzy `@file` picker, `pulldown-cmark` markdown, colored unified diffs
+//! - Borderless subtle-shaded composer, collapsible Qwen4 `reasoning_content` drawer (`Ctrl+T`),
+//!   interactive `/model` (all 12 Alex models) & `/thinking` pickers, width-aware telemetry footer,
+//!   and instant `Ctrl+C` / `Esc` mid-stream cancellation.
 
 pub mod color;
 pub mod composer;
+pub mod custom_terminal;
 pub mod diff_render;
 pub mod file_search;
+pub mod insert_history;
 pub mod markdown;
 pub mod picker;
 pub mod render;
 pub mod shimmer;
 pub mod slash;
 pub mod state;
+pub mod streaming;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent};
-use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, disable_raw_mode, enable_raw_mode,
+};
+use crossterm::{execute, queue};
 use ratatui::backend::CrosstermBackend;
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use ratatui::layout::{Rect, Size};
 use tokio::sync::mpsc;
 
+use crate::custom_terminal::CustomTerminal;
 pub use diff_render::{DiffStats, compute_unified_diff, render_diff_lines};
 pub use file_search::{FileMatch, WorkspaceFileIndex};
 pub use picker::{ModelChoice, canonical_alex_models};
@@ -48,7 +56,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), EndSynchronizedUpdate, DisableBracketedPaste);
         let _ = disable_raw_mode();
     }
 }
@@ -63,14 +71,12 @@ pub async fn run_tui(
     let mut app = TuiApp::new(config, file_index);
 
     let _guard = TerminalGuard::enter()?;
-    let (init_w, init_h) = crossterm::terminal::size().unwrap_or((100, 30));
-    app.set_width(init_w);
-    let mut current_vp_h = render::desired_viewport_height(&app, init_h);
+    // Query initial cursor position ONCE strictly BEFORE spawning the stdin reader thread.
+    let mut terminal = CustomTerminal::new(CrosstermBackend::new(io::stdout()))?;
+    let init_size = terminal.last_known_screen_size;
+    app.set_width(init_size.width);
 
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::with_options(backend, TerminalOptions { viewport: Viewport::Inline(current_vp_h) })?;
-
-    // Dedicated OS thread reading crossterm events without blocking tokio worker threads.
+    // Dedicated OS thread reading crossterm events with zero stdin contention.
     let (term_tx, mut term_rx) = mpsc::unbounded_channel::<TermEvent>();
     let stop_reader = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_bg = std::sync::Arc::clone(&stop_reader);
@@ -78,7 +84,7 @@ pub async fn run_tui(
         .name("alex-tui-input".into())
         .spawn(move || {
             while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
-                match event::poll(Duration::from_millis(40)) {
+                match event::poll(Duration::from_millis(25)) {
                     Ok(true) => {
                         if let Ok(ev) = event::read()
                             && term_tx.send(ev).is_err()
@@ -92,12 +98,11 @@ pub async fn run_tui(
             }
         })?;
 
-    // Tick at ~20fps while streaming for smooth Codex cosine shimmer, slower when idle.
-    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    // 33 ms (~30 fps) commit tick driving Codex adaptive stream pacing + cosine shimmer.
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    flush_scrollback(&mut terminal, &mut app)?;
-    terminal.draw(|f| render::render_viewport(f, &app))?;
+    draw_synchronized(&mut terminal, &mut app)?;
 
     let loop_res: Result<()> = loop {
         tokio::select! {
@@ -116,13 +121,22 @@ pub async fn run_tui(
                     }
                 }
             }
-            _ = tick.tick() => {}
+            _ = tick.tick() => {
+                app.on_commit_tick();
+            }
         }
 
-        // Drain any burst of harness events before drawing so fast streaming doesn't lag behind.
+        // Drain any burst of harness events before drawing so streaming stays ultra-responsive.
         for _ in 0..64 {
             match ev_rx.try_recv() {
                 Ok(ev) => app.handle_tui_event(ev),
+                Err(_) => break,
+            }
+        }
+        // Also drain any queued key events so fast typing never lags.
+        for _ in 0..16 {
+            match term_rx.try_recv() {
+                Ok(ev) => app.handle_term_event(ev),
                 Err(_) => break,
             }
         }
@@ -133,54 +147,73 @@ pub async fn run_tui(
         }
 
         if app.quit {
-            flush_scrollback(&mut terminal, &mut app)?;
+            let _ = draw_synchronized(&mut terminal, &mut app);
             break Ok(());
         }
 
-        let (tw, th) = crossterm::terminal::size().unwrap_or((100, 30));
-        app.set_width(tw);
-        let desired_h = render::desired_viewport_height(&app, th);
-        if desired_h != current_vp_h {
-            // Re-anchor inline viewport cleanly when overlay/drawer/composer grows or shrinks.
-            let _ = terminal.clear();
-            let new_backend = CrosstermBackend::new(io::stdout());
-            if let Ok(rebuilt) = Terminal::with_options(
-                new_backend,
-                TerminalOptions { viewport: Viewport::Inline(desired_h) },
-            ) {
-                terminal = rebuilt;
-                current_vp_h = desired_h;
-            }
-        }
-
-        if let Err(e) = flush_scrollback(&mut terminal, &mut app) {
-            break Err(e.into());
-        }
-        if let Err(e) = terminal.draw(|f| render::render_viewport(f, &app)) {
+        if let Err(e) = draw_synchronized(&mut terminal, &mut app) {
             break Err(e.into());
         }
     };
 
     stop_reader.store(true, std::sync::atomic::Ordering::Release);
-    let _ = terminal.clear();
+    let _ = terminal.clear_viewport();
+    let _ = terminal.show_cursor();
+    let _ = io::stdout().flush();
     let _ = reader_handle.join();
     loop_res
 }
 
-fn flush_scrollback(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut TuiApp) -> io::Result<()> {
-    if app.pending_scrollback.is_empty() {
-        return Ok(());
-    }
-    let lines: Vec<ratatui::text::Line<'static>> = app.pending_scrollback.drain(..).collect();
-    let height = lines.len() as u16;
-    terminal.insert_before(height, |buf| {
-        for (row, line) in lines.iter().enumerate() {
-            if (row as u16) < buf.area.height {
-                buf.set_line(0, row as u16, line, buf.area.width);
-            }
+/// Atomic Codex-style synchronized frame: viewport resize + DECSTBM history insert + buffer diff draw.
+fn draw_synchronized(
+    terminal: &mut CustomTerminal<CrosstermBackend<Stdout>>,
+    app: &mut TuiApp,
+) -> io::Result<()> {
+    let (tw, th) = crossterm::terminal::size().unwrap_or((100, 30));
+    let screen_size = Size::new(tw.max(20), th.max(8));
+    app.set_width(screen_size.width);
+
+    let desired_h = render::desired_viewport_height(app, screen_size.height);
+
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let res = (|| -> io::Result<()> {
+        terminal.last_known_screen_size = screen_size;
+
+        let old_area = terminal.viewport_area;
+        let mut area = old_area;
+        area.x = 0;
+        area.width = screen_size.width;
+        area.height = desired_h.min(screen_size.height);
+
+        // If growing the viewport would exceed the screen bottom, scroll history rows up cleanly!
+        if area.bottom() > screen_size.height {
+            let scroll_by = area.bottom() - screen_size.height;
+            insert_history::grow_viewport(terminal, area.top(), screen_size, scroll_by)?;
+            area.y = screen_size.height.saturating_sub(area.height);
         }
-    })?;
-    Ok(())
+
+        if area != old_area {
+            let clear_pos = if old_area.is_empty() {
+                area.as_position()
+            } else {
+                Rect::new(0, old_area.y.min(area.y), area.width, area.height).as_position()
+            };
+            terminal.clear_after_position(clear_pos)?;
+            terminal.set_viewport_area(area);
+        }
+
+        if !app.pending_scrollback.is_empty() {
+            let lines: Vec<ratatui::text::Line<'static>> = app.pending_scrollback.drain(..).collect();
+            insert_history::insert_history_lines(terminal, lines)?;
+        }
+
+        terminal.draw_with_size(screen_size, |frame| {
+            render::render_viewport(frame, app);
+        })
+    })();
+    let _ = queue!(terminal.backend_mut(), EndSynchronizedUpdate);
+    let _ = terminal.backend_mut().flush();
+    res
 }
 
 #[cfg(test)]
@@ -188,17 +221,22 @@ mod tests {
     use super::*;
     use alex_agentd::alex_llm::{ThinkingLevel, TokenUsage, TurnTiming};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
     use std::fs;
 
     fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|f| render::render_viewport(f, app)).unwrap();
-        let buf = terminal.backend().buffer();
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        let mut frame = custom_terminal::Frame {
+            cursor_position: None,
+            viewport_area: area,
+            buffer: &mut buf,
+        };
+        render::render_viewport(&mut frame, app);
         let mut out = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
+        for y in 0..area.height {
+            for x in 0..area.width {
                 out.push_str(buf[(x, y)].symbol());
             }
             out.push('\n');
@@ -207,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_end_to_end_file_picker_model_modal_reasoning_drawer_and_cancel() {
+    fn tui_end_to_end_file_picker_model_modal_reasoning_drawer_stream_and_cancel() {
         let dir = std::env::temp_dir().join(format!("alex-tui-e2e-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
@@ -247,7 +285,7 @@ mod tests {
             })
         );
 
-        // 4. Streaming reasoning + Ctrl+T drawer expansion renders live thought lines.
+        // 4. Streaming reasoning + Ctrl+T drawer expansion + smooth line-by-line commit tick.
         app.handle_tui_event(TuiEvent::TurnStart { agent: "orchestrator".into(), turn: 1 });
         app.handle_tui_event(TuiEvent::ReasoningDelta {
             agent: "orchestrator".into(),
@@ -255,12 +293,26 @@ mod tests {
             delta: "Checking specular normal calculation\n".into(),
         });
         let folded = render_to_string(&app, 100, 12);
-        assert!(folded.contains("▸ 💭") && folded.contains("thinking (37 chars)"), "collapsed drawer must show summary:\n{folded}");
+        assert!(folded.contains("thinking (37 chars)"), "collapsed drawer must show summary:\n{folded}");
 
         app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         assert!(app.reasoning_expanded);
         let expanded = render_to_string(&app, 100, 14);
         assert!(expanded.contains("Checking specular normal"), "expanded drawer must show live reasoning:\n{expanded}");
+
+        // Stream content line-by-line and verify Codex bullet commit on tick.
+        app.pending_scrollback.clear();
+        app.handle_tui_event(TuiEvent::ContentDelta {
+            agent: "orchestrator".into(),
+            turn: 1,
+            delta: "Fixed specular term.\nNext line partial".into(),
+        });
+        app.on_commit_tick();
+        assert_eq!(app.pending_scrollback.len(), 1);
+        let committed_line: String = app.pending_scrollback[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(committed_line.starts_with("• Fixed specular term."), "{committed_line}");
+        let live_frame = render_to_string(&app, 100, 14);
+        assert!(live_frame.contains("Next line partial"), "live tail must show partial line:\n{live_frame}");
 
         // 5. Ctrl+C while busy emits Cancel without quitting.
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -269,7 +321,7 @@ mod tests {
         app.handle_tui_event(TuiEvent::RunCancelled);
         assert!(!app.busy);
 
-        // 6. Tool diff + turn telemetry update footer cleanly.
+        // 6. Tool diff + turn telemetry update width-aware footer cleanly without mid-word clipping.
         let (diff, _) = compute_unified_diff("src/shader.glsl", "void main() {}\n", "void main() { gl_FragColor = vec4(1.0); }\n", 20);
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "orchestrator".into(),
@@ -305,10 +357,11 @@ mod tests {
             tool_count: 1,
             finish_reason: Some("stop".into()),
         });
-        let footer_frame = render_to_string(&app, 120, 6);
+        let footer_frame = render_to_string(&app, 80, 6);
         assert!(footer_frame.contains("ttft 112ms"), "{footer_frame}");
         assert!(footer_frame.contains("96.4 t/s"), "{footer_frame}");
         assert!(footer_frame.contains("98%"), "{footer_frame}");
+        assert!(!footer_frame.contains("thoug "), "footer must never clip mid-word:\n{footer_frame}");
 
         // 7. `/model` opens modal picker across all 12 Alex models and switches cleanly.
         for ch in "/model".chars() {

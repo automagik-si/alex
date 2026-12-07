@@ -23,8 +23,13 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh |
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --edge
 
 # Pin a specific version or build a specific commit from source
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --version v0.2.0
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --version v0.3.0
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --from-source --ref main
+
+# Self-update later in place (SHA-256 verified, atomic, zero compiler)
+alex update              # Latest stable release
+alex update --edge       # Latest rolling main commit
+alex update --check      # Read-only version check
 ```
 
 ### From a Local Clone
