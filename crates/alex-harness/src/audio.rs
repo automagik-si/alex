@@ -24,13 +24,15 @@ impl Playback {
     }
 }
 
-/// Where the host keeps its data: `ALEX_DATA_DIR`, `RTH_DATA_DIR` (legacy), else `~/.local/share/alex-harness`.
+/// Where the host keeps its data: `ALEX_DATA_DIR`, `RTH_DATA_DIR` (legacy), else `~/.alex`.
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("ALEX_DATA_DIR").or_else(|| std::env::var_os("RTH_DATA_DIR")) {
+    if let Some(d) = std::env::var_os("ALEX_DATA_DIR")
+        .or_else(|| std::env::var_os("RTH_DATA_DIR"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(d);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/alex-harness")
+    alex_agentd::auth::alex_home_dir().unwrap_or_else(|| PathBuf::from(".alex"))
 }
 
 /// Minimal PCM WAV writer: mono s16le. Sizes are patched in on `finish`.

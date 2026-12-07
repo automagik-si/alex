@@ -28,9 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, ChatMessage, DEFAULT_BASE_URL, DEFAULT_MODEL, LlmError,
-    StreamEvent, ThinkingLevel, TokenUsage, compute_tok_s, default_context_window_for_model,
-    default_max_tokens_for_model, estimate_messages_tokens, resolve_api_key_with_source,
+    AlexLlmClient, AlexLlmConfig, CanonicalModelSpec, ChatMessage, DEFAULT_BASE_URL, DEFAULT_MODEL,
+    LlmError, StreamEvent, ThinkingLevel, TokenUsage, canonical_model_catalog, compute_tok_s,
+    default_context_window_for_model, default_max_tokens_for_model, estimate_messages_tokens,
+    fetch_enriched_model_catalog, resolve_api_key_with_source,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::deploy::{CONTEXT_NONE, InstanceIdentity};
@@ -45,13 +46,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
-use crate::agent_loop::{DEFAULT_MAX_TURNS, default_system_prompt};
+use crate::agent_loop::DEFAULT_MAX_TURNS;
+use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::anthropic_bridge::{
     AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::compaction::compact_messages_tiered_async;
-use crate::host::token as load_or_create_token;
+use crate::runtime_token::load_or_create_token;
 use crate::multimodal::parse_openai_content_parts;
 use crate::tools::{ToolContext, tool_definitions};
 
@@ -145,51 +147,14 @@ impl DaemonConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ModelOption {
-    id: String,
-    name: String,
-    context_window: u32,
-    max_output_tokens: u32,
-    store_default: bool,
-    efforts: Vec<ThinkingLevel>,
-    default_effort: ThinkingLevel,
-}
-
-fn alex_model_catalog(initial_model: &str, initial_thinking: ThinkingLevel) -> Vec<ModelOption> {
-    let all = vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::XHigh];
-    let mut list = vec![
-        ModelOption { id: "alex".into(), name: "Alex".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-eco".into(), name: "Alex Eco".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-free".into(), name: "Alex Free".into(), context_window: 131_072, max_output_tokens: 8_192, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High], default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex-swarm".into(), name: "Alex Swarm".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-fast".into(), name: "Alex Fast".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex-code".into(), name: "Alex Code".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-vision".into(), name: "Alex Vision".into(), context_window: 65_536, max_output_tokens: 16_384, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-voice".into(), name: "Alex Voice".into(), context_window: 8_192, max_output_tokens: 384, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low], default_effort: ThinkingLevel::Off },
-        ModelOption { id: "alex-cx".into(), name: "Alex CX".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex-translate".into(), name: "Alex Translate".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex-cyber-blue".into(), name: "Alex Cyber Blue".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-cyber-red".into(), name: "Alex Cyber Red".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
-    ];
-    let norm = normalize_thinking(initial_thinking);
-    if !initial_model.trim().is_empty() && !list.iter().any(|m| m.id == initial_model) {
-        list.insert(0, ModelOption {
-            id: initial_model.to_string(),
-            name: initial_model.to_string(),
-            context_window: default_context_window_for_model(initial_model),
-            max_output_tokens: default_max_tokens_for_model(initial_model),
-            store_default: true,
-            efforts: all,
-            default_effort: norm,
-        });
-    }
-    list
+fn alex_model_catalog(initial_model: &str, initial_thinking: ThinkingLevel) -> Vec<CanonicalModelSpec> {
+    canonical_model_catalog(&[], Some(initial_model), normalize_thinking(initial_thinking))
 }
 
 fn detect_sandbox_boundary() -> &'static str {
     if std::env::var_os("ARCA_SANDBOX").is_some()
         || std::env::var_os("ARCA_SANDBOX_ID").is_some()
+        || std::env::var_os("AUTOMAGIK_GATE_CLOUD_WORKSPACE").is_some()
         || std::path::Path::new("/.dockerenv").exists()
         || std::path::Path::new("/run/.containerenv").exists()
     {
@@ -232,7 +197,7 @@ struct SessionState {
     model: String,
     thinking: ThinkingLevel,
     answer_rev: u64,
-    catalog: Vec<ModelOption>,
+    catalog: Vec<CanonicalModelSpec>,
     messages: Vec<ChatMessage>,
     busy: bool,
     active_turn_id: Option<String>,
@@ -336,7 +301,7 @@ impl Daemon {
                 let opt_levels: Vec<&str> = m.efforts.iter().map(|e| e.as_str()).collect();
                 json!({
                     "id": m.id,
-                    "name": m.name,
+                    "name": m.display_name,
                     "where": "direct",
                     "provider": "Automagik Cloud",
                     "memories": false,
@@ -461,6 +426,22 @@ impl Daemon {
     }
 
     async fn models_json(&self) -> Value {
+        if !self.cfg.allow_unauthenticated {
+            let (cur_model, cur_thinking) = {
+                let s = self.session.lock().await;
+                (s.model.clone(), s.thinking)
+            };
+            let (api_key, _) = self.resolve_auth();
+            let enriched = fetch_enriched_model_catalog(
+                &self.cfg.base_url,
+                api_key,
+                Some(&cur_model),
+                cur_thinking,
+            )
+            .await;
+            let mut s = self.session.lock().await;
+            s.catalog = enriched;
+        }
         let s = self.session.lock().await;
         let created = self.utc_ms_at_origin / 1000;
         let data: Vec<Value> = s
@@ -473,7 +454,7 @@ impl Daemon {
                     "object": "model",
                     "created": created,
                     "owned_by": "automagik",
-                    "name": m.name,
+                    "name": m.display_name,
                     "context_window": m.context_window,
                     "max_output_tokens": m.max_output_tokens,
                     "store_default": m.store_default,
@@ -641,7 +622,16 @@ impl Daemon {
                 let has_sys = messages_override.iter().any(|m| matches!(m, ChatMessage::System(_)));
                 let mut out = Vec::with_capacity(messages_override.len() + usize::from(!has_sys));
                 if !has_sys {
-                    let sys = default_system_prompt(false, false);
+                    let sys = resolve_system_prompt(
+                        &self.cfg.cwd,
+                        None,
+                        PromptProfile {
+                            enable_tools: self.cfg.enable_tools,
+                            enable_subagents: false,
+                            visual_qc: false,
+                            has_completion_gate: false,
+                        },
+                    );
                     if !sys.trim().is_empty() {
                         out.push(ChatMessage::System(sys));
                     }
@@ -1258,7 +1248,16 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
     let start_ctx_window = cfg
         .context_window
         .unwrap_or_else(|| default_context_window_for_model(&start_model));
-    let system_prompt = default_system_prompt(false, false);
+    let system_prompt = resolve_system_prompt(
+        &cfg.cwd,
+        None,
+        PromptProfile {
+            enable_tools: cfg.enable_tools,
+            enable_subagents: false,
+            visual_qc: false,
+            has_completion_gate: false,
+        },
+    );
     let mut initial_messages = Vec::new();
     if !system_prompt.trim().is_empty() {
         initial_messages.push(ChatMessage::System(system_prompt));
@@ -2331,7 +2330,7 @@ mod tests {
             "POST",
             "/answer-with",
             &handle.token,
-            Some(json!({ "choice": "alex-fast", "effort": "low" })),
+            Some(json!({ "choice": "alex-eco", "effort": "low" })),
         )
         .await;
         assert_eq!(code, 200);
@@ -2380,7 +2379,7 @@ mod tests {
         // 6. GET /v1/status reports real live telemetry
         let (code, st) = uds_http(&cfg.socket_path, "GET", "/v1/status", &handle.token, None).await;
         assert_eq!(code, 200);
-        assert_eq!(st["agent"]["model"], "alex-fast");
+        assert_eq!(st["agent"]["model"], "alex-eco");
         assert_eq!(st["agent"]["thinking"], "low");
         assert_eq!(st["telemetry"]["turns"], 1);
         assert_eq!(st["telemetry"]["total_tokens"], 50);
@@ -2527,14 +2526,14 @@ mod tests {
         let handle = start_daemon(cfg.clone(), shutdown_rx).await.unwrap();
         let http_addr = handle.listen_addr.expect("listen_addr bound");
 
-        // 1. GET /v1/models lists all 12 canonical Alex models
+        // 1. GET /v1/models lists the canonical 3 user tiers (plus any active custom model)
         let (code, body) = tcp_http_raw(http_addr, "GET", "/v1/models", &handle.token, None).await;
         assert_eq!(code, 200);
         let models: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(models["object"], "list");
         let ids: Vec<&str> = models["data"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
-        for want in ["alex-swarm", "alex-fast", "alex-eco", "alex-code", "alex-vision", "alex-voice", "alex-cx", "alex-translate", "alex-cyber-blue", "alex-cyber-red", "alex-free", "alex"] {
-            assert!(ids.contains(&want), "missing model {want} in {ids:?}");
+        for want in ["alex", "alex-eco", "alex-free"] {
+            assert!(ids.contains(&want), "missing canonical tier {want} in {ids:?}");
         }
 
         // 2. POST /v1/chat/completions (non-streaming JSON)

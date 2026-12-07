@@ -22,7 +22,8 @@ use anyhow::Result;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, default_system_prompt, run_loop_on_messages};
+use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, run_loop_on_messages};
+use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
 use crate::live_view::LiveView;
@@ -96,9 +97,16 @@ pub async fn run_tui_backend(
     };
 
     let build_sys = |o: &TuiSessionOptions| -> String {
-        o.system_prompt
-            .clone()
-            .unwrap_or_else(|| default_system_prompt(o.visual_qc, o.enable_tools && o.enable_subagents))
+        resolve_system_prompt(
+            &o.workspace,
+            o.system_prompt.as_deref(),
+            PromptProfile {
+                enable_tools: o.enable_tools,
+                enable_subagents: o.enable_tools && o.enable_subagents,
+                visual_qc: o.visual_qc,
+                has_completion_gate: o.visual_qc,
+            },
+        )
     };
 
     let mut messages: Vec<ChatMessage> = vec![ChatMessage::System(build_sys(&opts))];

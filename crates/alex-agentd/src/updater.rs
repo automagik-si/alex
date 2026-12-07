@@ -481,9 +481,12 @@ pub async fn run_update(opts: &UpdateOptions) -> Result<UpdateOutcome> {
 
     let mut installed_binaries = Vec::with_capacity(RELEASE_BINS.len());
     for bin_name in RELEASE_BINS {
-        let bytes = extracted
-            .get(*bin_name)
-            .ok_or_else(|| anyhow!("expected binary `{bin_name}` missing in verified archive"))?;
+        let Some(bytes) = extracted.get(*bin_name) else {
+            if *bin_name == "alex" {
+                bail!("expected required binary `alex` missing in verified archive");
+            }
+            continue;
+        };
         let dst = install_dir.join(bin_name);
         atomic_install_executable(&dst, bytes)?;
         installed_binaries.push(dst.display().to_string());
@@ -541,10 +544,8 @@ fn extract_release_binaries(tarball_bytes: &[u8]) -> Result<HashMap<String, Vec<
         }
     }
 
-    for &bin in RELEASE_BINS {
-        if !found.contains_key(bin) {
-            bail!("release archive is missing required binary `{bin}`");
-        }
+    if !found.contains_key("alex") {
+        bail!("release archive is missing required binary `alex`");
     }
     Ok(found)
 }
@@ -843,5 +844,24 @@ mod tests {
         assert_eq!(fs::read(dir.join("alex")).unwrap(), b"original-untouched");
         assert!(!dir.join("alex-bench").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_release_binaries_accepts_core_only_alex_tarball() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut enc);
+            let data = b"#!/bin/sh\necho alex 0.5.0\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "alex", &data[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        let tarball = enc.finish().unwrap();
+        let found = extract_release_binaries(&tarball).expect("core-only tarball must succeed");
+        assert!(found.contains_key("alex"));
+        assert_eq!(found.len(), 1);
     }
 }

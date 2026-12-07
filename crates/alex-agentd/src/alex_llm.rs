@@ -175,6 +175,141 @@ pub fn default_context_window_for_model(model: &str) -> u32 {
     }
 }
 
+/// Single canonical model metadata record shared across TUI, daemon, bridges, and `alex models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalModelSpec {
+    pub id: String,
+    pub display_name: String,
+    pub description: String,
+    pub context_window: u32,
+    pub max_output_tokens: u32,
+    pub default_effort: ThinkingLevel,
+    pub efforts: Vec<ThinkingLevel>,
+    pub store_default: bool,
+}
+
+/// The 3 canonical user-facing Alex Cloud tiers (offline baseline, zero choice fatigue).
+/// Use `--fast` / `/fast` for paid speed mode; disposable `task` workers route internally under `alex`.
+pub fn canonical_user_tiers() -> Vec<CanonicalModelSpec> {
+    let all = vec![
+        ThinkingLevel::Off,
+        ThinkingLevel::Low,
+        ThinkingLevel::High,
+        ThinkingLevel::XHigh,
+    ];
+    vec![
+        CanonicalModelSpec {
+            id: "alex".into(),
+            display_name: "Alex".into(),
+            description: "Default paid tier — auto-routes to the best expert while preserving KV cache (add --fast / /fast for speed)".into(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output_tokens: DEFAULT_MAX_TOKENS,
+            default_effort: ThinkingLevel::High,
+            efforts: all.clone(),
+            store_default: true,
+        },
+        CanonicalModelSpec {
+            id: "alex-eco".into(),
+            display_name: "Alex Eco".into(),
+            description: "Sustainable high-efficiency tier — reliable work at lowest energy & cost".into(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output_tokens: DEFAULT_MAX_TOKENS,
+            default_effort: ThinkingLevel::High,
+            efforts: all,
+            store_default: true,
+        },
+        CanonicalModelSpec {
+            id: "alex-free".into(),
+            display_name: "Alex Free".into(),
+            description: "Free community tier — accessible spare capacity for everyone".into(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_output_tokens: FREE_DEFAULT_MAX_TOKENS,
+            default_effort: ThinkingLevel::Low,
+            efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High],
+            store_default: true,
+        },
+    ]
+}
+
+fn spec_for_dynamic_model_id(id: &str, default_effort: ThinkingLevel) -> CanonicalModelSpec {
+    let lower = id.trim().to_ascii_lowercase();
+    let efforts = if lower == "alex-voice" || lower.ends_with("/alex-voice") {
+        vec![ThinkingLevel::Off, ThinkingLevel::Low]
+    } else if lower == "alex-free" || lower.ends_with("/alex-free") {
+        vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High]
+    } else {
+        vec![
+            ThinkingLevel::Off,
+            ThinkingLevel::Low,
+            ThinkingLevel::High,
+            ThinkingLevel::XHigh,
+        ]
+    };
+    let store_default = !(lower.contains("cyber-blue") || lower.contains("cyber-red"));
+    CanonicalModelSpec {
+        id: id.to_string(),
+        display_name: id.to_string(),
+        description: "Live gateway-advertised model".into(),
+        context_window: default_context_window_for_model(id),
+        max_output_tokens: default_max_tokens_for_model(id),
+        default_effort,
+        efforts,
+        store_default,
+    }
+}
+
+/// Build the unified model catalog starting from the 3 canonical user tiers, dynamically enriched
+/// with any live `GET /v1/models` IDs (deduplicated) and ensuring any active custom `current_model`
+/// is always selectable.
+pub fn canonical_model_catalog(
+    live_ids: &[String],
+    current_model: Option<&str>,
+    current_thinking: ThinkingLevel,
+) -> Vec<CanonicalModelSpec> {
+    let mut list = canonical_user_tiers();
+    for raw_id in live_ids {
+        let id = raw_id.trim();
+        if id.is_empty() || list.iter().any(|m| m.id == id) {
+            continue;
+        }
+        list.push(spec_for_dynamic_model_id(id, ThinkingLevel::High));
+    }
+    if let Some(cur) = current_model.map(str::trim).filter(|s| !s.is_empty())
+        && !list.iter().any(|m| m.id == cur)
+    {
+        let mut custom = spec_for_dynamic_model_id(cur, current_thinking);
+        custom.description = "Custom configured model".into();
+        list.insert(0, custom);
+    }
+    list
+}
+
+/// Fetch live models from `GET <base_url>/models` with a short timeout, merging them onto the
+/// 3 canonical user tiers; falls back cleanly to the offline 3-tier catalog on any error.
+pub async fn fetch_enriched_model_catalog(
+    base_url: &str,
+    api_key: Option<String>,
+    current_model: Option<&str>,
+    current_thinking: ThinkingLevel,
+) -> Vec<CanonicalModelSpec> {
+    let mut cfg = AlexLlmConfig::new(
+        base_url,
+        current_model.unwrap_or(DEFAULT_MODEL),
+        current_thinking,
+    );
+    cfg.api_key = api_key;
+    cfg.connect_timeout = Duration::from_secs(2);
+    let live_ids = match AlexLlmClient::new(cfg) {
+        Ok(client) => tokio::time::timeout(Duration::from_secs(3), client.list_models())
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    canonical_model_catalog(&live_ids, current_model, current_thinking)
+}
+
 /// Typed error emitted when input messages genuinely exceed the server's context window
 /// even after shrinking `max_tokens`, signaling callers to compact history and retry.
 #[derive(Debug, Clone)]
@@ -586,6 +721,7 @@ impl AlexLlmConfig {
     pub fn from_env() -> Result<Self> {
         let base_url = std::env::var("ALEX_BASE_URL")
             .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+            .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
@@ -643,16 +779,20 @@ pub fn resolve_api_key_with_source(explicit: Option<&str>, env_override: Option<
             return Some((v.trim().to_string(), format!("env:{var}")));
         }
     }
-    if let Some(k) = load_alex_credentials_key() {
-        let src = crate::auth::credentials_path(None)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "~/.config/alex/credentials.json".to_string());
-        return Some((k, src));
+    if let Some((secret, path)) =
+        crate::auth::load_arca_secret(&["automagik_llm_api_key", "alex_api_key", "openai_api_key"])
+    {
+        return Some((secret, format!("arca-secret:{}", path.display())));
+    }
+    if let Some((creds, path)) = crate::auth::load_credentials_with_path(None)
+        && let Some(k) = creds.trimmed_api_key()
+    {
+        return Some((k.to_string(), path.display().to_string()));
     }
     None
 }
 
-/// Resolve the Alex / Automagik API key from explicit value, env vars, or `~/.config/alex/credentials.json`.
+/// Resolve the Alex / Automagik API key from explicit value, env vars, Arca tmpfs secrets, or `~/.alex/credentials.json`.
 pub fn resolve_api_key(explicit: Option<&str>, env_override: Option<&str>) -> Option<String> {
     resolve_api_key_with_source(explicit, env_override).map(|(k, _)| k)
 }
@@ -2712,5 +2852,26 @@ mod tests {
         assert_eq!(gh.x_alex_energy_wh, Some(0.0125));
         assert_eq!(gh.x_alex_cost_usd, Some(0.00045));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn canonical_model_catalog_defaults_to_three_tiers_and_enriches_live_models() {
+        let base = canonical_model_catalog(&[], None, ThinkingLevel::High);
+        let base_ids: Vec<&str> = base.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(base_ids, vec!["alex", "alex-eco", "alex-free"]);
+
+        let enriched = canonical_model_catalog(
+            &["alex".into(), "alex-bench-nvfp4".into(), "flint-v1.1".into()],
+            Some("custom-local"),
+            ThinkingLevel::Low,
+        );
+        let ids: Vec<&str> = enriched.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["custom-local", "alex", "alex-eco", "alex-free", "alex-bench-nvfp4", "flint-v1.1"]
+        );
+        assert_eq!(enriched[0].default_effort, ThinkingLevel::Low);
+        // Core 3 tiers keep their curated descriptions instead of being overwritten by dynamic stubs.
+        assert!(enriched[1].description.contains("auto-routes"));
     }
 }

@@ -20,11 +20,15 @@ pub mod selfrepo;
 pub mod source;
 pub mod store;
 
-/// Host data dir: `ALEX_DATA_DIR`, `RTH_DATA_DIR` (legacy), else `~/.local/share/alex-harness`.
+/// Host data dir: `ALEX_DATA_DIR`, `RTH_DATA_DIR` (legacy), `ALEX_HOME`, else `~/.alex`.
 pub fn data_dir() -> std::path::PathBuf {
-    if let Some(d) = std::env::var_os("ALEX_DATA_DIR").or_else(|| std::env::var_os("RTH_DATA_DIR")) {
+    if let Some(d) = std::env::var_os("ALEX_DATA_DIR")
+        .or_else(|| std::env::var_os("RTH_DATA_DIR"))
+        .or_else(|| std::env::var_os("ALEX_HOME"))
+        .filter(|v| !v.is_empty())
+    {
         return d.into();
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
-    home.join(".local/share/alex-harness")
+    home.join(".alex")
 }

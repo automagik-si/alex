@@ -87,16 +87,16 @@ jobs:
         with:
           key: release-${{ matrix.os }}-${{ matrix.target }}
 
-      - name: Build release binaries (native)
+      - name: Build Core release binary (native)
         if: ${{ !matrix.musl }}
-        run: cargo build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
+        run: cargo build --release -p alex-harness --bin alex
 
-      - name: Build static musl release binaries (universal Linux container portability)
+      - name: Build static musl Core release binary (universal Linux container portability)
         if: matrix.musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-agentd --bin alex-agentd
+        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex
 
       - name: Smoke test built binary
         run: |
@@ -119,10 +119,10 @@ jobs:
           mkdir -p dist
           if [ "$IS_MUSL" = "true" ]; then
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
-              -C target/x86_64-unknown-linux-musl/release alex alex-agentd
+              -C target/x86_64-unknown-linux-musl/release alex
           else
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
-              -C target/release alex alex-bench alex-agentd
+              -C target/release alex
           fi
 
       - uses: actions/upload-artifact@v4

@@ -337,13 +337,14 @@ pub fn bounded_tool_preview(raw: &str, max_bytes: usize) -> Option<String> {
     Some(format!("{}\n... [truncated]\n{}", &trimmed[..head_end], &trimmed[tail_start..]))
 }
 
-/// Default sessions root: `ALEX_SESSIONS_DIR`, else `~/.alex-harness/sessions`.
+/// Default sessions root: `ALEX_SESSIONS_DIR`, else `~/.alex/sessions` (`$ALEX_HOME/sessions`).
 pub fn default_sessions_root() -> PathBuf {
     if let Some(d) = std::env::var_os("ALEX_SESSIONS_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".alex-harness").join("sessions")
+    alex_agentd::auth::alex_home_dir()
+        .unwrap_or_else(|| PathBuf::from(".alex"))
+        .join("sessions")
 }
 
 /// Encode `cwd` into a safe directory slug matching `omp` / `realism-bench` run matching.

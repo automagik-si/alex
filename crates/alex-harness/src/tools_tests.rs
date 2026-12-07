@@ -1,0 +1,322 @@
+use super::*;
+
+fn tmp_ws(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("alex-tools-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn minimal_png(w: u32, h: u32) -> Vec<u8> {
+    let mut raw = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    raw.extend_from_slice(&13u32.to_be_bytes());
+    raw.extend_from_slice(b"IHDR");
+    raw.extend_from_slice(&w.to_be_bytes());
+    raw.extend_from_slice(&h.to_be_bytes());
+    raw.extend_from_slice(&[8, 2, 0, 0, 0]);
+    raw.extend_from_slice(&0u32.to_be_bytes());
+    raw
+}
+
+#[tokio::test]
+async fn read_write_edit_and_workspace_containment() {
+    let ws = tmp_ws("rw");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    let w = ctx.execute("write", r#"{"path":"src/app.js","content":"const x = 1;\nconst y = 2;\n"}"#).await;
+    assert!(w.ok && w.mutated_workspace, "{}", w.output);
+
+    let r = ctx.execute("read", r#"{"path":"src/app.js"}"#).await;
+    assert!(r.ok && r.output.contains("1: const x = 1;"), "{}", r.output);
+
+    let e = ctx.execute("edit", r#"{"path":"src/app.js","old_text":"const x = 1;","new_text":"const x = 42;"}"#).await;
+    assert!(e.ok && e.mutated_workspace, "{}", e.output);
+
+    let r2 = ctx.execute("read", r#"{"path":"src/app.js"}"#).await;
+    assert!(r2.output.contains("const x = 42;"));
+
+    // Path traversal outside workspace must be refused on write.
+    let esc = ctx.execute("write", r#"{"path":"../escape.txt","content":"nope"}"#).await;
+    assert!(!esc.ok && esc.output.contains("outside workspace"), "{}", esc.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn view_image_and_read_png_attach_lossless_png_and_reject_webp() {
+    let ws = tmp_ws("png");
+    let media = Arc::new(MediaStore::open(&ws.join(".media")).unwrap());
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), Some(media)).unwrap();
+
+    std::fs::write(ws.join("shot.png"), minimal_png(1280, 720)).unwrap();
+    let v = ctx.execute("view_image", r#"{"path":"shot.png"}"#).await;
+    assert!(v.ok, "{}", v.output);
+    let (label, png) = v.attached_png.expect("attached PNG");
+    assert_eq!(label, "shot.png");
+    assert_eq!((png.width, png.height), (1280, 720));
+    assert!(png.to_data_url().starts_with("data:image/png;base64,"));
+
+    // Reading a PNG via `read` also yields the native lossless PNG inline.
+    let r = ctx.execute("read", r#"{"path":"shot.png"}"#).await;
+    assert!(r.ok && r.attached_png.is_some());
+
+    // WebP masquerading as .png is explicitly refused.
+    std::fs::write(ws.join("fake.png"), b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x00").unwrap();
+    let bad = ctx.execute("view_image", r#"{"path":"fake.png"}"#).await;
+    assert!(!bad.ok && bad.output.contains("WebP"), "{}", bad.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn bash_spills_large_output_into_persisted_output_block() {
+    let ws = tmp_ws("bash");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    let big = ctx.execute("bash", r#"{"command":"python3 -c 'print(\"x\"*20000)'"}"#).await;
+    assert!(big.ok && big.output.contains("<persisted-output ") && big.output.contains("</persisted-output>"), "{}", big.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn schema_coercion_handles_stringified_numbers_and_booleans() {
+    let ws = tmp_ws("coerce");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+    std::fs::write(ws.join("a.txt"), "line1\nfoo\nfoo\nline4\n").unwrap();
+
+    let r = ctx.execute("read", r#"{"path":"a.txt","offset":"2","limit":"2"}"#).await;
+    assert!(r.ok && r.output.contains("lines 2-3 of 4"), "{}", r.output);
+
+    let e = ctx
+        .execute("edit", r#"{"path":"a.txt","old_text":"foo","new_text":"bar","replace_all":"true"}"#)
+        .await;
+    assert!(e.ok && e.output.contains("2 replacements"), "{}", e.output);
+
+    let b = ctx.execute("bash", r#"{"command":"echo ok","timeout_secs":"15"}"#).await;
+    assert!(b.ok && b.output.contains("ok"), "{}", b.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn edit_tolerates_trailing_whitespace_and_unicode_quotes_and_shows_nearest_lines() {
+    let ws = tmp_ws("edittol");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+    std::fs::write(
+        ws.join("shader.glsl"),
+        "uniform float uTime;   \nuniform float uGain;\nconst char* title = \u{201C}Rain\u{201D};\n",
+    )
+    .unwrap();
+
+    // Multi-line match where line 1 has trailing spaces on disk -> exact match fails, Tier 2 trimmed match succeeds.
+    let e1 = ctx
+        .execute(
+            "edit",
+            r#"{"path":"shader.glsl","old_text":"uniform float uTime;\nuniform float uGain;","new_text":"uniform float uTimeSec;\nuniform float uGain;"}"#,
+        )
+        .await;
+    assert!(e1.ok && e1.output.contains("trimmed match"), "{}", e1.output);
+
+    // Straight quotes matching curly Unicode quotes on disk -> Tier 3 normalized match succeeds.
+    let e2 = ctx
+        .execute("edit", r#"{"path":"shader.glsl","old_text":"const char* title = \"Rain\";","new_text":"const char* title = \"Storm\";"}"#)
+        .await;
+    assert!(e2.ok && e2.output.contains("normalized match"), "{}", e2.output);
+
+    let miss = ctx
+        .execute("edit", r#"{"path":"shader.glsl","old_text":"uniform float uTimeSec_MISSING;","new_text":"x"}"#)
+        .await;
+    assert!(!miss.ok && miss.output.contains("Nearest lines:") && miss.output.contains("L1:"), "{}", miss.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn glob_never_follows_symlink_cycles_and_completes_immediately() {
+    let ws = tmp_ws("globcycle");
+    std::fs::create_dir_all(ws.join("sub")).unwrap();
+    std::fs::write(ws.join("sub/my_profile.txt"), "ok\n").unwrap();
+    std::os::unix::fs::symlink(&ws, ws.join("sub/loop_back")).unwrap();
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        ctx.execute("glob", r#"{"pattern":"**/*profile*","path":"."}"#),
+    )
+    .await
+    .expect("glob must not hang on symlink cycle");
+    assert!(out.ok, "{}", out.output);
+    assert!(out.output.contains("sub/my_profile.txt"), "{}", out.output);
+    assert!(!out.output.contains("loop_back"), "{}", out.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn read_and_spill_cap_giant_single_line_minified_files_by_bytes() {
+    let ws = tmp_ws("bytecaps");
+    let giant_line = "x".repeat(200_000);
+    std::fs::write(ws.join("bundle.min.js"), &giant_line).unwrap();
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    let read_out = ctx.execute("read", r#"{"path":"bundle.min.js"}"#).await;
+    assert!(read_out.ok);
+    assert!(read_out.output.len() < 4_096, "read must byte-cap minified lines: {}", read_out.output.len());
+    assert!(read_out.output.contains("line truncated"));
+
+    let spilled = ctx.spill_output("bash", &giant_line);
+    assert!(spilled.len() < 20_000, "spill_output must byte-cap single-line output: {}", spilled.len());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn edit_v2_strips_line_prefixes_detects_already_applied_and_returns_snippet() {
+    let ws = tmp_ws("editv2-p06");
+    std::fs::write(
+        ws.join("app.rs"),
+        "fn main() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = 3;\n}\n",
+    )
+    .unwrap();
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    // Model mistakenly copies `read`'s line-number prefixes into old_text and new_text -> auto-stripped!
+    let e1 = ctx
+        .execute(
+            "edit",
+            r#"{"path":"app.rs","old_text":"    2:     let alpha = 1;\n    3:     let beta = 2;","new_text":"    2:     let alpha = 10;\n    3:     let beta = 20;"}"#,
+        )
+        .await;
+    assert!(e1.ok && e1.mutated_workspace, "{}", e1.output);
+    assert_eq!(e1.match_kind, Some("line_prefix_stripped"));
+    assert!(e1.output.contains("Updated snippet (lines"), "must return ±3 snippet: {}", e1.output);
+    assert!(e1.output.contains("let alpha = 10;"), "{}", e1.output);
+
+    // Retrying the exact same edit detects `already_applied` cleanly without failing!
+    let e2 = ctx
+        .execute(
+            "edit",
+            r#"{"path":"app.rs","old_text":"    let alpha = 1;\n    let beta = 2;","new_text":"    let alpha = 10;\n    let beta = 20;"}"#,
+        )
+        .await;
+    assert!(e2.ok && !e2.mutated_workspace, "{}", e2.output);
+    assert_eq!(e2.match_kind, Some("already_applied"));
+    assert!(e2.output.contains("already_applied"), "{}", e2.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn edit_v2_supports_atomic_multi_hunk_line_hint_reindent_and_stale_guard() {
+    let ws = tmp_ws("editv2-p13");
+    std::fs::write(
+        ws.join("mod.rs"),
+        "fn one() {\n    let x = 1;\n    return x;\n}\n\nfn two() {\n    let x = 1;\n    return x;\n}\n\nfn three() {\n        let deep = 10;\n        if deep > 0 {\n            println!(\"{deep}\");\n        }\n}\n",
+    )
+    .unwrap();
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    // Read first to register digest for stale-file guard.
+    let r = ctx.execute("read", r#"{"path":"mod.rs"}"#).await;
+    assert!(r.ok);
+
+    // 1. Line hint disambiguates the second `let x = 1;` cleanly!
+    let e_hint = ctx
+        .execute(
+            "edit",
+            r#"{"path":"mod.rs","old_text":"    let x = 1;","new_text":"    let x = 2;","line":7}"#,
+        )
+        .await;
+    assert!(e_hint.ok, "{}", e_hint.output);
+    assert_eq!(e_hint.match_kind, Some("line_hint"));
+    let after_hint = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+    assert!(after_hint.contains("fn one() {\n    let x = 1;"));
+    assert!(after_hint.contains("fn two() {\n    let x = 2;"));
+
+    // 2. Indentation-flexible tier matches 8-space block from 2-space old_text and re-indents new_text!
+    let e_indent = ctx
+        .execute(
+            "edit",
+            r#"{"path":"mod.rs","old_text":"  let deep = 10;\n  if deep > 0 {\n      println!(\"{deep}\");\n  }","new_text":"  let deep = 99;\n  if deep > 0 {\n      println!(\"v={deep}\");\n  }"}"#,
+        )
+        .await;
+    assert!(e_indent.ok, "{}", e_indent.output);
+    assert_eq!(e_indent.match_kind, Some("indented"));
+    let after_indent = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+    assert!(
+        after_indent.contains("        let deep = 99;\n        if deep > 0 {\n            println!(\"v={deep}\");\n        }"),
+        "expected preserved 8-space + 12-space nested indent:\n{after_indent}"
+    );
+
+    // 3. Atomic multi-hunk: failing 2nd hunk MUST leave file completely untouched!
+    let before_atomic_fail = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+    let e_atomic_fail = ctx
+        .execute(
+            "edit",
+            r#"{"path":"mod.rs","edits":[{"old_text":"fn one() {","new_text":"fn one_renamed() {"},{"old_text":"NONEXISTENT_HUNK","new_text":"boom"}]}"#,
+        )
+        .await;
+    assert!(!e_atomic_fail.ok, "{}", e_atomic_fail.output);
+    assert_eq!(std::fs::read_to_string(ws.join("mod.rs")).unwrap(), before_atomic_fail);
+
+    // 4. Atomic multi-hunk success updates both hunks cleanly.
+    let e_atomic_ok = ctx
+        .execute(
+            "edit",
+            r#"{"path":"mod.rs","edits":[{"old_text":"fn one() {","new_text":"fn one_v2() {"},{"old_text":"fn two() {","new_text":"fn two_v2() {"}]}"#,
+        )
+        .await;
+    assert!(e_atomic_ok.ok, "{}", e_atomic_ok.output);
+    assert_eq!(e_atomic_ok.match_kind, Some("multi_hunk"));
+    let after_atomic = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+    assert!(after_atomic.contains("fn one_v2() {") && after_atomic.contains("fn two_v2() {"));
+
+    // 5. External modification triggers stale-file guard (`error_class = "stale_file"`).
+    std::fs::write(ws.join("mod.rs"), format!("{after_atomic}// external edit\n")).unwrap();
+    let e_stale = ctx
+        .execute(
+            "edit",
+            r#"{"path":"mod.rs","old_text":"fn one_v2() {","new_text":"fn one_v3() {"}"#,
+        )
+        .await;
+    assert!(!e_stale.ok, "{}", e_stale.output);
+    assert_eq!(e_stale.error_class, Some("stale_file"));
+    assert!(e_stale.output.contains("stale file"), "{}", e_stale.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_pty_and_bash_input_drive_interactive_python_repl() {
+    let ws = tmp_ws("pty-tool");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    let start = ctx
+        .execute("bash", r#"{"command":"python3 -i -q","pty":true,"yield_ms":2500}"#)
+        .await;
+    assert!(start.ok && start.output.contains("status=running") && start.output.contains("session_id=pty-"), "{}", start.output);
+    let sid = start
+        .output
+        .split("session_id=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    let step = ctx
+        .execute("bash_input", &json!({"session_id": sid, "chars": "print(19 * 23)\n", "yield_ms": 2000}).to_string())
+        .await;
+    assert!(step.ok && step.output.contains("437"), "{}", step.output);
+
+    let exit = ctx
+        .execute("bash_input", &json!({"session_id": sid, "chars": "exit(0)\n", "yield_ms": 2000}).to_string())
+        .await;
+    assert!(exit.ok && exit.output.contains("status=exited") && exit.output.contains("exit_code=0"), "{}", exit.output);
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

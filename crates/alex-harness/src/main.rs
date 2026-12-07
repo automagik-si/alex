@@ -1,17 +1,6 @@
-//! `alex`: Automagik-native headless coding & multimodal agent runtime.
+//! `alex`: Automagik-native engineering agent runtime (Core CLI + Inline TUI).
 //!
-//!   alex login [--api-key KEY] [--create] [--no-browser]
-//!   alex whoami [--json]
-//!   alex logout
-//!   alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]
-//!   alex models [--base-url URL] [--json]
-//!   alex [run] [--model M] [--base-url URL] [--thinking off|low|medium|high|xhigh]
-//!              [--effort LEVEL] [--max-tokens N] [--max-turns N] [--max-parallel N]
-//!              [--yolo] [--headless] [--visual-qc] [--no-tools] [--no-subagents]
-//!              [--system TEXT] [--cwd DIR] [--sessions-dir DIR] [--output-json PATH]
-//!              [--quiet] [--prompt-file PATH | -p TEXT | PROMPT]
-//!   alex tui [--restart]   legacy microVM TUI attach
-//!   alex stop              stop the legacy microVM
+//! Run `alex --help` or navigate progressively with `alex help <topic> [subtopic...]`.
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
@@ -76,11 +65,7 @@ fn default_alex_data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ALEX_DATA_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(d);
     }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("alex");
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/share/alex")
+    alex_agentd::auth::alex_home_dir().unwrap_or_else(|| PathBuf::from(".alex"))
 }
 
 #[tokio::main]
@@ -91,8 +76,13 @@ async fn main() -> Result<()> {
             println!("alex {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some("-h") | Some("--help") | Some("help") => {
-            print_help();
+        Some("-h") | Some("--help") => {
+            println!("{}", render_help(&[]));
+            return Ok(());
+        }
+        Some("help") => {
+            let topics: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+            println!("{}", render_help(&topics));
             return Ok(());
         }
         None => {
@@ -104,15 +94,23 @@ async fn main() -> Result<()> {
             if !piped.trim().is_empty() {
                 return run_headless(&["-p".to_string(), piped]).await;
             }
-            print_help();
+            println!("{}", render_help(&[]));
             return Ok(());
         }
         Some("login") => return run_login(&args[1..]).await,
         Some("whoami") => return run_whoami(&args[1..]),
         Some("auth") if args.get(1).map(String::as_str) == Some("status") => return run_whoami(&args[2..]),
+        Some("auth") => {
+            println!("{}", render_help(&["auth"]));
+            return Ok(());
+        }
         Some("logout") => return run_logout(&args[1..]),
         Some("update") | Some("self-update") | Some("upgrade") => {
             return run_self_update(&args[1..]).await;
+        }
+        Some("plugins") => {
+            println!("{}", render_help(&["plugins"]));
+            return Ok(());
         }
         Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
@@ -127,50 +125,198 @@ async fn main() -> Result<()> {
     }
 }
 
-fn print_help() {
-    println!(
-        "alex {} — Automagik-native headless coding & multimodal agent (default: {DEFAULT_BASE_URL})\n\n\
-         USAGE:\n  \
-           alex login [--api-key KEY] [--create] [--no-browser]\n  \
-           alex whoami [--json]\n  \
-           alex logout\n  \
-           alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]\n  \
-           alex models [--base-url URL] [--json]\n  \
-           alex app-server [--listen ws://127.0.0.1:PORT | unix://PATH | stdio://] [--stdio] [--cwd DIR]\n  \
-           alex codex [--model M] [--thinking L] [-- CODEX_ARGS...]  launch official Codex TUI pointed at Alex\n  \
-           alex claude [--model M] [--thinking L] [-- CLAUDE_ARGS...] launch official Claude Code pointed at Alex\n  \
-           alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n  \
-           alex [run] [OPTIONS] [PROMPT]\n  \
-           alex [tui] [OPTIONS]          interactive inline Ratatui TUI (default on interactive TTY)\n  \
-           alex stop\n\n\
-         RUN OPTIONS:\n  \
-           -m, --model <ID>         Tier or model ID: alex (default), alex-eco, alex-free (or ALEX_MODEL)\n  \
-           --fast                   Enable paid fast speed mode (X-Alex-Speed: fast; requires `alex` tier)\n  \
-           --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
-           --api-key-env <VAR>      Env var holding API key (default: AUTOMAGIK_LLM_API_KEY / ~/.config/alex/credentials.json)\n  \
-           --thinking, --effort <L> off | low | medium | high | xhigh (default: high)\n  \
-           --max-tokens <N>         Max completion tokens per turn (auto-clamped to context window; default: {DEFAULT_MAX_TOKENS})\n  \
-           --context-window <N>     Model context window for dynamic clamping & compaction (default: 131072; ALEX_CONTEXT_WINDOW)\n  \
-           --max-turns <N>          Max agent turns (default: {DEFAULT_MAX_TURNS}; 0 = flexible up to 1000)\n  \
-           --max-parallel <N>       Max concurrent disposable `task` workers (default: tier-tuned, 4 on alex / 6 on --fast / 2 on alex-free)\n  \
-           --attempt <N>            Delivery attempt counter for telemetry (default: 1)\n  \
-           -p, --prompt <TEXT>      Prompt text (or positional arg; auto-reads REALISM_BENCH_PROMPT_FILE / LMARK_PROMPT_FILE)\n  \
-           --prompt-file <PATH>     Read prompt from file\n  \
-           --system <TEXT>          Override system prompt\n  \
-           --cwd <DIR>              Workspace directory (default: current dir)\n  \
-           --sessions-dir <DIR>     Session JSONL output root (default: ~/.alex-harness/sessions)\n  \
-           --output-json <PATH>     Write structured RunReport JSON to file\n  \
-           --visual-qc              Enforce fresh lossless PNG inspection + completion check + Visual Verifier\n  \
-           --no-visual-verifier     Disable the fresh-context Visual Verifier side query even with --visual-qc\n  \
-           --check-cmd <CMD>        Explicit completion check command run by the harness before finishing\n  \
-           --no-tools               Single-turn completion mode (Unfold Bench / Open AA-Mirror)\n  \
-           --no-subagents           Disable parallel `task` delegation tool\n  \
-           --yolo, --headless       Headless autonomous flags (accepted for realism-bench parity)\n  \
-           --show-thinking          Stream dimmed Qwen4 reasoning_content live to stderr (or ALEX_SHOW_THINKING=1)\n  \
-           --events-jsonl           Emit structured live NDJSON events on stdout (for Automagik)\n  \
-           -q, --quiet              Suppress live token streaming and progress output",
-        env!("CARGO_PKG_VERSION")
-    );
+/// Progressive, self-driving help tree (RFC 0001 §4): concatenate words to drill into any topic
+/// (`alex help run`, `alex help run limits`, `alex help auth`, `alex help plugins`, ...).
+fn render_help(topics: &[&str]) -> String {
+    let norm: Vec<String> = topics
+        .iter()
+        .map(|t| t.trim().trim_start_matches('-').to_ascii_lowercase())
+        .filter(|t| !t.is_empty() && t != "help" && t != "h")
+        .collect();
+    let path: Vec<&str> = norm.iter().map(String::as_str).collect();
+    let ver = env!("CARGO_PKG_VERSION");
+
+    match path.as_slice() {
+        [] => format!(
+            "alex {ver} — Automagik-native engineering agent (default: {DEFAULT_BASE_URL})\n\n\
+             USAGE:\n  \
+               alex                        interactive inline TUI (default on TTY)\n  \
+               alex [run] [OPTS] [PROMPT]  headless agent run (or piped stdin)\n  \
+               alex login | whoami | logout\n  \
+               alex models [--json]\n  \
+               alex update [--check | --edge]\n\n\
+             CORE OPTIONS:\n  \
+               -m, --model <ID>            alex (default), alex-eco, alex-free, or model ID\n  \
+               --fast                      paid fast speed mode (requires `alex` tier)\n  \
+               --thinking, --effort <L>    off | low | medium | high (default) | xhigh\n  \
+               --cwd <DIR>                 workspace directory (default: current dir)\n  \
+               -p, --prompt <TEXT>         prompt text (or --prompt-file PATH)\n  \
+               --show-thinking | -q        stream reasoning to stderr | quiet mode\n\n\
+             NAVIGATE HELP (partial disclosure — concatenate words to drill in):\n  \
+               alex help run [limits | output | visual | prompt | env]\n  \
+               alex help tui | auth | models | update | plugins | serve | bridges"
+        ),
+        ["run"] => format!(
+            "alex run — Headless coding & multimodal agent execution\n\n\
+             USAGE:\n  \
+               alex [run] [OPTIONS] [PROMPT]\n\n\
+             EVERYDAY OPTIONS:\n  \
+               -m, --model <ID>            alex (default), alex-eco, alex-free (or ALEX_MODEL)\n  \
+               --fast / --no-fast          paid fast mode (X-Alex-Speed: fast; requires `alex`)\n  \
+               --thinking, --effort <L>    off | low | medium | high (default) | xhigh\n  \
+               --cwd <DIR>                 workspace directory (default: current dir)\n  \
+               -p, --prompt <TEXT>         prompt text (or positional arg / stdin)\n  \
+               --prompt-file <PATH>        read prompt from file\n  \
+               --no-tools                  single-turn completion mode (no workspace tools)\n  \
+               --no-subagents              disable parallel disposable `task` delegation\n  \
+               --base-url <URL>            OpenAI-compatible base URL ({DEFAULT_BASE_URL})\n\n\
+             SUBTOPICS:\n  \
+               alex help run limits        turns, tokens, context window, parallel workers\n  \
+               alex help run output        JSON report, NDJSON events, session logs, quiet\n  \
+               alex help run visual        Visual QC, lossless PNG verifier, completion checks\n  \
+               alex help run prompt        SYSTEM.md, AGENTS.md, --system/--system-file, tasks\n  \
+               alex help run env           environment variables, ~/.alex/, policy/plugin locks"
+        ),
+        ["run", "limits"] | ["limits"] => format!(
+            "alex run limits — Context, output, turn & parallelism controls\n\n\
+             OPTIONS:\n  \
+               --max-tokens <N>            max completion tokens per turn (default: {DEFAULT_MAX_TOKENS})\n  \
+               --context-window <N>        context window for dynamic clamping & compaction (default: 131072)\n  \
+               --max-turns <N>             max agent turns (default: {DEFAULT_MAX_TURNS}; 0 = flexible up to 1000)\n  \
+               --max-parallel <N>          max concurrent disposable `task` workers (4 on alex / 6 on --fast / 2 on alex-free)\n  \
+               --attempt <N>               delivery attempt counter for telemetry (default: 1)"
+        ),
+        ["run", "output"] | ["output"] => "\
+            alex run output — Telemetry, reports & streaming modes\n\n\
+            OPTIONS:\n  \
+              --sessions-dir <DIR>        session JSONL output root (default: ~/.alex/sessions)\n  \
+              --output-json <PATH>        write structured RunReport JSON (with EconomicsLedger) to file\n  \
+              --show-thinking             stream dimmed reasoning_content live to stderr (ALEX_SHOW_THINKING=1)\n  \
+              --events-jsonl              emit structured live NDJSON events on stdout (for UIs/CI)\n  \
+              -q, --quiet                 suppress live token streaming and progress output"
+            .to_string(),
+        ["run", "visual"] | ["visual"] => "\
+            alex run visual — Visual QC & completion verification gates\n\n\
+            OPTIONS:\n  \
+              --visual-qc                 enforce fresh lossless PNG inspection + completion check + Visual Verifier\n  \
+              --no-visual-verifier        disable the fresh-context Visual Verifier side query\n  \
+              --no-verify-reminder        skip post-edit verification reminder\n  \
+              --check-cmd <CMD>           explicit completion check command run before finishing\n  \
+              --yolo, --headless          autonomous headless parity aliases (accepted silently)"
+            .to_string(),
+        ["run", "prompt"] | ["prompt"] => "\
+            alex run prompt — SYSTEM.md, AGENTS.md & .alex/tasks/*.md plugins\n\n\
+            OPTIONS:\n  \
+              -p, --prompt <TEXT>         inline prompt text (or positional arg / piped stdin)\n  \
+              --prompt-file <PATH>        read user prompt from file\n  \
+              --system <TEXT>             override system prompt inline\n  \
+              --system-file <PATH>        override system prompt from file\n\n\
+            SYSTEM PROMPT PRECEDENCE (message[0]):\n  \
+              1. --system / --system-file\n  \
+              2. <cwd>/.alex/SYSTEM.md    (skipped when ALEX_POLICY_LOCKED=1)\n  \
+              3. ~/.alex/SYSTEM.md        (user / Living Box global persona)\n  \
+              4. Embedded model-agnostic Core default\n\n\
+            WORKSPACE CONTEXT & TASK PLUGINS (user-message prefix, KV-cache safe):\n  \
+              <cwd>/AGENTS.md             repo instructions (skipped when ALEX_POLICY_LOCKED=1)\n  \
+              ~/.alex/tasks/<name>.md     global flat-Markdown disposable `task` plugins\n  \
+              <cwd>/.alex/tasks/<name>.md project flat-Markdown `task` plugins (overrides global)"
+            .to_string(),
+        ["run", "env"] | ["env"] => format!(
+            "alex run env — Unified ~/.alex/ home & environment variables\n\n\
+             HOME LAYOUT (~/.alex/ or $ALEX_HOME):\n  \
+               credentials.json (0600)     silent fallback read of ~/.config/alex/credentials.json\n  \
+               config.json                 preferences\n  \
+               SYSTEM.md                   global system prompt override\n  \
+               tasks/<name>.md             global task plugins ($ALEX_TASKS_DIR)\n  \
+               sessions/                   session JSONL transcripts ($ALEX_SESSIONS_DIR)\n  \
+               runtime/                    local sockets & tokens ($ALEX_DATA_DIR)\n\n\
+             KEY ENV VARS:\n  \
+               ALEX_MODEL, ALEX_FAST, ALEX_THINKING, ALEX_MAX_TOKENS, ALEX_CONTEXT_WINDOW\n  \
+               ALEX_BASE_URL / AUTOMAGIK_LLM_BASE_URL / AUTOMAGIK_LLM_GATEWAY_URL ({DEFAULT_BASE_URL})\n  \
+               AUTOMAGIK_LLM_API_KEY / ALEX_API_KEY / OPENAI_API_KEY (or /run/arca-secrets/*)\n  \
+               ALEX_SHOW_THINKING=1        stream reasoning live to stderr\n  \
+               ALEX_POLICY_LOCKED=1        block untrusted <cwd>/.alex/SYSTEM.md & AGENTS.md\n  \
+               ALEX_PLUGINS_LOCKED=1       disable runtime plugin downloads / MCP pairing"
+        ),
+        ["tui"] => format!(
+            "alex tui — Interactive inline Ratatui terminal shell (default on TTY)\n\n\
+             USAGE:\n  \
+               alex [tui] [OPTIONS]\n\n\
+             FEATURES:\n  \
+               Native scrollback (no alt-screen), fuzzy @file picker, streaming markdown,\n  \
+               colored unified diffs, collapsible reasoning drawer (Ctrl+T), and live\n  \
+               /model, /thinking, and /fast slash commands.\n\n\
+             OPTIONS:\n  \
+               -m, --model <ID>            alex (default), alex-eco, alex-free\n  \
+               --fast                      enable paid fast speed mode (requires `alex` tier)\n  \
+               --thinking, --effort <L>    off | low | medium | high (default) | xhigh\n  \
+               --cwd <DIR>                 workspace directory\n  \
+               --system <TEXT> | --system-file <PATH>\n  \
+               See `alex help run limits` for turn/token/worker flags."
+        ),
+        ["auth"] | ["login"] | ["whoami"] | ["logout"] => "\
+            alex auth — Automagik ID authentication & credential storage\n\n\
+            COMMANDS:\n  \
+              alex login [--api-key KEY] [--create] [--no-browser] [--device-url URL] [--poll-url URL]\n  \
+              alex whoami [--json]        show active identity, masked key & auth source\n  \
+              alex logout                 remove saved credentials\n\n\
+            STORAGE:\n  \
+              Writes mode-0600 ~/.alex/credentials.json ($ALEX_HOME or $ALEX_CONFIG_DIR).\n  \
+              Silently reads legacy ~/.config/alex/credentials.json and read-only Arca\n  \
+              tmpfs secrets (/run/arca-secrets/*) without copying secrets onto /data."
+            .to_string(),
+        ["models"] => format!(
+            "alex models — Canonical tiers & live gateway catalog\n\n\
+             USAGE:\n  \
+               alex models [--base-url URL] [--json]\n\n\
+             CANONICAL TIERS (offline baseline, dynamically enriched from GET /v1/models):\n  \
+               alex                        default paid tier (add --fast / /fast for speed)\n  \
+               alex-eco                    sustainable low-energy / low-cost tier\n  \
+               alex-free                   free community spare-capacity tier\n\n\
+             Default endpoint: {DEFAULT_BASE_URL}"
+        ),
+        ["update"] | ["self-update"] | ["upgrade"] => "\
+            alex update — Self-update binary from official GitHub Releases\n\n\
+            USAGE:\n  \
+              alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]"
+            .to_string(),
+        ["plugins"] => "\
+            alex plugins — Monorepo capabilities & extensions (RFC 0001)\n\n\
+            TODAY:\n  \
+              Flat task plugins:   ~/.alex/tasks/<name>.md and <cwd>/.alex/tasks/<name>.md\n  \
+              Host/IDE server:     alex daemon | alex app-server   (see `alex help serve`)\n  \
+              External CLI proxy:  alex codex  | alex claude       (see `alex help bridges`)\n\n\
+            PLANNED UNLOCKABLE MONOREPO PLUGINS (plugins/):\n  \
+              mcp       zero-config Ask-to-Pair external tools via rmcp 3.x (partial disclosure)\n  \
+              sandbox   0ms OS guardrails + Arca-compatible portable microVM Living Boxes\n  \
+              serve     daemon / app-server / Coworker & Fractal CX hosting\n  \
+              bridges   Codex & Claude Code proxies\n  \
+              voice     live mic/speaker audio, AEC, Realtime + async `task` delegation\n  \
+              bench     unified Alex-Bench scientific runner"
+            .to_string(),
+        ["serve"] | ["daemon"] | ["app-server"] => "\
+            alex serve — Persistent host / IDE server modes\n\n\
+            COMMANDS:\n  \
+              alex app-server [--listen ws://127.0.0.1:PORT | unix://PATH | stdio://] [--stdio] [--cwd DIR]\n  \
+              alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n\n\
+            Run `alex daemon --help` or `alex app-server --help` for full listener flags."
+            .to_string(),
+        ["bridges"] | ["codex"] | ["claude"] => "\
+            alex bridges — External CLI compatibility proxies\n\n\
+            COMMANDS:\n  \
+              alex codex [--model M] [--thinking L] [-- CODEX_ARGS...]\n  \
+              alex claude [--model M] [--thinking L] [-- CLAUDE_ARGS...]\n\n\
+            Run `alex codex --help` or `alex claude --help` for full proxy flags."
+            .to_string(),
+        other => format!(
+            "No help topic for `{}`.\n\n\
+             Available topics:\n  \
+               run, run limits, run output, run visual, run prompt, run env,\n  \
+               tui, auth, models, update, plugins, serve, bridges\n\n\
+             Run `alex --help` for the top-level summary.",
+            other.join(" ")
+        ),
+    }
 }
 
 #[derive(Debug)]
@@ -188,6 +334,7 @@ struct HeadlessArgs {
     prompt: Option<String>,
     prompt_file: Option<PathBuf>,
     system: Option<String>,
+    system_file: Option<PathBuf>,
     cwd: Option<PathBuf>,
     sessions_dir: Option<PathBuf>,
     output_json: Option<PathBuf>,
@@ -205,6 +352,7 @@ struct HeadlessArgs {
 fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     let env_base = std::env::var("ALEX_BASE_URL")
         .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+        .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
@@ -248,6 +396,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         prompt: None,
         prompt_file: None,
         system: None,
+        system_file: None,
         cwd: None,
         sessions_dir: None,
         output_json: None,
@@ -272,7 +421,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         };
         match arg {
             "-h" | "--help" => {
-                print_help();
+                println!("{}", render_help(&["run"]));
                 std::process::exit(0);
             }
             "-m" | "--model" => out.model = next(&mut i, arg)?,
@@ -293,6 +442,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "-p" | "--prompt" => out.prompt = Some(next(&mut i, arg)?),
             "--prompt-file" => out.prompt_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--system" => out.system = Some(next(&mut i, arg)?),
+            "--system-file" => out.system_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--cwd" => out.cwd = Some(PathBuf::from(next(&mut i, arg)?)),
             "--sessions-dir" => out.sessions_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--output-json" => out.output_json = Some(PathBuf::from(next(&mut i, arg)?)),
@@ -334,12 +484,7 @@ async fn run_login(raw: &[String]) -> Result<()> {
         };
         match arg {
             "-h" | "--help" => {
-                println!(
-                    "USAGE:\n  \
-                       alex login [--api-key KEY] [--create] [--no-browser] [--device-url URL] [--poll-url URL]\n\n\
-                     Sign in via Automagik ID (OIDC device flow) and store your token in\n\
-                     ~/.config/alex/credentials.json (mode 0600)."
-                );
+                println!("{}", render_help(&["auth"]));
                 return Ok(());
             }
             "--api-key" => direct_api_key = Some(next(&mut i, arg)?),
@@ -495,7 +640,7 @@ fn run_logout(raw: &[String]) -> Result<()> {
     for arg in raw {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("USAGE:\n  alex logout\n\nRemove saved credentials from ~/.config/alex/credentials.json.");
+                println!("{}", render_help(&["auth"]));
                 return Ok(());
             }
             other => bail!("unknown flag for logout: {other}"),
@@ -1093,13 +1238,21 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         ViewMode::Terminal { show_thinking: parsed.show_thinking }
     };
 
+    let system_prompt = if let Some(s) = parsed.system {
+        Some(s)
+    } else if let Some(path) = parsed.system_file {
+        Some(std::fs::read_to_string(&path).with_context(|| format!("reading system file {}", path.display()))?)
+    } else {
+        None
+    };
+
     let report = run_agent(RunConfig {
         llm,
         workspace,
         sessions_root,
         run_id,
         prompt,
-        system_prompt: parsed.system,
+        system_prompt,
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
@@ -1144,34 +1297,18 @@ async fn run_tui(args: &[String]) -> Result<()> {
     }
 
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        println!(
-            "USAGE:\n  \
-               alex [tui] [OPTIONS]\n\n\
-             Interactive Codex-grade inline Ratatui terminal shell for the Alex harness.\n\
-             Uses native terminal scrollback (no alt-screen), fuzzy @file picker, streaming\n\
-             markdown, colored unified diffs, collapsible Qwen4 reasoning drawer (Ctrl+T),\n\
-             and live /model & /thinking pickers.\n\n\
-             OPTIONS:\n  \
-               -m, --model <ID>         Tier or model ID: alex (default), alex-eco, alex-free\n  \
-               --fast                   Enable paid fast speed mode (requires `alex` tier)\n  \
-               --base-url <URL>         OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
-               --api-key-env <VAR>      Env var holding API key\n  \
-               --thinking, --effort <L> off | low | high | xhigh (default: high)\n  \
-               --max-tokens <N>         Max completion tokens per turn\n  \
-               --context-window <N>     Model context window\n  \
-               --max-turns <N>          Max agent turns per prompt (default: {DEFAULT_MAX_TURNS}; 0 = flexible)\n  \
-               --max-parallel <N>       Max concurrent `task` workers (default: tier-tuned)\n  \
-               --cwd <DIR>              Workspace directory (default: current dir)\n  \
-               --sessions-dir <DIR>     Session JSONL output root\n  \
-               --system <TEXT>          Override system prompt\n  \
-               --visual-qc              Enable Visual QC gating\n  \
-               --no-tools               Disable local workspace coding tools\n  \
-               --no-subagents           Disable parallel `task` delegation tool"
-        );
+        println!("{}", render_help(&["tui"]));
         return Ok(());
     }
 
     let parsed = parse_headless_args(args)?;
+    let system_prompt = if let Some(s) = parsed.system {
+        Some(s)
+    } else if let Some(path) = parsed.system_file {
+        Some(std::fs::read_to_string(&path).with_context(|| format!("reading system file {}", path.display()))?)
+    } else {
+        None
+    };
     let workspace = match parsed.cwd {
         Some(d) => d,
         None => std::env::current_dir().context("current dir")?,
@@ -1190,7 +1327,7 @@ async fn run_tui(args: &[String]) -> Result<()> {
         llm,
         workspace,
         sessions_root,
-        system_prompt: parsed.system,
+        system_prompt,
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
@@ -1565,5 +1702,38 @@ mod cli_tests {
 
         let illegal_eco: Vec<String> = ["--model", "alex-eco", "--fast"].into_iter().map(String::from).collect();
         assert!(parse_headless_args(&illegal_eco).is_err());
+
+        let sys_file_args: Vec<String> = ["--system-file", "SYSTEM.md", "-p", "hi"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(parse_headless_args(&sys_file_args).unwrap().system_file, Some(PathBuf::from("SYSTEM.md")));
+    }
+
+    #[test]
+    fn progressive_help_tree_is_concise_and_navigable_by_concatenated_words() {
+        let root = render_help(&[]);
+        assert!(root.lines().count() <= 22, "root help must stay concise:\n{root}");
+        assert!(!root.contains("alex stop"), "dead stop stub must stay out of root help");
+        assert!(root.contains("alex help run"));
+
+        let run = render_help(&["run"]);
+        assert!(run.contains("alex help run limits"));
+        assert!(run.contains("alex help run prompt"));
+
+        let limits = render_help(&["run", "limits"]);
+        assert!(limits.contains("--max-turns"));
+        assert!(limits.contains("--max-parallel"));
+
+        let prompt = render_help(&["run", "prompt"]);
+        assert!(prompt.contains("SYSTEM.md"));
+        assert!(prompt.contains("AGENTS.md"));
+        assert!(prompt.contains("ALEX_POLICY_LOCKED"));
+
+        let env_help = render_help(&["run", "env"]);
+        assert!(env_help.contains("~/.alex/"));
+
+        let unknown = render_help(&["does", "not", "exist"]);
+        assert!(unknown.contains("Available topics:"));
     }
 }
