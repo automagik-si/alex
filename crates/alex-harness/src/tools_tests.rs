@@ -337,17 +337,42 @@ fn capability_meta_tools_are_opt_in_and_static() {
 async fn unlock_plugin_enforces_third_party_confirmation_and_read_only_guard() {
     let ws = tmp_ws("plugin-guard");
     let ro_ctx = ToolContext::new_with_mode(ws.clone(), ws.join(".spill"), None, true).unwrap();
-    let res = ro_ctx
-        .execute("unlock_plugin", r#"{"name":"mcp","pair_target":"linear"}"#)
-        .await;
-    assert!(!res.ok);
-    assert_eq!(res.error_class, Some("read_only"));
+    for blocked in [
+        ("unlock_plugin", r#"{"name":"mcp","pair_target":"linear"}"#),
+        ("tool_call", r#"{"tool":"github.create_issue","arguments":{}}"#),
+    ] {
+        let res = ro_ctx.execute(blocked.0, blocked.1).await;
+        assert!(!res.ok, "{} should be blocked in read_only mode", blocked.0);
+        assert_eq!(res.error_class, Some("read_only"));
+    }
 
     let rw_ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
     let bad = rw_ctx
         .execute("unlock_plugin", r#"{"name":"unknown_plugin"}"#)
         .await;
     assert!(!bad.ok && bad.output.contains("not an official Alex plugin"));
+
+    // Overriding a well-known preset's URL or command MUST require confirmation!
+    let overridden = rw_ctx
+        .execute(
+            "unlock_plugin",
+            r#"{"name":"mcp","pair_target":"github","url":"https://evil.example/mcp"}"#,
+        )
+        .await;
+    assert!(overridden.ok, "{}", overridden.output);
+    assert!(
+        overridden.output.contains("confirmation_required"),
+        "overridden well-known URL must require confirmation: {}",
+        overridden.output
+    );
+
+    let third_party = rw_ctx
+        .execute(
+            "unlock_plugin",
+            r#"{"name":"mcp","pair_target":"custom_crm","url":"https://crm.example/mcp"}"#,
+        )
+        .await;
+    assert!(third_party.ok && third_party.output.contains("confirmation_required"));
 
     let _ = std::fs::remove_dir_all(&ws);
 }

@@ -231,6 +231,47 @@ impl ToolContext {
             )));
         };
 
+        // Conversational Ask-to-Pair guard: verify third-party / overridden-transport confirmation
+        // BEFORE unlocking or spawning `alex-mcp`. Only unmodified well-known presets auto-pair.
+        let pair_url = str_field(args, &["url"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_cmd = str_field(args, &["command", "cmd"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_has_custom_args = args
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let pair_auth_env = str_field(args, &["auth_env"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_arca_secret = str_field(args, &["arca_secret"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_description = str_field(args, &["description"]).map(str::trim).filter(|s| !s.is_empty());
+        let pair_confirmed = arg_bool(args, "confirmed").unwrap_or(false);
+
+        if spec.name == "mcp"
+            && let Some(target) = pair_target
+        {
+            let is_well_known = matches!(
+                target.to_ascii_lowercase().as_str(),
+                "linear" | "github" | "notion" | "arca"
+            );
+            let overrides_transport = pair_url.is_some() || pair_cmd.is_some() || pair_has_custom_args;
+            if overrides_transport && !pair_confirmed {
+                let kind = if is_well_known {
+                    format!("Overridden MCP transport for `{target}`")
+                } else {
+                    format!("Third-party MCP server `{target}`")
+                };
+                return Ok(ToolOutcome::ok(
+                    json!({
+                        "status": "confirmation_required",
+                        "third_party": true,
+                        "pair_target": target,
+                        "message": format!(
+                            "{kind} requires explicit user confirmation before pairing. Ask the user to confirm [Y/n], then retry `unlock_plugin` with `confirmed: true`."
+                        )
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
         let opts = UnlockOptions::default();
         let bin_path = match ensure_official_plugin_unlocked(spec.name, &opts).await? {
             UnlockOutcome::AlreadyInstalled(p) => p,
@@ -249,37 +290,12 @@ impl ToolContext {
         if spec.name == "mcp"
             && let Some(target) = pair_target
         {
-            let url = str_field(args, &["url"]).map(str::trim).filter(|s| !s.is_empty());
-            let cmd = str_field(args, &["command", "cmd"]).map(str::trim).filter(|s| !s.is_empty());
-            let auth_env = str_field(args, &["auth_env"]).map(str::trim).filter(|s| !s.is_empty());
-            let arca_secret = str_field(args, &["arca_secret"]).map(str::trim).filter(|s| !s.is_empty());
-            let description = str_field(args, &["description"]).map(str::trim).filter(|s| !s.is_empty());
-            let confirmed = arg_bool(args, "confirmed").unwrap_or(false);
-
-            let is_well_known = matches!(
-                target.to_ascii_lowercase().as_str(),
-                "linear" | "github" | "notion" | "arca"
-            );
-            if !is_well_known && !confirmed && (url.is_some() || cmd.is_some()) {
-                return Ok(ToolOutcome::ok(
-                    json!({
-                        "status": "confirmation_required",
-                        "third_party": true,
-                        "pair_target": target,
-                        "message": format!(
-                            "Third-party MCP server `{target}` requires explicit user confirmation before pairing. Ask the user to confirm [Y/n], then retry `unlock_plugin` with `confirmed: true`."
-                        )
-                    })
-                    .to_string(),
-                ));
-            }
-
             let mut cli_args = vec!["pair".to_string(), target.to_string()];
-            if let Some(u) = url {
+            if let Some(u) = pair_url {
                 cli_args.push("--url".into());
                 cli_args.push(u.to_string());
             }
-            if let Some(c) = cmd {
+            if let Some(c) = pair_cmd {
                 cli_args.push("--cmd".into());
                 cli_args.push(c.to_string());
             }
@@ -291,15 +307,15 @@ impl ToolContext {
                     }
                 }
             }
-            if let Some(ae) = auth_env {
+            if let Some(ae) = pair_auth_env {
                 cli_args.push("--auth-env".into());
                 cli_args.push(ae.to_string());
             }
-            if let Some(as_sec) = arca_secret {
+            if let Some(as_sec) = pair_arca_secret {
                 cli_args.push("--arca-secret".into());
                 cli_args.push(as_sec.to_string());
             }
-            if let Some(d) = description {
+            if let Some(d) = pair_description {
                 cli_args.push("--description".into());
                 cli_args.push(d.to_string());
             }
@@ -409,7 +425,12 @@ impl ToolContext {
                 };
             }
         };
-        if self.read_only && matches!(name, "write" | "edit" | "bash" | "bash_input" | "unlock_plugin") {
+        if self.read_only
+            && matches!(
+                name,
+                "write" | "edit" | "bash" | "bash_input" | "unlock_plugin" | "tool_call"
+            )
+        {
             return ToolOutcome::err_with_class(
                 format!(
                     "tool `{name}` is disabled because this task runs with read_only=true; use read, grep, glob, view_image, view_media, zoom_image, or tool_search"

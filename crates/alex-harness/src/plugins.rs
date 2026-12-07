@@ -24,8 +24,11 @@ use sha2::{Digest, Sha256};
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Official Automagik release signing public keys (32-byte Ed25519 keys, hex-encoded).
-/// Empty until the release workflow secret is provisioned; explicit override via `ALEX_PLUGIN_PUBKEY_HEX`.
+/// Populated automatically at release build time via `ALEX_BUILTIN_PLUGIN_PUBKEY_HEX`
+/// (derived from `secrets.ALEX_PLUGIN_SIGNING_KEY_PEM` in `.github/workflows/release.yml`),
+/// plus any statically pinned rotation keys here and runtime overrides via `ALEX_PLUGIN_PUBKEY_HEX`.
 pub const OFFICIAL_RELEASE_PUBKEYS_HEX: &[&str] = &[];
+pub const COMPILE_TIME_PLUGIN_PUBKEYS_HEX: Option<&str> = option_env!("ALEX_BUILTIN_PLUGIN_PUBKEY_HEX");
 
 pub const DEFAULT_PLUGIN_RELEASE_BASE: &str =
     "https://github.com/automagik-si/alex/releases/latest/download";
@@ -455,6 +458,11 @@ impl Default for UnlockOptions {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+        if let Some(baked) = COMPILE_TIME_PLUGIN_PUBKEYS_HEX {
+            for k in baked.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                keys.push(k.to_string());
+            }
+        }
         if let Ok(extra) = std::env::var("ALEX_PLUGIN_PUBKEY_HEX") {
             for k in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 keys.push(k.to_string());
@@ -506,6 +514,14 @@ pub async fn ensure_official_plugin_unlocked(name: &str, opts: &UnlockOptions) -
         bail!(
             "cannot unlock `{}`: runtime plugin downloads are disabled (ALEX_PLUGINS_LOCKED=1)",
             spec.name
+        );
+    }
+    if opts.trusted_pubkeys_hex.is_empty() {
+        bail!(
+            "cannot download `{}`: no trusted Ed25519 release public key is configured (fail-closed). \
+             Install locally with `cargo build --release --bin {}` into `~/.alex/plugins/`, or set `ALEX_PLUGIN_PUBKEY_HEX` once release signing is provisioned.",
+            spec.name,
+            spec.binary
         );
     }
 

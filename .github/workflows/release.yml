@@ -87,6 +87,22 @@ jobs:
         with:
           key: release-${{ matrix.os }}-${{ matrix.target }}
 
+      - name: Derive compile-time Ed25519 plugin public key (when release signing key is configured)
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
+        run: |
+          if [ -n "$SIGNING_KEY_PEM" ]; then
+            TMP_KEY="$(mktemp)"
+            trap 'rm -f "$TMP_KEY"' EXIT
+            chmod 600 "$TMP_KEY"
+            printf '%s\n' "$SIGNING_KEY_PEM" > "$TMP_KEY"
+            PUBKEY_HEX="$(openssl pkey -in "$TMP_KEY" -pubout -outform DER | python3 -c 'import sys; d=sys.stdin.buffer.read(); assert len(d)==44, f"expected 44-byte Ed25519 SPKI DER, got {len(d)}"; print(d[-32:].hex())')"
+            echo "ALEX_BUILTIN_PLUGIN_PUBKEY_HEX=${PUBKEY_HEX}" >> "$GITHUB_ENV"
+            echo "Embedded release plugin signing public key (${#PUBKEY_HEX} hex chars)."
+          else
+            echo "note: ALEX_PLUGIN_SIGNING_KEY_PEM secret not configured; remote plugin unlock remains fail-closed until provisioned."
+          fi
+
       # RFC 0001 transition: PR #22 relaxes `updater.rs` to accept Core-only tarballs.
       # Keep transitional companion bins for this release so existing pre-PR #22 installs
       # can `alex update` seamlessly; switch archives to Core-only `alex` in Phase 2.
@@ -151,11 +167,55 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Compute combined SHA256SUMS.txt
+      - name: Compute combined SHA256SUMS.txt, plugins-manifest.json, and Ed25519 SHA256SUMS.sig
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
         run: |
           cd dist
           sha256sum alex-*.tar.gz alex-mcp-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          python3 - "$TAG" <<'PY'
+          import json, pathlib, sys
+          tag = sys.argv[1]
+          sums = {}
+          for line in pathlib.Path("SHA256SUMS.txt").read_text().splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0]
+          plugins = []
+          for asset, sha in sorted(sums.items()):
+              if asset.startswith("alex-mcp-"):
+                  target = asset.removeprefix("alex-mcp-")
+                  plugins.append({
+                      "name": "mcp",
+                      "binary": "alex-mcp",
+                      "target": target,
+                      "asset": asset,
+                      "sha256": sha,
+                  })
+          manifest = {
+              "schema_version": "1.0",
+              "release_tag": tag,
+              "plugins": plugins,
+          }
+          pathlib.Path("plugins-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+          if [ -n "$SIGNING_KEY_PEM" ]; then
+            TMP_KEY="$(mktemp)"
+            TMP_PUB="$(mktemp)"
+            TMP_SIG="$(mktemp)"
+            trap 'rm -f "$TMP_KEY" "$TMP_PUB" "$TMP_SIG"' EXIT
+            chmod 600 "$TMP_KEY"
+            printf '%s\n' "$SIGNING_KEY_PEM" > "$TMP_KEY"
+            openssl pkey -in "$TMP_KEY" -pubout -out "$TMP_PUB"
+            openssl pkeyutl -sign -inkey "$TMP_KEY" -rawin -in SHA256SUMS.txt -out "$TMP_SIG"
+            openssl pkeyutl -verify -pubin -inkey "$TMP_PUB" -rawin -in SHA256SUMS.txt -sigfile "$TMP_SIG"
+            python3 -c 'import pathlib, sys; b=pathlib.Path(sys.argv[1]).read_bytes(); assert len(b)==64; print(b.hex())' "$TMP_SIG" > SHA256SUMS.sig
+            echo "Signed and verified SHA256SUMS.sig (64-byte Ed25519)."
+          else
+            echo "note: ALEX_PLUGIN_SIGNING_KEY_PEM not set; skipping SHA256SUMS.sig generation."
+          fi
 
       - name: Upload release assets
         env:

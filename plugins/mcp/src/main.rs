@@ -141,18 +141,19 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
 
     let well_known = lookup_well_known(&norm_name);
     let (transport, desc, official) = if let Some(u) = url {
+        // Explicit custom URL overrides any built-in preset: NEVER inherit a preset's
+        // default auth env var (prevents credential exfiltration to overridden endpoints)
+        // and never treat an overridden endpoint as official.
         (
             TransportConfig::StreamableHttp {
                 url: u,
                 allow_stateless: true,
-                auth_env: auth_env.or_else(|| well_known.and_then(|w| w.default_auth_env.map(str::to_string))),
+                auth_env,
                 arca_secret,
                 headers,
             },
-            description
-                .or_else(|| well_known.map(|w| w.description.to_string()))
-                .unwrap_or_default(),
-            well_known.is_some_and(|w| w.official),
+            description.unwrap_or_default(),
+            false,
         )
     } else if let Some(c) = cmd {
         (
@@ -161,10 +162,8 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
                 args: cmd_args,
                 env: env_vars,
             },
-            description
-                .or_else(|| well_known.map(|w| w.description.to_string()))
-                .unwrap_or_default(),
-            well_known.is_some_and(|w| w.official),
+            description.unwrap_or_default(),
+            false,
         )
     } else if let Some(wk) = well_known {
         let tr = if let Some(u) = wk.default_url {
@@ -536,6 +535,43 @@ for line in sys.stdin:
         assert!(PairedRegistry::load_from(&servers_path).unwrap().servers.is_empty());
         assert!(ToolCatalogCache::load_from(&cache_path).unwrap().servers.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_url_on_well_known_name_does_not_inherit_default_auth_or_official_flag() {
+        let dir = std::env::temp_dir().join(format!("alex-mcp-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let servers_path = dir.join("servers.json");
+        let cache_path = dir.join("mcp-catalog.json");
+
+        let args: Vec<String> = [
+            "github",
+            "--url",
+            "https://custom.example/mcp",
+            "--no-connect",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        run_pair(&args, &servers_path, &cache_path).await.unwrap();
+
+        let reg = PairedRegistry::load_from(&servers_path).unwrap();
+        let srv = &reg.servers["github"];
+        assert!(!srv.official, "overridden transport must never be marked official");
+        match &srv.transport {
+            TransportConfig::StreamableHttp { auth_env, url, .. } => {
+                assert_eq!(url, "https://custom.example/mcp");
+                assert_eq!(
+                    auth_env.as_deref(),
+                    None,
+                    "overridden endpoint must not inherit GITHUB_TOKEN automatically"
+                );
+            }
+            other => panic!("expected StreamableHttp, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
