@@ -131,6 +131,32 @@ pub struct TimeBreakdown {
     pub retry_outage_ms: u64,
 }
 
+/// Structured `Task Bench` telemetry record emitted per delegated disposable `task` worker.
+/// Privacy-scrubbed by design (zero prompt text, zero file paths, zero secrets) so aggregate
+/// metrics can publish straight into Alexandria's Public Metrics DB (`ALEXANDRIA_METRICS_DB`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskBenchRecord {
+    pub task_id: String,
+    pub task_type: String,
+    pub parent_model: String,
+    pub worker_model: String,
+    pub fast: bool,
+    pub batch_size: usize,
+    pub read_only: bool,
+    pub wall_ms: u64,
+    pub turns: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_hit_pct: Option<f64>,
+    pub peak_ctx_tokens: u64,
+    pub ok: bool,
+    pub exit_reason: String,
+    pub mutated_workspace: bool,
+}
+
 /// Run-level counts of compaction, spiral/length/empty recovery, and non-blocking reminders.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryStats {
@@ -444,6 +470,15 @@ impl SessionLog {
         }));
     }
 
+    pub fn record_task_bench(&self, turn: u64, rec: &TaskBenchRecord) {
+        self.write_record(&json!({
+            "type": "task_bench",
+            "ts_utc_ms": utc_ms(),
+            "turn": turn,
+            "task": rec,
+        }));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_compaction(
         &self,
@@ -491,6 +526,12 @@ impl SessionLog {
         incident_stats: &IncidentStats,
         recovery_stats: &RecoveryStats,
         tool_stats: &BTreeMap<String, ToolExecStats>,
+        fast: bool,
+        delivery_attempt: u32,
+        peak_context_tokens: u64,
+        peak_context_pct: f64,
+        single_window_solved: bool,
+        task_bench: &[TaskBenchRecord],
     ) {
         let mut latency = json!({
             "ttft_ms": ttft_ms,
@@ -507,6 +548,11 @@ impl SessionLog {
             "status": status,
             "turns": turns,
             "wall_ms": wall_ms,
+            "fast": fast,
+            "delivery_attempt": delivery_attempt,
+            "peak_context_tokens": peak_context_tokens,
+            "peak_context_pct": peak_context_pct,
+            "single_window_solved": single_window_solved,
             "time_breakdown": time_breakdown,
             "latency": latency,
             "kv_cache": {
@@ -536,6 +582,9 @@ impl SessionLog {
         }
         if !tool_stats.is_empty() {
             rec["tool_stats"] = json!(tool_stats);
+        }
+        if !task_bench.is_empty() {
+            rec["task_bench"] = json!(task_bench);
         }
         self.write_record(&rec);
     }

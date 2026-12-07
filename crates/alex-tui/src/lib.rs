@@ -253,7 +253,7 @@ mod tests {
 
         let cfg = TuiConfig::with_defaults(
             dir.clone(),
-            "alex-swarm".into(),
+            "alex".into(),
             ThinkingLevel::High,
             "https://llm.automagik.si/v1".into(),
         );
@@ -364,18 +364,37 @@ mod tests {
         assert!(footer_frame.contains("98%"), "{footer_frame}");
         assert!(!footer_frame.contains("thoug "), "footer must never clip mid-word:\n{footer_frame}");
 
-        // 7. `/model` opens modal picker across all 12 Alex models and switches cleanly.
+        // 7. `/fast` enables speed mode on `alex`, shows badge in footer, then `/model` switching
+        //    to `alex-eco` automatically turns `/fast` off to honor tier economics.
+        for ch in "/fast on".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.config.fast);
+        assert_eq!(app.outgoing_commands.pop(), Some(TuiCommand::SetFast(true)));
+        let fast_footer = render_to_string(&app, 90, 6);
+        assert!(fast_footer.contains("fast"), "footer should show fast badge:\n{fast_footer}");
+
         for ch in "/model".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.modal.is_some());
-        for ch in "vision".chars() {
+        for ch in "eco".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(app.config.model, "alex-vision");
-        assert_eq!(app.outgoing_commands.pop(), Some(TuiCommand::SetModel("alex-vision".into())));
+        assert_eq!(app.config.model, "alex-eco");
+        assert!(!app.config.fast, "switching to alex-eco must disable paid fast mode automatically");
+        assert_eq!(app.outgoing_commands.pop(), Some(TuiCommand::SetFast(false)));
+        assert_eq!(app.outgoing_commands.pop(), Some(TuiCommand::SetModel("alex-eco".into())));
+
+        // Refusing `/fast on` while on `alex-eco` must keep `fast == false`.
+        for ch in "/fast on".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.config.fast);
 
         let _ = fs::remove_dir_all(&dir);
     }

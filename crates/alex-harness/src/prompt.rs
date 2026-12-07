@@ -34,7 +34,7 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
         "You are Alex, an Automagik-native headless engineering agent running on Qwen4.\n\
          Operating contract:\n\
          - You are running headlessly with no interactive user available: never pause to ask clarifying questions or wait for confirmation; make sound engineering decisions and execute to completion.\n\
-         - Work methodically, keep code clean and modular, and verify every change with real tool output before concluding.\n\
+         - Aim to solve the objective cleanly within one context window (avoiding unnecessary compaction by keeping discovery focused and delegating noisy or independent scopes cleanly), verify every change with real tool output, and deliver a concise final report.\n\
          - Keep setup and discovery reasoning brief (do not overthink trivial file reads or directory listings); save deep reasoning for architecture, shaders, math, physics, and root-cause debugging.",
     );
 
@@ -50,9 +50,9 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
 
     if profile.enable_tools && profile.enable_subagents {
         s.push_str(
-            "\n\nParallel orchestration (`spawn_agent`):\n\
-             - For multi-module work, decompose independent files/modules with non-overlapping ownership and launch them concurrently in a SINGLE batched `spawn_agent` call (`tasks: [...]`).\n\
-             - Each worker gets an isolated context; review worker outcomes critically (check `ok` and `status`) and run final integration checks yourself.",
+            "\n\nSituational delegation (`task`):\n\
+             - Judge problem size honestly: execute small or tightly coupled edits directly; delegate independent modules, noisy explorations, or parallel work tracks via a SINGLE batched `task` call (`tasks: [...]`).\n\
+             - Each `task` runs as a disposable single-context-window worker (no compaction) using `task_type: \"standard\"` by default (or any plugin listed in `<available_task_types>`). Assign disjoint file ownership, review worker outcomes critically (`ok`, `status`), and run final integration checks yourself.",
         );
     }
 
@@ -74,7 +74,7 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
         );
         if profile.enable_subagents {
             s.push_str(
-                "\n6. Parallel visual polish: after inspecting rendered checkpoints and `zoom_image` crops, if 2+ modules need visual fixes, delegate parallel polish subagents (`spawn_agent` with disjoint file ownership) instead of serial Lead edits.",
+                "\n6. Parallel visual polish: after inspecting rendered checkpoints and `zoom_image` crops, if 2+ modules need visual fixes, delegate parallel polish tasks (`task` with disjoint file ownership) instead of serial Lead edits.",
             );
         }
     }
@@ -82,28 +82,55 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
     s
 }
 
-/// Build the canonical, byte-identical scoped worker system prompt (Lab Job 37 P1-2).
+/// Build the canonical, byte-identical disposable task worker system prompt (Lab Job 37 P1-2).
 ///
-/// Worker `id` and `role` intentionally live in the task tail AFTER `<environment>` and
-/// `<workspace_instructions>` (`build_worker_initial_user_message`) so all N parallel workers
-/// share 100% of their system prompt + tool schema + workspace instructions in RadixAttention.
+/// Worker `id`, `task_type` plugin prompt, and owned files intentionally live in the task tail
+/// AFTER `<environment>` and `<workspace_instructions>` (`build_task_worker_initial_user_message`)
+/// so all N parallel workers share 100% of their system prompt + tool schema + workspace
+/// instructions in RadixAttention.
 pub fn build_worker_system_prompt() -> String {
-    "You are a scoped headless engineering worker for Alex.\n\
+    "You are a disposable single-window engineering task worker for Alex.\n\
      Worker contract:\n\
-     - Complete ONLY your assigned scope cleanly in the workspace; do not ask questions and do not modify files outside your assigned scope.\n\
-     - Do not attempt to spawn further subagents.\n\
-     - Verify your changes with targeted reads or checks, then return a concise, factual summary of exact files edited, commands run, and any remaining issues."
+     - Complete ONLY your assigned objective cleanly within this single context window (no compaction); do not ask questions and do not modify files outside your assigned scope.\n\
+     - Do not attempt to delegate nested tasks.\n\
+     - Verify your changes with targeted reads or checks, then return a concise, factual summary of exact files read/edited, commands run, and any remaining blockers."
         .to_string()
 }
 
-/// Assemble a worker's first user message placing shared workspace context (`<environment>` and
-/// `AGENTS.md`/`QWEN.md`/`CLAUDE.md`) FIRST, followed by `<worker_identity>` and the task prompt,
-/// so all parallel workers hit the exact same RadixAttention KV prefix up to the task tail.
-pub fn build_worker_initial_user_message(workspace: &Path, id: &str, role: &str, task_prompt: &str) -> String {
-    let scoped_task = format!(
-        "<worker_identity id=\"{id}\" role=\"{role}\">\nYou are `{id}` ({role}).\n</worker_identity>\n\n{task_prompt}"
+/// Assemble a disposable `task` worker's first user message placing shared workspace context
+/// (`<environment>` and `AGENTS.md`/`QWEN.md`/`CLAUDE.md`) FIRST, followed by `<task_identity>`,
+/// `<task_type>`, optional `<owned_files>`, and the objective so all parallel workers hit the
+/// exact same RadixAttention KV prefix up to the task tail.
+pub fn build_task_worker_initial_user_message(
+    workspace: &Path,
+    id: &str,
+    task_type_name: &str,
+    task_type_prompt: &str,
+    read_only: bool,
+    owned_files: &[String],
+    objective: &str,
+) -> String {
+    let mut tail = format!(
+        "<task_identity id=\"{id}\" task_type=\"{task_type_name}\" read_only=\"{read_only}\"/>\n\
+         <task_type name=\"{task_type_name}\">\n{task_type_prompt}\n</task_type>"
     );
-    build_initial_user_message(workspace, true, &scoped_task)
+    if !owned_files.is_empty() {
+        tail.push_str("\n<owned_files>\n");
+        for f in owned_files {
+            tail.push_str("- ");
+            tail.push_str(f);
+            tail.push('\n');
+        }
+        tail.push_str("</owned_files>");
+    }
+    tail.push_str("\n\n");
+    tail.push_str(objective);
+    build_initial_user_message_with_task_types(workspace, true, None, &tail)
+}
+
+/// Legacy compatibility helper preserving prefix sharing for simple worker invocations.
+pub fn build_worker_initial_user_message(workspace: &Path, id: &str, role: &str, task_prompt: &str) -> String {
+    build_task_worker_initial_user_message(workspace, id, "standard", role, false, &[], task_prompt)
 }
 
 /// `prompt-context-order`: ALWAYS place injected context/environment/reminder blocks AHEAD of the
@@ -130,6 +157,17 @@ pub fn format_user_turn_with_context(context_blocks: &[String], user_instruction
 /// Assemble the first user message with `<environment>` + optional workspace instruction files
 /// (`AGENTS.md`, `QWEN.md`, `CLAUDE.md`) strictly AHEAD of the primary user task.
 pub fn build_initial_user_message(workspace: &Path, enable_tools: bool, user_prompt: &str) -> String {
+    build_initial_user_message_with_task_types(workspace, enable_tools, None, user_prompt)
+}
+
+/// Assemble the first user message with `<environment>`, workspace instruction files, and an
+/// optional `<available_task_types>` plugin index strictly ahead of the primary user task (`K9`).
+pub fn build_initial_user_message_with_task_types(
+    workspace: &Path,
+    enable_tools: bool,
+    task_types_index: Option<&str>,
+    user_prompt: &str,
+) -> String {
     if !enable_tools {
         return user_prompt.to_string();
     }
@@ -161,6 +199,10 @@ pub fn build_initial_user_message(workspace: &Path, enable_tools: bool, user_pro
         }
     }
 
+    if let Some(index) = task_types_index.map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_blocks.push(index.to_string());
+    }
+
     format_user_turn_with_context(&ctx_blocks, user_prompt)
 }
 
@@ -182,13 +224,13 @@ mod tests {
             visual_qc: false,
             has_completion_gate: false,
         });
-        assert!(p_with_sub.contains("spawn_agent"));
-        assert!(!p_no_sub.contains("spawn_agent"));
+        assert!(p_with_sub.contains("Situational delegation (`task`)"));
+        assert!(!p_no_sub.contains("Situational delegation (`task`)"));
         assert!(p_no_sub.contains("headlessly"));
 
         let worker = build_worker_system_prompt();
-        assert!(worker.contains("scoped headless engineering worker"));
-        assert!(!worker.contains("Parallel orchestration"));
+        assert!(worker.contains("disposable single-window engineering task worker"));
+        assert!(!worker.contains("Situational delegation"));
 
         let qc_with_sub = build_system_prompt(PromptProfile {
             enable_tools: true,
@@ -205,7 +247,7 @@ mod tests {
             visual_qc: true,
             has_completion_gate: true,
         });
-        assert!(!qc_no_sub.contains("spawn_agent"));
+        assert!(!qc_no_sub.contains("Parallel visual polish"));
         assert!(qc_no_sub.contains(">=15 turns headroom"));
     }
 
@@ -223,11 +265,11 @@ mod tests {
         assert!(env_pos < agents_pos);
         assert!(agents_pos < task_pos, "context blocks MUST precede user task instruction");
 
-        // P1-2: worker initial message shares identical prefix through AGENTS.md, then places worker_identity in tail.
+        // P1-2: worker initial message shares identical prefix through AGENTS.md, then places task_identity in tail.
         let w1 = build_worker_initial_user_message(&dir, "w1", "Rain", "Build rain.");
         let w2 = build_worker_initial_user_message(&dir, "w2", "Neon", "Build neon.");
-        let id1_pos = w1.find("<worker_identity").expect("worker_identity");
-        let id2_pos = w2.find("<worker_identity").expect("worker_identity");
+        let id1_pos = w1.find("<task_identity").expect("task_identity");
+        let id2_pos = w2.find("<task_identity").expect("task_identity");
         assert_eq!(&w1[..id1_pos], &w2[..id2_pos], "workers MUST share byte-identical prefix through AGENTS.md");
         assert!(w1.find("AGENTS.md").unwrap() < id1_pos);
         assert!(id1_pos < w1.find("Build rain.").unwrap());

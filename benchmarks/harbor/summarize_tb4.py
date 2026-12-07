@@ -192,6 +192,8 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     total_reasoning = 0
     total_thrash_turns = 0
     atif_count = 0
+    single_window_passed = 0
+    task_bench_records: list[dict[str, Any]] = []
     receipt_manifest: list[tuple[str, str]] = []
 
     def bump_feature(name: str, *, calls: int, ok: int, errors: int, timeouts: int, wall_ms: int, passed: bool) -> None:
@@ -305,6 +307,19 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
                     if isinstance(v, int):
                         recovery_totals[k] += v
 
+            sw_flag = rep.get("single_window_solved")
+            if sw_flag is None:
+                compactions_in_trial = int((rec or {}).get("compactions") or 0) if isinstance(rec, dict) else 0
+                sw_flag = passed and compactions_in_trial == 0
+            if passed and sw_flag:
+                single_window_passed += 1
+
+            tb_rows = rep.get("task_bench")
+            if isinstance(tb_rows, list):
+                for row in tb_rows:
+                    if isinstance(row, dict):
+                        task_bench_records.append(row)
+
             trial_row: dict[str, Any] = {
                 "trial": f"{prefix}{trial_dir.name}",
                 "task_name": res.get("task_name") or trial_dir.name,
@@ -363,12 +378,15 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     evaluated_n = total - env_error_n
     weighted_kv = (100.0 * total_cached / total_prompt) if total_prompt > 0 else None
 
+    task_bench_summary = _aggregate_task_bench(task_bench_records)
+
     result: dict[str, Any] = {
         "job_dirs": [str(d.resolve()) for d in job_dirs],
         "models": dict(models_seen),
         "reasoning_efforts": dict(thinking_seen),
         "total_trials": total,
         "passed": passed_n,
+        "single_window_passed": single_window_passed,
         "resolve_rate_pct": round(100.0 * passed_n / total, 2) if total else 0.0,
         "env_errors": env_error_n,
         "evaluated_trials": evaluated_n,
@@ -403,6 +421,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         "time_breakdown_ms": dict(time_totals),
         "incident_stats_totals": {**dict(incident_totals), "by_kind": dict(incident_by_kind)} if incident_totals else {},
         "recovery_stats_totals": dict(recovery_totals),
+        "task_bench": task_bench_summary,
         "receipt_sha256": manifest_hasher.hexdigest(),
         "receipt_files_hashed": len(receipt_manifest),
         "trials": trials,
@@ -414,6 +433,52 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
             "feature_utilization": dict(sorted(feature_usage.items())),
         }
     return result
+
+
+def _aggregate_task_bench(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build privacy-scrubbed aggregate `Task Bench` metrics grouped by `task_type`."""
+    if not records:
+        return {"total_tasks": 0, "by_task_type": {}}
+
+    by_type_raw: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        tt = str(rec.get("task_type") or "standard")
+        by_type_raw.setdefault(tt, []).append(rec)
+
+    def summarize_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        n = len(rows)
+        ok_n = sum(1 for r in rows if r.get("ok"))
+        mut_n = sum(1 for r in rows if r.get("mutated_workspace"))
+        wall_s = [float(r.get("wall_ms") or 0) / 1000.0 for r in rows]
+        turns = [int(r.get("turns") or 0) for r in rows]
+        peak_ctx = [int(r.get("peak_ctx_tokens") or 0) for r in rows]
+        p_tok = sum(int(r.get("prompt_tokens") or 0) for r in rows)
+        c_tok = sum(int(r.get("cached_tokens") or 0) for r in rows)
+        out_tok = sum(int(r.get("completion_tokens") or 0) for r in rows)
+        models = Counter(str(r.get("worker_model") or "unknown") for r in rows)
+        exits = Counter(str(r.get("exit_reason") or "unknown") for r in rows)
+        return {
+            "tasks": n,
+            "ok": ok_n,
+            "ok_pct": round(100.0 * ok_n / n, 2) if n else 0.0,
+            "mutated_workspace": mut_n,
+            "wall_s_mean": round(statistics.mean(wall_s), 2) if wall_s else 0.0,
+            "turns_mean": round(statistics.mean(turns), 2) if turns else 0.0,
+            "peak_ctx_mean": round(statistics.mean(peak_ctx), 1) if peak_ctx else 0.0,
+            "prompt_tokens": p_tok,
+            "cached_tokens": c_tok,
+            "completion_tokens": out_tok,
+            "kv_hit_pct": round(100.0 * c_tok / p_tok, 2) if p_tok > 0 else None,
+            "worker_models": dict(models),
+            "exit_reasons": dict(exits),
+        }
+
+    overall = summarize_group(records)
+    return {
+        "total_tasks": len(records),
+        "overall": overall,
+        "by_task_type": {k: summarize_group(v) for k, v in sorted(by_type_raw.items())},
+    }
 
 
 def _git_short_sha() -> str | None:
@@ -466,11 +531,13 @@ def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_v
             "kv_cache_weighted_hit_pct": summary["kv_cache"]["weighted_hit_pct"],
             "kv_thrash_turns": summary["kv_cache"]["total_thrash_turns"],
             "edit_success_pct": round(100.0 * ok / att, 2) if att else None,
+            "single_window_passed": summary.get("single_window_passed", 0),
             "wall_s_p50": summary["latency_and_turns"]["wall_s_p50"],
             "turns_median": summary["latency_and_turns"]["turns_median"],
             "tokens": summary["tokens"],
             "time_breakdown_ms": summary["time_breakdown_ms"],
         },
+        "task_bench": summary.get("task_bench") or {"total_tasks": 0, "by_task_type": {}},
         "provenance": {
             "atif_trajectories": summary["atif_trajectories"],
             "receipt_files_hashed": summary["receipt_files_hashed"],
@@ -569,6 +636,16 @@ def main() -> None:
                 f"  {fname:30s} {fstat['trials_used']:>7d} {calls:>7d} {ok_pct:>6.1f}% "
                 f"{fstat['timeouts']:>8d} {fstat['wall_ms']/1000.0:>9.1f}"
             )
+        tb_agg = summary.get("task_bench") or {}
+        if tb_agg.get("total_tasks", 0) > 0:
+            print("\nTask Bench (Disposable Subagent Telemetry by task_type):")
+            print(f"  {'Task Type':20s} {'Tasks':>6s} {'OK%':>7s} {'Turns':>6s} {'Wall(s)':>8s} {'KV%':>7s} {'PeakCtx':>9s}")
+            for ttype, tstat in tb_agg.get("by_task_type", {}).items():
+                kv_s = f"{tstat['kv_hit_pct']:.1f}%" if tstat.get("kv_hit_pct") is not None else "n/a"
+                print(
+                    f"  {ttype:20s} {tstat['tasks']:>6d} {tstat['ok_pct']:>6.1f}% "
+                    f"{tstat['turns_mean']:>6.1f} {tstat['wall_s_mean']:>8.1f} {kv_s:>7s} {tstat['peak_ctx_mean']:>9.0f}"
+                )
 
     print("\nPer-trial breakdown:")
     for t in summary["trials"]:

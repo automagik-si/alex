@@ -22,11 +22,12 @@ use anyhow::Result;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::agent_loop::{LoopOpts, default_system_prompt, run_loop_on_messages};
+use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, default_system_prompt, run_loop_on_messages};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
 use crate::live_view::LiveView;
 use crate::session_log::SessionLog;
+use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, tool_definitions};
 use crate::verifier::VerifierConfig;
 
@@ -43,6 +44,7 @@ pub struct TuiSessionOptions {
     pub visual_qc: bool,
     pub max_turns: u64,
     pub max_parallel: usize,
+    pub fast: bool,
 }
 
 /// Launch the interactive Codex-grade inline Ratatui TUI wired onto the Alex harness.
@@ -58,6 +60,7 @@ pub async fn launch_interactive_tui(opts: TuiSessionOptions) -> Result<()> {
         opts.llm.base_url.clone(),
     );
     tui_cfg.context_window = opts.llm.context_window;
+    tui_cfg.fast = opts.fast;
     tui_cfg.tools_enabled = opts.enable_tools;
     tui_cfg.subagents_enabled = opts.enable_subagents;
     tui_cfg.visual_qc = opts.visual_qc;
@@ -133,6 +136,10 @@ pub async fn run_tui_backend(
                             apply_model(&mut opts.llm, &m);
                             active = Some(flight);
                         }
+                        Some(TuiCommand::SetFast(f)) => {
+                            opts.fast = f;
+                            active = Some(flight);
+                        }
                         Some(TuiCommand::SetThinking(lvl)) => {
                             opts.llm.thinking = lvl;
                             opts.llm.sampling = SamplingProfile::for_qwen4(lvl);
@@ -188,6 +195,9 @@ pub async fn run_tui_backend(
             TuiCommand::Cancel => {}
             TuiCommand::SetModel(m) => {
                 apply_model(&mut opts.llm, &m);
+            }
+            TuiCommand::SetFast(f) => {
+                opts.fast = f;
             }
             TuiCommand::SetThinking(lvl) => {
                 opts.llm.thinking = lvl;
@@ -249,6 +259,9 @@ pub async fn run_tui_backend(
                 turn_messages.push(ChatMessage::user_text(prompt.clone()));
                 let mut turn_tokens = known_input_tokens;
 
+                let flexible_turns = opts.max_turns == 0;
+                let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { opts.max_turns };
+                let task_types = Arc::new(TaskTypeRegistry::discover(&opts.workspace));
                 let loop_opts = LoopOpts {
                     system_prompt: build_sys(&opts),
                     user_prompt: prompt,
@@ -263,7 +276,14 @@ pub async fn run_tui_backend(
                         GateConfig::disabled()
                     },
                     verifier: VerifierConfig::disabled(),
-                    max_turns: opts.max_turns.max(1),
+                    max_turns: effective_max_turns,
+                    flexible_turns,
+                    max_parallel: opts.max_parallel.max(1),
+                    fast: opts.fast,
+                    alex_role: "orchestrator",
+                    parent_session_id: None,
+                    single_window_budget: None,
+                    task_types,
                     agent_label: "orchestrator".to_string(),
                     view: LiveView::for_tui(ev_tx.clone()),
                     sem: Arc::new(Semaphore::new(opts.max_parallel.max(1))),
@@ -464,6 +484,7 @@ mod tests {
             visual_qc: false,
             max_turns: 8,
             max_parallel: 2,
+            fast: false,
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-test").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

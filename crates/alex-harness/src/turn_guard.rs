@@ -98,7 +98,7 @@ pub fn classify_turn(res: &TurnResult) -> TurnVerdict {
 
 /// Returns true for tools that mutate workspace state or spawn side effects (refused on cut turns).
 pub fn is_mutating_or_side_effect_tool(name: &str) -> bool {
-    matches!(name, "write" | "edit" | "bash" | "bash_input" | "spawn_agent")
+    matches!(name, "write" | "edit" | "bash" | "bash_input" | "task" | "spawn_agent")
 }
 
 /// Step down thinking effort for one anti-spiral recovery turn (`xhigh`/`high`/`medium` -> `low`).

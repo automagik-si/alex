@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use alex_agentd::alex_llm::{ThinkingLevel, TokenUsage, TurnTiming};
+use alex_agentd::alex_llm::{ThinkingLevel, TokenUsage, TurnTiming, validate_fast_mode_for_model};
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -22,6 +22,7 @@ use crate::streaming::StreamController;
 pub struct TuiConfig {
     pub workspace: PathBuf,
     pub model: String,
+    pub fast: bool,
     pub thinking: ThinkingLevel,
     pub base_url: String,
     pub context_window: u32,
@@ -38,6 +39,7 @@ impl TuiConfig {
         Self {
             workspace,
             model,
+            fast: false,
             thinking,
             base_url,
             context_window: 131_072,
@@ -57,6 +59,7 @@ pub enum TuiCommand {
     Submit { text: String, file_mentions: Vec<String> },
     Cancel,
     SetModel(String),
+    SetFast(bool),
     SetThinking(ThinkingLevel),
     Compact,
     Clear,
@@ -591,6 +594,24 @@ impl TuiApp {
                     self.apply_model_switch(arg);
                 }
             }
+            SlashKind::Fast => {
+                let next = match arg.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => !self.config.fast,
+                };
+                if let Err(err) = validate_fast_mode_for_model(&self.config.model, next) {
+                    self.push_notice(format!("{err}"));
+                } else {
+                    self.config.fast = next;
+                    self.outgoing_commands.push(TuiCommand::SetFast(next));
+                    self.push_notice(format!(
+                        "Fast speed mode: {} (`X-Alex-Speed: {}`).",
+                        if next { "ON" } else { "off" },
+                        if next { "fast" } else { "standard" }
+                    ));
+                }
+            }
             SlashKind::Thinking => {
                 if arg.is_empty() {
                     self.modal = Some(ModalPicker::for_thinking(self.config.thinking));
@@ -652,7 +673,8 @@ impl TuiApp {
                     Span::styled(self.config.model.clone(), Style::default().add_modifier(Modifier::BOLD)),
                     Span::styled(
                         format!(
-                            " ({}) · tools={} · {}",
+                            "{} ({}) · tools={} · {}",
+                            if self.config.fast { " [fast]" } else { "" },
                             self.config.thinking.as_str(),
                             if self.config.tools_enabled { "on" } else { "off" },
                             self.config.base_url
@@ -714,7 +736,15 @@ impl TuiApp {
             self.telemetry.context_window = m.context_window;
         }
         self.outgoing_commands.push(TuiCommand::SetModel(model.to_string()));
-        self.push_notice(format!("Switched model to `{model}`."));
+        if self.config.fast && validate_fast_mode_for_model(model, true).is_err() {
+            self.config.fast = false;
+            self.outgoing_commands.push(TuiCommand::SetFast(false));
+            self.push_notice(format!(
+                "Switched model to `{model}` and turned `/fast` off to honor tier economics."
+            ));
+        } else {
+            self.push_notice(format!("Switched model to `{model}`."));
+        }
     }
 
     fn apply_thinking_switch(&mut self, raw: &str) {

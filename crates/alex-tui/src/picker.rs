@@ -1,4 +1,4 @@
-//! Interactive modal pickers for `/model` (all 12 canonical Alex models) and `/thinking`.
+//! Interactive modal pickers for `/model` (3 canonical user tiers: `alex`, `alex-eco`, `alex-free`) and `/thinking`.
 
 use alex_agentd::alex_llm::ThinkingLevel;
 
@@ -11,21 +11,28 @@ pub struct ModelChoice {
     pub context_window: u32,
 }
 
-/// Canonical 12 Alex Cloud models (matching `alex app-server` `/v1/models`).
+/// Canonical 3 user-facing Alex Cloud tiers (zero choice fatigue; use `--fast` / `/fast` for paid speed mode,
+/// while disposable `task` subagents route internally to `alex-swarm` under `alex`).
 pub fn canonical_alex_models() -> Vec<ModelChoice> {
     vec![
-        ModelChoice { id: "alex-swarm".into(), label: "Alex Swarm".into(), description: "Flagship coding & multi-agent orchestrator (default)".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-fast".into(), label: "Alex Fast".into(), description: "Low-latency interactive coding & edits".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-eco".into(), label: "Alex Eco".into(), description: "High-efficiency bulk analysis & subagents".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-code".into(), label: "Alex Code".into(), description: "Deep code generation & refactoring".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-vision".into(), label: "Alex Vision".into(), description: "Native lossless PNG visual inspection & UI QC".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-voice".into(), label: "Alex Voice".into(), description: "Low-latency conversational & voice responses".into(), context_window: 65_536 },
-        ModelChoice { id: "alex-cx".into(), label: "Alex CX".into(), description: "Customer experience & support workflows".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-translate".into(), label: "Alex Translate".into(), description: "Multilingual translation & localization".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-cyber-blue".into(), label: "Alex Cyber Blue".into(), description: "Defensive security review & hardening".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-cyber-red".into(), label: "Alex Cyber Red".into(), description: "Authorized offensive security & auditing".into(), context_window: 131_072 },
-        ModelChoice { id: "alex-free".into(), label: "Alex Free".into(), description: "Free community tier".into(), context_window: 65_536 },
-        ModelChoice { id: "alex".into(), label: "Alex Auto".into(), description: "Auto-routed Alex endpoint".into(), context_window: 131_072 },
+        ModelChoice {
+            id: "alex".into(),
+            label: "Alex".into(),
+            description: "Default paid tier — auto-routes to the best expert while preserving KV cache (add /fast for speed)".into(),
+            context_window: 131_072,
+        },
+        ModelChoice {
+            id: "alex-eco".into(),
+            label: "Alex Eco".into(),
+            description: "Sustainable high-efficiency tier — reliable work at lowest energy & cost".into(),
+            context_window: 131_072,
+        },
+        ModelChoice {
+            id: "alex-free".into(),
+            label: "Alex Free".into(),
+            description: "Free community tier — accessible spare capacity for everyone".into(),
+            context_window: 131_072,
+        },
     ]
 }
 
@@ -177,15 +184,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_picker_contains_all_12_models_and_filters() {
+    fn model_picker_contains_3_canonical_tiers_and_filters() {
         let models = canonical_alex_models();
-        assert_eq!(models.len(), 12);
-        let mut p = ModalPicker::for_models(&models, "alex-swarm");
-        assert_eq!(p.chosen_value().as_deref(), Some("alex-swarm"));
+        assert_eq!(models.len(), 3);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["alex", "alex-eco", "alex-free"]);
+
+        let mut p = ModalPicker::for_models(&models, "alex");
+        assert_eq!(p.chosen_value().as_deref(), Some("alex"));
+        p.push_filter_char('e');
         p.push_filter_char('c');
         p.push_filter_char('o');
-        p.push_filter_char('d');
-        p.push_filter_char('e');
-        assert_eq!(p.chosen_value().as_deref(), Some("alex-code"));
+        assert_eq!(p.chosen_value().as_deref(), Some("alex-eco"));
     }
 }

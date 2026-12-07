@@ -124,16 +124,23 @@ def test_atif_conversion_produces_valid_harbor_trajectory() -> None:
 
 def test_agent_instantiation_and_options() -> None:
     with tempfile.TemporaryDirectory() as tmp:
+        default_agent = AlexHarnessAgent(logs_dir=Path(tmp))
+        assert default_agent._resolved_model() == "alex"
+        assert default_agent._resolved_max_turns() == 400
+        assert not default_agent._resolved_fast()
+
         agent = AlexHarnessAgent(
             logs_dir=Path(tmp),
-            model_name="openai/alex-swarm",
+            model_name="openai/alex",
             reasoning_effort="xhigh",
-            max_turns=250,
+            max_turns=0,
+            fast=True,
         )
         assert agent.name() == "alex"
-        assert agent._resolved_model() == "alex-swarm"
+        assert agent._resolved_model() == "alex"
         assert agent._resolved_thinking() == "xhigh"
-        assert agent._resolved_max_turns() == 250
+        assert agent._resolved_max_turns() == 0
+        assert agent._resolved_fast()
         assert agent.parse_version("alex 0.5.0\n") == "0.5.0"
 
 
@@ -182,9 +189,22 @@ def test_post_run_populates_metadata_and_recovers_bind_mounted_sessions() -> Non
                     "status": "completed",
                     "turns": 4,
                     "wall_ms": 12000,
+                    "single_window_solved": True,
+                    "peak_context_tokens": 2000,
+                    "peak_context_pct": 1.53,
                     "kv_cache_hit_pct": 98.4,
                     "kv_thrash_turns": 0,
                     "usage": {"prompt_tokens": 2000, "cached_tokens": 1800, "completion_tokens": 120},
+                    "task_bench": [
+                        {
+                            "task_id": "explore",
+                            "task_type": "standard",
+                            "worker_model": "alex-swarm",
+                            "ok": True,
+                            "wall_ms": 1500,
+                            "turns": 2,
+                        }
+                    ],
                 }
             ),
             encoding="utf-8",
@@ -194,6 +214,8 @@ def test_post_run_populates_metadata_and_recovers_bind_mounted_sessions() -> Non
         agent.populate_context_post_run(ctx2)
         assert ctx2.metadata is not None
         assert ctx2.metadata["alex_report"]["kv_cache_hit_pct"] == 98.4
+        assert ctx2.metadata["alex_report"]["single_window_solved"] is True
+        assert len(ctx2.metadata["alex_report"]["task_bench"]) == 1
         assert ctx2.n_input_tokens == 2000
         assert ctx2.n_cache_tokens == 1800
 

@@ -159,9 +159,11 @@ struct ModelOption {
 fn alex_model_catalog(initial_model: &str, initial_thinking: ThinkingLevel) -> Vec<ModelOption> {
     let all = vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::XHigh];
     let mut list = vec![
+        ModelOption { id: "alex".into(), name: "Alex".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-eco".into(), name: "Alex Eco".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
+        ModelOption { id: "alex-free".into(), name: "Alex Free".into(), context_window: 131_072, max_output_tokens: 8_192, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High], default_effort: ThinkingLevel::Low },
         ModelOption { id: "alex-swarm".into(), name: "Alex Swarm".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
         ModelOption { id: "alex-fast".into(), name: "Alex Fast".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex-eco".into(), name: "Alex Eco".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
         ModelOption { id: "alex-code".into(), name: "Alex Code".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
         ModelOption { id: "alex-vision".into(), name: "Alex Vision".into(), context_window: 65_536, max_output_tokens: 16_384, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
         ModelOption { id: "alex-voice".into(), name: "Alex Voice".into(), context_window: 8_192, max_output_tokens: 384, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low], default_effort: ThinkingLevel::Off },
@@ -169,8 +171,6 @@ fn alex_model_catalog(initial_model: &str, initial_thinking: ThinkingLevel) -> V
         ModelOption { id: "alex-translate".into(), name: "Alex Translate".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::Low },
         ModelOption { id: "alex-cyber-blue".into(), name: "Alex Cyber Blue".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
         ModelOption { id: "alex-cyber-red".into(), name: "Alex Cyber Red".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: false, efforts: all.clone(), default_effort: ThinkingLevel::High },
-        ModelOption { id: "alex-free".into(), name: "Alex Free".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High], default_effort: ThinkingLevel::Low },
-        ModelOption { id: "alex".into(), name: "Alex".into(), context_window: 131_072, max_output_tokens: 49_152, store_default: true, efforts: all.clone(), default_effort: ThinkingLevel::High },
     ];
     let norm = normalize_thinking(initial_thinking);
     if !initial_model.trim().is_empty() && !list.iter().any(|m| m.id == initial_model) {
@@ -2323,7 +2323,7 @@ mod tests {
         // 4. GET/POST /answer-with matches unfold-session-dsh cleanFacts schema
         let (code, aw) = uds_http(&cfg.socket_path, "GET", "/answer-with", &handle.token, None).await;
         assert_eq!(code, 200);
-        assert_eq!(aw["chosen"], "alex-swarm");
+        assert_eq!(aw["chosen"], "alex");
         assert_eq!(aw["effort"]["chosen"], "high");
 
         let (code, pick) = uds_http(

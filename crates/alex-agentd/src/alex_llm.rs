@@ -68,10 +68,20 @@ pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration)
 
 /// Canonical Automagik Alex inference endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
-/// Default Alex model alias on `https://llm.automagik.si/v1`.
-pub const DEFAULT_MODEL: &str = "alex-swarm";
+/// Default Alex model alias on `https://llm.automagik.si/v1` (auto-routed paid orchestrator).
+pub const DEFAULT_MODEL: &str = "alex";
+/// Dedicated internal subagent worker pool for disposable single-window `task` calls under `alex`.
+pub const ALEX_SWARM_MODEL: &str = "alex-swarm";
 /// Prevents mid-tool-call `stop=length` truncations under `--thinking high`.
 pub const DEFAULT_MAX_TOKENS: u32 = 49_152;
+/// Safe output token cap for `alex-free` spare-capacity pool.
+pub const FREE_DEFAULT_MAX_TOKENS: u32 = 8_192;
+/// Soft single-window context budget for disposable subagent `task` workers (48K -> wrap-up notice).
+pub const WORKER_SOFT_CONTEXT_BUDGET: u64 = 49_152;
+/// Hard single-window context window for disposable subagent `task` workers (64K -> zero compaction).
+pub const WORKER_HARD_CONTEXT_WINDOW: u32 = 65_536;
+/// Default per-turn completion budget for disposable subagent `task` workers.
+pub const WORKER_DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Safe default completion budget for 65K-context `alex-vision` unless overridden.
 pub const VISION_DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Safe default completion budget for 8K-context `alex-voice` unless overridden.
@@ -103,9 +113,54 @@ pub fn default_max_tokens_for_model(model: &str) -> u32 {
         VOICE_DEFAULT_MAX_TOKENS
     } else if m == "alex-vision" || m.ends_with("/alex-vision") {
         VISION_DEFAULT_MAX_TOKENS
+    } else if m == "alex-free" || m.ends_with("/alex-free") {
+        FREE_DEFAULT_MAX_TOKENS
     } else {
         DEFAULT_MAX_TOKENS
     }
+}
+
+/// Strictly tier-honest worker model mapping for disposable `task` subagents:
+/// - `alex` (auto paid) -> `alex-swarm` (dedicated parallel swarm pool)
+/// - `alex-eco`         -> `alex-eco` (never silently upgrades to higher-cost/watt swarm)
+/// - `alex-free`        -> `alex-free` (never silently bills paid tokens)
+/// - any explicit/bench model -> preserves `parent_model` for controlled benchmarking
+pub fn resolve_worker_model(parent_model: &str) -> String {
+    let trimmed = parent_model.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "alex" || lower == "auto" {
+        ALEX_SWARM_MODEL.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Silicon-derived optimal concurrent `task` worker count `X` per tier and speed mode.
+pub fn default_max_parallel_for_model(model: &str, fast: bool) -> usize {
+    let m = model.trim().to_ascii_lowercase();
+    if m == "alex-free" || m.ends_with("/alex-free") {
+        2
+    } else if fast {
+        6
+    } else {
+        4
+    }
+}
+
+/// Charter-honesty guard for `--fast` mode: never silently bill paid fast tokens under `alex-free`
+/// or silently override `alex-eco` economics without explicit user consent to switch to `alex`.
+pub fn validate_fast_mode_for_model(model: &str, fast: bool) -> Result<()> {
+    if !fast {
+        return Ok(());
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if m == "alex-free" || m.ends_with("/alex-free") {
+        bail!("--fast is a paid speed mode and cannot be combined with `alex-free`; switch to `--model alex --fast`");
+    }
+    if m == "alex-eco" || m.ends_with("/alex-eco") {
+        bail!("--fast overrides `alex-eco` efficiency economics; switch to `--model alex --fast` for paid fast mode");
+    }
+    Ok(())
 }
 
 /// Model-aware default `context_window` when `--context-window` / `ALEX_CONTEXT_WINDOW` is unset.
@@ -186,8 +241,16 @@ pub struct StreamTurnOpts {
     pub known_input_tokens: Option<u64>,
     pub context_window_override: Option<u32>,
     pub overrides: RequestOverrides,
-    /// Stable session identifier sent as `X-Session-ID` for KV-cache replica affinity (Lab Job 37 P1-4).
+    /// Stable session identifier sent as `X-Alex-Session-ID` (+ `X-Session-ID` compat) for replica affinity.
     pub session_id: Option<String>,
+    /// Parent session identifier sent as `X-Alex-Parent-Session-ID` on disposable `task` subagents.
+    pub parent_session_id: Option<String>,
+    /// Execution role header (`X-Alex-Role`: `"orchestrator"` or `"subagent"`).
+    pub alex_role: Option<&'static str>,
+    /// Speed tier mode (`X-Alex-Speed`: `"fast"` or `"standard"`).
+    pub alex_speed: Option<&'static str>,
+    /// Context window hint (`X-Alex-Context-Budget`: e.g. `49152` on workers, `131072` on parent).
+    pub context_budget_hint: Option<u64>,
     /// When `true` (headless agent loop), mid-stream drops and incomplete streams (no `finish_reason`
     /// and no `[DONE]`) are replayed cleanly within the retry budget. When `false` (`alex-agentd`
     /// live streaming), never replays once deltas were emitted.
@@ -205,6 +268,10 @@ impl Default for StreamTurnOpts {
             context_window_override: None,
             overrides: RequestOverrides::default(),
             session_id: None,
+            parent_session_id: None,
+            alex_role: None,
+            alex_speed: None,
+            context_budget_hint: None,
             replay_after_deltas: true,
             max_transient_attempts: MAX_TRANSIENT_RETRIES,
             retry_base_delay: Duration::from_millis(DEFAULT_RETRY_BASE_MS),
@@ -385,6 +452,7 @@ pub fn parse_context_overflow(err_body: &str) -> Option<ContextOverflowInfo> {
         .or_else(|| first_num_after(&lower, "context length of"));
 
     let input_tokens = last_num_before(&lower, " input +")
+        .or_else(|| last_num_before(&lower, " in the messages"))
         .or_else(|| first_num_after(&lower, "messages resulted in"))
         .or_else(|| first_num_after(&lower, "input tokens ("))
         .or_else(|| first_num_after(&lower, "your messages have"));
@@ -836,7 +904,7 @@ pub enum StreamEvent<'a> {
     RetryIncident(&'a RetryIncident),
 }
 
-/// Strictly allowlisted gateway/timing response headers (NEVER auth headers or secrets).
+/// Strictly allowlisted gateway/timing & closed-loop backpressure response headers (NEVER secrets).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GatewayHeaders {
     #[serde(rename = "x-litellm-gateway", skip_serializing_if = "Option::is_none")]
@@ -849,6 +917,16 @@ pub struct GatewayHeaders {
     pub x_litellm_call_id: Option<String>,
     #[serde(rename = "server-timing", skip_serializing_if = "Option::is_none")]
     pub server_timing: Option<String>,
+    #[serde(rename = "x-alex-pool-served", skip_serializing_if = "Option::is_none")]
+    pub x_alex_pool_served: Option<String>,
+    #[serde(rename = "x-alex-context-window", skip_serializing_if = "Option::is_none")]
+    pub x_alex_context_window: Option<u32>,
+    #[serde(rename = "x-alex-max-output-tokens", skip_serializing_if = "Option::is_none")]
+    pub x_alex_max_output_tokens: Option<u32>,
+    #[serde(rename = "x-alex-kv-pressure", skip_serializing_if = "Option::is_none")]
+    pub x_alex_kv_pressure: Option<f64>,
+    #[serde(rename = "x-alex-recommended-workers", skip_serializing_if = "Option::is_none")]
+    pub x_alex_recommended_workers: Option<usize>,
 }
 
 impl GatewayHeaders {
@@ -866,12 +944,19 @@ impl GatewayHeaders {
             let cleaned = raw.trim_end_matches("ms").trim();
             cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
         };
+        let get_u32 = |name: &str| -> Option<u32> { get_str(name)?.parse::<u32>().ok() };
+        let get_usize = |name: &str| -> Option<usize> { get_str(name)?.parse::<usize>().ok() };
         Self {
             x_litellm_gateway: get_str("x-litellm-gateway"),
             x_litellm_response_duration_ms: get_ms("x-litellm-response-duration-ms"),
             x_litellm_overhead_duration_ms: get_ms("x-litellm-overhead-duration-ms"),
             x_litellm_call_id: get_str("x-litellm-call-id"),
             server_timing: get_str("server-timing"),
+            x_alex_pool_served: get_str("x-alex-pool-served"),
+            x_alex_context_window: get_u32("x-alex-context-window"),
+            x_alex_max_output_tokens: get_u32("x-alex-max-output-tokens"),
+            x_alex_kv_pressure: get_ms("x-alex-kv-pressure"),
+            x_alex_recommended_workers: get_usize("x-alex-recommended-workers"),
         }
     }
 
@@ -881,6 +966,11 @@ impl GatewayHeaders {
             && self.x_litellm_overhead_duration_ms.is_none()
             && self.x_litellm_call_id.is_none()
             && self.server_timing.is_none()
+            && self.x_alex_pool_served.is_none()
+            && self.x_alex_context_window.is_none()
+            && self.x_alex_max_output_tokens.is_none()
+            && self.x_alex_kv_pressure.is_none()
+            && self.x_alex_recommended_workers.is_none()
     }
 }
 
@@ -1265,7 +1355,28 @@ impl AlexLlmClient {
         if let Some(sid) = opts.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Ok(val) = HeaderValue::from_str(sid)
         {
-            headers.insert(reqwest::header::HeaderName::from_static("x-session-id"), val);
+            headers.insert(reqwest::header::HeaderName::from_static("x-session-id"), val.clone());
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-session-id"), val);
+        }
+        if let Some(psid) = opts.parent_session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(val) = HeaderValue::from_str(psid)
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-parent-session-id"), val);
+        }
+        if let Some(role) = opts.alex_role
+            && let Ok(val) = HeaderValue::from_str(role)
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-role"), val);
+        }
+        if let Some(speed) = opts.alex_speed
+            && let Ok(val) = HeaderValue::from_str(speed)
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-speed"), val);
+        }
+        if let Some(budget) = opts.context_budget_hint
+            && let Ok(val) = HeaderValue::from_str(&budget.to_string())
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-context-budget"), val);
         }
         let ctx_win = opts.context_window_override.unwrap_or(self.config.context_window);
         let effective_tools: &[ToolDef] = if opts.overrides.disable_tools { &[] } else { tools };
@@ -2493,5 +2604,91 @@ mod tests {
         assert!(roots.len() >= 100, "expected >=100 bundled Mozilla WebPKI roots, got {}", roots.len());
         let client = build_alex_http_client(Duration::from_secs(5), Duration::from_secs(10));
         assert!(client.is_ok(), "Alex HTTP client must build even in ca-certificates-free containers: {client:?}");
+    }
+
+    #[test]
+    fn three_tier_contract_worker_mapping_and_fast_guard() {
+        assert_eq!(DEFAULT_MODEL, "alex");
+        assert_eq!(default_max_tokens_for_model("alex"), DEFAULT_MAX_TOKENS);
+        assert_eq!(default_max_tokens_for_model("alex-eco"), DEFAULT_MAX_TOKENS);
+        assert_eq!(default_max_tokens_for_model("alex-free"), FREE_DEFAULT_MAX_TOKENS);
+
+        // Strict tier-honest worker model mapping
+        assert_eq!(resolve_worker_model("alex"), ALEX_SWARM_MODEL);
+        assert_eq!(resolve_worker_model("auto"), ALEX_SWARM_MODEL);
+        assert_eq!(resolve_worker_model("alex-eco"), "alex-eco");
+        assert_eq!(resolve_worker_model("alex-free"), "alex-free");
+        assert_eq!(resolve_worker_model("alex-bench-nvfp4"), "alex-bench-nvfp4");
+
+        // Silicon-derived optimal concurrency X
+        assert_eq!(default_max_parallel_for_model("alex", false), 4);
+        assert_eq!(default_max_parallel_for_model("alex", true), 6);
+        assert_eq!(default_max_parallel_for_model("alex-eco", false), 4);
+        assert_eq!(default_max_parallel_for_model("alex-free", false), 2);
+        assert_eq!(default_max_parallel_for_model("alex-free", true), 2);
+
+        // Charter honesty guard for --fast
+        assert!(validate_fast_mode_for_model("alex", true).is_ok());
+        assert!(validate_fast_mode_for_model("alex-bench-nvfp4", true).is_ok());
+        assert!(validate_fast_mode_for_model("alex-free", false).is_ok());
+        assert!(validate_fast_mode_for_model("alex-eco", false).is_ok());
+        assert!(validate_fast_mode_for_model("alex-free", true).is_err());
+        assert!(validate_fast_mode_for_model("alex-eco", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn closed_loop_x_alex_request_and_response_headers_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            assert!(head.contains("x-alex-session-id: child-1"), "missing session header:\n{head}");
+            assert!(head.contains("x-alex-parent-session-id: parent-0"), "missing parent header:\n{head}");
+            assert!(head.contains("x-alex-role: subagent"), "missing role header:\n{head}");
+            assert!(head.contains("x-alex-speed: fast"), "missing speed header:\n{head}");
+            assert!(head.contains("x-alex-context-budget: 49152"), "missing budget header:\n{head}");
+
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Pool-Served: alex-swarm\r\nX-Alex-Context-Window: 65536\r\nX-Alex-Max-Output-Tokens: 16384\r\nX-Alex-KV-Pressure: 0.42\r\nX-Alex-Recommended-Workers: 3\r\nConnection: close\r\n\r\n{sse}"
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let opts = StreamTurnOpts {
+            session_id: Some("child-1".into()),
+            parent_session_id: Some("parent-0".into()),
+            alex_role: Some("subagent"),
+            alex_speed: Some("fast"),
+            context_budget_hint: Some(WORKER_SOFT_CONTEXT_BUDGET),
+            ..StreamTurnOpts::default()
+        };
+        let res = client
+            .stream_turn_with_opts(&[ChatMessage::user_text("hi")], &[], opts, |_| {})
+            .await
+            .unwrap();
+        let gh = &res.timing.gateway_headers;
+        assert_eq!(gh.x_alex_pool_served.as_deref(), Some("alex-swarm"));
+        assert_eq!(gh.x_alex_context_window, Some(65_536));
+        assert_eq!(gh.x_alex_max_output_tokens, Some(16_384));
+        assert_eq!(gh.x_alex_kv_pressure, Some(0.42));
+        assert_eq!(gh.x_alex_recommended_workers, Some(3));
+        server.await.unwrap();
     }
 }
