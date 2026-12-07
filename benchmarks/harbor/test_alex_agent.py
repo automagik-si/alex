@@ -6,6 +6,7 @@ import json
 import tempfile
 from pathlib import Path
 
+from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Trajectory
 
 from benchmarks.harbor.alex_agent import AlexHarnessAgent, convert_alex_session_to_atif
@@ -131,7 +132,69 @@ def test_agent_instantiation_and_options() -> None:
         assert agent.parse_version("alex 0.5.0\n") == "0.5.0"
 
 
+def test_post_run_populates_metadata_and_recovers_bind_mounted_sessions() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        logs_dir = Path(tmp)
+        sess_dir = logs_dir / "sessions" / "-app"
+        sess_dir.mkdir(parents=True)
+        sess_file = sess_dir / "run-timeout.jsonl"
+        sess_file.write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in (
+                    {"type": "session_meta", "run_id": "r-partial", "model": "alex-bench-nvfp4", "thinking": "high"},
+                    {
+                        "type": "message",
+                        "turn": 1,
+                        "finish_reason": "tool_calls",
+                        "kv_cache": {"prompt_tokens": 500, "cached_tokens": 250, "kv_hit_pct": 50.0},
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Inspecting workspace"}],
+                            "usage": {"input": 250, "cacheRead": 250, "output": 30},
+                        },
+                    },
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: partial timeout (no alex-report.json yet) -> recovers trajectory & token totals from sessions/
+        agent = AlexHarnessAgent(logs_dir=logs_dir, model_name="openai/alex-bench-nvfp4")
+        ctx = AgentContext()
+        agent.populate_context_post_run(ctx)
+        assert (logs_dir / "trajectory.json").is_file()
+        assert ctx.n_input_tokens == 500
+        assert ctx.n_cache_tokens == 250
+        assert ctx.n_output_tokens == 30
+        assert agent.convert_trajectory(logs_dir) is not None
+
+        # Case 2: normal completion with alex-report.json -> initializes context.metadata["alex_report"]!
+        (logs_dir / "alex-report.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "turns": 4,
+                    "wall_ms": 12000,
+                    "kv_cache_hit_pct": 98.4,
+                    "kv_thrash_turns": 0,
+                    "usage": {"prompt_tokens": 2000, "cached_tokens": 1800, "completion_tokens": 120},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ctx2 = AgentContext()
+        assert ctx2.metadata is None
+        agent.populate_context_post_run(ctx2)
+        assert ctx2.metadata is not None
+        assert ctx2.metadata["alex_report"]["kv_cache_hit_pct"] == 98.4
+        assert ctx2.n_input_tokens == 2000
+        assert ctx2.n_cache_tokens == 1800
+
+
 if __name__ == "__main__":
     test_atif_conversion_produces_valid_harbor_trajectory()
     test_agent_instantiation_and_options()
+    test_post_run_populates_metadata_and_recovers_bind_mounted_sessions()
     print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF tests passed")

@@ -10,11 +10,11 @@ Terminal-Bench 2.0 (`terminal-bench@2.0`), with:
 Usage (Terminal-Bench 4):
     PYTHONPATH=. harbor run \\
       -d terminal-bench/terminal-bench@4 \\
-      --agent-import-path benchmarks.harbor.alex_agent:AlexHarnessAgent \\
-      --model openai/alex-swarm \\
+      --agent benchmarks.harbor.alex_agent:AlexHarnessAgent \\
+      --model openai/alex-bench-nvfp4 \\
       --ak reasoning_effort=high \\
       --ak max_turns=200 \\
-      --n-concurrent 8
+      --n-concurrent 4
 """
 
 from __future__ import annotations
@@ -48,8 +48,10 @@ from harbor.models.trajectories import (
 from harbor.utils.trajectory_utils import format_trajectory_json
 
 DEFAULT_INSTALL_URL = "https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh"
-REMOTE_REPORT_PATH = "/tmp/alex-harbor-report.json"
-REMOTE_SESSIONS_DIR = "/tmp/alex-harbor-sessions"
+REMOTE_REPORT_PATH = "/logs/agent/alex-report.json"
+REMOTE_SESSIONS_DIR = "/logs/agent/sessions"
+FALLBACK_REPORT_PATH = "/tmp/alex-harbor-report.json"
+FALLBACK_SESSIONS_DIR = "/tmp/alex-harbor-sessions"
 
 
 class AlexOptions(InstalledAgentOptions):
@@ -363,6 +365,7 @@ class AlexHarnessAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        self._last_instruction = instruction
         model = self._resolved_model()
         thinking = self._resolved_thinking()
         max_turns = self._resolved_max_turns()
@@ -389,56 +392,77 @@ class AlexHarnessAgent(BaseInstalledAgent):
         extra_flags = (self._get_env("ALEX_EXTRA_FLAGS") or "").strip()
         flag_suffix = f" {extra_flags}" if extra_flags else ""
 
+        # Prefer Harbor's bind-mounted `/logs/agent` so partial sessions survive mid-run timeouts;
+        # fall back cleanly to `/tmp` on environments where `/logs/agent` is read-only or absent.
         cmd = (
             'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"; '
-            f"mkdir -p {shlex.quote(REMOTE_SESSIONS_DIR)} && "
+            f'REPORT_PATH={shlex.quote(REMOTE_REPORT_PATH)}; '
+            f'SESSIONS_DIR={shlex.quote(REMOTE_SESSIONS_DIR)}; '
+            'if mkdir -p "$SESSIONS_DIR" 2>/dev/null && [ -w /logs/agent ]; then '
+            '  export ALEX_SESSIONS_DIR="$SESSIONS_DIR"; '
+            'else '
+            f'  REPORT_PATH={shlex.quote(FALLBACK_REPORT_PATH)}; '
+            f'  SESSIONS_DIR={shlex.quote(FALLBACK_SESSIONS_DIR)}; '
+            '  mkdir -p "$SESSIONS_DIR"; '
+            '  export ALEX_SESSIONS_DIR="$SESSIONS_DIR"; '
+            'fi; '
             f"alex run --model {shlex.quote(model)} "
             f"--base-url {shlex.quote(base_url)} "
             f"--thinking {shlex.quote(thinking)} "
             f"--max-turns {max_turns} "
-            f"--output-json {shlex.quote(REMOTE_REPORT_PATH)}"
+            '--output-json "$REPORT_PATH"'
             f"{flag_suffix} "
             f"-p {shlex.quote(instruction)}"
         )
         await self.exec_as_agent(environment, command=cmd, env=run_env)
         await self._collect_artifacts_and_context(environment, context, instruction)
 
-    async def _collect_artifacts_and_context(
-        self,
-        environment: BaseEnvironment,
-        context: AgentContext,
-        instruction: str,
-    ) -> None:
+    def _find_local_session_jsonl(self, logs_dir: Path) -> Path | None:
+        direct = logs_dir / "alex-session.jsonl"
+        if direct.is_file():
+            return direct
+        candidates = sorted(
+            logs_dir.glob("sessions/**/*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return candidates[0] if candidates else None
+
+    @override
+    def convert_trajectory(self, logs_dir: Path) -> Trajectory | None:
+        session_path = self._find_local_session_jsonl(logs_dir)
+        if session_path is None:
+            return None
+        report: dict[str, Any] | None = None
+        report_path = logs_dir / "alex-report.json"
+        if report_path.is_file():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except Exception:
+                report = None
+        return convert_alex_session_to_atif(
+            session_path,
+            report=report,
+            instruction=getattr(self, "_last_instruction", None),
+            agent_version=self._version,
+        )
+
+    @override
+    def populate_context_post_run(self, context: AgentContext) -> None:
+        self._populate_from_local_logs(context, getattr(self, "_last_instruction", None))
+
+    def _populate_from_local_logs(self, context: AgentContext, instruction: str | None) -> None:
         report: dict[str, Any] | None = None
         local_report_path = self.logs_dir / "alex-report.json"
-        try:
-            await environment.download_file(REMOTE_REPORT_PATH, local_report_path)
-            if local_report_path.is_file():
-                report = json.loads(local_report_path.read_text(encoding="utf-8"))
-        except Exception:
+        if local_report_path.is_file():
             try:
-                res = await self.exec_as_agent(
-                    environment,
-                    command=f"cat {shlex.quote(REMOTE_REPORT_PATH)} 2>/dev/null || true",
-                )
-                raw = getattr(res, "stdout", None) or ""
-                if raw.strip():
-                    report = json.loads(raw)
-                    local_report_path.write_text(raw, encoding="utf-8")
+                report = json.loads(local_report_path.read_text(encoding="utf-8"))
             except Exception:
                 report = None
 
-        session_jsonl_local: Path | None = None
-        if report and isinstance(report.get("session_log"), str):
-            remote_log = report["session_log"]
-            target = self.logs_dir / "alex-session.jsonl"
-            try:
-                await environment.download_file(remote_log, target)
-                if target.is_file():
-                    session_jsonl_local = target
-            except Exception:
-                pass
-
+        session_jsonl_local = self._find_local_session_jsonl(self.logs_dir)
+        traj_path = self.logs_dir / "trajectory.json"
+        trajectory: Trajectory | None = None
         if session_jsonl_local is not None:
             trajectory = convert_alex_session_to_atif(
                 session_jsonl_local,
@@ -447,26 +471,19 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 agent_version=self._version,
             )
             if trajectory is not None:
-                (self.logs_dir / "trajectory.json").write_text(
+                traj_path.write_text(
                     format_trajectory_json(trajectory.to_json_dict()),
                     encoding="utf-8",
                 )
 
-        if not report:
-            return
-
-        usage = report.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        cached_tokens = int(usage.get("cached_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
-
-        context.n_input_tokens = prompt_tokens
-        context.n_cache_tokens = cached_tokens
-        context.n_output_tokens = completion_tokens
-
-        meta = getattr(context, "metadata", None)
-        if isinstance(meta, dict):
-            meta["alex_report"] = {
+        if report:
+            usage = report.get("usage") or {}
+            context.n_input_tokens = int(usage.get("prompt_tokens") or 0)
+            context.n_cache_tokens = int(usage.get("cached_tokens") or 0)
+            context.n_output_tokens = int(usage.get("completion_tokens") or 0)
+            if context.metadata is None:
+                context.metadata = {}
+            context.metadata["alex_report"] = {
                 "status": report.get("status"),
                 "cap_exit_reason": report.get("cap_exit_reason"),
                 "turns": report.get("turns"),
@@ -477,3 +494,50 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 "kv_thrash_turns": report.get("kv_thrash_turns"),
                 "edit_stats": report.get("edit_stats"),
             }
+        elif trajectory is not None and trajectory.final_metrics is not None:
+            fm = trajectory.final_metrics
+            context.n_input_tokens = fm.total_prompt_tokens
+            context.n_cache_tokens = fm.total_cached_tokens
+            context.n_output_tokens = fm.total_completion_tokens
+
+    async def _collect_artifacts_and_context(
+        self,
+        environment: BaseEnvironment,
+        context: AgentContext,
+        instruction: str,
+    ) -> None:
+        local_report_path = self.logs_dir / "alex-report.json"
+        if not local_report_path.is_file():
+            for remote_candidate in (REMOTE_REPORT_PATH, FALLBACK_REPORT_PATH):
+                try:
+                    await environment.download_file(remote_candidate, local_report_path)
+                    if local_report_path.is_file():
+                        break
+                except Exception:
+                    continue
+        if not local_report_path.is_file():
+            try:
+                res = await self.exec_as_agent(
+                    environment,
+                    command=(
+                        f"cat {shlex.quote(REMOTE_REPORT_PATH)} 2>/dev/null "
+                        f"|| cat {shlex.quote(FALLBACK_REPORT_PATH)} 2>/dev/null || true"
+                    ),
+                )
+                raw = getattr(res, "stdout", None) or ""
+                if raw.strip():
+                    json.loads(raw)
+                    local_report_path.write_text(raw, encoding="utf-8")
+            except Exception:
+                pass
+
+        if self._find_local_session_jsonl(self.logs_dir) is None and local_report_path.is_file():
+            try:
+                rep = json.loads(local_report_path.read_text(encoding="utf-8"))
+                remote_log = rep.get("session_log")
+                if isinstance(remote_log, str) and remote_log:
+                    await environment.download_file(remote_log, self.logs_dir / "alex-session.jsonl")
+            except Exception:
+                pass
+
+        self._populate_from_local_logs(context, instruction)
