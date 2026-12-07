@@ -1,0 +1,109 @@
+{
+  "schema_version": "2.0",
+  "scorer_id": "alex-bench-final-answer-slop-v2-data-driven",
+  "updated_at_utc": "2026-12-07T18:25:00Z",
+  "status": "active_standard",
+  "principle": "Humans do not deserve AI slop, and hardcoded buzzword lists are themselves slop. Alex-Bench measures final-answer naturalness strictly from tokens, information theory, and statistical divergence against pre-2022 human reference corpora — zero hardcoded word lists, zero LLM judge, zero penalty on internal <think> reasoning.",
+  "design_invariants": {
+    "zero_hardcoded_word_lists": true,
+    "deterministic_zero_llm_judge": true,
+    "final_answer_only_after_think": true,
+    "language_agnostic_entropy_and_density": true,
+    "zero_ptbr_bias_in_global_score": true,
+    "ptbr_dedicated_section_spec": "intelligence-score/alex-bench-ptbr-spec.json"
+  },
+  "scope": {
+    "strip_thinking_tags": [
+      "think",
+      "thought",
+      "reasoning"
+    ],
+    "exclude_fenced_code_blocks_from_prose_metrics": true,
+    "exclude_inline_code_spans_from_prose_metrics": true,
+    "supported_pillars_and_suites": [
+      "realism_mark",
+      "terminal_bench_4",
+      "unfold_bench",
+      "open_aa_mirror",
+      "cold_prose",
+      "alex_bench_ptbr"
+    ],
+    "privacy_invariant": "Published Alex-Bench and D1 receipts contain strictly aggregate counts, entropies, divergences, density metrics, composite scores, and spec/reference SHA-256 hashes — never raw prompts or response text."
+  },
+  "anti_lobotomy_policy": {
+    "strict_separation": true,
+    "max_reasoning_regression_pp": 2.0,
+    "mandatory_reasoning_gates": [
+      "AIME 2025 (30/30, 32K)",
+      "GPQA-Diamond (198/198, 32K)"
+    ],
+    "separate_engine_and_weight_deploys": true,
+    "immutable_bench_aliases": "alex-bench-* aliases stay pinned to immutable verified checkpoints; never bundle weight merges with serving-engine upgrades.",
+    "reasoning_and_coding_pools": [
+      "alex",
+      "alex-eco",
+      "alex-code",
+      "alex-swarm"
+    ],
+    "prose_and_voice_specialist_pools": [
+      "alex-cx",
+      "alex-voice"
+    ],
+    "future_antislop_training_requirement": "Any future answer-only anti-slop SFT/DPO/RLVR candidate for reasoning pools MUST apply 100% loss masking across all internal <think>...</think> tokens (or post-</think>-only lm_head LoRA) and pass the <= 2.0 pp Open AA-Mirror gate.",
+    "empirical_lesson_ref": "2026-12-07 AIME 2025 32K audit: AntiSlop-0.75 LoRA merge dropped AIME 2025 from 93.3% (28/30, 8,203 avg think tokens) to 53.6% (15/28, 2,969 avg think tokens, -39.7 pp) while achieving 0.00 em-dash/1k on short voice/prose; therefore reasoning stays on pristine base weights and style adapters stay isolated to non-reasoning prose/voice pools."
+  },
+  "signals": {
+    "1_reference_corpus_divergence": {
+      "method": "Monroe et al. (2008) Informative Dirichlet Prior Log-Odds z-score + Laplace-smoothed KL divergence D_KL(P_model || P_human) against open pre-2022 human reference corpora (slop-forensics methodology).",
+      "reference_corpora_policy": "Reference profiles MUST be empirically compiled from pre-2022 human text (e.g. Wikipedia/BookCorpus/OSCAR pre-2022 for EN; BrWaC pre-2022 for PT-BR) with public corpus SHA-256 — never hand-edited buzzword lists.",
+      "dirichlet_prior_alpha": 1.0,
+      "overrepresentation_z_threshold": 3.0,
+      "unigram_min_count_in_model": 3,
+      "missing_reference_behavior": "Return reference_kl_nats=null and overrepresented_token_share_z3=null honestly rather than fabricating a baseline."
+    },
+    "2_cross_prompt_opener_entropy": {
+      "method": "Extract the leading opening bigram (first 2 normalized tokens) from each unrelated prompt's final answer and compute normalized Shannon entropy H_norm = H / log2(N) and top-opener concentration.",
+      "opening_window_tokens": 2,
+      "min_prompts_for_entropy": 4,
+      "human_baseline_min_norm_entropy": 0.85,
+      "why_zero_word_lists": "Detects sycophantic/chatbot opener collapse in any language purely from cross-prompt entropy drop without hardcoding a single opener phrase."
+    },
+    "3_cross_prompt_ngram_template_collapse": {
+      "method": "Measure cross-document trigram and 4-gram reuse across unrelated prompts (fraction of n-grams appearing in >= max(3, ceil(0.10*N)) distinct prompts) plus Distinct-2 and Distinct-3 lexical diversity.",
+      "min_prompts_for_reuse": 5,
+      "reuse_doc_fraction_threshold": 0.1,
+      "reuse_min_docs": 3,
+      "human_baseline_distinct_3": 0.85,
+      "why_zero_word_lists": "Detects recurring contrastive templates and stock AI phrasing in any language purely from cross-prompt repetition statistics."
+    },
+    "4_punctuation_formatting_and_script_density": {
+      "method": "Measure punctuation and Markdown formatting densities per 1,000 prose tokens relative to empirical pre-2022 human prose reference tolerances, plus Unicode script-block leak rate.",
+      "human_baselines_per_1k": {
+        "em_dashes_per_1k_max_natural": 2.0,
+        "headings_per_1k_max_natural": 2.0,
+        "bold_bullets_per_1k_max_natural": 2.0,
+        "exclamations_per_1k_max_natural": 4.0
+      },
+      "short_reply_structural_max_words": 220,
+      "script_leak_method": "Pure Unicode script-block range check for unexpected non-target scripts (e.g. CJK/Hangul/Cyrillic inside Latin-script prose); skipped automatically for matching target scripts."
+    }
+  },
+  "scoring": {
+    "slop_index_range": [0.0, 100.0],
+    "slop_index_lower_is_better": true,
+    "unslop_score_formula": "round(100.0 - slop_index, 2)",
+    "weights": {
+      "excess_em_dashes_per_1k": 2.0,
+      "excess_headings_per_1k": 1.5,
+      "excess_bold_bullets_per_1k": 1.5,
+      "excess_exclamations_per_1k": 0.75,
+      "unexpected_script_leak_rate": 30.0,
+      "opener_entropy_deficit": 25.0,
+      "cross_prompt_trigram_reuse_rate": 40.0,
+      "distinct_3_deficit": 20.0,
+      "reference_kl_nats": 10.0,
+      "overrepresented_token_share_z3": 35.0
+    },
+    "note": "Corpus-level entropy/reuse components activate cleanly when responses_scored >= min_prompts thresholds; reference divergence components activate cleanly when a pre-2022 human reference profile is supplied."
+  }
+}

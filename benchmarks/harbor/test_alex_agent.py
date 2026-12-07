@@ -10,6 +10,7 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Trajectory
 
 from benchmarks.harbor.alex_agent import AlexHarnessAgent, convert_alex_session_to_atif
+from benchmarks.harbor.summarize_tb4 import build_alexandria_receipt, summarize_jobs
 
 
 def test_atif_conversion_produces_valid_harbor_trajectory() -> None:
@@ -220,8 +221,54 @@ def test_post_run_populates_metadata_and_recovers_bind_mounted_sessions() -> Non
         assert ctx2.n_cache_tokens == 1800
 
 
+def test_summarize_tb4_emits_canonical_data_driven_final_answer_slop_receipt() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        job = Path(tmp) / "job1"
+        for idx, ans in enumerate(
+            (
+                "Updated `src/solver.py` to fix the boundary clamp. Verified with `pytest -q` (12 passed).",
+                "Built the release binary and confirmed SHA-256 matches the expected manifest.",
+                "Configured the database migration and validated schema parity across all tables.",
+            ),
+            start=1,
+        ):
+            td = job / f"trial-{idx}"
+            (td / "agent").mkdir(parents=True)
+            (td / "result.json").write_text(
+                json.dumps({"task_name": f"task-{idx}", "verifier_result": {"rewards": {"reward": 1.0}}}),
+                encoding="utf-8",
+            )
+            (td / "agent" / "alex-report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "model": "alex",
+                        "thinking": "high",
+                        "turns": 3,
+                        "wall_ms": 4000,
+                        "final_answer": ans,
+                        "single_window_solved": True,
+                        "kv_cache_hit_pct": 96.0,
+                        "kv_thrash_turns": 0,
+                        "usage": {"prompt_tokens": 1000, "cached_tokens": 960, "completion_tokens": 80},
+                    }
+                ),
+                encoding="utf-8",
+            )
+        summary = summarize_jobs([job], include_audit=True)
+        receipt = build_alexandria_receipt(summary, dataset="terminal-bench/terminal-bench@4", harness_version="0.5.0")
+        fas = receipt["final_answer_slop"]
+        assert fas is not None
+        assert fas["spec_sha256"] == "59d6005fa6afdcc8c746aa38a5dd3ce66cd54ca1068d362035fe6c8ed5ba943a"
+        assert fas["responses_scored"] == 3
+        assert fas["metrics"]["unslop_score"] >= 80.0
+        assert fas["metrics"]["em_dashes_per_1k"] == 0.0
+        assert fas["metrics"]["unexpected_script_leak_count"] == 0
+
+
 if __name__ == "__main__":
     test_atif_conversion_produces_valid_harbor_trajectory()
     test_agent_instantiation_and_options()
     test_post_run_populates_metadata_and_recovers_bind_mounted_sessions()
-    print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF tests passed")
+    test_summarize_tb4_emits_canonical_data_driven_final_answer_slop_receipt()
+    print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF & Final-Answer Unslop tests passed")
