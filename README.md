@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | 
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge
 
 # Pin a specific version or build a specific commit from source
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --version v0.4.0
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --version v0.5.0
 curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --from-source --ref dev
 
 # Self-update later in place (SHA-256 verified, atomic, zero compiler)
@@ -95,11 +95,13 @@ alex logout
 - **Official Qwen4 Sampling Profiles:**
   - Thinking (`minimal`/`low`/`medium`/`high`/`xhigh`, with `minimal` mapped to Qwen4 native `low`): `temperature=1.0`, `top_p=0.95`, `top_k=20`, `chat_template_kwargs: { enable_thinking: true, preserve_thinking: true }`, `reasoning_effort`, model-aware `max_tokens` (`49152` coding, `16384` `alex-vision`, `1024` `alex-voice`).
   - Non-Thinking (`off`): `temperature=0.7`, `top_p=0.80`, `top_k=20`, `presence_penalty=1.5`, `chat_template_kwargs: { enable_thinking: false }`.
-- **Dynamic Context Clamping & 2-Stage Compaction:** dynamically clamps per-turn `max_tokens` against `(context_window - input_tokens)`, auto-recovers from HTTP 400 context-overflow responses without dropping KV cache, and runs prefix-safe 2-stage compaction at 78% utilization.
-- **Native Inline Lossless PNG Vision:** raw `image/png` base64 (`data:image/png;base64,...`) stored content-addressed (`media/<sha256>.png`) and sent inline directly to the model — zero WebP conversion, zero 4-bit vision sidecar.
+- **Continuous-Context KV-Stable Compaction (`v0.5.0`):** stays 100% strictly append-only below 78% utilization (zero mid-run PNG folding, effort-constant spiral recovery, shared subagent prefix + `X-Session-ID` affinity), then fires Stage-2 `<state_snapshot>` on the first trigger while retaining a **30K–60K verbatim token tail** (`~36.7K` on 131K Qwen4, `60K` on 256K) to eliminate post-compaction correction spikes.
+- **Non-Hanging Codex Process-Group Shell & Edit v2 (`v0.5.0`):** isolated process groups (`setsid`/`setpgid` + `PR_SET_PDEATHSIG` + `killpg` cleanup, `stdin=/dev/null`, 2s pipe drain, partial output preserved on timeout, UTF-8 byte caps) and multi-tier `edit` v2 (exact/trimmed/normalized/indented re-indent, auto-stripped line-number prefixes, `already_applied`, ±3 line post-edit snippet, atomic multi-hunk `edits[]`, optional `line` hint, and SHA-256 stale-file guard).
+- **Codex & Claude Code Bridges (`alex codex` / `alex claude`):** native Codex `app-server` JSON-RPC 2.0 parity (`ws://`, `unix://`, `--stdio`) + Anthropic `/v1/messages` & `/v1/messages/count_tokens` bridge with Full-Think replay and `/v1/live` realtime voice.
+- **Native Inline Lossless PNG & Omnipresent Multimodal (`view_image`, `zoom_image`, `view_media`):** raw `image/png` base64 (`data:image/png;base64,...`) stored content-addressed (`media/<sha256>.png`) with normalized-bbox lossless `zoom_image` crop, plus native audio/video/PDF attachments.
 - **Mandatory Visual QC Gate (`--visual-qc`):** intercepts premature completion after code edits until rendered checkpoint PNGs have been inspected inline via `view_image` and `realism-bench check` exits `0`.
-- **Parallel N-Slot Subagents (`spawn_agent`):** bounded concurrent worker fan-out with isolated contexts and canonical session JSONL telemetry (`~/.alex-harness/sessions/<encoded-cwd>/<run_id>.jsonl` + `<run_id>/<subagent>.jsonl`).
-- **First-Class Latency & Gateway Profiling:** records `ttft_ms`, `first_answer_ms`, `http_headers_ms`, `decode_tok_s`, `e2e_tok_s`, and allowlisted LiteLLM / `server-timing` response headers across `RunReport` (`--output-json`), `--events-jsonl`, session JSONL, and `stderr`.
+- **Parallel N-Slot Subagents (`spawn_agent`):** bounded concurrent worker fan-out with byte-identical shared RadixAttention prefixes and canonical session JSONL telemetry (`~/.alex-harness/sessions/<encoded-cwd>/<run_id>.jsonl` + `<run_id>/<subagent>.jsonl`).
+- **First-Class KV-Cache, Edit & Latency Telemetry:** logs per-turn `prompt_tokens`, `cached_tokens`, actual vs predicted `(N - delta) / N` KV hit rate, `kv_thrash_turns`, `edit_stats` by `match_kind`/`error_class`, `cap_exit_reason`, `ttft_ms`, `first_answer_ms`, `decode_tok_s`, `e2e_tok_s`, and LiteLLM headers across `RunReport`, `--events-jsonl`, and session JSONL; plus [Harbor Terminal-Bench 2.0 adapter](benchmarks/harbor/README.md).
 - **Zero-Retention Default:** sends `"store": false` and `"stream_options": { "include_usage": true }` on every turn.
 
 ---

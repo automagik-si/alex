@@ -10,8 +10,9 @@
 //! - `view_image`: explicit lossless PNG inspection via `alex_agentd::media::Store` (refuses WebP!).
 //! - `spawn_agent`: schema for N-slot parallel subagent fan-out (executed by `agent_loop`).
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use alex_agentd::alex_llm::{ContentPart, ToolDef};
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::codex_exec::{
@@ -35,6 +37,8 @@ const BASH_HEAD_LINES: usize = 80;
 const BASH_TAIL_LINES: usize = 120;
 const BASH_SPILL_HEAD_BYTES: usize = 8 * 1024;
 const BASH_SPILL_TAIL_BYTES: usize = 8 * 1024;
+const EDIT_SNIPPET_CONTEXT_LINES: usize = 3;
+const EDIT_SNIPPET_MAX_LINES: usize = 40;
 
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
@@ -111,13 +115,41 @@ pub struct ToolContext {
     pub spill_dir: PathBuf,
     pub media: Option<Arc<MediaStore>>,
     spill_seq: AtomicU64,
+    /// SHA-256 digests recorded on `read`/`write`/`edit` for stale-file protection (Lab Job 37 P1-3).
+    read_digests: Mutex<HashMap<PathBuf, [u8; 32]>>,
 }
 
 impl ToolContext {
     pub fn new(workspace: PathBuf, spill_dir: PathBuf, media: Option<Arc<MediaStore>>) -> Result<Self> {
         let workspace = workspace.canonicalize().unwrap_or(workspace);
         std::fs::create_dir_all(&spill_dir).with_context(|| format!("creating spill dir {}", spill_dir.display()))?;
-        Ok(Self { workspace, spill_dir, media, spill_seq: AtomicU64::new(1) })
+        Ok(Self {
+            workspace,
+            spill_dir,
+            media,
+            spill_seq: AtomicU64::new(1),
+            read_digests: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn record_file_digest(&self, path: &Path, bytes: &[u8]) {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if let Ok(mut map) = self.read_digests.lock() {
+            map.insert(path.to_path_buf(), digest);
+        }
+    }
+
+    fn check_not_stale(&self, path: &Path, current_bytes: &[u8], display_path: &str) -> Result<()> {
+        let recorded = self.read_digests.lock().ok().and_then(|map| map.get(path).copied());
+        if let Some(prev) = recorded {
+            let now: [u8; 32] = Sha256::digest(current_bytes).into();
+            if now != prev {
+                bail!(
+                    "file {display_path} was modified on disk since last read (stale file); call `read(path={display_path:?})` before editing"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a user-supplied path inside `self.workspace` for writes/edits (refusing escape).
@@ -245,6 +277,7 @@ impl ToolContext {
             });
         }
 
+        self.record_file_digest(&path, &bytes);
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
@@ -416,6 +449,7 @@ impl ToolContext {
         ));
         std::fs::write(&tmp, content.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        self.record_file_digest(&path, content.as_bytes());
         let lines = content.lines().count();
         Ok(ToolOutcome {
             output: format!("Wrote {raw_path} ({} bytes, {lines} lines)", content.len()),
@@ -431,28 +465,115 @@ impl ToolContext {
 
     fn tool_edit(&self, args: &Value) -> Result<ToolOutcome> {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
-        let old_text = str_field(args, &["old_text", "old_string"]).context("missing string field 'old_text'")?;
-        let new_text = str_field(args, &["new_text", "new_string"]).context("missing string field 'new_text'")?;
-        let replace_all = arg_bool(args, "replace_all").unwrap_or(false);
-        if old_text.is_empty() {
-            bail!("old_text must not be empty");
-        }
+        let hunks = parse_edit_hunks(args)?;
         let path = self.resolve_inside_workspace(raw_path)?;
         let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let (updated, count, match_kind) = apply_edit_tolerant(&src, old_text, new_text, replace_all, raw_path)?;
-        std::fs::write(&path, updated.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+        self.check_not_stale(&path, src.as_bytes(), raw_path)?;
+
+        let mut working = src;
+        let mut total_replacements = 0usize;
+        let mut last_match_kind: &'static str = "exact";
+        let mut all_already_applied = true;
+        let mut min_edit_line = usize::MAX;
+        let mut max_edit_line = 0usize;
+
+        let multi = hunks.len() > 1;
+        for (idx, hunk) in hunks.iter().enumerate() {
+            let applied = apply_edit_v2(
+                &working,
+                &hunk.old_text,
+                &hunk.new_text,
+                hunk.replace_all,
+                hunk.line,
+                raw_path,
+            )
+            .with_context(|| {
+                if multi {
+                    format!("edit hunk {}/{} failed (atomic: file untouched)", idx + 1, hunks.len())
+                } else {
+                    String::new()
+                }
+            });
+            let res = match applied {
+                Ok(r) => r,
+                Err(e) => {
+                    if multi {
+                        return Err(e);
+                    }
+                    // Preserve clean root error message without blank context prefix for single edits.
+                    return Err(anyhow!("{}", e.root_cause()));
+                }
+            };
+            working = res.updated;
+            total_replacements += res.count;
+            last_match_kind = res.match_kind;
+            if !res.already_applied {
+                all_already_applied = false;
+            }
+            if let Some((start_line, end_line)) = res.edited_line_span {
+                min_edit_line = min_edit_line.min(start_line);
+                max_edit_line = max_edit_line.max(end_line);
+            }
+        }
+
+        if all_already_applied {
+            let snippet = if min_edit_line <= max_edit_line {
+                format_post_edit_snippet(&working, min_edit_line, max_edit_line)
+            } else {
+                String::new()
+            };
+            let mut msg = format!(
+                "No change written to {raw_path} (already_applied: new_text already exists uniquely at line {}; verify below before retrying)",
+                min_edit_line.min(working.lines().count().max(1))
+            );
+            if !snippet.is_empty() {
+                msg.push('\n');
+                msg.push_str(&snippet);
+            }
+            return Ok(ToolOutcome {
+                output: msg,
+                ok: true,
+                mutated_workspace: false,
+                realism_check_passed: false,
+                attached_png: None,
+                attached_media: Vec::new(),
+                match_kind: Some("already_applied"),
+                error_class: None,
+            });
+        }
+
+        // Atomic temp-file + rename write so failed hunks or crashes never leave half-edited files.
+        let tmp = path.with_file_name(format!(
+            ".{}.edit-tmp-{}",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, working.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        self.record_file_digest(&path, working.as_bytes());
+
+        let reported_kind = if multi { "multi_hunk" } else { last_match_kind };
+        let mut output = format!(
+            "Edited {raw_path} ({total_replacements} replacement{}, {reported_kind} match, {} bytes)",
+            if total_replacements == 1 { "" } else { "s" },
+            working.len()
+        );
+        if min_edit_line <= max_edit_line {
+            let snippet = format_post_edit_snippet(&working, min_edit_line, max_edit_line);
+            if !snippet.is_empty() {
+                output.push('\n');
+                output.push_str(&snippet);
+            }
+        }
+
         Ok(ToolOutcome {
-            output: format!(
-                "Edited {raw_path} ({count} replacement{}, {match_kind} match, {} bytes)",
-                if count == 1 { "" } else { "s" },
-                updated.len()
-            ),
+            output,
             ok: true,
             mutated_workspace: true,
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
-            match_kind: Some(match_kind),
+            match_kind: Some(reported_kind),
             error_class: None,
         })
     }
@@ -692,16 +813,31 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "edit".into(),
-            description: "Replace exact text in a workspace file. Fails if old_text is missing or ambiguous unless replace_all=true.".into(),
+            description: "Apply surgical text edits to a workspace file and return a ±3 line verification snippet. Omit line-number prefixes (e.g. `12: `) shown by `read`. Supports either single edit (`old_text`/`new_text`) or atomic multi-hunk `edits: [{old_text, new_text, line?, replace_all?}]`. Optional 1-based `line` disambiguates repeated blocks; refuses stale files modified externally since last `read`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Relative path inside the workspace." },
-                    "old_text": { "type": "string", "description": "Exact existing text to replace." },
+                    "old_text": { "type": "string", "description": "Existing text to replace (omit `read` line-number prefixes)." },
                     "new_text": { "type": "string", "description": "Drop-in replacement text." },
-                    "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)." }
+                    "line": { "type": "integer", "description": "Optional 1-based line hint to disambiguate multiple matches." },
+                    "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)." },
+                    "edits": {
+                        "type": "array",
+                        "description": "Optional atomic list of hunks applied all-or-nothing in order (alternative to top-level old_text/new_text).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_text": { "type": "string" },
+                                "new_text": { "type": "string" },
+                                "line": { "type": "integer" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["old_text", "new_text"]
+                        }
+                    }
                 },
-                "required": ["path", "old_text", "new_text"]
+                "required": ["path"]
             }),
         },
         ToolDef {
@@ -868,76 +1004,230 @@ fn normalize_unicode_lookalikes(line: &str) -> String {
         .collect()
 }
 
-/// Apply `edit` with 3-tier matching (`exact` -> `trimmed` trailing whitespace/CRLF -> `normalized`
-/// Unicode look-alikes), preserving strict ambiguity checks and showing nearest lines on miss.
-fn apply_edit_tolerant(
+struct EditHunk {
+    old_text: String,
+    new_text: String,
+    replace_all: bool,
+    line: Option<usize>,
+}
+
+struct EditApplyResult {
+    updated: String,
+    count: usize,
+    match_kind: &'static str,
+    already_applied: bool,
+    edited_line_span: Option<(usize, usize)>,
+}
+
+fn parse_edit_hunks(args: &Value) -> Result<Vec<EditHunk>> {
+    if let Some(arr) = args.get("edits").and_then(Value::as_array) {
+        if arr.is_empty() {
+            bail!("edits array must not be empty");
+        }
+        let mut hunks = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let old_text = str_field(item, &["old_text", "old_string"])
+                .with_context(|| format!("edits[{i}] missing string field 'old_text'"))?
+                .to_string();
+            let new_text = str_field(item, &["new_text", "new_string"])
+                .with_context(|| format!("edits[{i}] missing string field 'new_text'"))?
+                .to_string();
+            if old_text.is_empty() {
+                bail!("edits[{i}]: old_text must not be empty");
+            }
+            let replace_all = arg_bool(item, "replace_all").unwrap_or(false);
+            let line = arg_u64(item, "line").filter(|&n| n >= 1).map(|n| n as usize);
+            hunks.push(EditHunk { old_text, new_text, replace_all, line });
+        }
+        return Ok(hunks);
+    }
+
+    let old_text = str_field(args, &["old_text", "old_string"]).context("missing string field 'old_text'")?.to_string();
+    let new_text = str_field(args, &["new_text", "new_string"]).context("missing string field 'new_text'")?.to_string();
+    if old_text.is_empty() {
+        bail!("old_text must not be empty");
+    }
+    let replace_all = arg_bool(args, "replace_all").unwrap_or(false);
+    let line = arg_u64(args, "line").filter(|&n| n >= 1).map(|n| n as usize);
+    Ok(vec![EditHunk { old_text, new_text, replace_all, line }])
+}
+
+/// Strip copied `read` line-number prefixes (e.g. `"   12: code"`) if EVERY non-empty line carries one.
+fn maybe_strip_line_number_prefixes(text: &str) -> Option<String> {
+    let mut saw_non_empty = false;
+    let mut out_lines: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if clean.trim().is_empty() {
+            out_lines.push(clean);
+            continue;
+        }
+        saw_non_empty = true;
+        let trimmed_start = clean.trim_start_matches([' ', '\t']);
+        let digits_len = trimmed_start.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 || digits_len > 6 {
+            return None;
+        }
+        let rest = &trimmed_start[digits_len..];
+        if let Some(after) = rest.strip_prefix(": ") {
+            out_lines.push(after);
+        } else if rest == ":" {
+            out_lines.push("");
+        } else {
+            return None;
+        }
+    }
+    saw_non_empty.then(|| out_lines.join("\n"))
+}
+
+fn byte_offset_to_line_1based(src: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(src.len());
+    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+/// Disambiguate multiple `(start_byte, end_byte)` matches using an optional 1-based `line_hint`.
+/// Returns `Ok(Some(idx))` if `line_hint` picks a unique closest match, or `Ok(None)` if still ambiguous.
+fn pick_by_line_hint(src: &str, ranges: &[(usize, usize)], line_hint: Option<usize>) -> Option<usize> {
+    let target = line_hint?;
+    let mut best_idx = None;
+    let mut best_dist = usize::MAX;
+    let mut tied = false;
+    for (idx, &(start, _)) in ranges.iter().enumerate() {
+        let line_no = byte_offset_to_line_1based(src, start);
+        let dist = line_no.abs_diff(target);
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = Some(idx);
+            tied = false;
+        } else if dist == best_dist {
+            tied = true;
+        }
+    }
+    if tied { None } else { best_idx }
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let n = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    &line[..n]
+}
+
+fn common_indent<'a>(lines: &[&'a str]) -> &'a str {
+    let mut common: Option<&'a str> = None;
+    for &l in lines {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let ws = leading_whitespace(l);
+        common = Some(match common {
+            None => ws,
+            Some(prev) => {
+                let shared = prev
+                    .bytes()
+                    .zip(ws.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                &prev[..shared]
+            }
+        });
+    }
+    common.unwrap_or("")
+}
+
+fn reindent_replacement(new_text: &str, old_base_indent: &str, target_base_indent: &str) -> String {
+    let norm = new_text.replace("\r\n", "\n");
+    let raw = norm.trim_end_matches('\n');
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let new_base = common_indent(&lines);
+    let strip_prefix = if !old_base_indent.is_empty()
+        && lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.starts_with(old_base_indent))
+    {
+        old_base_indent
+    } else {
+        new_base
+    };
+    lines
+        .into_iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                let body = l.strip_prefix(strip_prefix).unwrap_or(l.trim_start());
+                format!("{target_base_indent}{body}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Format a compact line-numbered post-edit snippet (`±3` lines, capped at 40 lines) so the model
+/// can verify its edit immediately without burning an extra `read` turn (Lab Job 37 P0-6).
+fn format_post_edit_snippet(src: &str, edit_start_line: usize, edit_end_line: usize) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start_1 = edit_start_line.saturating_sub(EDIT_SNIPPET_CONTEXT_LINES).max(1);
+    let raw_end_1 = edit_end_line.saturating_add(EDIT_SNIPPET_CONTEXT_LINES).min(lines.len());
+    let capped_end_1 = raw_end_1.min(start_1 + EDIT_SNIPPET_MAX_LINES - 1);
+    let mut out = format!("Updated snippet (lines {start_1}-{capped_end_1} of {}):\n", lines.len());
+    for line_no in start_1..=capped_end_1 {
+        let line = lines[line_no - 1];
+        if line.len() > MAX_READ_LINE_BYTES {
+            let clipped = slice_utf8_prefix(line, MAX_READ_LINE_BYTES);
+            out.push_str(&format!("{line_no:>5}: {clipped}…\n"));
+        } else {
+            out.push_str(&format!("{line_no:>5}: {line}\n"));
+        }
+    }
+    if capped_end_1 < raw_end_1 {
+        out.push_str(&format!("... ({} more edited lines omitted)\n", raw_end_1 - capped_end_1));
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+/// Apply `edit` v2 with multi-tier matching (`exact` -> `trimmed` -> `normalized` -> `indented`,
+/// plus automatic `line_prefix_stripped`, optional `line` hint disambiguation, and `already_applied`
+/// detection) while preserving strict ambiguity guards and nearest-line hints on miss (P0-6 + P1-3).
+fn apply_edit_v2(
     src: &str,
     old_text: &str,
     new_text: &str,
     replace_all: bool,
+    line_hint: Option<usize>,
     display_path: &str,
-) -> Result<(String, usize, &'static str)> {
-    // Tier 1: Exact byte match.
-    let exact_count = src.matches(old_text).count();
-    if exact_count > 0 {
-        if exact_count > 1 && !replace_all {
-            bail!("old_text matched {exact_count} times in {display_path}; include more context or pass replace_all=true");
-        }
-        let updated = if replace_all {
-            src.replace(old_text, new_text)
-        } else {
-            src.replacen(old_text, new_text, 1)
-        };
-        return Ok((updated, exact_count, "exact"));
+) -> Result<EditApplyResult> {
+    if let Some(res) = try_apply_edit_tiers(src, old_text, new_text, replace_all, line_hint, display_path)? {
+        return Ok(res);
     }
 
-    // Tier 2 & 3: Line-oriented trailing-whitespace/CRLF trim, then Unicode look-alike normalization.
-    let src_lines = split_lines_with_spans(src);
-    let old_norm_lf = old_text.replace("\r\n", "\n");
-    let old_lines: Vec<&str> = old_norm_lf.lines().map(str::trim_end).collect();
-    if !old_lines.is_empty() && !src_lines.is_empty() {
-        let try_line_tier = |tier_name: &'static str, norm: fn(&str) -> String| -> Result<Option<(String, usize, &'static str)>> {
-            let needle: Vec<String> = old_lines.iter().map(|l| norm(l)).collect();
-            let hay: Vec<String> = src_lines.iter().map(|(l, _, _)| norm(l)).collect();
-            let win = needle.len();
-            if win > hay.len() {
-                return Ok(None);
-            }
-            let mut match_ranges: Vec<(usize, usize)> = Vec::new();
-            let mut i = 0;
-            while i + win <= hay.len() {
-                if hay[i..i + win] == needle[..] {
-                    let start_byte = src_lines[i].1;
-                    let end_byte = src_lines[i + win - 1].2;
-                    match_ranges.push((start_byte, end_byte));
-                    i += win;
-                } else {
-                    i += 1;
-                }
-            }
-            if match_ranges.is_empty() {
-                return Ok(None);
-            }
-            if match_ranges.len() > 1 && !replace_all {
-                bail!(
-                    "old_text ({tier_name} match) matched {} times in {display_path}; include more context or pass replace_all=true",
-                    match_ranges.len()
-                );
-            }
-            let count = match_ranges.len();
-            let replacement = new_text.trim_end_matches(['\r', '\n']);
-            let mut updated = src.to_string();
-            for (start, end) in match_ranges.into_iter().rev() {
-                updated.replace_range(start..end, replacement);
-            }
-            Ok(Some((updated, count, tier_name)))
-        };
-
-        if let Some(res) = try_line_tier("trimmed", |l| l.trim_end().to_string())? {
+    // P0-6: Auto-strip copied `read` line-number prefixes (`   12: ...`) if every non-empty line has them.
+    if let Some(clean_old) = maybe_strip_line_number_prefixes(old_text)
+        && !clean_old.is_empty()
+    {
+        let clean_new = maybe_strip_line_number_prefixes(new_text).unwrap_or_else(|| new_text.to_string());
+        if let Some(mut res) = try_apply_edit_tiers(src, &clean_old, &clean_new, replace_all, line_hint, display_path)? {
+            res.match_kind = "line_prefix_stripped";
             return Ok(res);
         }
-        if let Some(res) = try_line_tier("normalized", normalize_unicode_lookalikes)? {
-            return Ok(res);
+    }
+
+    // P0-6: Detect `already_applied` when `old_text` is absent and `new_text` already exists uniquely once.
+    let trimmed_new = new_text.trim();
+    if trimmed_new != old_text.trim() && (trimmed_new.len() >= 6 || trimmed_new.contains('\n')) {
+        let exact_new: Vec<(usize, usize)> = src
+            .match_indices(new_text)
+            .map(|(s, m)| (s, s + m.len()))
+            .collect();
+        if exact_new.len() == 1 {
+            let start_line = byte_offset_to_line_1based(src, exact_new[0].0);
+            let end_line = byte_offset_to_line_1based(src, exact_new[0].1.saturating_sub(1).max(exact_new[0].0));
+            return Ok(EditApplyResult {
+                updated: src.to_string(),
+                count: 0,
+                match_kind: "already_applied",
+                already_applied: true,
+                edited_line_span: Some((start_line, end_line)),
+            });
         }
     }
 
@@ -946,6 +1236,137 @@ fn apply_edit_tolerant(
         bail!("old_text not found in {display_path}");
     }
     bail!("old_text not found in {display_path}. Nearest lines:\n{hint}");
+}
+
+fn try_apply_edit_tiers(
+    src: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    line_hint: Option<usize>,
+    display_path: &str,
+) -> Result<Option<EditApplyResult>> {
+    // Tier 1: Exact byte match.
+    let exact_ranges: Vec<(usize, usize)> = src
+        .match_indices(old_text)
+        .map(|(s, m)| (s, s + m.len()))
+        .collect();
+    if !exact_ranges.is_empty() {
+        let (selected, kind) = if exact_ranges.len() > 1 && !replace_all {
+            if let Some(pick) = pick_by_line_hint(src, &exact_ranges, line_hint) {
+                (vec![exact_ranges[pick]], "line_hint")
+            } else {
+                bail!(
+                    "old_text matched {} times in {display_path}; include more context, pass `line`, or pass replace_all=true",
+                    exact_ranges.len()
+                );
+            }
+        } else {
+            (exact_ranges, "exact")
+        };
+        let count = selected.len();
+        let first_start_line = byte_offset_to_line_1based(src, selected[0].0);
+        let new_lines_delta = new_text.bytes().filter(|&b| b == b'\n').count();
+        let mut updated = src.to_string();
+        for (start, end) in selected.into_iter().rev() {
+            updated.replace_range(start..end, new_text);
+        }
+        return Ok(Some(EditApplyResult {
+            updated,
+            count,
+            match_kind: kind,
+            already_applied: false,
+            edited_line_span: Some((first_start_line, first_start_line + new_lines_delta)),
+        }));
+    }
+
+    // Tier 2, 3 & 4: Line-oriented trailing-whitespace/CRLF trim, Unicode look-alikes, then indentation-flexible.
+    let src_lines = split_lines_with_spans(src);
+    let old_norm_lf = old_text.replace("\r\n", "\n");
+    let old_raw_lines: Vec<&str> = old_norm_lf.lines().collect();
+    let old_lines: Vec<&str> = old_raw_lines.iter().map(|l| l.trim_end()).collect();
+    if !old_lines.is_empty() && !src_lines.is_empty() {
+        let try_line_tier = |tier_name: &'static str,
+                             norm: fn(&str) -> String,
+                             reindent: bool|
+         -> Result<Option<EditApplyResult>> {
+            let needle: Vec<String> = old_lines.iter().map(|l| norm(l)).collect();
+            if reindent && !needle.iter().any(|l| l.len() >= 2) {
+                return Ok(None);
+            }
+            let hay: Vec<String> = src_lines.iter().map(|(l, _, _)| norm(l)).collect();
+            let win = needle.len();
+            if win > hay.len() {
+                return Ok(None);
+            }
+            let mut match_ranges: Vec<(usize, usize, usize)> = Vec::new();
+            let mut i = 0;
+            while i + win <= hay.len() {
+                if hay[i..i + win] == needle[..] {
+                    let start_byte = src_lines[i].1;
+                    let end_byte = src_lines[i + win - 1].2;
+                    match_ranges.push((start_byte, end_byte, i));
+                    i += win;
+                } else {
+                    i += 1;
+                }
+            }
+            if match_ranges.is_empty() {
+                return Ok(None);
+            }
+            let (selected, kind) = if match_ranges.len() > 1 && !replace_all {
+                let byte_ranges: Vec<(usize, usize)> = match_ranges.iter().map(|&(s, e, _)| (s, e)).collect();
+                if let Some(pick) = pick_by_line_hint(src, &byte_ranges, line_hint) {
+                    (vec![match_ranges[pick]], "line_hint")
+                } else {
+                    bail!(
+                        "old_text ({tier_name} match) matched {} times in {display_path}; include more context, pass `line`, or pass replace_all=true",
+                        match_ranges.len()
+                    );
+                }
+            } else {
+                (match_ranges, tier_name)
+            };
+            let count = selected.len();
+            let first_line_1based = selected[0].2 + 1;
+            let old_base_indent = common_indent(&old_raw_lines);
+            let mut updated = src.to_string();
+            let mut last_replacement_lines = 0usize;
+            for (start, end, line_idx) in selected.into_iter().rev() {
+                let replacement = if reindent {
+                    let matched_src_lines: Vec<&str> = src_lines[line_idx..line_idx + win]
+                        .iter()
+                        .map(|(l, _, _)| *l)
+                        .collect();
+                    let target_indent = common_indent(&matched_src_lines);
+                    reindent_replacement(new_text, old_base_indent, target_indent)
+                } else {
+                    new_text.trim_end_matches(['\r', '\n']).to_string()
+                };
+                last_replacement_lines = replacement.bytes().filter(|&b| b == b'\n').count();
+                updated.replace_range(start..end, &replacement);
+            }
+            Ok(Some(EditApplyResult {
+                updated,
+                count,
+                match_kind: kind,
+                already_applied: false,
+                edited_line_span: Some((first_line_1based, first_line_1based + last_replacement_lines)),
+            }))
+        };
+
+        if let Some(res) = try_line_tier("trimmed", |l| l.trim_end().to_string(), false)? {
+            return Ok(Some(res));
+        }
+        if let Some(res) = try_line_tier("normalized", normalize_unicode_lookalikes, false)? {
+            return Ok(Some(res));
+        }
+        if let Some(res) = try_line_tier("indented", |l| normalize_unicode_lookalikes(l.trim()), true)? {
+            return Ok(Some(res));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Split `src` into `(line_without_newline, start_byte, end_byte_excluding_newline)`.
@@ -1344,6 +1765,122 @@ mod tests {
 
         let spilled = ctx.spill_output("bash", &giant_line);
         assert!(spilled.len() < 20_000, "spill_output must byte-cap single-line output: {}", spilled.len());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn edit_v2_strips_line_prefixes_detects_already_applied_and_returns_snippet() {
+        let ws = tmp_ws("editv2-p06");
+        std::fs::write(
+            ws.join("app.rs"),
+            "fn main() {\n    let alpha = 1;\n    let beta = 2;\n    let gamma = 3;\n}\n",
+        )
+        .unwrap();
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+        // Model mistakenly copies `read`'s line-number prefixes into old_text and new_text -> auto-stripped!
+        let e1 = ctx
+            .execute(
+                "edit",
+                r#"{"path":"app.rs","old_text":"    2:     let alpha = 1;\n    3:     let beta = 2;","new_text":"    2:     let alpha = 10;\n    3:     let beta = 20;"}"#,
+            )
+            .await;
+        assert!(e1.ok && e1.mutated_workspace, "{}", e1.output);
+        assert_eq!(e1.match_kind, Some("line_prefix_stripped"));
+        assert!(e1.output.contains("Updated snippet (lines"), "must return ±3 snippet: {}", e1.output);
+        assert!(e1.output.contains("let alpha = 10;"), "{}", e1.output);
+
+        // Retrying the exact same edit detects `already_applied` cleanly without failing!
+        let e2 = ctx
+            .execute(
+                "edit",
+                r#"{"path":"app.rs","old_text":"    let alpha = 1;\n    let beta = 2;","new_text":"    let alpha = 10;\n    let beta = 20;"}"#,
+            )
+            .await;
+        assert!(e2.ok && !e2.mutated_workspace, "{}", e2.output);
+        assert_eq!(e2.match_kind, Some("already_applied"));
+        assert!(e2.output.contains("already_applied"), "{}", e2.output);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn edit_v2_supports_atomic_multi_hunk_line_hint_reindent_and_stale_guard() {
+        let ws = tmp_ws("editv2-p13");
+        std::fs::write(
+            ws.join("mod.rs"),
+            "fn one() {\n    let x = 1;\n    return x;\n}\n\nfn two() {\n    let x = 1;\n    return x;\n}\n\nfn three() {\n        let deep = 10;\n        if deep > 0 {\n            println!(\"{deep}\");\n        }\n}\n",
+        )
+        .unwrap();
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+        // Read first to register digest for stale-file guard.
+        let r = ctx.execute("read", r#"{"path":"mod.rs"}"#).await;
+        assert!(r.ok);
+
+        // 1. Line hint disambiguates the second `let x = 1;` cleanly!
+        let e_hint = ctx
+            .execute(
+                "edit",
+                r#"{"path":"mod.rs","old_text":"    let x = 1;","new_text":"    let x = 2;","line":7}"#,
+            )
+            .await;
+        assert!(e_hint.ok, "{}", e_hint.output);
+        assert_eq!(e_hint.match_kind, Some("line_hint"));
+        let after_hint = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+        assert!(after_hint.contains("fn one() {\n    let x = 1;"));
+        assert!(after_hint.contains("fn two() {\n    let x = 2;"));
+
+        // 2. Indentation-flexible tier matches 8-space block from 2-space old_text and re-indents new_text!
+        let e_indent = ctx
+            .execute(
+                "edit",
+                r#"{"path":"mod.rs","old_text":"  let deep = 10;\n  if deep > 0 {\n      println!(\"{deep}\");\n  }","new_text":"  let deep = 99;\n  if deep > 0 {\n      println!(\"v={deep}\");\n  }"}"#,
+            )
+            .await;
+        assert!(e_indent.ok, "{}", e_indent.output);
+        assert_eq!(e_indent.match_kind, Some("indented"));
+        let after_indent = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+        assert!(
+            after_indent.contains("        let deep = 99;\n        if deep > 0 {\n            println!(\"v={deep}\");\n        }"),
+            "expected preserved 8-space + 12-space nested indent:\n{after_indent}"
+        );
+
+        // 3. Atomic multi-hunk: failing 2nd hunk MUST leave file completely untouched!
+        let before_atomic_fail = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+        let e_atomic_fail = ctx
+            .execute(
+                "edit",
+                r#"{"path":"mod.rs","edits":[{"old_text":"fn one() {","new_text":"fn one_renamed() {"},{"old_text":"NONEXISTENT_HUNK","new_text":"boom"}]}"#,
+            )
+            .await;
+        assert!(!e_atomic_fail.ok, "{}", e_atomic_fail.output);
+        assert_eq!(std::fs::read_to_string(ws.join("mod.rs")).unwrap(), before_atomic_fail);
+
+        // 4. Atomic multi-hunk success updates both hunks cleanly.
+        let e_atomic_ok = ctx
+            .execute(
+                "edit",
+                r#"{"path":"mod.rs","edits":[{"old_text":"fn one() {","new_text":"fn one_v2() {"},{"old_text":"fn two() {","new_text":"fn two_v2() {"}]}"#,
+            )
+            .await;
+        assert!(e_atomic_ok.ok, "{}", e_atomic_ok.output);
+        assert_eq!(e_atomic_ok.match_kind, Some("multi_hunk"));
+        let after_atomic = std::fs::read_to_string(ws.join("mod.rs")).unwrap();
+        assert!(after_atomic.contains("fn one_v2() {") && after_atomic.contains("fn two_v2() {"));
+
+        // 5. External modification triggers stale-file guard (`error_class = "stale_file"`).
+        std::fs::write(ws.join("mod.rs"), format!("{after_atomic}// external edit\n")).unwrap();
+        let e_stale = ctx
+            .execute(
+                "edit",
+                r#"{"path":"mod.rs","old_text":"fn one_v2() {","new_text":"fn one_v3() {"}"#,
+            )
+            .await;
+        assert!(!e_stale.ok, "{}", e_stale.output);
+        assert_eq!(e_stale.error_class, Some("stale_file"));
+        assert!(e_stale.output.contains("stale file"), "{}", e_stale.output);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

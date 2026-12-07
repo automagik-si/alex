@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "alex-agentd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-protocol",
  "alex-voice",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "alex-bench"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-agentd",
  "alex-protocol",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "alex-deploy"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "alex-harness"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-agentd",
  "alex-deploy",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "alex-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "alex-tasks"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "alex-tui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-agentd",
  "alex-protocol",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "alex-voice"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "alex-protocol",
  "base64 0.22.1",
