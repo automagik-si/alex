@@ -72,6 +72,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-bridges"
+version = "0.5.0"
+dependencies = [
+ "alex-agentd",
+ "alex-serve",
+ "anyhow",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "alex-deploy"
 version = "0.5.0"
 dependencies = [
@@ -97,7 +108,6 @@ dependencies = [
  "base64 0.22.1",
  "coreaudio-rs",
  "cpal",
- "futures-util",
  "libc",
  "microsandbox",
  "objc2",
@@ -108,7 +118,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]
@@ -143,6 +152,24 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tar",
+]
+
+[[package]]
+name = "alex-serve"
+version = "0.5.0"
+dependencies = [
+ "alex-agentd",
+ "alex-harness",
+ "alex-protocol",
+ "alex-tui",
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

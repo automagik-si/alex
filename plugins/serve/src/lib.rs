@@ -1,0 +1,21 @@
+//! `alex-serve`: Persistent `daemon` & serverless `app-server` plugin (RFC 0001 §6).
+//!
+//! Hosts:
+//! - OpenAI-compatible HTTP/SSE (`/v1/models`, `/v1/chat/completions`, `/v1/responses`)
+//! - Anthropic `/v1/messages` compatibility bridge
+//! - Codex app-server JSON-RPC 2.0 over `ws://`, `unix://`, and `stdio://`
+//! - Automagik protocol v2 loopback observer for DSH / Coworker / Fractal CX UIs
+
+use std::path::PathBuf;
+
+pub mod anthropic_bridge;
+pub mod codex_rpc;
+pub mod daemon;
+
+/// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.
+pub fn default_alex_data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("ALEX_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d);
+    }
+    alex_agentd::auth::alex_home_dir().unwrap_or_else(|| PathBuf::from(".alex"))
+}

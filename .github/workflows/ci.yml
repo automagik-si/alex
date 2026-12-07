@@ -59,8 +59,8 @@ jobs:
           cache: npm
           cache-dependency-path: plugins/alex-harness-dsh/package-lock.json
 
-      - name: Build alex binary for cross-language E2E
-        run: cargo build -p alex-harness --bin alex
+      - name: Build alex Core + alex-serve plugin for cross-language E2E
+        run: cargo build -p alex-harness --bin alex -p alex-serve --bin alex-serve
 
       - name: Install plugin dependencies
         working-directory: plugins/alex-harness-dsh

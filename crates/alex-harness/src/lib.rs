@@ -1,16 +1,13 @@
 //! Host-side pieces and Automagik-native headless coding harness (`alex-harness`).
 
 pub mod agent_loop;
-pub mod anthropic_bridge;
 #[cfg(feature = "voice")]
 pub mod audio;
 #[cfg(feature = "voice")]
 pub mod call;
 pub mod codex_exec;
-pub mod codex_rpc;
 pub mod compaction;
 pub mod crash;
-pub mod daemon;
 #[cfg(feature = "voice")]
 pub mod devices;
 pub mod gate;
