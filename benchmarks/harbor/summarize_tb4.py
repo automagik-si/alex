@@ -44,6 +44,10 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
     cap_counts: Counter[str] = Counter()
     exc_counts: Counter[str] = Counter()
     edit_totals: Counter[str] = Counter()
+    incident_totals: Counter[str] = Counter()
+    incident_by_kind: Counter[str] = Counter()
+    time_totals: Counter[str] = Counter()
+    recovery_totals: Counter[str] = Counter()
     kv_hits: list[float] = []
     wall_secs: list[float] = []
     turns_list: list[int] = []
@@ -115,6 +119,28 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
                 if isinstance(v, int):
                     edit_totals[k] += v
 
+        tb = rep.get("time_breakdown")
+        if isinstance(tb, dict):
+            for k, v in tb.items():
+                if isinstance(v, int):
+                    time_totals[k] += v
+
+        inc = rep.get("incident_stats")
+        if isinstance(inc, dict):
+            for k in ("total_retries", "recovered_turns", "fatal_incidents", "total_outage_ms"):
+                v = inc.get(k)
+                if isinstance(v, int):
+                    incident_totals[k] += v
+            for k, v in (inc.get("by_kind") or {}).items():
+                if isinstance(v, int):
+                    incident_by_kind[k] += v
+
+        rec = rep.get("recovery_stats")
+        if isinstance(rec, dict):
+            for k, v in rec.items():
+                if isinstance(v, int):
+                    recovery_totals[k] += v
+
         trials.append(
             {
                 "trial": trial_dir.name,
@@ -177,6 +203,9 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
         "cap_exit_reasons": dict(cap_counts),
         "exception_counts": dict(exc_counts),
         "edit_stats_totals": dict(edit_totals),
+        "time_breakdown_ms": dict(time_totals),
+        "incident_stats_totals": {**dict(incident_totals), "by_kind": dict(incident_by_kind)} if incident_totals else {},
+        "recovery_stats_totals": dict(recovery_totals),
         "receipt_sha256": manifest_hasher.hexdigest(),
         "receipt_files_hashed": len(receipt_manifest),
         "trials": trials,
@@ -227,6 +256,18 @@ def main() -> None:
         print(f"Exceptions:      {summary['exception_counts']}")
     if summary["edit_stats_totals"]:
         print(f"Edit Stats:      {summary['edit_stats_totals']}")
+    if summary["time_breakdown_ms"]:
+        tb = summary["time_breakdown_ms"]
+        print(
+            f"Time Split:      llm={tb.get('llm_wall_ms', 0)/1000:.1f}s "
+            f"tools={tb.get('tool_wall_ms', 0)/1000:.1f}s "
+            f"compact={tb.get('compaction_wall_ms', 0)/1000:.1f}s "
+            f"outage={tb.get('retry_outage_ms', 0)/1000:.1f}s"
+        )
+    if summary["incident_stats_totals"]:
+        print(f"Incidents:       {summary['incident_stats_totals']}")
+    if summary["recovery_stats_totals"]:
+        print(f"Recoveries:      {summary['recovery_stats_totals']}")
     print(
         f"ATIF / Receipt:  {summary['atif_trajectories']}/{summary['total_trials']} ATIF | "
         f"sha256={summary['receipt_sha256']} ({summary['receipt_files_hashed']} files)"

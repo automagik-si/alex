@@ -1582,6 +1582,7 @@ impl CodexRpcServer {
                                     }),
                                 );
                             }
+                            StreamEvent::RetryIncident(_) => {}
                         }
                     });
                     tokio::select! {

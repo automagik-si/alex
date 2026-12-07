@@ -353,6 +353,7 @@ mod tests {
                 e2e_tok_s: 78.0,
                 gateway_headers: Default::default(),
                 transport_retries: 0,
+                ..TurnTiming::default()
             },
             tool_count: 1,
             finish_reason: Some("stop".into()),

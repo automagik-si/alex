@@ -833,7 +833,7 @@ impl Daemon {
                     Some(cur_known),
                     Some(effective_ctx_window),
                     |ev| {
-                        if first_token_ms.is_none() {
+                        if first_token_ms.is_none() && !matches!(ev, StreamEvent::RetryIncident(_)) {
                             first_token_ms = Some(step_started.elapsed().as_millis() as u64);
                         }
                         match ev {

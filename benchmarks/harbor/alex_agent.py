@@ -183,12 +183,21 @@ def convert_alex_session_to_atif(
         for tr in tool_results_by_turn.get(turn, []):
             call_id = str(tr.get("tool_call_id") or "")
             status_word = "ok" if tr.get("ok") else "error"
-            detail = f"{tr.get('name', 'tool')}: {status_word} ({tr.get('output_bytes', 0)} bytes)"
+            meta_bits = [f"{tr.get('output_bytes', 0)} bytes"]
+            if tr.get("wall_ms") is not None:
+                meta_bits.append(f"{tr['wall_ms']}ms")
+            if tr.get("exit_code") is not None:
+                meta_bits.append(f"exit={tr['exit_code']}")
+            if tr.get("timed_out"):
+                meta_bits.append("timed_out")
             if tr.get("match_kind"):
-                detail += f" [match_kind={tr['match_kind']}]"
+                meta_bits.append(f"match_kind={tr['match_kind']}")
             if tr.get("error_class"):
-                detail += f" [error_class={tr['error_class']}]"
-            obs_results.append(ObservationResult(source_call_id=call_id or None, content=detail))
+                meta_bits.append(f"error_class={tr['error_class']}")
+            header = f"{tr.get('name', 'tool')}: {status_word} ({', '.join(meta_bits)})"
+            preview = tr.get("output_preview")
+            content = f"{header}\n{preview}" if isinstance(preview, str) and preview.strip() else header
+            obs_results.append(ObservationResult(source_call_id=call_id or None, content=content))
 
         step_extra: dict[str, Any] = {}
         if kv:
@@ -229,7 +238,20 @@ def convert_alex_session_to_atif(
 
     final_extra: dict[str, Any] = {}
     if report:
-        for k in ("status", "cap_exit_reason", "kv_cache_hit_pct", "kv_thrash_turns", "edit_stats", "wall_ms", "ttft_ms", "decode_tok_s"):
+        for k in (
+            "status",
+            "cap_exit_reason",
+            "kv_cache_hit_pct",
+            "kv_thrash_turns",
+            "edit_stats",
+            "time_breakdown",
+            "incident_stats",
+            "recovery_stats",
+            "tool_stats",
+            "wall_ms",
+            "ttft_ms",
+            "decode_tok_s",
+        ):
             if report.get(k) is not None:
                 final_extra[k] = report[k]
 
@@ -493,6 +515,10 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 "kv_cache_hit_pct": report.get("kv_cache_hit_pct"),
                 "kv_thrash_turns": report.get("kv_thrash_turns"),
                 "edit_stats": report.get("edit_stats"),
+                "time_breakdown": report.get("time_breakdown"),
+                "incident_stats": report.get("incident_stats"),
+                "recovery_stats": report.get("recovery_stats"),
+                "tool_stats": report.get("tool_stats"),
             }
         elif trajectory is not None and trajectory.final_metrics is not None:
             fm = trajectory.final_metrics
