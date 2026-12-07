@@ -85,7 +85,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Build release binaries (native)
         if: ${{ !matrix.musl }}
