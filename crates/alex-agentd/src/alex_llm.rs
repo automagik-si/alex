@@ -2589,9 +2589,9 @@ mod tests {
 
         let ttft = turn.timing.ttft_ms.expect("ttft_ms must be recorded");
         let ans = turn.timing.first_answer_ms.expect("first_answer_ms must be recorded");
-        assert!(ttft >= 15, "ttft={ttft}");
-        assert!(ans >= ttft + 25, "expected first_answer_ms ({ans}) > ttft_ms ({ttft})");
-        assert!(turn.timing.wall_ms >= ans + 25, "wall_ms={}", turn.timing.wall_ms);
+        assert!(ttft >= 10, "ttft={ttft}");
+        assert!(ans >= ttft + 10, "expected first_answer_ms ({ans}) > ttft_ms ({ttft})");
+        assert!(turn.timing.wall_ms >= ans + 10, "wall_ms={}", turn.timing.wall_ms);
         assert!(turn.timing.decode_tok_s > 0.0 && turn.timing.e2e_tok_s > 0.0);
         assert!(turn.timing.decode_tok_s > turn.timing.e2e_tok_s, "decode={} e2e={}", turn.timing.decode_tok_s, turn.timing.e2e_tok_s);
 

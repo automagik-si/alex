@@ -109,9 +109,21 @@ pub struct MultiRunStats {
     pub runs: Vec<f64>,
 }
 
+use crate::receipt::{
+    BENCH_RECEIPT_SCHEMA_VERSION, CriticalVeto, TestType, validate_public_receipt_json,
+};
+
+pub const EVAL_SCORER_ID: &str = "alex-bench.eval-http";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReceipt {
     pub schema_version: String,
+    pub test_type: TestType,
+    pub scorer_id: String,
+    pub scorer_version: String,
+    pub harness_version: String,
+    pub eligible: bool,
+    pub critical_vetoes: Vec<CriticalVeto>,
     pub suite: String,
     pub primary_metric: String,
     pub alex_bench_model: String,
@@ -150,6 +162,7 @@ pub struct EvalReceipt {
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     pub wall_ms: u64,
+    pub trace_sha256: String,
     pub raw_jsonl_sha256: String,
     pub raw_run_sha256s: Vec<String>,
 }
@@ -247,8 +260,21 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReceipt> {
         "direct".to_string()
     };
 
+    let mut critical_vetoes = Vec::new();
+    if last.items_completed < last.items_total {
+        critical_vetoes.push(CriticalVeto {
+            id: "incomplete_run".into(),
+            detail: format!("completed {}/{} items", last.items_completed, last.items_total),
+        });
+    }
     let receipt = EvalReceipt {
-        schema_version: "1.1".to_string(),
+        schema_version: BENCH_RECEIPT_SCHEMA_VERSION.to_string(),
+        test_type: TestType::EvalHttp,
+        scorer_id: EVAL_SCORER_ID.to_string(),
+        scorer_version: env!("CARGO_PKG_VERSION").to_string(),
+        harness_version: env!("CARGO_PKG_VERSION").to_string(),
+        eligible: critical_vetoes.is_empty(),
+        critical_vetoes,
         suite: opts.suite.canonical_id().to_string(),
         primary_metric: opts.suite.primary_metric_key().to_string(),
         alex_bench_model: llm.model.clone(),
@@ -281,10 +307,13 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReceipt> {
         completion_tokens: total_usage.completion_tokens,
         reasoning_tokens: total_usage.reasoning_tokens,
         wall_ms: started.elapsed().as_millis() as u64,
+        trace_sha256: last.raw_sha256.clone(),
         raw_jsonl_sha256: last.raw_sha256.clone(),
         raw_run_sha256s: sha_list,
     };
 
+    let receipt_val = serde_json::to_value(&receipt)?;
+    validate_public_receipt_json(&receipt_val)?;
     let receipt_path = opts.out_dir.join("receipt.json");
     std::fs::write(&receipt_path, serde_json::to_string_pretty(&receipt)? + "\n")
         .with_context(|| format!("writing {}", receipt_path.display()))?;

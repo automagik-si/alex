@@ -90,7 +90,7 @@ pub fn load(root: &Path, suite_id: &str) -> Result<Registry> {
     let bytes = std::fs::read(&suite_path).with_context(|| format!("reading {}", suite_path.display()))?;
     let suite: Suite = strict_parse(&bytes, &suite_path.display().to_string())?;
     let suite_sha256 = sha256_hex(&bytes);
-    ensure!(suite.suite_format == SUITE_FORMAT, "suite format {}", suite.suite_format);
+    ensure!(is_supported_suite_format(&suite.suite_format), "suite format {}", suite.suite_format);
     ensure!(suite.suite_id == suite_id, "suite file names {}", suite.suite_id);
 
     let mut task_refs: Vec<TaskRef> = suite.tasks.iter().map(|t| t.task.clone()).collect();
@@ -155,12 +155,16 @@ pub fn load(root: &Path, suite_id: &str) -> Result<Registry> {
 }
 
 fn verify_task(def: &TaskDef, r: &TaskRef) -> Result<()> {
-    ensure!(def.task_format == TASK_FORMAT, "{r}: task format {}", def.task_format);
+    ensure!(is_supported_task_format(&def.task_format), "{r}: task format {}", def.task_format);
     ensure!(def.task_id == r.id && def.version == r.version, "{r}: task.json names {}@{}", def.task_id, def.version);
-    // Each scorer revision this binary carries, with its own veto and check tables.
-    let (critical, mandatory): (&[&str], &[&str]) = if def.scorer == (ScorerRef { id: SCORER_ID.into(), version: SCORER_VERSION.into() }) {
+    // Each scorer revision this binary carries (canonical alex-bench.* + legacy rth-bench.* compat).
+    let is_text = (def.scorer.id == SCORER_ID && def.scorer.version == SCORER_VERSION)
+        || (def.scorer.id == crate::scorer::LEGACY_SCORER_ID && def.scorer.version == "0.1.0");
+    let is_audio = (def.scorer.id == crate::audio::SCORER_ID && def.scorer.version == crate::audio::SCORER_VERSION)
+        || (def.scorer.id == crate::audio::LEGACY_SCORER_ID && def.scorer.version == "0.1.0");
+    let (critical, mandatory): (&[&str], &[&str]) = if is_text {
         (CRITICAL, MANDATORY)
-    } else if def.scorer == (ScorerRef { id: crate::audio::SCORER_ID.into(), version: crate::audio::SCORER_VERSION.into() }) {
+    } else if is_audio {
         (crate::audio::CRITICAL, crate::audio::MANDATORY)
     } else {
         bail!(
@@ -182,7 +186,7 @@ fn verify_task(def: &TaskDef, r: &TaskRef) -> Result<()> {
 
 /// Structural checks a typed parse cannot express: names resolve, ops are well formed.
 pub fn validate_fixture(fx: &Fixture, task: &TaskDef) -> Result<()> {
-    ensure!(fx.fixture_format == FIXTURE_FORMAT, "fixture format {}", fx.fixture_format);
+    ensure!(is_supported_fixture_format(&fx.fixture_format), "fixture format {}", fx.fixture_format);
     ensure!(fx.feed_mode == "paced_causal", "feed mode {} not supported by this runner", fx.feed_mode);
     let mut labels: HashSet<&str> = HashSet::new();
     let mut requests: HashSet<&str> = HashSet::new();
@@ -232,7 +236,8 @@ pub fn validate_fixture(fx: &Fixture, task: &TaskDef) -> Result<()> {
         }
     }
     ensure!(reactive == fx.reactive, "reactive flag is {} but triggers say {reactive}", fx.reactive);
-    let audio_scored = task.scorer.id == crate::audio::SCORER_ID;
+    let audio_scored = task.scorer.id == crate::audio::SCORER_ID
+        || task.scorer.id == crate::audio::LEGACY_SCORER_ID;
     let audio_ops = fx.steps.iter().any(|s| matches!(s.op, Op::UserAudio { .. } | Op::Speaker {} | Op::BargeIn { .. }));
     ensure!(!audio_ops || audio_scored, "audio ops need the audio scorer");
     ensure!(!fx.expect.flush || fx.steps.iter().any(|s| matches!(s.op, Op::BargeIn { .. })), "expect.flush needs a barge_in step");

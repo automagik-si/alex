@@ -96,14 +96,17 @@ alex logout
 
 | Path | Role |
 |---|---|
-| `crates/alex-harness` | Primary Core CLI & runtime binary (`alex`), agent loop, tools, `SYSTEM.md` & `.alex/tasks/*.md`, compaction, `EconomicsLedger`, session telemetry (`--features voice` opt-in for live audio host modules) |
+| `crates/alex-harness` | Pure substrate-agnostic Core CLI & runtime (`alex`, ~8.7 MiB): agent loop, tools, `SYSTEM.md` & `.alex/tasks/*.md`, compaction, `EconomicsLedger`, Ed25519 plugin loader & KV-safe meta-tool bridge |
 | `crates/alex-tui` | Codex-grade inline Ratatui TUI (native scrollback, `@file` fuzzy picker, `/model`, `/thinking`, `/fast`) |
 | `crates/alex-agentd` | Shared `alex_llm` OpenAI-compatible HTTP/SSE client & canonical model catalog, Automagik ID device auth (`auth.rs`), SHA-256 self-updater, content-addressed `media.rs`, and persistent guest daemon |
 | `crates/alex-protocol` | Wire protocol v2, monotonic stamped `Envelope`, additive events |
-| `crates/alex-voice` | Device-independent voice core (`PlayQueue`, `SpeechOwner`, VAD, resampler, WAV) — target for `plugins/voice/` |
-| `crates/alex-bench` | Concurrent `Alex-Bench` eval runner (`eval.rs`) + deterministic voice-contract scorer — target for `plugins/bench/` |
-| `crates/alex-deploy` | Legacy pre-Arca microVM deployment controller (opt-in `--features legacy-microvm`; retiring when `plugins/sandbox/` lands) |
+| `crates/alex-voice` | Pure-Rust device-independent voice DSP core (`PlayQueue`, `SpeechOwner`, VAD, echo monitor, resampler, WAV) shared by `plugins/voice` and `plugins/bench` |
 | `plugins/mcp` | Zero-config Ask-to-Pair MCP v2 plugin (`alex-mcp` on `rmcp 3.12`, SEP-2575 stateless + SEP-2549 cache + delimiter-aware partial tool disclosure) |
+| `plugins/sandbox` | Two-tier sandbox plugin (`alex-sandbox`): 0ms OS guardrails (`bwrap`/Seatbelt) + Arca-compatible portable Living Box `export`/`import` with fail-closed secret hygiene |
+| `plugins/serve` | Server plugin (`alex-serve`): `alex daemon` & `alex app-server` (HTTP/SSE `/v1/*`, Anthropic `/v1/messages`, Codex JSON-RPC 2.0, Coworker & Fractal CX hosting) |
+| `plugins/bridges` | External CLI proxy plugin (`alex-bridges`): ephemeral local proxies for `alex codex` and `alex claude` |
+| `plugins/voice` | Live audio plugin (`alex-voice`): `cpal`/macOS VPIO capture & playout, duplex host bridge (`POST /v1/task`), and async disposable `task` callback delegation |
+| `plugins/bench` | Unified `Alex-Bench` scientific evaluator plugin (`alex-bench`): concurrent HTTP evals, deterministic voice/text contract scorers, `bench_receipt_v1` v2.0 & fail-closed privacy gate |
 | `plugins/alex-harness-dsh` | Automagik / DSH UI plugin (Presence, Mind, 5-Lane Trajectory, Events, Setup, Capabilities) |
 | `benchmarks/harbor` | Harbor 0.28+ Terminal-Bench 4 adapter, `summarize_tb4.py`, and canonical zero-word-list `final_answer_slop.py` v2 |
 
@@ -111,7 +114,6 @@ alex logout
 
 ```bash
 cargo check --workspace --all-targets
-cargo check -p alex-harness --features voice --all-targets
 cargo test --workspace
 ```
 

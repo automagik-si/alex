@@ -14,8 +14,8 @@ use crate::stats::{Summary, summarize};
 use crate::timeline::Rec;
 use crate::util::write_new;
 
-pub const SCORECARD_FORMAT: &str = "rth-bench.scorecard/v1";
-pub const MANIFEST_FORMAT: &str = "rth-bench.run-manifest/v1";
+pub const SCORECARD_FORMAT: &str = "alex-bench.scorecard/v2";
+pub const MANIFEST_FORMAT: &str = "alex-bench.run-manifest/v2";
 
 /// Backend capabilities, from the agent's own boot line in its journal. `None` = unknown,
 /// which is never treated as supported.
