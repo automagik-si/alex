@@ -1,6 +1,6 @@
 # RFC 0001: Alex Core & Monorepo Plugins Architecture (*Corpo Leve*)
 
-- **Status:** Accepted (`2026-12-07`) — aligned across Alex Harness, Arca, and Alexandria (`Alex-Bench`)
+- **Status:** Implemented on `dev` (`2026-12-07`, PRs #22–#29) — Core (`8.7 MiB`) + all 6 official plugins (`mcp`, `sandbox`, `serve`, `bridges`, `voice`, `bench`) + unified `~/.alex/` + `X-Alex-Capabilities` aligned across Alex Harness, Arca, and Alexandria (`Alex-Bench`)
 - **Repository:** `automagik-si/alex` (`dev`)
 - **Philosophy:** Small, substrate-agnostic Rust Core (`~19k LOC`, ~8–10 MiB static binary) + monorepo `plugins/` + **progressive / partial disclosure everywhere** (`--help`, `.alex/tasks/*.md`, MCP v2 tools, auto-unlockable plugins). Delete only code with zero remaining purpose.
 
