@@ -252,38 +252,34 @@ def summarize_jobs(
 
     # Collect trials first so optional `--merge-retries` deduplicates cleanly by task_name
     # BEFORE accumulating counts, tokens, receipt_sha256, economics, and Final-Answer Unslop!
-    raw_entries: list[tuple[Path, str, Path, dict[str, Any], dict[str, Any], str]] = []
+    raw_entries: list[tuple[float, Path, str, Path, dict[str, Any], dict[str, Any], str]] = []
     for job_dir in job_dirs:
         if not job_dir.is_dir():
             continue
         prefix = f"{job_dir.name}/" if len(job_dirs) > 1 else ""
-        candidates: list[tuple[float, str, Path, Path]] = []
-        for trial_dir in (p for p in job_dir.iterdir() if p.is_dir()):
+        for trial_dir in sorted(p for p in job_dir.iterdir() if p.is_dir()):
             res_path = trial_dir / "result.json"
             if not res_path.is_file():
                 continue
-            candidates.append((res_path.stat().st_mtime, trial_dir.name, trial_dir, res_path))
-        # Within a job dir, process chronologically when merging retries, or alphabetically otherwise.
-        if merge_retries:
-            candidates.sort(key=lambda item: (item[0], item[1]))
-        else:
-            candidates.sort(key=lambda item: item[1])
-        for _, _, trial_dir, res_path in candidates:
+            mtime = res_path.stat().st_mtime
             res = json.loads(res_path.read_text(encoding="utf-8"))
             rep_path = trial_dir / "agent" / "alex-report.json"
             rep: dict[str, Any] = {}
             if rep_path.is_file():
                 rep = json.loads(rep_path.read_text(encoding="utf-8"))
             task_name = str(res.get("task_name") or trial_dir.name)
-            raw_entries.append((trial_dir, prefix, res_path, res, rep, task_name))
+            raw_entries.append((mtime, trial_dir, prefix, res_path, res, rep, task_name))
 
     if merge_retries:
-        selected_by_task: dict[str, tuple[Path, str, Path, dict[str, Any], dict[str, Any], str]] = {}
+        # Sort globally across ALL job directories chronologically by result.json mtime so
+        # CLI argument ordering never misclassifies a newer retry as older than an infra failure.
+        raw_entries.sort(key=lambda item: (item[0], item[2], item[1].name))
+        selected_by_task: dict[str, tuple[float, Path, str, Path, dict[str, Any], dict[str, Any], str]] = {}
         task_order: list[str] = []
         for entry in raw_entries:
-            trial_dir, prefix, _res_path, res, rep, task_name = entry
+            _mtime, trial_dir, prefix, _res_path, res, rep, task_name = entry
             if task_name in selected_by_task:
-                prev_dir, prev_prefix, _, prev_res, prev_rep, _ = selected_by_task[task_name]
+                _, prev_dir, prev_prefix, _, prev_res, prev_rep, _ = selected_by_task[task_name]
                 if not allow_overwrite_completed and not _is_infra_or_env_failure(prev_res, prev_rep):
                     prev_status = prev_rep.get("status") or "unknown"
                     raise ValueError(
@@ -308,7 +304,7 @@ def summarize_jobs(
     else:
         active_entries = raw_entries
 
-    for trial_dir, prefix, res_path, res, rep, _task_name in active_entries:
+    for _mtime, trial_dir, prefix, res_path, res, rep, _task_name in active_entries:
         receipt_manifest.append((f"{prefix}{trial_dir.name}/result.json", _sha256_file(res_path)))
 
         rep_path = trial_dir / "agent" / "alex-report.json"
@@ -697,7 +693,8 @@ def build_alexandria_receipt(
     )
 
     critical_vetoes: list[dict[str, str]] = []
-    if int(summary.get("total_trials") or 0) == 0:
+    total_trials = int(summary.get("total_trials") or 0)
+    if total_trials == 0:
         critical_vetoes.append({"id": "empty_run", "detail": "zero Harbor trials found"})
     if len(models_map) > 1:
         critical_vetoes.append(
@@ -706,25 +703,40 @@ def build_alexandria_receipt(
                 "detail": f"refusing to mix multiple model aliases in one eligible receipt: {sorted(models_map.keys())}",
             }
         )
-    elif top_model == "unknown":
+    attributed_trials = sum(int(v) for v in models_map.values())
+    if total_trials > 0 and (top_model == "unknown" or attributed_trials < total_trials):
+        missing_n = total_trials - attributed_trials
         critical_vetoes.append(
             {
                 "id": "missing_model_pin",
-                "detail": "no trial reported an immutable model alias",
+                "detail": f"{missing_n}/{total_trials} trials lack immutable model attribution",
             }
         )
 
+    trials_list = summary.get("trials") or []
     status_counts = summary.get("status_counts") or {}
     llm_error_n = int(status_counts.get("llm_error") or 0)
     env_errors_n = int(summary.get("env_errors") or 0)
+    exc_trials_n = sum(1 for t in trials_list if t.get("exception_type"))
+    missing_reward_n = sum(1 for t in trials_list if t.get("reward") is None)
+    unknown_status_n = int(status_counts.get("unknown") or 0)
     fatal_incidents_n = int((summary.get("incident_stats_totals") or {}).get("fatal_incidents") or 0)
-    if env_errors_n > 0 or llm_error_n > 0 or fatal_incidents_n > 0:
+    if (
+        env_errors_n > 0
+        or exc_trials_n > 0
+        or missing_reward_n > 0
+        or llm_error_n > 0
+        or unknown_status_n > 0
+        or fatal_incidents_n > 0
+    ):
         critical_vetoes.append(
             {
                 "id": "unresolved_infra_errors",
                 "detail": (
-                    f"env_errors={env_errors_n}, llm_error={llm_error_n}, "
-                    f"fatal_incidents={fatal_incidents_n}; retry infra failures and merge cleanly"
+                    f"env_errors={env_errors_n}, exceptions={exc_trials_n}, "
+                    f"missing_reward={missing_reward_n}, llm_error={llm_error_n}, "
+                    f"unknown_status={unknown_status_n}, fatal_incidents={fatal_incidents_n}; "
+                    "retry infra failures and merge cleanly"
                 ),
             }
         )

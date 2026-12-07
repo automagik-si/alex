@@ -25,9 +25,10 @@ def _write_trial(
     task_name: str,
     reward: float | None,
     status: str = "completed",
-    model: str = "alex-bench-nvfp4",
+    model: str | None = "alex-bench-nvfp4",
     exception_type: str | None = None,
     final_answer: str = "Verified implementation and unit tests.",
+    mtime: float | None = None,
 ) -> None:
     td = job_dir / trial_name
     (td / "agent").mkdir(parents=True, exist_ok=True)
@@ -36,10 +37,12 @@ def _write_trial(
         res["verifier_result"] = {"rewards": {"reward": reward}}
     if exception_type is not None:
         res["exception_info"] = {"exception_type": exception_type}
-    (td / "result.json").write_text(json.dumps(res), encoding="utf-8")
-    rep = {
+    res_path = td / "result.json"
+    res_path.write_text(json.dumps(res), encoding="utf-8")
+    if mtime is not None:
+        os.utime(res_path, (mtime, mtime))
+    rep: dict[str, object] = {
         "status": status,
-        "model": model,
         "thinking": "high",
         "turns": 4,
         "wall_ms": 5000,
@@ -54,6 +57,8 @@ def _write_trial(
             "reasoning_tokens": 80,
         },
     }
+    if model is not None:
+        rep["model"] = model
     (td / "agent" / "alex-report.json").write_text(json.dumps(rep), encoding="utf-8")
 
 
@@ -187,6 +192,67 @@ class TestSummarizeTb4ReceiptV2(unittest.TestCase):
             veto_ids = {v["id"] for v in receipt["critical_vetoes"]}
             self.assertIn("mixed_models", veto_ids)
             self.assertIn("unresolved_infra_errors", veto_ids)
+
+    def test_merge_retries_sorts_chronologically_across_job_dirs_regardless_of_cli_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_job = root / "cpu63"
+            new_retry = root / "retry1"
+            _write_trial(
+                old_job,
+                "t1__old",
+                task_name="ks-solver-cpp",
+                reward=0.0,
+                status="llm_error",
+                mtime=1_700_000_100.0,
+            )
+            _write_trial(
+                new_retry,
+                "t1__new",
+                task_name="ks-solver-cpp",
+                reward=1.0,
+                status="completed",
+                mtime=1_700_000_900.0,
+            )
+            # Pass newer retry directory BEFORE older failure directory on CLI!
+            summary = summarize_jobs([new_retry, old_job], merge_retries=True)
+            self.assertEqual(summary["total_trials"], 1)
+            self.assertEqual(summary["passed"], 1)
+            self.assertEqual(len(summary["superseded_infra_retries"]), 1)
+
+    def test_vetoes_verifier_exception_and_partial_missing_model_attribution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            j1 = root / "partial"
+            # Trial 1: completed report, but VerifierTimeoutError with reward=None!
+            _write_trial(
+                j1,
+                "t1",
+                task_name="task-a",
+                reward=None,
+                status="completed",
+                model="alex-bench-nvfp4",
+                exception_type="VerifierTimeoutError",
+            )
+            # Trial 2: missing model attribution!
+            _write_trial(
+                j1,
+                "t2",
+                task_name="task-b",
+                reward=1.0,
+                status="completed",
+                model=None,
+            )
+            summary = summarize_jobs([j1])
+            receipt = build_alexandria_receipt(
+                summary,
+                dataset="terminal-bench/terminal-bench@4",
+                harness_version="0.5.0",
+            )
+            self.assertFalse(receipt["eligible"])
+            veto_ids = {v["id"] for v in receipt["critical_vetoes"]}
+            self.assertIn("unresolved_infra_errors", veto_ids)
+            self.assertIn("missing_model_pin", veto_ids)
 
 
 if __name__ == "__main__":
