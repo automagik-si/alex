@@ -777,7 +777,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 alex_speed: Some(if opts.fast { "fast" } else { "standard" }),
                 context_budget_hint: Some(
                     opts.single_window_budget
-                        .map(|(soft, _)| soft)
+                        .map(|(_, hard)| hard as u64)
                         .unwrap_or(effective_ctx_window as u64),
                 ),
                 replay_after_deltas: true,
@@ -3759,6 +3759,7 @@ mod tests {
             let h2_low = h2.to_ascii_lowercase();
             assert!(h2_low.contains("x-alex-role: subagent"), "{h2}");
             assert!(h2_low.contains("x-alex-parent-session-id: task-e2e"), "{h2}");
+            assert!(h2_low.contains("x-alex-context-budget: 65536"), "{h2}");
             assert_eq!(b2["model"], "alex-swarm", "parent `alex` must route worker to `alex-swarm`");
             let err_body = r#"{"error":{"message":"model alex-swarm not found for key"}}"#;
             let resp_404 = format!(

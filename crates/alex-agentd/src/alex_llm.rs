@@ -249,7 +249,8 @@ pub struct StreamTurnOpts {
     pub alex_role: Option<&'static str>,
     /// Speed tier mode (`X-Alex-Speed`: `"fast"` or `"standard"`).
     pub alex_speed: Option<&'static str>,
-    /// Context window hint (`X-Alex-Context-Budget`: e.g. `49152` on workers, `131072` on parent).
+    /// Hard context ceiling hint (`X-Alex-Context-Budget`: e.g. `65536` on disposable workers, `131072` on parent)
+    /// so edge clamping never starves the 16K handoff room past the local `49152` soft wrap-up trigger.
     pub context_budget_hint: Option<u64>,
     /// When `true` (headless agent loop), mid-stream drops and incomplete streams (no `finish_reason`
     /// and no `[DONE]`) are replayed cleanly within the retry budget. When `false` (`alex-agentd`
@@ -2677,7 +2678,7 @@ mod tests {
             assert!(head.contains("x-alex-parent-session-id: parent-0"), "missing parent header:\n{head}");
             assert!(head.contains("x-alex-role: subagent"), "missing role header:\n{head}");
             assert!(head.contains("x-alex-speed: fast"), "missing speed header:\n{head}");
-            assert!(head.contains("x-alex-context-budget: 49152"), "missing budget header:\n{head}");
+            assert!(head.contains("x-alex-context-budget: 65536"), "missing budget header:\n{head}");
 
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n";
             let resp = format!(
@@ -2694,7 +2695,7 @@ mod tests {
             parent_session_id: Some("parent-0".into()),
             alex_role: Some("subagent"),
             alex_speed: Some("fast"),
-            context_budget_hint: Some(WORKER_SOFT_CONTEXT_BUDGET),
+            context_budget_hint: Some(WORKER_HARD_CONTEXT_WINDOW as u64),
             ..StreamTurnOpts::default()
         };
         let res = client
