@@ -26,7 +26,7 @@ use crate::prompt::{
     PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt, build_worker_system_prompt,
     format_user_turn_with_context,
 };
-use crate::session_log::{OrchestrationStats, SessionLog};
+use crate::session_log::{EditStats, OrchestrationStats, SessionLog, TurnKvMetrics};
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
 use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
@@ -74,6 +74,16 @@ pub struct TurnLatency {
     pub first_answer_ms: Option<u64>,
     pub decode_tok_s: f64,
     pub e2e_tok_s: f64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_hit_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_kv_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub compacted_before_turn: bool,
     pub completion_tokens: u64,
     pub reasoning_tokens: u64,
     #[serde(default, skip_serializing_if = "GatewayHeaders::is_empty")]
@@ -84,6 +94,8 @@ pub struct TurnLatency {
 pub struct RunReport {
     pub run_id: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_exit_reason: Option<String>,
     pub model: String,
     pub base_url: String,
     pub thinking: String,
@@ -95,6 +107,10 @@ pub struct RunReport {
     pub first_answer_ms: Option<u64>,
     pub decode_tok_s: f64,
     pub e2e_tok_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_hit_pct: Option<f64>,
+    #[serde(default)]
+    pub kv_thrash_turns: u64,
     #[serde(default, skip_serializing_if = "GatewayHeaders::is_empty")]
     pub gateway_headers: GatewayHeaders,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +119,8 @@ pub struct RunReport {
     pub final_reasoning: Option<String>,
     pub usage: TokenUsage,
     pub orchestration: OrchestrationStats,
+    #[serde(default, skip_serializing_if = "EditStats::is_empty")]
+    pub edit_stats: EditStats,
     pub visual_qc_passed: bool,
     #[serde(default)]
     pub gate_checked: bool,
@@ -195,8 +213,11 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
     let wall_ms = started.elapsed().as_millis() as u64;
     let (ttft_ms, first_answer_ms, decode_tok_s, e2e_tok_s, gateway_headers) =
         summarize_run_latency(&outcome.turn_latencies, &outcome.usage, wall_ms);
+    let kv_cache_hit_pct = compute_overall_kv_hit_pct(&outcome.usage);
+    let cap_exit_reason = cap_exit_reason_for_status(&outcome.status);
     session_log.record_summary(
         &outcome.status,
+        cap_exit_reason.as_deref(),
         outcome.turns,
         wall_ms,
         ttft_ms,
@@ -205,12 +226,16 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         e2e_tok_s,
         &gateway_headers,
         &outcome.usage,
+        kv_cache_hit_pct,
+        outcome.kv_thrash_turns,
+        &outcome.edit_stats,
         &outcome.orch,
     );
 
     let report = RunReport {
         run_id: cfg.run_id,
         status: outcome.status,
+        cap_exit_reason,
         model: cfg.llm.model,
         base_url: cfg.llm.base_url,
         thinking: cfg.llm.thinking.as_str().to_string(),
@@ -220,12 +245,15 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         first_answer_ms,
         decode_tok_s,
         e2e_tok_s,
+        kv_cache_hit_pct,
+        kv_thrash_turns: outcome.kv_thrash_turns,
         gateway_headers,
         turn_latencies: outcome.turn_latencies,
         final_answer: outcome.final_answer,
         final_reasoning: outcome.final_reasoning,
         usage: outcome.usage,
         orchestration: outcome.orch,
+        edit_stats: outcome.edit_stats,
         visual_qc_passed: outcome.visual_qc_passed,
         gate_checked: outcome.gate_checked,
         gate_blocks: outcome.gate_blocks,
@@ -241,6 +269,55 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
     };
     view.on_run_end(&report);
     Ok(report)
+}
+
+fn compute_overall_kv_hit_pct(usage: &TokenUsage) -> Option<f64> {
+    if usage.prompt_tokens == 0 {
+        return None;
+    }
+    Some(((usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+fn cap_exit_reason_for_status(status: &str) -> Option<String> {
+    if status == "completed" {
+        None
+    } else {
+        Some(status.to_string())
+    }
+}
+
+/// Compute per-turn actual vs predicted KV-cache hit rate `(N - delta) / N` (Lab Job 37 P0-1).
+/// A non-compacted turn whose actual hit rate trails predicted by >5 percentage points flags `kv_thrash`.
+fn compute_turn_kv_metrics(
+    usage: &TokenUsage,
+    prev_prefix_tokens: Option<u64>,
+    compacted_before_turn: bool,
+) -> TurnKvMetrics {
+    let kv_hit_pct = compute_overall_kv_hit_pct(usage);
+    let predicted_kv_hit_pct = if !compacted_before_turn {
+        prev_prefix_tokens.and_then(|prev| {
+            if prev > 0 && usage.prompt_tokens > 0 {
+                let expected_cached = prev.min(usage.prompt_tokens);
+                Some(((expected_cached as f64 / usage.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let kv_thrash = match (kv_hit_pct, predicted_kv_hit_pct) {
+        (Some(actual), Some(pred)) if !compacted_before_turn => actual + 5.0 < pred,
+        _ => false,
+    };
+    TurnKvMetrics {
+        prompt_tokens: usage.prompt_tokens,
+        cached_tokens: usage.cached_tokens,
+        kv_hit_pct,
+        predicted_kv_hit_pct,
+        compacted_before_turn,
+        kv_thrash,
+    }
 }
 
 fn summarize_run_latency(
@@ -290,6 +367,8 @@ pub(crate) struct LoopOutcome {
     pub final_reasoning: Option<String>,
     pub usage: TokenUsage,
     pub orch: OrchestrationStats,
+    pub edit_stats: EditStats,
+    pub kv_thrash_turns: u64,
     pub visual_qc_passed: bool,
     pub gate_checked: bool,
     pub gate_blocks: u64,
@@ -335,6 +414,9 @@ pub(crate) fn run_loop_on_messages<'a>(
 
     let mut total_usage = TokenUsage::default();
     let mut orch = OrchestrationStats::default();
+    let mut edit_stats = EditStats::default();
+    let mut kv_thrash_turns: u64 = 0;
+    let mut prev_prefix_tokens: Option<u64> = None;
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
     let mut verifier = VerifierState::new(opts.verifier.clone());
     let mut turn_guard = TurnGuardState::default();
@@ -350,11 +432,14 @@ pub(crate) fn run_loop_on_messages<'a>(
 
     for turn in 1..=opts.max_turns {
         turns = turn;
+        let mut compacted_before_turn = false;
 
         // Enforce live image working-set cap (>8 PNGs or >20% window -> keep 3 newest).
         let folded_imgs = enforce_image_working_set(messages, effective_ctx_window);
         if folded_imgs > 0 {
             *known_input_tokens = estimate_messages_tokens(messages, &tools);
+            compacted_before_turn = true;
+            prev_prefix_tokens = None;
         }
 
         // Proactive context management: stay 100% append-only below 78% of context window
@@ -376,6 +461,8 @@ pub(crate) fn run_loop_on_messages<'a>(
             let est_after = estimate_messages_tokens(messages, &tools);
             if est_after < est_before || messages.len() < before_msgs {
                 *known_input_tokens = est_after;
+                compacted_before_turn = true;
+                prev_prefix_tokens = None;
                 opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
                 log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len());
             }
@@ -443,6 +530,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                         .await;
                         let after_tokens = estimate_messages_tokens(messages, &tools);
                         *known_input_tokens = after_tokens;
+                        compacted_before_turn = true;
+                        prev_prefix_tokens = None;
                         opts.view.on_compaction(
                             &opts.agent_label,
                             turn,
@@ -461,6 +550,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                         if stubbed > 0 {
                             tried_media_degrade = true;
                             media_degraded = true;
+                            compacted_before_turn = true;
+                            prev_prefix_tokens = None;
                             log.write_record(&json!({
                                 "type": "media_degraded",
                                 "ts_utc_ms": utc_ms(),
@@ -492,9 +583,15 @@ pub(crate) fn run_loop_on_messages<'a>(
         };
         transport_retries = transport_retries.saturating_add(result.timing.transport_retries);
 
-        // Ground-truth token accounting for next turn's dynamic max_tokens clamping.
+        // Ground-truth token accounting for next turn's dynamic max_tokens clamping & KV telemetry.
+        let kv_metrics = compute_turn_kv_metrics(&result.usage, prev_prefix_tokens, compacted_before_turn);
+        if kv_metrics.kv_thrash {
+            kv_thrash_turns += 1;
+        }
         if result.usage.prompt_tokens > 0 {
-            *known_input_tokens = result.usage.prompt_tokens.saturating_add(result.usage.completion_tokens);
+            let next_prefix = result.usage.prompt_tokens.saturating_add(result.usage.completion_tokens);
+            *known_input_tokens = next_prefix;
+            prev_prefix_tokens = Some(next_prefix);
         }
 
         opts.view.on_turn_end(
@@ -516,6 +613,11 @@ pub(crate) fn run_loop_on_messages<'a>(
             first_answer_ms: result.timing.first_answer_ms,
             decode_tok_s: result.timing.decode_tok_s,
             e2e_tok_s: result.timing.e2e_tok_s,
+            prompt_tokens: kv_metrics.prompt_tokens,
+            cached_tokens: kv_metrics.cached_tokens,
+            kv_hit_pct: kv_metrics.kv_hit_pct,
+            predicted_kv_hit_pct: kv_metrics.predicted_kv_hit_pct,
+            compacted_before_turn: kv_metrics.compacted_before_turn,
             completion_tokens: result.usage.completion_tokens,
             reasoning_tokens: result.usage.reasoning_tokens,
             gateway_headers: result.timing.gateway_headers.clone(),
@@ -529,11 +631,34 @@ pub(crate) fn run_loop_on_messages<'a>(
             &result.tool_calls,
             &result.usage,
             &result.timing,
+            &kv_metrics,
             result.finish_reason.as_deref(),
         );
 
         let verdict = classify_turn(&result);
         let recovery = turn_guard.decide(verdict, client.config.thinking);
+
+        if let RecoveryAction::Exhausted {
+            status: exhausted_status,
+            keep_assistant_turn,
+        } = recovery
+        {
+            log.write_record(&json!({
+                "type": "turn_recovery_exhausted",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "status": exhausted_status,
+            }));
+            if keep_assistant_turn {
+                final_answer = result.content.clone();
+                final_reasoning = result.reasoning_content.clone();
+                messages.push(result.into_assistant_message());
+            } else {
+                final_reasoning = result.reasoning_content.clone();
+            }
+            status = exhausted_status.to_string();
+            break;
+        }
 
         if let RecoveryAction::SteerAndContinue {
             keep_assistant_turn,
@@ -553,6 +678,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 final_answer = result.content.clone();
                 final_reasoning = result.reasoning_content.clone();
                 messages.push(result.into_assistant_message());
+            } else if result.usage.prompt_tokens > 0 {
+                // Discarded assistant turn did not enter `messages`; keep only the prior prompt prefix.
+                prev_prefix_tokens = Some(result.usage.prompt_tokens);
             }
             messages.push(ChatMessage::user_text(user_nudge));
             if turn == opts.max_turns {
@@ -743,14 +871,10 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
             results
         } else {
-            // Execute file mutations (`write`/`edit`) strictly before shell/read/view calls
-            // in the same turn so `edit(file)` + `bash(realism-bench shot)` never races,
-            // while returning outcomes in the original `tool_calls` order.
-            let mut exec_order: Vec<usize> = (0..tool_calls.len()).collect();
-            exec_order.sort_by_key(|&idx| if matches!(tool_calls[idx].name.as_str(), "write" | "edit") { 0u8 } else { 1u8 });
-            let mut ordered_out: Vec<Option<ToolOutcome>> = vec![None; tool_calls.len()];
-            for idx in exec_order {
-                let tc = &tool_calls[idx];
+            // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
+            // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
+            let mut ordered_out: Vec<(ToolCall, ToolOutcome)> = Vec::with_capacity(tool_calls.len());
+            for tc in tool_calls {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
                 let diff_before = if opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
@@ -760,10 +884,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let t0 = Instant::now();
                 let out = if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
                     turn_guard.stats.truncated_mutating_refusals += 1;
-                    ToolOutcome::err(format!(
-                        "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
-                        tc.name
-                    ))
+                    ToolOutcome::err_with_class(
+                        format!(
+                            "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
+                            tc.name
+                        ),
+                        "truncated_turn",
+                    )
                 } else if tc.name == "spawn_agent" && opts.allow_subagents {
                     execute_spawn_agent(client, tool_ctx.clone(), log.clone(), opts.sem.clone(), opts.view.clone(), &opts.run_id, &opts.workspace, &tc.arguments).await
                 } else {
@@ -794,13 +921,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out[idx] = Some(out);
+                ordered_out.push((tc, out));
             }
-            tool_calls
-                .into_iter()
-                .zip(ordered_out)
-                .map(|(tc, out)| (tc, out.expect("executed")))
-                .collect()
+            ordered_out
         };
 
         // Detect whether workspace source digest changed during this tool batch (invalidates stale verifier PNGs).
@@ -813,8 +936,20 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         for (tc, out) in outcomes {
+            if tc.name == "edit" {
+                edit_stats.record(out.ok, out.match_kind, out.error_class);
+            }
             let png_sha = out.attached_png.as_ref().map(|(_, p)| p.sha256.clone());
-            log.record_tool_result(turn, &tc.id, &tc.name, out.ok, out.output.len(), png_sha.as_deref());
+            log.record_tool_result(
+                turn,
+                &tc.id,
+                &tc.name,
+                out.ok,
+                out.output.len(),
+                png_sha.as_deref(),
+                out.match_kind,
+                out.error_class,
+            );
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
@@ -873,7 +1008,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
     }
 
-    let visual_qc_passed = (!gate.config.enabled || gate.passed) && status != "verifier_rejected";
+    let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
     Ok(LoopOutcome {
         status,
         turns,
@@ -881,6 +1016,8 @@ pub(crate) fn run_loop_on_messages<'a>(
         final_reasoning,
         usage: total_usage,
         orch,
+        edit_stats,
+        kv_thrash_turns,
         visual_qc_passed,
         gate_checked: gate.gate_checked,
         gate_blocks: gate.blocks as u64,
@@ -1046,8 +1183,11 @@ async fn execute_spawn_agent(
                     let wall_ms = elapsed.as_millis() as u64;
                     let (ttft_ms, first_answer_ms, decode_tok_s, e2e_tok_s, gw) =
                         summarize_run_latency(&res.turn_latencies, &res.usage, wall_ms);
+                    let kv_hit = compute_overall_kv_hit_pct(&res.usage);
+                    let cap_reason = cap_exit_reason_for_status(&res.status);
                     sub_log.record_summary(
                         &res.status,
+                        cap_reason.as_deref(),
                         res.turns,
                         wall_ms,
                         ttft_ms,
@@ -1056,6 +1196,9 @@ async fn execute_spawn_agent(
                         e2e_tok_s,
                         &gw,
                         &res.usage,
+                        kv_hit,
+                        res.kv_thrash_turns,
+                        &res.edit_stats,
                         &res.orch,
                     );
                     // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
@@ -1131,6 +1274,8 @@ async fn execute_spawn_agent(
         realism_check_passed: false,
         attached_png: None,
         attached_media: Vec::new(),
+        match_kind: None,
+        error_class: None,
     }
 }
 
@@ -1523,46 +1668,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_turn_executes_file_edits_strictly_before_bash_even_if_emitted_after() {
+    async fn mixed_turn_executes_tools_in_emitted_order() {
         let dir = std::env::temp_dir().join(format!("alex-loop-order-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("val.txt"), "old_value\n").unwrap();
+        std::fs::write(ws.join("src.txt"), "old_value\n").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            // Turn 1: model emits bash(cat val.txt) FIRST and edit(val.txt -> new_value) SECOND in the same turn!
+            // Turn 1: model emits [bash("cp src.txt dst.txt"), edit("dst.txt"), bash("cat dst.txt")] in one turn!
+            // Emitted order MUST run cp -> edit -> cat so dst.txt exists before edit and cat sees new_value!
             let (mut s, _) = listener.accept().await.unwrap();
             let _ = read_body(&mut s).await;
             send_sse(
                 &mut s,
                 concat!(
                     "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
-                    "{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat val.txt\\\"}\"}},",
-                    "{\"index\":1,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"val.txt\\\",\\\"old_text\\\":\\\"old_value\\\",\\\"new_text\\\":\\\"new_value\\\"}\"}}",
+                    "{\"index\":0,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cp src.txt dst.txt\\\"}\"}},",
+                    "{\"index\":1,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"dst.txt\\\",\\\"old_text\\\":\\\"old_value\\\",\\\"new_text\\\":\\\"new_value\\\"}\"}},",
+                    "{\"index\":2,\"id\":\"b2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat dst.txt\\\"}\"}}",
                     "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":20}}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
                     "data: [DONE]\n\n"
                 ),
             )
             .await;
 
-            // Turn 2: assert bash saw `new_value` (edit ran first!) AND tool_call_id order stays [b1, e1]!
+            // Turn 2: assert cp ran before edit, edit succeeded (exact), and cat saw `new_value`!
             let (mut s, _) = listener.accept().await.unwrap();
             let req2 = read_body(&mut s).await;
             let msgs = req2["messages"].as_array().unwrap();
-            let tool_b = &msgs[msgs.len() - 2];
-            let tool_e = &msgs[msgs.len() - 1];
-            assert_eq!(tool_b["tool_call_id"], "b1");
-            assert!(tool_b["content"].as_str().unwrap().contains("new_value"), "bash ran before edit! {tool_b}");
-            assert_eq!(tool_e["tool_call_id"], "e1");
+            let tool_b1 = &msgs[msgs.len() - 3];
+            let tool_e1 = &msgs[msgs.len() - 2];
+            let tool_b2 = &msgs[msgs.len() - 1];
+            assert_eq!(tool_b1["tool_call_id"], "b1");
+            assert!(tool_b1["content"].as_str().unwrap().starts_with("exit_code=0"), "{tool_b1}");
+            assert_eq!(tool_e1["tool_call_id"], "e1");
+            assert!(tool_e1["content"].as_str().unwrap().contains("exact match"), "edit must run after cp! {tool_e1}");
+            assert_eq!(tool_b2["tool_call_id"], "b2");
+            assert!(tool_b2["content"].as_str().unwrap().contains("new_value"), "cat must run after edit! {tool_b2}");
             send_sse(
                 &mut s,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Ordered cleanly.\"},\"finish_reason\":\"stop\"}]}\n\n\
-                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":5}}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":120}}}\n\n\
                  data: [DONE]\n\n",
             )
             .await;
@@ -1575,7 +1726,7 @@ mod tests {
             workspace: ws.clone(),
             sessions_root: dir.join("sessions"),
             run_id: "order-test".into(),
-            prompt: "Update val.txt and print it.".into(),
+            prompt: "Copy src.txt to dst.txt, edit it, and print it.".into(),
             system_prompt: None,
             enable_tools: true,
             enable_subagents: false,
@@ -1591,7 +1742,82 @@ mod tests {
         .unwrap();
 
         server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.cap_exit_reason, None);
         assert_eq!(report.final_answer, "Ordered cleanly.");
+        assert_eq!(report.edit_stats.attempts, 1);
+        assert_eq!(report.edit_stats.succeeded, 1);
+        assert_eq!(report.edit_stats.by_match_kind.get("exact"), Some(&1));
+        assert_eq!(report.turn_latencies.len(), 2);
+        assert_eq!(report.turn_latencies[1].prompt_tokens, 150);
+        assert_eq!(report.turn_latencies[1].cached_tokens, 120);
+        assert!((report.turn_latencies[1].kv_hit_pct.unwrap() - 80.0).abs() < 0.01);
+        assert!((report.turn_latencies[1].predicted_kv_hit_pct.unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(report.kv_thrash_turns, 0);
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"kv_cache\":"), "kv_cache telemetry missing: {jsonl}");
+        assert!(jsonl.contains("\"match_kind\":\"exact\""), "match_kind missing: {jsonl}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exhausted_spiral_cap_exits_spiral_exhausted_never_empty_completed() {
+        let dir = std::env::temp_dir().join(format!("alex-loop-u3-spiral-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 4 consecutive thought-only turns (3 recoveries + 4th exhausts MAX_SPIRAL_RECOVERIES).
+            for turn in 1..=4 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_body(&mut s).await;
+                let prompt_tokens = 100 + turn * 20;
+                // Deliberately report 0 cached_tokens on turns 2..=4 to verify kv_thrash_turns detection!
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"still deliberating {turn}\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":10,\"prompt_tokens_details\":{{\"cached_tokens\":0}}}}}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                send_sse(&mut s, &sse).await;
+            }
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "u3-spiral".into(),
+            prompt: "Do the thing".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 10,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "spiral_exhausted");
+        assert_eq!(report.cap_exit_reason.as_deref(), Some("spiral_exhausted"));
+        assert!(!report.visual_qc_passed);
+        assert!(report.final_answer.is_empty());
+        assert_eq!(report.turn_retries.spiral_recoveries, 3);
+        assert_eq!(report.turns, 4);
+        assert_eq!(report.kv_thrash_turns, 3, "0 cached tokens on turns 2..4 must flag kv_thrash");
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"type\":\"turn_recovery_exhausted\""));
+        assert!(jsonl.contains("\"cap_exit_reason\":\"spiral_exhausted\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
