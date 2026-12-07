@@ -82,10 +82,24 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
 /// Tailscale IPs, and invalid `trace_sha256` digests.
 pub fn validate_public_receipt_json(receipt: &Value) -> Result<()> {
     let mut violations = Vec::new();
-    if let Some(sha) = receipt.get("trace_sha256").and_then(Value::as_str)
-        && !is_valid_sha256_hex(sha)
-    {
-        violations.push(format!("invalid trace_sha256 `{sha}` (expected 64 lowercase hex chars)"));
+    match receipt.get("trace_sha256") {
+        Some(Value::String(sha)) if is_valid_sha256_hex(sha) => {}
+        Some(Value::String(sha)) => {
+            violations.push(format!(
+                "invalid trace_sha256 `{sha}` (expected 64 lowercase hex chars)"
+            ));
+        }
+        Some(other) => {
+            violations.push(format!(
+                "invalid trace_sha256 type `{other}` (expected 64-char lowercase hex string)"
+            ));
+        }
+        None => {
+            violations.push(
+                "missing required `trace_sha256` field (expected 64-char lowercase hex digest referencing private archive)"
+                    .to_string(),
+            );
+        }
     }
     scan_value(receipt, "$", &mut violations);
     if !violations.is_empty() {
@@ -161,7 +175,7 @@ fn contains_private_ip(s: &str) -> bool {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
-            let token = &s[start..i];
+            let token = s[start..i].trim_matches('.');
             if is_private_ipv4(token) {
                 return true;
             }
@@ -233,7 +247,16 @@ mod tests {
         let with_tailscale = json!({"host": "http://100.88.12.4:8000", "trace_sha256": "a".repeat(64)});
         assert!(validate_public_receipt_json(&with_tailscale).is_err());
 
+        let with_punct_ip = json!({"note": "connection failed at 10.10.10.75.", "trace_sha256": "a".repeat(64)});
+        assert!(validate_public_receipt_json(&with_punct_ip).is_err());
+
         let bad_sha = json!({"trace_sha256": "not-a-sha"});
         assert!(validate_public_receipt_json(&bad_sha).is_err());
+
+        assert!(validate_public_receipt_json(&json!({})).is_err(), "missing trace_sha256 must fail closed");
+        assert!(
+            validate_public_receipt_json(&json!({"trace_sha256": 12345})).is_err(),
+            "non-string trace_sha256 must fail closed"
+        );
     }
 }

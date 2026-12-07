@@ -68,15 +68,11 @@ pub async fn run_live_contract(opts: &ContractRunOptions) -> Result<ContractRunO
     let mut cases: Vec<CaseResult> = Vec::new();
     let mut harness: Vec<Rec> = Vec::new();
     let mut hello_protocol: Option<u16> = None;
+    let mut isolation_failures: Vec<String> = Vec::new();
     let mut trace_hasher_input = Vec::new();
 
-    let (iso_recs, hello_info) = runner::isolation_check(opts.agent, clock, &run_tag, 0).await;
-    harness.extend(iso_recs);
-    if let Ok(info) = &hello_info {
-        hello_protocol = Some(info.protocol);
-    }
-
     let plan = planned_fixtures(&reg, &opts.splits);
+    let mut case_idx = 0usize;
     for (split, scenario_id, reps) in plan {
         let loaded = reg
             .fixtures
@@ -84,7 +80,26 @@ pub async fn run_live_contract(opts: &ContractRunOptions) -> Result<ContractRunO
             .with_context(|| format!("fixture `{scenario_id}` missing from registry"))?;
         let task = reg.task(&loaded.fixture.task);
         for rep in 0..reps {
-            let recs = runner::run_case(
+            // Enforce per-case isolation BEFORE running each case so leftover attachments or
+            // stale output from an earlier case can never produce an eligible receipt.
+            let (iso_recs, hello_info) =
+                runner::isolation_check(opts.agent, clock, &run_tag, case_idx).await;
+            harness.extend(iso_recs);
+            let isolation_err = match hello_info {
+                Ok(info) => {
+                    if hello_protocol.is_none() {
+                        hello_protocol = Some(info.protocol);
+                    }
+                    None
+                }
+                Err(why) => {
+                    isolation_failures.push(format!("{scenario_id}#{rep}: {why}"));
+                    Some(why)
+                }
+            };
+            case_idx += 1;
+
+            let mut recs = runner::run_case(
                 opts.agent,
                 clock,
                 &run_tag,
@@ -94,6 +109,20 @@ pub async fn run_live_contract(opts: &ContractRunOptions) -> Result<ContractRunO
                 opts.state_dir.as_deref(),
             )
             .await;
+
+            if let Some(why) = isolation_err {
+                let t_ns = recs.first().map(|r| r.t_ns()).unwrap_or_else(|| clock.now_ns());
+                let insert_at = usize::from(!recs.is_empty());
+                recs.insert(
+                    insert_at,
+                    Rec::Note {
+                        t_ns,
+                        conn: None,
+                        code: "isolation_failed".into(),
+                        detail: why,
+                    },
+                );
+            }
 
             if hello_protocol.is_none() {
                 for rec in &recs {
@@ -133,6 +162,11 @@ pub async fn run_live_contract(opts: &ContractRunOptions) -> Result<ContractRunO
 
     let integrity = vec![
         ("run_completed".to_string(), true, String::new()),
+        (
+            "case_isolation_clean".to_string(),
+            isolation_failures.is_empty(),
+            isolation_failures.join("; "),
+        ),
         (
             "agent_protocol_matches".to_string(),
             hello_protocol == Some(PROTOCOL_VERSION),
