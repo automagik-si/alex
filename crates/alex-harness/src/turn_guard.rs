@@ -2,15 +2,18 @@
 //!
 //! Defends against empirical Qwen4 failure modes observed on live `PRO6000-BR1` traces:
 //! 1. **Thinking spirals (`finish_reason=length` or `stop` with pure `reasoning_content`, zero
-//!    content and zero tool calls):** NEVER blindly replays the exact same prompt; instead steps
-//!    `chat_template_kwargs.reasoning_effort` down (`xhigh`/`high` -> `low`) for 1 recovery turn
-//!    and injects a crisp steering nudge ahead of the prompt (`prompt-context-order`).
+//!    content and zero tool calls):** NEVER blindly replays the exact same prompt AND NEVER mutates
+//!    `chat_template_kwargs.reasoning_effort` mid-run (Lab Job 37 P0-3: changing effort invalidates
+//!    Qwen4 token ~5, forcing a full N-token re-prefill + 2x live KV footprint). Instead, holds
+//!    header effort constant, caps recovery `max_tokens` (`SPIRAL_RECOVERY_MAX_TOKENS`), and appends
+//!    a crisp action-forcing tail nudge (`prompt-context-order`).
 //! 2. **Truncated tool calls (`finish_reason=length` with tool calls):** refuses mutating calls
 //!    (`write`, `edit`, `bash`, `spawn_agent`) with `ERROR:` tool results (never inserting a user
 //!    message between `tool_calls` and their results), while allowing read-only calls to run.
 //! 3. **Truncated text (`finish_reason=length` with partial content):** preserves the partial turn
 //!    and injects a bounded resume instruction (max 3 per run).
-//! 4. **Empty turns:** nudges up to 2 times instead of falsely marking the run `"completed"`.
+//! 4. **Empty turns:** nudges up to 2 times without mutating header effort, and returns explicit
+//!    `RecoveryAction::Exhausted` statuses when caps are reached (never false `"completed"`).
 
 use alex_agentd::alex_llm::{ThinkingLevel, TurnResult};
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,8 @@ use crate::prompt::format_user_turn_with_context;
 pub const MAX_SPIRAL_RECOVERIES: u32 = 3;
 pub const MAX_LENGTH_RESUMES: u32 = 3;
 pub const MAX_EMPTY_NUDGES: u32 = 2;
+/// Bounded decode token budget applied on anti-spiral recovery turns (keeps prompt prefix 100% KV-warm).
+pub const SPIRAL_RECOVERY_MAX_TOKENS: u32 = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnVerdict {
@@ -101,12 +106,13 @@ pub fn step_down_effort_for_recovery(current: ThinkingLevel) -> ThinkingLevel {
 pub enum RecoveryAction {
     /// Proceed normally (final text answer or normal tool execution).
     Proceed,
-    /// Do NOT keep the empty/spiral turn as final; inject a steering user turn (and optionally step
-    /// down `chat_template_kwargs.reasoning_effort` for the next turn ONLY).
+    /// Do NOT keep the empty/spiral turn as final; inject an append-only steering user turn
+    /// while holding header `reasoning_effort` constant (Lab Job 37 P0-3).
     SteerAndContinue {
         keep_assistant_turn: bool,
         user_nudge: String,
         next_turn_thinking_override: Option<ThinkingLevel>,
+        next_turn_max_tokens_override: Option<u32>,
         kind: &'static str,
     },
     /// Execute read-only calls normally, but refuse every mutating call with `ERROR:` tool results.
@@ -122,6 +128,7 @@ pub enum RecoveryAction {
 pub struct TurnGuardState {
     pub stats: TurnRetryStats,
     pub next_turn_thinking_override: Option<ThinkingLevel>,
+    pub next_turn_max_tokens_override: Option<u32>,
 }
 
 impl TurnGuardState {
@@ -129,15 +136,19 @@ impl TurnGuardState {
         self.next_turn_thinking_override.take()
     }
 
-    pub fn decide(&mut self, verdict: TurnVerdict, base_thinking: ThinkingLevel) -> RecoveryAction {
+    pub fn take_next_max_tokens_override(&mut self) -> Option<u32> {
+        self.next_turn_max_tokens_override.take()
+    }
+
+    pub fn decide(&mut self, verdict: TurnVerdict, _base_thinking: ThinkingLevel) -> RecoveryAction {
         match verdict {
             TurnVerdict::Final | TurnVerdict::ToolCalls => RecoveryAction::Proceed,
 
             TurnVerdict::LengthWithTools => RecoveryAction::RefuseMutatingToolsFromCutTurn,
 
-            // Anti-thinking-spiral defense (live PRO6000-BR1 trace guard):
-            // NEVER replay the identical prompt blindly; step effort down to `low` for 1 turn
-            // and inject a concise action-forcing nudge.
+            // Anti-thinking-spiral defense (Lab Job 37 P0-3):
+            // NEVER mutate header `reasoning_effort` (busts Qwen4 token ~5 RadixAttention KV prefix).
+            // Instead, hold effort constant, bound recovery decode budget, and append a crisp tail nudge.
             TurnVerdict::ThoughtOnly | TurnVerdict::LengthNoTools { has_content: false } => {
                 if (self.stats.spiral_recoveries as u32) >= MAX_SPIRAL_RECOVERIES {
                     return RecoveryAction::Exhausted {
@@ -146,22 +157,22 @@ impl TurnGuardState {
                     };
                 }
                 self.stats.spiral_recoveries += 1;
-                let stepped = step_down_effort_for_recovery(base_thinking);
                 let nudge = format_user_turn_with_context(
                     &[format!(
-                        "<turn_recovery kind=\"thinking_spiral\" attempt=\"{}/{MAX_SPIRAL_RECOVERIES}\" effort_override=\"{}\">\n\
+                        "<turn_recovery kind=\"thinking_spiral\" attempt=\"{}/{MAX_SPIRAL_RECOVERIES}\" max_tokens_cap=\"{SPIRAL_RECOVERY_MAX_TOKENS}\">\n\
                          Your previous turn spent its reasoning budget without emitting a tool call or response.\n\
                          </turn_recovery>",
                         self.stats.spiral_recoveries,
-                        stepped.as_str(),
                     )],
-                    "Stop deliberating and emit your concrete next tool call (or concise final answer) immediately.",
+                    "Keep reasoning strictly brief and emit your concrete next tool call (or concise final answer) immediately.",
                 );
-                self.next_turn_thinking_override = Some(stepped);
+                self.next_turn_thinking_override = None;
+                self.next_turn_max_tokens_override = Some(SPIRAL_RECOVERY_MAX_TOKENS);
                 RecoveryAction::SteerAndContinue {
                     keep_assistant_turn: false,
                     user_nudge: nudge,
-                    next_turn_thinking_override: Some(stepped),
+                    next_turn_thinking_override: None,
+                    next_turn_max_tokens_override: Some(SPIRAL_RECOVERY_MAX_TOKENS),
                     kind: "thinking_spiral",
                 }
             }
@@ -183,10 +194,13 @@ impl TurnGuardState {
                     )],
                     "Continue from where you stopped without repeating prior text, or call the next required tool.",
                 );
+                self.next_turn_thinking_override = None;
+                self.next_turn_max_tokens_override = None;
                 RecoveryAction::SteerAndContinue {
                     keep_assistant_turn: true,
                     user_nudge: nudge,
                     next_turn_thinking_override: None,
+                    next_turn_max_tokens_override: None,
                     kind: "length_resume",
                 }
             }
@@ -199,7 +213,6 @@ impl TurnGuardState {
                     };
                 }
                 self.stats.empty_nudges += 1;
-                let stepped = step_down_effort_for_recovery(base_thinking);
                 let nudge = format_user_turn_with_context(
                     &[format!(
                         "<turn_recovery kind=\"empty_turn\" attempt=\"{}/{MAX_EMPTY_NUDGES}\">\n\
@@ -209,11 +222,13 @@ impl TurnGuardState {
                     )],
                     "Continue the task: emit your next tool call or provide a complete final answer.",
                 );
-                self.next_turn_thinking_override = Some(stepped);
+                self.next_turn_thinking_override = None;
+                self.next_turn_max_tokens_override = None;
                 RecoveryAction::SteerAndContinue {
                     keep_assistant_turn: false,
                     user_nudge: nudge,
-                    next_turn_thinking_override: Some(stepped),
+                    next_turn_thinking_override: None,
+                    next_turn_max_tokens_override: None,
                     kind: "empty_turn",
                 }
             }
@@ -259,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn spiral_recovery_steps_down_effort_and_injects_prompt_context_order_nudge() {
+    fn spiral_recovery_holds_header_effort_constant_and_caps_recovery_tokens() {
         let mut guard = TurnGuardState::default();
         let action = guard.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::XHigh);
         match action {
@@ -267,17 +282,20 @@ mod tests {
                 keep_assistant_turn,
                 user_nudge,
                 next_turn_thinking_override,
+                next_turn_max_tokens_override,
                 kind,
             } => {
                 assert!(!keep_assistant_turn);
                 assert_eq!(kind, "thinking_spiral");
-                assert_eq!(next_turn_thinking_override, Some(ThinkingLevel::Low));
-                assert!(user_nudge.find("<turn_recovery").unwrap() < user_nudge.find("Stop deliberating").unwrap());
+                assert_eq!(next_turn_thinking_override, None, "P0-3: must NEVER mutate header reasoning_effort");
+                assert_eq!(next_turn_max_tokens_override, Some(SPIRAL_RECOVERY_MAX_TOKENS));
+                assert!(user_nudge.find("<turn_recovery").unwrap() < user_nudge.find("Keep reasoning").unwrap());
             }
             other => panic!("expected SteerAndContinue, got {other:?}"),
         }
-        assert_eq!(guard.take_next_thinking_override(), Some(ThinkingLevel::Low));
         assert_eq!(guard.take_next_thinking_override(), None);
+        assert_eq!(guard.take_next_max_tokens_override(), Some(SPIRAL_RECOVERY_MAX_TOKENS));
+        assert_eq!(guard.take_next_max_tokens_override(), None);
         assert_eq!(guard.stats.spiral_recoveries, 1);
     }
 

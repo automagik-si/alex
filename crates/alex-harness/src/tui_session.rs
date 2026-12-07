@@ -255,6 +255,7 @@ pub async fn run_tui_backend(
                     raw_task_prompt: text,
                     enable_tools: opts.enable_tools,
                     allow_subagents: opts.enable_tools && opts.enable_subagents,
+                    shared_tool_schema: opts.enable_tools && opts.enable_subagents,
                     gate: if opts.visual_qc {
                         GateConfig::for_run(opts.enable_tools, true, None, false)
                     } else {
@@ -266,6 +267,7 @@ pub async fn run_tui_backend(
                     view: LiveView::for_tui(ev_tx.clone()),
                     sem: Arc::new(Semaphore::new(opts.max_parallel.max(1))),
                     run_id: run_id.clone(),
+                    session_id: run_id.clone(),
                     workspace: opts.workspace.clone(),
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);

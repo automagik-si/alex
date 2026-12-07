@@ -82,15 +82,28 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
     s
 }
 
-/// Build the scoped worker system prompt (explicitly omits delegation instructions).
-pub fn build_worker_system_prompt(id: &str, role: &str) -> String {
-    format!(
-        "You are `{id}` ({role}), a scoped headless worker for Alex.\n\
-         Worker contract:\n\
-         - Complete ONLY your assigned scope cleanly in the workspace; do not ask questions and do not modify files outside your assigned scope.\n\
-         - Do not attempt to spawn further subagents.\n\
-         - Verify your changes with targeted reads or checks, then return a concise, factual summary of exact files edited, commands run, and any remaining issues."
-    )
+/// Build the canonical, byte-identical scoped worker system prompt (Lab Job 37 P1-2).
+///
+/// Worker `id` and `role` intentionally live in the task tail AFTER `<environment>` and
+/// `<workspace_instructions>` (`build_worker_initial_user_message`) so all N parallel workers
+/// share 100% of their system prompt + tool schema + workspace instructions in RadixAttention.
+pub fn build_worker_system_prompt() -> String {
+    "You are a scoped headless engineering worker for Alex.\n\
+     Worker contract:\n\
+     - Complete ONLY your assigned scope cleanly in the workspace; do not ask questions and do not modify files outside your assigned scope.\n\
+     - Do not attempt to spawn further subagents.\n\
+     - Verify your changes with targeted reads or checks, then return a concise, factual summary of exact files edited, commands run, and any remaining issues."
+        .to_string()
+}
+
+/// Assemble a worker's first user message placing shared workspace context (`<environment>` and
+/// `AGENTS.md`/`QWEN.md`/`CLAUDE.md`) FIRST, followed by `<worker_identity>` and the task prompt,
+/// so all parallel workers hit the exact same RadixAttention KV prefix up to the task tail.
+pub fn build_worker_initial_user_message(workspace: &Path, id: &str, role: &str, task_prompt: &str) -> String {
+    let scoped_task = format!(
+        "<worker_identity id=\"{id}\" role=\"{role}\">\nYou are `{id}` ({role}).\n</worker_identity>\n\n{task_prompt}"
+    );
+    build_initial_user_message(workspace, true, &scoped_task)
 }
 
 /// `prompt-context-order`: ALWAYS place injected context/environment/reminder blocks AHEAD of the
@@ -173,8 +186,8 @@ mod tests {
         assert!(!p_no_sub.contains("spawn_agent"));
         assert!(p_no_sub.contains("headlessly"));
 
-        let worker = build_worker_system_prompt("shader-rain", "Shader Worker");
-        assert!(worker.contains("`shader-rain`"));
+        let worker = build_worker_system_prompt();
+        assert!(worker.contains("scoped headless engineering worker"));
         assert!(!worker.contains("Parallel orchestration"));
 
         let qc_with_sub = build_system_prompt(PromptProfile {
@@ -209,6 +222,15 @@ mod tests {
         let task_pos = msg.find("Fix the glass shader.").expect("user task");
         assert!(env_pos < agents_pos);
         assert!(agents_pos < task_pos, "context blocks MUST precede user task instruction");
+
+        // P1-2: worker initial message shares identical prefix through AGENTS.md, then places worker_identity in tail.
+        let w1 = build_worker_initial_user_message(&dir, "w1", "Rain", "Build rain.");
+        let w2 = build_worker_initial_user_message(&dir, "w2", "Neon", "Build neon.");
+        let id1_pos = w1.find("<worker_identity").expect("worker_identity");
+        let id2_pos = w2.find("<worker_identity").expect("worker_identity");
+        assert_eq!(&w1[..id1_pos], &w2[..id2_pos], "workers MUST share byte-identical prefix through AGENTS.md");
+        assert!(w1.find("AGENTS.md").unwrap() < id1_pos);
+        assert!(id1_pos < w1.find("Build rain.").unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }
