@@ -1215,35 +1215,7 @@ pub struct Endpoint {
 }
 
 /// Read or create the token file (0600, 32 random bytes as hex).
-pub fn token(path: &Path) -> Result<String> {
-    if let Ok(t) = std::fs::read_to_string(path) {
-        let t = t.trim().to_string();
-        if t.len() >= 32 {
-            return Ok(t);
-        }
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact_sync(&mut bytes)?;
-    let t: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(path)?;
-    f.write_all(t.as_bytes())?;
-    f.sync_all()?;
-    Ok(t)
-}
-
-trait ReadExactSync {
-    fn read_exact_sync(&mut self, buf: &mut [u8]) -> std::io::Result<()>;
-}
-
-impl ReadExactSync for std::fs::File {
-    fn read_exact_sync(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        std::io::Read::read_exact(self, buf)
-    }
-}
+pub use crate::runtime_token::load_or_create_token as token;
 
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install alex (plus alex-bench, alex-agentd, and compatibility alias alex-harness) on Linux or macOS.
+# Install alex Core (plus compatibility alias alex-harness) on Linux or macOS.
 #
 # Channels:
 #   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash
@@ -109,7 +109,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BINS=(alex alex-bench alex-agentd)
+BINS=(alex)
 
 detect_target() {
   local os arch
@@ -316,7 +316,7 @@ if [ "$need_build" -eq 1 ]; then
     echo "Install rustup first: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
   fi
-  CARGO_ARGS=(build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd)
+  CARGO_ARGS=(build --release -p alex-harness --bin alex)
   if [ "$AUDIO_DEVICES" -eq 1 ]; then
     CARGO_ARGS+=(--features alex-harness/audio-devices)
   fi

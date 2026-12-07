@@ -25,6 +25,10 @@ name = "alex-voice"
 path = "src/bin/alex-voice.rs"
 required-features = ["legacy-microvm"]
 
+[[example]]
+name = "mic_mode"
+required-features = ["voice"]
+
 [[test]]
 name = "end_stream"
 required-features = ["legacy-microvm"]
@@ -35,15 +39,16 @@ required-features = ["legacy-microvm"]
 
 [features]
 default = []
+# Live audio / voice host modules (opt-in while moving into monorepo `plugins/voice/`).
+voice = ["dep:alex-voice", "dep:coreaudio-rs", "dep:objc2"]
 # Real microphone/speaker devices via cpal (needs libasound2-dev on Linux; CoreAudio on macOS).
-audio-devices = ["dep:cpal"]
+audio-devices = ["voice", "dep:cpal"]
 # Legacy local microsandbox/libkrun VM host (off by default: Arca owns sandboxing).
-legacy-microvm = ["dep:microsandbox", "dep:alex-deploy"]
+legacy-microvm = ["voice", "dep:microsandbox", "dep:alex-deploy"]
 
 [dependencies]
 alex-protocol.workspace = true
 alex-agentd = { path = "../alex-agentd" }
-alex-tasks = { path = "../alex-tasks" }
 alex-tui = { path = "../alex-tui" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "process", "io-std"] }
@@ -55,22 +60,18 @@ png = "0.17"
 sha2 = "=0.10.9"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 ratatui = "=0.30.2"
-alex-voice = { path = "../alex-voice" }
+alex-voice = { path = "../alex-voice", optional = true }
 # Legacy microsandbox + deploy controller (strictly opt-in via `--features legacy-microvm`).
 microsandbox = { version = "=0.7.8", default-features = false, features = ["local", "net"], optional = true }
 alex-deploy = { path = "../alex-deploy", optional = true }
-# Native audio (CoreAudio on macOS, ALSA on Linux). Only `rth::devices` touches it, and only
-# behind an explicit `--voice` when compiled with `--features audio-devices`; tests and the WAV
-# harness use the fake devices.
+# Native audio (CoreAudio on macOS, ALSA on Linux). Only `devices` touches it, behind `--features audio-devices`.
 cpal = { version = "=0.18.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Apple voice processing (council/32): ONE VoiceProcessingIO unit owns capture and render, so the
-# OS cancels the agent's own output (AEC, noise suppression) before the VAD or Gemini hear the
-# microphone. Same versions cpal already locks; only `rth::devices` (behind --voice) uses them.
+# Apple voice processing (council/32): ONE VoiceProcessingIO unit owns capture and render (opt-in behind `voice`).
 [target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
-objc2 = "=0.6.5"
+coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"], optional = true }
+objc2 = { version = "=0.6.5", optional = true }
 

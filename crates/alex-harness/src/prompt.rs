@@ -20,6 +20,9 @@ pub const REATTACH_BOUNDARY: &str = "<!-- ALEX_REATTACH_BOUNDARY -->";
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "QWEN.md", "CLAUDE.md"];
 const MAX_INSTRUCTION_FILE_BYTES: usize = 16 * 1024;
 
+/// Max bytes read from a `SYSTEM.md` override file before truncation.
+const MAX_SYSTEM_FILE_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 pub struct PromptProfile {
     pub enable_tools: bool,
@@ -28,14 +31,75 @@ pub struct PromptProfile {
     pub has_completion_gate: bool,
 }
 
-/// Build the canonical workspace-agnostic orchestrator system prompt.
+/// Resolve the effective system prompt (`message[0]`) using RFC 0001 precedence:
+/// 1. Explicit override (`--system` / `--system-file`)
+/// 2. Project `<workspace>/.alex/SYSTEM.md` (skipped when `ALEX_POLICY_LOCKED=1`)
+/// 3. User/Box global `~/.alex/SYSTEM.md` (`$ALEX_HOME/SYSTEM.md`)
+/// 4. Embedded model-agnostic Core default (`build_system_prompt`)
+pub fn resolve_system_prompt(
+    workspace: &Path,
+    explicit_override: Option<&str>,
+    profile: PromptProfile,
+) -> String {
+    let global_home = alex_agentd::auth::alex_home_dir();
+    let policy_locked = alex_agentd::auth::is_policy_locked();
+    resolve_system_prompt_from_dirs(
+        workspace,
+        global_home.as_deref(),
+        explicit_override,
+        policy_locked,
+        profile,
+    )
+}
+
+pub fn resolve_system_prompt_from_dirs(
+    workspace: &Path,
+    global_home: Option<&Path>,
+    explicit_override: Option<&str>,
+    policy_locked: bool,
+    profile: PromptProfile,
+) -> String {
+    if let Some(s) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    if !policy_locked
+        && let Some(project_sys) = read_bounded_markdown(&workspace.join(".alex").join("SYSTEM.md"), MAX_SYSTEM_FILE_BYTES)
+    {
+        return project_sys;
+    }
+    if let Some(home) = global_home
+        && let Some(global_sys) = read_bounded_markdown(&home.join("SYSTEM.md"), MAX_SYSTEM_FILE_BYTES)
+    {
+        return global_sys;
+    }
+    build_system_prompt(profile)
+}
+
+fn read_bounded_markdown(path: &Path, max_bytes: usize) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() > max_bytes {
+        let cut = trimmed.floor_char_boundary(max_bytes);
+        Some(format!("{}\n... [truncated at {} bytes]", &trimmed[..cut], max_bytes))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Build the canonical workspace-agnostic, model-agnostic Core orchestrator system prompt.
 pub fn build_system_prompt(profile: PromptProfile) -> String {
     let mut s = String::from(
-        "You are Alex, an Automagik-native headless engineering agent running on Qwen4.\n\
+        "You are Alex, an Automagik-native engineering agent.\n\
          Operating contract:\n\
-         - You are running headlessly with no interactive user available: never pause to ask clarifying questions or wait for confirmation; make sound engineering decisions and execute to completion.\n\
+         - When running headlessly with no interactive user available, never pause to ask clarifying questions or wait for confirmation; make sound engineering decisions and execute to completion.\n\
          - Aim to solve the objective cleanly within one context window (avoiding unnecessary compaction by keeping discovery focused and delegating noisy or independent scopes cleanly), verify every change with real tool output, and deliver a concise final report.\n\
-         - Keep setup and discovery reasoning brief (do not overthink trivial file reads or directory listings); save deep reasoning for architecture, shaders, math, physics, and root-cause debugging.",
+         - Keep setup and discovery reasoning brief (do not overthink trivial file reads or directory listings); save deep reasoning for architecture, math, systems, and root-cause debugging.",
     );
 
     if profile.enable_tools {
@@ -66,15 +130,14 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
     if profile.visual_qc {
         s.push_str(
             "\n\nMandatory Visual QC:\n\
-             1. Render checkpoint PNG shots (e.g. `realism-bench shot --t ...`, including off-rail angles) after editing visual/scene code.\n\
-             2. Call `view_image` on the fresh rendered PNGs and use `zoom_image` (normalized 0..1000 bbox) whenever fine details (droplets, glass refraction, aliasing, banding, reflections) need lossless pixel-level inspection.\n\
-             3. When using Three.js `EffectComposer` with `OutputPass`, avoid duplicate `#include <tonemapping_fragment>` / `#include <colorspace_fragment>` inside custom `ShaderMaterial`s that already render into the composer, and verify physical glass/liquid transmission stays intact.\n\
-             4. Run `realism-bench check` after your final edit and confirm exit_code=0.\n\
-             5. Time-box debugging: cap any single bisect to at most 5 turns, never leave temporary diagnostic bypasses active, and finish polish with >=15 turns headroom.",
+             1. Render fresh checkpoint PNG shots after editing visual or UI code.\n\
+             2. Call `view_image` on the fresh rendered PNGs and use `zoom_image` (normalized 0..1000 bbox) whenever fine visual details need lossless pixel-level inspection.\n\
+             3. Run the configured completion check command after your final edit and confirm exit_code=0.\n\
+             4. Time-box debugging: cap any single bisect to at most 5 turns, never leave temporary diagnostic bypasses active, and finish polish with >=15 turns headroom.",
         );
         if profile.enable_subagents {
             s.push_str(
-                "\n6. Parallel visual polish: after inspecting rendered checkpoints and `zoom_image` crops, if 2+ modules need visual fixes, delegate parallel polish tasks (`task` with disjoint file ownership) instead of serial Lead edits.",
+                "\n5. Parallel visual polish: after inspecting rendered checkpoints and `zoom_image` crops, if 2+ modules need visual fixes, delegate parallel polish tasks (`task` with disjoint file ownership) instead of serial Lead edits.",
             );
         }
     }
@@ -162,10 +225,27 @@ pub fn build_initial_user_message(workspace: &Path, enable_tools: bool, user_pro
 
 /// Assemble the first user message with `<environment>`, workspace instruction files, and an
 /// optional `<available_task_types>` plugin index strictly ahead of the primary user task (`K9`).
+/// Respects `ALEX_POLICY_LOCKED=1` (skips untrusted `<cwd>/AGENTS.md` auto-loading in Fractal CX).
 pub fn build_initial_user_message_with_task_types(
     workspace: &Path,
     enable_tools: bool,
     task_types_index: Option<&str>,
+    user_prompt: &str,
+) -> String {
+    build_initial_user_message_with_policy(
+        workspace,
+        enable_tools,
+        task_types_index,
+        alex_agentd::auth::is_policy_locked(),
+        user_prompt,
+    )
+}
+
+pub fn build_initial_user_message_with_policy(
+    workspace: &Path,
+    enable_tools: bool,
+    task_types_index: Option<&str>,
+    policy_locked: bool,
     user_prompt: &str,
 ) -> String {
     if !enable_tools {
@@ -179,19 +259,10 @@ pub fn build_initial_user_message_with_task_types(
         std::env::consts::ARCH,
     ));
 
-    for filename in INSTRUCTION_FILES {
-        let p = workspace.join(filename);
-        if p.is_file()
-            && let Ok(raw) = fs::read_to_string(&p)
-        {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let bounded: String = if trimmed.len() > MAX_INSTRUCTION_FILE_BYTES {
-                    let cut = trimmed.floor_char_boundary(MAX_INSTRUCTION_FILE_BYTES);
-                    format!("{}\n... [truncated at {} bytes]", &trimmed[..cut], MAX_INSTRUCTION_FILE_BYTES)
-                } else {
-                    trimmed.to_string()
-                };
+    if !policy_locked {
+        for filename in INSTRUCTION_FILES {
+            let p = workspace.join(filename);
+            if let Some(bounded) = read_bounded_markdown(&p, MAX_INSTRUCTION_FILE_BYTES) {
                 ctx_blocks.push(format!(
                     "<workspace_instructions file=\"{filename}\">\n{bounded}\n</workspace_instructions>"
                 ));
@@ -249,6 +320,54 @@ mod tests {
         });
         assert!(!qc_no_sub.contains("Parallel visual polish"));
         assert!(qc_no_sub.contains(">=15 turns headroom"));
+        assert!(!p_with_sub.contains("Qwen4"), "Core system prompt must remain model-agnostic");
+        assert!(!qc_with_sub.contains("EffectComposer"), "Core Visual QC must not hardcode Three.js");
+        assert!(!qc_with_sub.contains("realism-bench"), "Core Visual QC must not hardcode benchmark names");
+    }
+
+    #[test]
+    fn system_md_precedence_and_policy_lock_for_fractal_cx() {
+        let root = std::env::temp_dir().join(format!("alex-sysmd-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("project");
+        let home = root.join("home");
+        fs::create_dir_all(ws.join(".alex")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(ws.join("AGENTS.md"), "Project repo guidelines.").unwrap();
+
+        let profile = PromptProfile {
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: false,
+            has_completion_gate: false,
+        };
+
+        // 1. Default Core prompt when no SYSTEM.md exists.
+        let def = resolve_system_prompt_from_dirs(&ws, Some(&home), None, false, profile);
+        assert!(def.starts_with("You are Alex, an Automagik-native engineering agent."));
+
+        // 2. Global ~/.alex/SYSTEM.md overrides Core default.
+        fs::write(home.join("SYSTEM.md"), "Global Box Persona").unwrap();
+        let glob = resolve_system_prompt_from_dirs(&ws, Some(&home), None, false, profile);
+        assert_eq!(glob, "Global Box Persona");
+
+        // 3. Project <cwd>/.alex/SYSTEM.md overrides global when unlocked.
+        fs::write(ws.join(".alex/SYSTEM.md"), "Project Override Persona").unwrap();
+        let proj = resolve_system_prompt_from_dirs(&ws, Some(&home), None, false, profile);
+        assert_eq!(proj, "Project Override Persona");
+
+        // 4. Policy lock (Fractal CX) ignores project .alex/SYSTEM.md AND project AGENTS.md!
+        let locked_sys = resolve_system_prompt_from_dirs(&ws, Some(&home), None, true, profile);
+        assert_eq!(locked_sys, "Global Box Persona");
+        let locked_user = build_initial_user_message_with_policy(&ws, true, None, true, "Help me.");
+        assert!(!locked_user.contains("Project repo guidelines."));
+        assert!(locked_user.contains("Help me."));
+
+        // 5. Explicit --system beats everything.
+        let explicit = resolve_system_prompt_from_dirs(&ws, Some(&home), Some("CLI Explicit"), true, profile);
+        assert_eq!(explicit, "CLI Explicit");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

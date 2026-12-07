@@ -194,8 +194,7 @@ pub fn default_global_tasks_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".alex").join("tasks"))
+    Some(alex_agentd::auth::alex_home_dir()?.join("tasks"))
 }
 
 fn normalize_task_type_name(raw: &str) -> String {

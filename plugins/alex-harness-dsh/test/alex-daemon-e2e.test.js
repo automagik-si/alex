@@ -216,7 +216,7 @@ test('full cross-language E2E against real Rust alex app-server', async () => {
     const modelsRes = await host.models()
     assert.equal(modelsRes.ok, true)
     const modelIds = modelsRes.body.data.map((m) => m.id)
-    for (const id of ['alex-swarm', 'alex-fast', 'alex-eco', 'alex-code', 'alex-vision', 'alex-voice', 'alex-cx', 'alex-translate', 'alex-cyber-blue', 'alex-cyber-red', 'alex-free', 'alex']) {
+    for (const id of ['alex', 'alex-eco', 'alex-free', 'alex-fast']) {
       assert.ok(modelIds.includes(id), `expected ${id} in /v1/models`)
     }
 
@@ -244,15 +244,15 @@ test('full cross-language E2E against real Rust alex app-server', async () => {
     const initialMenu = aw.menu()
     assert.equal(initialMenu.entries.find((e) => e.current)?.id, 'alex-fast')
     assert.equal(initialMenu.level, 'low')
-    assert.ok(initialMenu.entries.length >= 12)
-    const voiceEntry = initialMenu.entries.find((e) => e.id === 'alex-voice')
-    assert.deepEqual(voiceEntry.levels.map((l) => l.id), ['off', 'low'])
-    const swarmEntry = initialMenu.entries.find((e) => e.id === 'alex-swarm')
-    assert.deepEqual(swarmEntry.levels.map((l) => l.id), ['off', 'low', 'high', 'xhigh'])
+    assert.ok(initialMenu.entries.length >= 4)
+    const freeEntry = initialMenu.entries.find((e) => e.id === 'alex-free')
+    assert.deepEqual(freeEntry.levels.map((l) => l.id), ['off', 'low', 'high'])
+    const alexEntry = initialMenu.entries.find((e) => e.id === 'alex')
+    assert.deepEqual(alexEntry.levels.map((l) => l.id), ['off', 'low', 'high', 'xhigh'])
 
-    const picked = await aw.pick({ id: 'alex-swarm', effort: 'high' })
+    const picked = await aw.pick({ id: 'alex', effort: 'high' })
     assert.equal(picked.afterReply, false)
-    assert.equal(aw.menu().entries.find((e) => e.current)?.id, 'alex-swarm')
+    assert.equal(aw.menu().entries.find((e) => e.current)?.id, 'alex')
     assert.equal(aw.menu().level, 'high')
 
     // 5. SessionBridge turn invoking workspace `write` tool & streaming final answer.
@@ -277,7 +277,7 @@ test('full cross-language E2E against real Rust alex app-server', async () => {
     // 6. Verify live status + telemetry projection!
     const status = await host.status()
     assert.equal(status.ok, true)
-    assert.equal(status.body.agent.model, 'alex-swarm')
+    assert.equal(status.body.agent.model, 'alex')
     assert.equal(status.body.agent.thinking, 'high')
     assert.equal(status.body.agent.runtime_mode, 'app-server')
     assert.equal(status.body.agent.authenticated, true)

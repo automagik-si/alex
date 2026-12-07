@@ -91,7 +91,6 @@ dependencies = [
  "alex-agentd",
  "alex-deploy",
  "alex-protocol",
- "alex-tasks",
  "alex-tui",
  "alex-voice",
  "anyhow",
@@ -118,15 +117,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "alex-tasks"
-version = "0.5.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

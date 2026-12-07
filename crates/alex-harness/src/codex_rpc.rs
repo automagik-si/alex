@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, LlmError, StreamEvent, StreamTurnOpts,
-    ThinkingLevel, TokenUsage, default_context_window_for_model, default_max_tokens_for_model,
-    estimate_messages_tokens, resolve_api_key_with_source,
+    ThinkingLevel, TokenUsage, canonical_model_catalog, default_context_window_for_model,
+    default_max_tokens_for_model, estimate_messages_tokens, fetch_enriched_model_catalog,
+    resolve_api_key_with_source,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::utc_ms;
@@ -30,7 +31,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 
-use crate::agent_loop::default_system_prompt;
+use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::multimodal::{load_local_media_part, parse_codex_user_inputs};
 use crate::tools::{ToolContext, tool_definitions};
@@ -357,68 +358,57 @@ impl CodexRpcServer {
     }
 
     async fn handle_model_list(&self) -> Value {
-        let cfg = self.cfg.lock().await;
-        let current = cfg.model.clone();
-        let all_efforts = json!([
-            { "reasoningEffort": "low", "description": "Fast responses with concise reasoning" },
-            { "reasoningEffort": "medium", "description": "Balanced reasoning depth" },
-            { "reasoningEffort": "high", "description": "Deep Qwen4 reasoning for complex engineering" },
-            { "reasoningEffort": "xhigh", "description": "Maximum reasoning budget for hard problems" },
-        ]);
-        let fast_efforts = json!([
-            { "reasoningEffort": "low", "description": "Low latency" },
-            { "reasoningEffort": "medium", "description": "Balanced" },
-            { "reasoningEffort": "high", "description": "Deep reasoning" },
-        ]);
-        let catalog: &[(&str, &str, &str, &str, bool)] = &[
-            ("alex-swarm", "Alex Swarm", "Flagship multi-agent Qwen4 coding & swarm model (131k ctx)", "high", false),
-            ("alex", "Alex", "General-purpose auto-routed Qwen4 model (131k ctx)", "high", false),
-            ("alex-code", "Alex Code", "Code generation & refactoring specialist (131k ctx)", "high", false),
-            ("alex-fast", "Alex Fast", "Low-latency interactive coding (131k ctx)", "low", false),
-            ("alex-eco", "Alex Eco", "High-efficiency model for subagents & bulk work (131k ctx)", "high", false),
-            ("alex-vision", "Alex Vision", "Multimodal vision & lossless PNG/UI analysis (65k ctx)", "high", false),
-            ("alex-voice", "Alex Voice", "Ultra-low-latency voice & audio interaction (8k ctx)", "low", false),
-            ("alex-cx", "Alex CX", "Customer experience & conversational workflows (131k ctx)", "low", false),
-            ("alex-translate", "Alex Translate", "Multilingual translation & localization (131k ctx)", "low", false),
-            ("alex-free", "Alex Free", "Community free tier (131k ctx)", "low", false),
-            ("alex-cyber-blue", "Alex Cyber Blue", "Defensive security & code auditing (131k ctx)", "high", true),
-            ("alex-cyber-red", "Alex Cyber Red", "Authorized offensive security analysis (131k ctx)", "high", true),
-        ];
+        let (current, current_thinking, base_url, api_key_env, allow_unauth) = {
+            let cfg = self.cfg.lock().await;
+            (
+                cfg.model.clone(),
+                cfg.thinking,
+                cfg.base_url.clone(),
+                cfg.api_key_env.clone(),
+                cfg.allow_unauthenticated,
+            )
+        };
+        let catalog = if allow_unauth {
+            canonical_model_catalog(&[], Some(&current), current_thinking)
+        } else {
+            let api_key = resolve_api_key_with_source(None, api_key_env.as_deref()).map(|(k, _)| k);
+            fetch_enriched_model_catalog(&base_url, api_key, Some(&current), current_thinking).await
+        };
 
-        let mut models: Vec<Value> = catalog
+        let models: Vec<Value> = catalog
             .iter()
-            .map(|(id, name, desc, def_effort, hidden)| {
-                let efforts = if *id == "alex-voice" { &fast_efforts } else { &all_efforts };
+            .map(|spec| {
+                let efforts: Vec<Value> = spec
+                    .efforts
+                    .iter()
+                    .filter(|e| **e != ThinkingLevel::Off)
+                    .map(|e| {
+                        let desc = match e {
+                            ThinkingLevel::Low => "Fast responses with concise reasoning",
+                            ThinkingLevel::Medium => "Balanced reasoning depth",
+                            ThinkingLevel::High => "Deep reasoning for complex engineering",
+                            ThinkingLevel::XHigh => "Maximum reasoning budget for hard problems",
+                            ThinkingLevel::Off => "Direct response without reasoning",
+                        };
+                        json!({
+                            "reasoningEffort": e.as_str(),
+                            "description": desc,
+                        })
+                    })
+                    .collect();
                 json!({
-                    "id": id,
-                    "model": id,
-                    "displayName": name,
-                    "description": desc,
-                    "hidden": hidden,
-                    "isDefault": *id == current,
-                    "defaultReasoningEffort": def_effort,
+                    "id": spec.id,
+                    "model": spec.id,
+                    "displayName": spec.display_name,
+                    "description": spec.description,
+                    "hidden": !spec.store_default,
+                    "isDefault": spec.id == current,
+                    "defaultReasoningEffort": spec.default_effort.as_str(),
                     "supportedReasoningEfforts": efforts,
                     "inputModalities": ["text", "image", "audio"],
                 })
             })
             .collect();
-
-        if !catalog.iter().any(|(id, ..)| *id == current) {
-            models.insert(
-                0,
-                json!({
-                    "id": current,
-                    "model": current,
-                    "displayName": current,
-                    "description": "Custom configured Alex model",
-                    "hidden": false,
-                    "isDefault": true,
-                    "defaultReasoningEffort": cfg.thinking.as_str(),
-                    "supportedReasoningEfforts": all_efforts,
-                    "inputModalities": ["text", "image", "audio"],
-                }),
-            );
-        }
 
         json!({ "data": models, "nextCursor": Value::Null })
     }
@@ -498,7 +488,16 @@ impl CodexRpcServer {
             .unwrap_or(cfg.thinking);
         let ephemeral = params.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
 
-        let mut system_prompt = default_system_prompt(false, false);
+        let mut system_prompt = resolve_system_prompt(
+            &cfg.cwd,
+            None,
+            PromptProfile {
+                enable_tools: cfg.enable_tools,
+                enable_subagents: false,
+                visual_qc: false,
+                has_completion_gate: false,
+            },
+        );
         if let Some(extra) = params.get("developerInstructions").and_then(Value::as_str)
             && !extra.trim().is_empty()
         {
@@ -2457,8 +2456,11 @@ mod tests {
             .await
             .unwrap();
         let data = models["result"]["data"].as_array().unwrap();
-        assert!(data.len() >= 12);
+        assert_eq!(data.len(), 4);
         assert_eq!(data[0]["id"], "alex-swarm");
+        assert_eq!(data[1]["id"], "alex");
+        assert_eq!(data[2]["id"], "alex-eco");
+        assert_eq!(data[3]["id"], "alex-free");
         assert_eq!(data[0]["inputModalities"], json!(["text", "image", "audio"]));
 
         let started = rpc

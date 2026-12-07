@@ -1,8 +1,9 @@
-//! Automagik ID (OIDC Device Flow) authentication & `~/.config/alex/credentials.json` storage.
+//! Automagik ID (OIDC Device Flow) authentication & unified `~/.alex/` state storage.
 //!
-//! Schema-compatible 1:1 with `~/.config/alex/credentials.json` (`$ALEX_CONFIG_DIR`,
-//! `$XDG_CONFIG_HOME/alex`, or `$HOME/.config/alex`), written atomically with `0600`
-//! permissions on Unix.
+//! Primary home directory: `~/.alex/` (`$ALEX_HOME`, `$ALEX_CONFIG_DIR` override for config),
+//! with silent read fallback to legacy `~/.config/alex/credentials.json` (`$XDG_CONFIG_HOME/alex`)
+//! and ephemeral read-only support for Arca tmpfs secrets (`/run/arca-secrets/*`).
+//! Credentials are written atomically with `0600` permissions on Unix.
 //!
 //! Primary flow (zero `client_secret` on CLI, works locally AND over SSH):
 //! 1. `POST https://llm.automagik.si/oidc/cli/device` -> `{device_code, user_code, verification_uri_complete, interval, expires_in}`
@@ -30,10 +31,26 @@ pub const DEFAULT_PORTAL_URL: &str = "https://llm.automagik.si";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Resolve the unified Alex home directory:
+/// 1. `$ALEX_HOME` (if non-empty)
+/// 2. `$HOME/.alex` (or `$USERPROFILE/.alex` on Windows)
+pub fn alex_home_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os("ALEX_HOME") {
+        let s = override_dir.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(trimmed));
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    Some(home.join(".alex"))
+}
+
 /// Resolve the Alex config directory:
 /// 1. `$ALEX_CONFIG_DIR` (if non-empty)
-/// 2. `$XDG_CONFIG_HOME/alex` (if non-empty)
-/// 3. `$HOME/.config/alex`
+/// 2. Unified Alex home (`$ALEX_HOME` or `$HOME/.alex`)
 pub fn alex_config_dir() -> Option<PathBuf> {
     if let Some(override_dir) = std::env::var_os("ALEX_CONFIG_DIR") {
         let s = override_dir.to_string_lossy();
@@ -42,6 +59,12 @@ pub fn alex_config_dir() -> Option<PathBuf> {
             return Some(expand_tilde(trimmed));
         }
     }
+    alex_home_dir()
+}
+
+/// Legacy pre-RFC-0001 config directory (`$XDG_CONFIG_HOME/alex` or `$HOME/.config/alex`)
+/// checked silently on read so existing logins keep working seamlessly.
+pub fn legacy_config_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let s = xdg.to_string_lossy();
         let trimmed = s.trim();
@@ -51,6 +74,43 @@ pub fn alex_config_dir() -> Option<PathBuf> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     Some(home.join(".config").join("alex"))
+}
+
+/// Read an ephemeral secret mounted read-only inside Arca tmpfs (`/run/arca-secrets/*`).
+/// Returned strictly in memory and NEVER persisted into `/data` or `~/.alex/credentials.json`.
+pub fn load_arca_secret(names: &[&str]) -> Option<(String, PathBuf)> {
+    let root = std::env::var_os("ARCA_SECRETS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/arca-secrets"));
+    load_arca_secret_from(&root, names)
+}
+
+pub fn load_arca_secret_from(root: &Path, names: &[&str]) -> Option<(String, PathBuf)> {
+    for name in names {
+        let p = root.join(name);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some((trimmed.to_string(), p));
+            }
+        }
+    }
+    None
+}
+
+/// True when running under a locked policy (e.g. Fractal CX or hardened Arca container).
+pub fn is_policy_locked() -> bool {
+    std::env::var("ALEX_POLICY_LOCKED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// True when runtime plugin installation/pairing is locked down (Fractal CX / locked Arca).
+pub fn is_plugins_locked() -> bool {
+    std::env::var("ALEX_PLUGINS_LOCKED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -75,7 +135,7 @@ pub fn credentials_path(base_dir: Option<&Path>) -> Option<PathBuf> {
     Some(dir.join("credentials.json"))
 }
 
-/// On-disk credential schema at `~/.config/alex/credentials.json` (mode `0600`).
+/// On-disk credential schema at `~/.alex/credentials.json` (mode `0600`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlexCredentials {
     #[serde(default)]
@@ -150,10 +210,33 @@ pub fn utc_rfc3339_now() -> String {
     utc_rfc3339(SystemTime::now())
 }
 
+pub fn load_credentials_with_path(base_dir: Option<&Path>) -> Option<(AlexCredentials, PathBuf)> {
+    let primary = credentials_path(base_dir)?;
+    if let Ok(raw) = fs::read_to_string(&primary)
+        && let Ok(creds) = serde_json::from_str::<AlexCredentials>(&raw)
+    {
+        return Some((creds, primary));
+    }
+    // Silent fallback read of legacy `~/.config/alex/credentials.json` when using default home.
+    let explicit_config_env = std::env::var_os("ALEX_CONFIG_DIR")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if base_dir.is_none()
+        && !explicit_config_env
+        && let Some(legacy_dir) = legacy_config_dir()
+    {
+        let legacy = legacy_dir.join("credentials.json");
+        if legacy != primary
+            && let Ok(raw) = fs::read_to_string(&legacy)
+            && let Ok(creds) = serde_json::from_str::<AlexCredentials>(&raw)
+        {
+            return Some((creds, legacy));
+        }
+    }
+    None
+}
+
 pub fn load_credentials(base_dir: Option<&Path>) -> Option<AlexCredentials> {
-    let path = credentials_path(base_dir)?;
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<AlexCredentials>(&raw).ok()
+    load_credentials_with_path(base_dir).map(|(c, _)| c)
 }
 
 /// Atomically write `credentials.json` with `0600` permissions on Unix (never world-readable).
@@ -198,12 +281,24 @@ pub fn save_config_api_base(api_base: &str, base_dir: Option<&Path>) -> Result<P
 
 pub fn clear_credentials(base_dir: Option<&Path>) -> Result<(PathBuf, bool)> {
     let path = credentials_path(base_dir).ok_or_else(|| anyhow!("could not determine Alex config directory (HOME unset)"))?;
+    let mut removed = false;
     if path.is_file() {
         fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        Ok((path, true))
-    } else {
-        Ok((path, false))
+        removed = true;
     }
+    let explicit_config_env = std::env::var_os("ALEX_CONFIG_DIR")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    if base_dir.is_none()
+        && !explicit_config_env
+        && let Some(legacy_dir) = legacy_config_dir()
+    {
+        let legacy = legacy_dir.join("credentials.json");
+        if legacy != path && legacy.is_file() {
+            fs::remove_file(&legacy).with_context(|| format!("removing legacy {}", legacy.display()))?;
+            removed = true;
+        }
+    }
+    Ok((path, removed))
 }
 
 #[cfg(unix)]
@@ -747,5 +842,19 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(run_device_login(&opts_den, |_, _| {}).await, Err(DeviceLoginError::Denied)));
+    }
+
+    #[test]
+    fn arca_secret_reads_ephemerally_from_tmpfs_dir_without_touching_home() {
+        let dir = std::env::temp_dir().join(format!("alex-arca-secrets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("automagik_llm_api_key"), "  sk-arca-ephemeral-42  \n").unwrap();
+
+        let (secret, path) = load_arca_secret_from(&dir, &["missing", "automagik_llm_api_key"]).expect("secret");
+        assert_eq!(secret, "sk-arca-ephemeral-42");
+        assert_eq!(path, dir.join("automagik_llm_api_key"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

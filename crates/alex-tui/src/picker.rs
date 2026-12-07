@@ -1,8 +1,8 @@
 //! Interactive modal pickers for `/model` (3 canonical user tiers: `alex`, `alex-eco`, `alex-free`) and `/thinking`.
 
-use alex_agentd::alex_llm::ThinkingLevel;
+use alex_agentd::alex_llm::{CanonicalModelSpec, ThinkingLevel, canonical_user_tiers};
 
-/// Static catalog entry for the `/model` switcher.
+/// Static/enriched catalog entry for the `/model` switcher.
 #[derive(Debug, Clone)]
 pub struct ModelChoice {
     pub id: String,
@@ -11,29 +11,20 @@ pub struct ModelChoice {
     pub context_window: u32,
 }
 
-/// Canonical 3 user-facing Alex Cloud tiers (zero choice fatigue; use `--fast` / `/fast` for paid speed mode,
-/// while disposable `task` subagents route internally to `alex-swarm` under `alex`).
+impl From<CanonicalModelSpec> for ModelChoice {
+    fn from(spec: CanonicalModelSpec) -> Self {
+        Self {
+            id: spec.id,
+            label: spec.display_name,
+            description: spec.description,
+            context_window: spec.context_window,
+        }
+    }
+}
+
+/// Canonical 3 user-facing Alex Cloud tiers from `alex_agentd::alex_llm` (single source of truth).
 pub fn canonical_alex_models() -> Vec<ModelChoice> {
-    vec![
-        ModelChoice {
-            id: "alex".into(),
-            label: "Alex".into(),
-            description: "Default paid tier — auto-routes to the best expert while preserving KV cache (add /fast for speed)".into(),
-            context_window: 131_072,
-        },
-        ModelChoice {
-            id: "alex-eco".into(),
-            label: "Alex Eco".into(),
-            description: "Sustainable high-efficiency tier — reliable work at lowest energy & cost".into(),
-            context_window: 131_072,
-        },
-        ModelChoice {
-            id: "alex-free".into(),
-            label: "Alex Free".into(),
-            description: "Free community tier — accessible spare capacity for everyone".into(),
-            context_window: 131_072,
-        },
-    ]
+    canonical_user_tiers().into_iter().map(ModelChoice::from).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
