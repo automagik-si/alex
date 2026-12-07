@@ -333,6 +333,12 @@ pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
     replaced
 }
 
+/// Estimate Qwen4VL vision tokens for an inline lossless PNG (`patch_size=16`, `merge_size=2` -> 32x32px stride).
+pub fn estimate_image_tokens(width: u32, height: u32) -> u64 {
+    let patches = ((width as u64).div_ceil(32) * (height as u64).div_ceil(32)).max(64);
+    patches.clamp(64, 4_096)
+}
+
 /// Conservative fast token estimator for `messages` + `tools` (~3 bytes/token + Qwen4VL 32x32px stride).
 pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> u64 {
     let mut bytes = 0u64;
@@ -345,11 +351,8 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage], tools: &[ToolDef]) -> 
                 for p in parts {
                     match p {
                         ContentPart::Text(t) => bytes += t.len() as u64,
-                        // Qwen4VLProcessor: patch_size=16, merge_size=2 -> 32x32px effective stride
-                        // (e.g. 1280x720 -> 40*23 = 920 vision tokens).
                         ContentPart::ImagePng { width, height, .. } => {
-                            let patches = ((*width as u64).div_ceil(32) * (*height as u64).div_ceil(32)).max(64);
-                            fixed += patches.clamp(64, 4_096);
+                            fixed += estimate_image_tokens(*width, *height);
                         }
                         ContentPart::ImageUrl { .. } => {
                             fixed += 1_024;
@@ -919,6 +922,8 @@ pub struct GatewayHeaders {
     pub server_timing: Option<String>,
     #[serde(rename = "x-alex-pool-served", skip_serializing_if = "Option::is_none")]
     pub x_alex_pool_served: Option<String>,
+    #[serde(rename = "x-alex-speed-applied", skip_serializing_if = "Option::is_none")]
+    pub x_alex_speed_applied: Option<String>,
     #[serde(rename = "x-alex-context-window", skip_serializing_if = "Option::is_none")]
     pub x_alex_context_window: Option<u32>,
     #[serde(rename = "x-alex-max-output-tokens", skip_serializing_if = "Option::is_none")]
@@ -927,6 +932,10 @@ pub struct GatewayHeaders {
     pub x_alex_kv_pressure: Option<f64>,
     #[serde(rename = "x-alex-recommended-workers", skip_serializing_if = "Option::is_none")]
     pub x_alex_recommended_workers: Option<usize>,
+    #[serde(rename = "x-alex-energy-wh", skip_serializing_if = "Option::is_none")]
+    pub x_alex_energy_wh: Option<f64>,
+    #[serde(rename = "x-alex-cost-usd", skip_serializing_if = "Option::is_none")]
+    pub x_alex_cost_usd: Option<f64>,
 }
 
 impl GatewayHeaders {
@@ -946,6 +955,9 @@ impl GatewayHeaders {
         };
         let get_u32 = |name: &str| -> Option<u32> { get_str(name)?.parse::<u32>().ok() };
         let get_usize = |name: &str| -> Option<usize> { get_str(name)?.parse::<usize>().ok() };
+        let get_nonneg_f64 = |name: &str| -> Option<f64> {
+            get_str(name)?.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+        };
         Self {
             x_litellm_gateway: get_str("x-litellm-gateway"),
             x_litellm_response_duration_ms: get_ms("x-litellm-response-duration-ms"),
@@ -953,10 +965,13 @@ impl GatewayHeaders {
             x_litellm_call_id: get_str("x-litellm-call-id"),
             server_timing: get_str("server-timing"),
             x_alex_pool_served: get_str("x-alex-pool-served"),
+            x_alex_speed_applied: get_str("x-alex-speed-applied"),
             x_alex_context_window: get_u32("x-alex-context-window"),
             x_alex_max_output_tokens: get_u32("x-alex-max-output-tokens"),
-            x_alex_kv_pressure: get_ms("x-alex-kv-pressure"),
+            x_alex_kv_pressure: get_nonneg_f64("x-alex-kv-pressure"),
             x_alex_recommended_workers: get_usize("x-alex-recommended-workers"),
+            x_alex_energy_wh: get_nonneg_f64("x-alex-energy-wh"),
+            x_alex_cost_usd: get_nonneg_f64("x-alex-cost-usd"),
         }
     }
 
@@ -967,10 +982,13 @@ impl GatewayHeaders {
             && self.x_litellm_call_id.is_none()
             && self.server_timing.is_none()
             && self.x_alex_pool_served.is_none()
+            && self.x_alex_speed_applied.is_none()
             && self.x_alex_context_window.is_none()
             && self.x_alex_max_output_tokens.is_none()
             && self.x_alex_kv_pressure.is_none()
             && self.x_alex_recommended_workers.is_none()
+            && self.x_alex_energy_wh.is_none()
+            && self.x_alex_cost_usd.is_none()
     }
 }
 
@@ -2663,7 +2681,7 @@ mod tests {
 
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n";
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Pool-Served: alex-swarm\r\nX-Alex-Context-Window: 65536\r\nX-Alex-Max-Output-Tokens: 16384\r\nX-Alex-KV-Pressure: 0.42\r\nX-Alex-Recommended-Workers: 3\r\nConnection: close\r\n\r\n{sse}"
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Pool-Served: alex-swarm\r\nX-Alex-Speed-Applied: fast-tasks-only\r\nX-Alex-Context-Window: 65536\r\nX-Alex-Max-Output-Tokens: 16384\r\nX-Alex-KV-Pressure: 0.42\r\nX-Alex-Recommended-Workers: 3\r\nX-Alex-Energy-Wh: 0.0125\r\nX-Alex-Cost-USD: 0.00045\r\nConnection: close\r\n\r\n{sse}"
             );
             s.write_all(resp.as_bytes()).await.unwrap();
         });
@@ -2685,10 +2703,13 @@ mod tests {
             .unwrap();
         let gh = &res.timing.gateway_headers;
         assert_eq!(gh.x_alex_pool_served.as_deref(), Some("alex-swarm"));
+        assert_eq!(gh.x_alex_speed_applied.as_deref(), Some("fast-tasks-only"));
         assert_eq!(gh.x_alex_context_window, Some(65_536));
         assert_eq!(gh.x_alex_max_output_tokens, Some(16_384));
         assert_eq!(gh.x_alex_kv_pressure, Some(0.42));
         assert_eq!(gh.x_alex_recommended_workers, Some(3));
+        assert_eq!(gh.x_alex_energy_wh, Some(0.0125));
+        assert_eq!(gh.x_alex_cost_usd, Some(0.00045));
         server.await.unwrap();
     }
 }

@@ -194,6 +194,12 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     atif_count = 0
     single_window_passed = 0
     task_bench_records: list[dict[str, Any]] = []
+    op_economics: dict[str, dict[str, Any]] = {}
+    measured_cost_usd = 0.0
+    has_measured_cost = False
+    measured_energy_wh = 0.0
+    has_measured_energy = False
+    kv_avoided_prefill_tokens = 0
     receipt_manifest: list[tuple[str, str]] = []
 
     def bump_feature(name: str, *, calls: int, ok: int, errors: int, timeouts: int, wall_ms: int, passed: bool) -> None:
@@ -320,6 +326,44 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
                     if isinstance(row, dict):
                         task_bench_records.append(row)
 
+            econ = rep.get("economics")
+            if isinstance(econ, dict):
+                if isinstance(econ.get("total_cost_usd"), (int, float)):
+                    measured_cost_usd += float(econ["total_cost_usd"])
+                    has_measured_cost = True
+                if isinstance(econ.get("total_energy_wh"), (int, float)):
+                    measured_energy_wh += float(econ["total_energy_wh"])
+                    has_measured_energy = True
+                kv_avoided_prefill_tokens += int(econ.get("kv_cache_avoided_prefill_tokens") or 0)
+                for op_name, op_stat in (econ.get("by_operation") or {}).items():
+                    if not isinstance(op_stat, dict):
+                        continue
+                    agg = op_economics.setdefault(
+                        str(op_name),
+                        {
+                            "calls": 0,
+                            "wall_ms": 0,
+                            "output_bytes": 0,
+                            "injected_tokens": 0,
+                            "carried_kv_token_turns": 0,
+                            "attributed_cost_usd": 0.0,
+                            "attributed_energy_wh": 0.0,
+                            "_has_cost": False,
+                            "_has_wh": False,
+                        },
+                    )
+                    agg["calls"] += int(op_stat.get("calls") or 0)
+                    agg["wall_ms"] += int(op_stat.get("wall_ms") or 0)
+                    agg["output_bytes"] += int(op_stat.get("output_bytes") or 0)
+                    agg["injected_tokens"] += int(op_stat.get("injected_tokens") or 0)
+                    agg["carried_kv_token_turns"] += int(op_stat.get("carried_kv_token_turns") or 0)
+                    if isinstance(op_stat.get("attributed_cost_usd"), (int, float)):
+                        agg["attributed_cost_usd"] += float(op_stat["attributed_cost_usd"])
+                        agg["_has_cost"] = True
+                    if isinstance(op_stat.get("attributed_energy_wh"), (int, float)):
+                        agg["attributed_energy_wh"] += float(op_stat["attributed_energy_wh"])
+                        agg["_has_wh"] = True
+
             trial_row: dict[str, Any] = {
                 "trial": f"{prefix}{trial_dir.name}",
                 "task_name": res.get("task_name") or trial_dir.name,
@@ -379,6 +423,35 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     weighted_kv = (100.0 * total_cached / total_prompt) if total_prompt > 0 else None
 
     task_bench_summary = _aggregate_task_bench(task_bench_records)
+    total_op_weight = sum(
+        (v["injected_tokens"] + v["carried_kv_token_turns"] * 0.1) for v in op_economics.values()
+    )
+    economics_by_op_clean: dict[str, dict[str, Any]] = {}
+    for op_name, v in sorted(
+        op_economics.items(),
+        key=lambda kv: -(kv[1]["injected_tokens"] + kv[1]["carried_kv_token_turns"] * 0.1),
+    ):
+        w = v["injected_tokens"] + v["carried_kv_token_turns"] * 0.1
+        row_out: dict[str, Any] = {
+            "calls": v["calls"],
+            "wall_ms": v["wall_ms"],
+            "output_bytes": v["output_bytes"],
+            "injected_tokens": v["injected_tokens"],
+            "carried_kv_token_turns": v["carried_kv_token_turns"],
+            "context_share_pct": round(100.0 * w / total_op_weight, 2) if total_op_weight > 0 else 0.0,
+        }
+        if v["_has_cost"]:
+            row_out["attributed_cost_usd"] = round(v["attributed_cost_usd"], 6)
+        if v["_has_wh"]:
+            row_out["attributed_energy_wh"] = round(v["attributed_energy_wh"], 4)
+        economics_by_op_clean[op_name] = row_out
+
+    economics_summary: dict[str, Any] = {
+        "total_cost_usd": round(measured_cost_usd, 6) if has_measured_cost else None,
+        "total_energy_wh": round(measured_energy_wh, 4) if has_measured_energy else None,
+        "kv_cache_avoided_prefill_tokens": kv_avoided_prefill_tokens,
+        "by_operation": economics_by_op_clean,
+    }
 
     result: dict[str, Any] = {
         "job_dirs": [str(d.resolve()) for d in job_dirs],
@@ -422,6 +495,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         "incident_stats_totals": {**dict(incident_totals), "by_kind": dict(incident_by_kind)} if incident_totals else {},
         "recovery_stats_totals": dict(recovery_totals),
         "task_bench": task_bench_summary,
+        "economics": economics_summary,
         "receipt_sha256": manifest_hasher.hexdigest(),
         "receipt_files_hashed": len(receipt_manifest),
         "trials": trials,
@@ -538,6 +612,7 @@ def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_v
             "time_breakdown_ms": summary["time_breakdown_ms"],
         },
         "task_bench": summary.get("task_bench") or {"total_tasks": 0, "by_task_type": {}},
+        "economics": summary.get("economics") or {},
         "provenance": {
             "atif_trajectories": summary["atif_trajectories"],
             "receipt_files_hashed": summary["receipt_files_hashed"],
@@ -645,6 +720,23 @@ def main() -> None:
                 print(
                     f"  {ttype:20s} {tstat['tasks']:>6d} {tstat['ok_pct']:>6.1f}% "
                     f"{tstat['turns_mean']:>6.1f} {tstat['wall_s_mean']:>8.1f} {kv_s:>7s} {tstat['peak_ctx_mean']:>9.0f}"
+                )
+        econ_agg = summary.get("economics") or {}
+        if econ_agg.get("by_operation"):
+            print("\nOperation Economics & Sustainability Breakdown:")
+            if econ_agg.get("total_cost_usd") is not None or econ_agg.get("total_energy_wh") is not None:
+                print(
+                    f"  Measured Totals: cost=${econ_agg.get('total_cost_usd')} "
+                    f"energy={econ_agg.get('total_energy_wh')} Wh "
+                    f"kv_avoided_prefill={econ_agg.get('kv_cache_avoided_prefill_tokens', 0):,} tok"
+                )
+            print(f"  {'Operation':16s} {'Calls':>7s} {'InjectTok':>11s} {'KVTokTurns':>12s} {'Share%':>7s} {'USD':>10s} {'Wh':>9s}")
+            for oname, ostat in econ_agg["by_operation"].items():
+                usd_s = f"${ostat['attributed_cost_usd']:.5f}" if "attributed_cost_usd" in ostat else "n/a"
+                wh_s = f"{ostat['attributed_energy_wh']:.3f}" if "attributed_energy_wh" in ostat else "n/a"
+                print(
+                    f"  {oname:16s} {ostat['calls']:>7d} {ostat['injected_tokens']:>11,d} "
+                    f"{ostat['carried_kv_token_turns']:>12,d} {ostat['context_share_pct']:>6.1f}% {usd_s:>10s} {wh_s:>9s}"
                 )
 
     print("\nPer-trial breakdown:")

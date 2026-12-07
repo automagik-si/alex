@@ -30,8 +30,8 @@ use crate::prompt::{
     build_task_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
 };
 use crate::session_log::{
-    EditStats, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord, TimeBreakdown,
-    ToolExecStats, TurnKvMetrics, bounded_tool_preview,
+    EditStats, EconomicsLedger, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord,
+    TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview,
 };
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
@@ -159,6 +159,8 @@ pub struct RunReport {
     pub tool_stats: BTreeMap<String, ToolExecStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_bench: Vec<TaskBenchRecord>,
+    #[serde(default, skip_serializing_if = "EconomicsLedger::is_empty")]
+    pub economics: EconomicsLedger,
     pub visual_qc_passed: bool,
     #[serde(default)]
     pub gate_checked: bool,
@@ -310,6 +312,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         peak_context_pct,
         single_window_solved,
         &outcome.task_bench,
+        &outcome.economics,
     );
 
     let report = RunReport {
@@ -344,6 +347,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         recovery_stats: outcome.recovery_stats,
         tool_stats: outcome.tool_stats,
         task_bench: outcome.task_bench,
+        economics: outcome.economics,
         visual_qc_passed: outcome.visual_qc_passed,
         gate_checked: outcome.gate_checked,
         gate_blocks: outcome.gate_blocks,
@@ -582,6 +586,7 @@ pub(crate) struct LoopOutcome {
     pub recovery_stats: RecoveryStats,
     pub tool_stats: BTreeMap<String, ToolExecStats>,
     pub task_bench: Vec<TaskBenchRecord>,
+    pub economics: EconomicsLedger,
     pub kv_thrash_turns: u64,
     pub visual_qc_passed: bool,
     pub gate_checked: bool,
@@ -638,6 +643,8 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut recovery_stats = RecoveryStats::default();
     let mut tool_stats: BTreeMap<String, ToolExecStats> = BTreeMap::new();
     let mut task_bench: Vec<TaskBenchRecord> = Vec::new();
+    let mut economics = EconomicsLedger::default();
+    let mut active_op_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut outage_budget_remaining = Duration::from_secs(DEFAULT_OUTAGE_BUDGET_SECS);
     let mut prev_prefix_fp: Option<PrefixFingerprint> = None;
     let mut kv_thrash_turns: u64 = 0;
@@ -724,6 +731,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     prev_prefix_tokens = None;
                     time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                     recovery_stats.compactions += 1;
+                    record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, est_before, est_after);
                     opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
                     log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len(), comp_wall_ms);
                 }
@@ -832,6 +840,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         prev_prefix_tokens = None;
                         time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                         recovery_stats.compactions += 1;
+                        record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, before_tokens, after_tokens);
                         opts.view.on_compaction(
                             &opts.agent_label,
                             turn,
@@ -899,6 +908,23 @@ pub(crate) fn run_loop_on_messages<'a>(
             && rec_w >= 1
         {
             dynamic_recommended_workers = Some(rec_w);
+        }
+        if let Some(sa) = &result.timing.gateway_headers.x_alex_speed_applied {
+            economics.speed_applied = Some(sa.clone());
+        }
+        if let Some(c) = result.timing.gateway_headers.x_alex_cost_usd {
+            *economics.parent_cost_usd.get_or_insert(0.0) += c;
+        }
+        if let Some(w) = result.timing.gateway_headers.x_alex_energy_wh {
+            *economics.parent_energy_wh.get_or_insert(0.0) += w;
+        }
+        economics.kv_cache_avoided_prefill_tokens =
+            economics.kv_cache_avoided_prefill_tokens.saturating_add(result.usage.cached_tokens);
+        for (op_name, live_tokens) in &active_op_tokens {
+            if *live_tokens > 0 {
+                let row = economics.by_operation.entry(op_name.clone()).or_default();
+                row.carried_kv_token_turns = row.carried_kv_token_turns.saturating_add(*live_tokens);
+            }
         }
         peak_context_tokens = peak_context_tokens.max(result.usage.prompt_tokens);
 
@@ -1389,6 +1415,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                 out.error_class,
                 preview.as_deref(),
             );
+            let raw_output_bytes = out.output.len() as u64;
+            let op_key = if tc.name == "spawn_agent" { "task".to_string() } else { tc.name.clone() };
+            let attached_media_tokens: u64 = out
+                .attached_png
+                .as_ref()
+                .map(|(_, p)| alex_agentd::alex_llm::estimate_image_tokens(p.width, p.height))
+                .unwrap_or(0);
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
@@ -1437,7 +1470,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                 name: tc.name,
                 content: tool_content,
             };
-            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&msg), &[]));
+            let msg_tokens = estimate_messages_tokens(std::slice::from_ref(&msg), &[]);
+            let injected = msg_tokens.saturating_add(attached_media_tokens);
+            {
+                let op_row = economics.by_operation.entry(op_key.clone()).or_default();
+                op_row.calls += 1;
+                op_row.wall_ms = op_row.wall_ms.saturating_add(tool_wall_ms);
+                op_row.output_bytes = op_row.output_bytes.saturating_add(raw_output_bytes);
+                op_row.injected_tokens = op_row.injected_tokens.saturating_add(injected);
+                let active_entry = active_op_tokens.entry(op_key).or_insert(0);
+                *active_entry = active_entry.saturating_add(injected);
+            }
+            *known_input_tokens = known_input_tokens.saturating_add(msg_tokens);
             messages.push(msg);
         }
 
@@ -1534,6 +1578,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     recovery_stats.empty_nudges = turn_guard.stats.empty_nudges;
     recovery_stats.verification_reminders = verification_reminders_sent as u64;
 
+    economics.finalize(&task_bench);
     let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
     Ok(LoopOutcome {
         status,
@@ -1549,6 +1594,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         recovery_stats,
         tool_stats,
         task_bench,
+        economics,
         kv_thrash_turns,
         visual_qc_passed,
         gate_checked: gate.gate_checked,
@@ -1564,6 +1610,24 @@ pub(crate) fn run_loop_on_messages<'a>(
         turn_latencies,
     })
     })
+}
+
+fn record_compaction_in_economics(
+    economics: &mut EconomicsLedger,
+    active_op_tokens: &mut BTreeMap<String, u64>,
+    wall_ms: u64,
+    before_tokens: u64,
+    after_tokens: u64,
+) {
+    let row = economics.by_operation.entry("compaction".to_string()).or_default();
+    row.calls += 1;
+    row.wall_ms = row.wall_ms.saturating_add(wall_ms);
+    if before_tokens > 0 {
+        let retain = (after_tokens as f64 / before_tokens as f64).clamp(0.0, 1.0);
+        for v in active_op_tokens.values_mut() {
+            *v = ((*v as f64) * retain).round() as u64;
+        }
+    }
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1799,6 +1863,7 @@ async fn execute_task_tool(
                         parent_model,
                         worker_model: target_worker_model.clone(),
                         fast,
+                        speed_applied: None,
                         batch_size,
                         read_only,
                         wall_ms: 0,
@@ -1809,6 +1874,8 @@ async fn execute_task_tool(
                         reasoning_tokens: 0,
                         kv_hit_pct: None,
                         peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
                         ok: false,
                         exit_reason: "log_error".to_string(),
                         mutated_workspace: false,
@@ -1835,6 +1902,7 @@ async fn execute_task_tool(
                         parent_model,
                         worker_model: target_worker_model.clone(),
                         fast,
+                        speed_applied: None,
                         batch_size,
                         read_only,
                         wall_ms: 0,
@@ -1845,6 +1913,8 @@ async fn execute_task_tool(
                         reasoning_tokens: 0,
                         kv_hit_pct: None,
                         peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
                         ok: false,
                         exit_reason: "ctx_error".to_string(),
                         mutated_workspace: false,
@@ -1880,6 +1950,7 @@ async fn execute_task_tool(
                         parent_model,
                         worker_model: effective_worker_model.clone(),
                         fast,
+                        speed_applied: None,
                         batch_size,
                         read_only,
                         wall_ms: 0,
@@ -1890,6 +1961,8 @@ async fn execute_task_tool(
                         reasoning_tokens: 0,
                         kv_hit_pct: None,
                         peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
                         ok: false,
                         exit_reason: "client_error".to_string(),
                         mutated_workspace: false,
@@ -2004,6 +2077,7 @@ async fn execute_task_tool(
                         peak_pct,
                         single_win,
                         &[],
+                        &res.economics,
                     );
                     // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
                     let worker_ok = res.status == "completed";
@@ -2035,6 +2109,7 @@ async fn execute_task_tool(
                         parent_model,
                         worker_model: effective_worker_model.clone(),
                         fast,
+                        speed_applied: res.economics.speed_applied.clone(),
                         batch_size,
                         read_only,
                         wall_ms,
@@ -2045,6 +2120,8 @@ async fn execute_task_tool(
                         reasoning_tokens: res.usage.reasoning_tokens,
                         kv_hit_pct: kv_hit,
                         peak_ctx_tokens: res.peak_context_tokens,
+                        cost_usd: res.economics.total_cost_usd,
+                        energy_wh: res.economics.total_energy_wh,
                         ok: worker_ok,
                         exit_reason: res.status.clone(),
                         mutated_workspace: task_mutated,
@@ -2060,6 +2137,7 @@ async fn execute_task_tool(
                         parent_model,
                         worker_model: effective_worker_model.clone(),
                         fast,
+                        speed_applied: None,
                         batch_size,
                         read_only,
                         wall_ms,
@@ -2070,6 +2148,8 @@ async fn execute_task_tool(
                         reasoning_tokens: 0,
                         kv_hit_pct: None,
                         peak_ctx_tokens: 0,
+                        cost_usd: None,
+                        energy_wh: None,
                         ok: false,
                         exit_reason: "error".to_string(),
                         mutated_workspace: task_mutated,
@@ -3856,6 +3936,123 @@ mod tests {
         assert_eq!(tb.worker_model, "alex-eco");
         assert!(!tb.ok);
         assert_eq!(tb.exit_reason, "worker_window_exhausted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost_energy() {
+        let dir = std::env::temp_dir().join(format!("alex-econ-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.txt"), "hello world ".repeat(120)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let send_sse_with_econ = |sse: &'static str, speed: &'static str, usd: f64, wh: f64| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Speed-Applied: {speed}\r\nX-Alex-Cost-USD: {usd}\r\nX-Alex-Energy-Wh: {wh}\r\nConnection: close\r\n\r\n{sse}"
+                )
+            };
+
+            // Turn 1: agent calls `read` on big.txt
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s1).await;
+            let r1 = send_sse_with_econ(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "fast",
+                0.0010,
+                0.050,
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            // Turn 2: read output sits in context, agent calls `glob`
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s2).await;
+            let r2 = send_sse_with_econ(
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"g1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":650,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":500}}}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+                "fast-tasks-only",
+                0.0015,
+                0.075,
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+
+            // Turn 3: both read + glob sit in KV cache; agent finishes cleanly
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_body(&mut s3).await;
+            let r3 = send_sse_with_econ(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":720,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":660}}}\n\n\
+                 data: [DONE]\n\n",
+                "fast-tasks-only",
+                0.0005,
+                0.025,
+            );
+            s3.write_all(r3.as_bytes()).await.unwrap();
+            let _ = s3.shutdown().await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "econ-test".into(),
+            prompt: "Inspect big.txt".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 8,
+            max_parallel: 4,
+            fast: true,
+            delivery_attempt: 1,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        let econ = &report.economics;
+        assert_eq!(econ.speed_applied.as_deref(), Some("fast-tasks-only"));
+        assert!((econ.total_cost_usd.unwrap() - 0.0030).abs() < 1e-9);
+        assert!((econ.total_energy_wh.unwrap() - 0.150).abs() < 1e-9);
+        assert_eq!(econ.kv_cache_avoided_prefill_tokens, 1_160);
+
+        let read_op = econ.by_operation.get("read").expect("read op in economics ledger");
+        let glob_op = econ.by_operation.get("glob").expect("glob op in economics ledger");
+        assert_eq!(read_op.calls, 1);
+        assert!(read_op.injected_tokens > 400, "big.txt read should inject >400 tokens, got {}", read_op.injected_tokens);
+        // `read` output was carried in KV across turns 2 and 3 (2x its injected_tokens!)
+        assert_eq!(read_op.carried_kv_token_turns, read_op.injected_tokens * 2);
+        // `glob` output was carried in KV only on turn 3 (1x its injected_tokens)
+        assert_eq!(glob_op.carried_kv_token_turns, glob_op.injected_tokens);
+        assert!(read_op.context_share_pct > glob_op.context_share_pct);
+        assert!(read_op.attributed_cost_usd.unwrap() > glob_op.attributed_cost_usd.unwrap());
+        assert!(read_op.attributed_energy_wh.unwrap() > glob_op.attributed_energy_wh.unwrap());
+        let sum_cost = read_op.attributed_cost_usd.unwrap() + glob_op.attributed_cost_usd.unwrap();
+        assert!((sum_cost - 0.0030).abs() < 1e-6);
+
+        let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+        assert!(jsonl.contains("\"economics\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

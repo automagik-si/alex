@@ -536,6 +536,7 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 "recovery_stats": report.get("recovery_stats"),
                 "tool_stats": report.get("tool_stats"),
                 "task_bench": report.get("task_bench"),
+                "economics": report.get("economics"),
             }
         elif trajectory is not None and trajectory.final_metrics is not None:
             fm = trajectory.final_metrics
