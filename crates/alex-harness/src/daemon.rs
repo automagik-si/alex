@@ -426,23 +426,25 @@ impl Daemon {
     }
 
     async fn models_json(&self) -> Value {
-        if !self.cfg.allow_unauthenticated {
-            let (cur_model, cur_thinking) = {
-                let s = self.session.lock().await;
-                (s.model.clone(), s.thinking)
-            };
-            let (api_key, _) = self.resolve_auth();
-            let enriched = fetch_enriched_model_catalog(
-                &self.cfg.base_url,
-                api_key,
-                Some(&cur_model),
-                cur_thinking,
-            )
-            .await;
+        let (cur_model, cur_thinking) = {
+            let s = self.session.lock().await;
+            (s.model.clone(), s.thinking)
+        };
+        let (api_key, _) = self.resolve_auth();
+        let fetched = fetch_enriched_model_catalog(
+            &self.cfg.base_url,
+            api_key,
+            Some(&cur_model),
+            cur_thinking,
+        )
+        .await;
+        let s = {
             let mut s = self.session.lock().await;
-            s.catalog = enriched;
-        }
-        let s = self.session.lock().await;
+            // Re-merge the live active model under the lock so a concurrent /answer-with switch is never dropped.
+            let live_ids: Vec<String> = fetched.into_iter().map(|m| m.id).collect();
+            s.catalog = canonical_model_catalog(&live_ids, Some(&s.model), normalize_thinking(s.thinking));
+            s
+        };
         let created = self.utc_ms_at_origin / 1000;
         let data: Vec<Value> = s
             .catalog
@@ -2254,7 +2256,14 @@ mod tests {
                 let q = Arc::clone(&q);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65536];
-                    let _ = sock.read(&mut buf).await;
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    if head.starts_with("GET ") {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
                     let body = q.lock().await.pop_front().unwrap_or_else(|| {
                         "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()
                     });

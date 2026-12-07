@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel,
-    default_max_parallel_for_model, resolve_api_key, resolve_api_key_with_source, validate_fast_mode_for_model,
+    AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel,
+    default_max_parallel_for_model, fetch_enriched_model_catalog, resolve_api_key,
+    resolve_api_key_with_source, validate_fast_mode_for_model,
 };
 use alex_agentd::auth::{
     DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
@@ -764,6 +765,7 @@ async fn run_self_update(raw: &[String]) -> Result<()> {
 async fn run_models(raw: &[String]) -> Result<()> {
     let mut base_url = std::env::var("ALEX_BASE_URL")
         .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
+        .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
@@ -772,7 +774,7 @@ async fn run_models(raw: &[String]) -> Result<()> {
     while i < raw.len() {
         match raw[i].as_str() {
             "-h" | "--help" => {
-                println!("USAGE:\n  alex models [--base-url URL] [--json]");
+                println!("{}", render_help(&["models"]));
                 return Ok(());
             }
             "--base-url" => {
@@ -784,9 +786,9 @@ async fn run_models(raw: &[String]) -> Result<()> {
         }
         i += 1;
     }
-    let cfg = AlexLlmConfig::new(base_url, DEFAULT_MODEL, ThinkingLevel::High);
-    let client = AlexLlmClient::new(cfg)?;
-    let models = client.list_models().await?;
+    let api_key = resolve_api_key(None, None);
+    let catalog = fetch_enriched_model_catalog(&base_url, api_key, None, ThinkingLevel::High).await;
+    let models: Vec<String> = catalog.into_iter().map(|m| m.id).collect();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&models)?);
     } else {

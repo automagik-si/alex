@@ -7,7 +7,7 @@
 
 ### Architecture ([RFC 0001](docs/rfcs/0001-core-and-plugins.md))
 - **Small, substrate-agnostic Core (`alex`):** Static Rust binary (`~8–11 MiB`) containing the agent loop, inline Ratatui TUI, Automagik ID auth, canonical 3-tier model catalog (`alex`, `alex-eco`, `alex-free`), progressive self-driving `--help` tree, unified `~/.alex/` home, `SYSTEM.md` overrides, and flat `.alex/tasks/*.md` disposable worker plugins.
-- **Monorepo `plugins/`:** Optional capabilities (`mcp`, `sandbox`, `serve`, `bridges`, `voice`, `bench`, and [`plugins/alex-harness-dsh`](plugins/alex-harness-dsh/README.md) for Automagik / DSH UI) are isolated out of Core releases and unlockable on demand.
+- **Monorepo `plugins/` (RFC 0001 Phases 2–3):** [`plugins/alex-harness-dsh`](plugins/alex-harness-dsh/README.md) already lives under `plugins/`; on-demand capability plugins (`mcp`, `sandbox`, `serve`, `bridges`, `voice`, `bench`) are planned for Phase 2–3 extraction so `daemon`, `app-server`, `codex`, and `claude` remain built-in commands today while voice/audio host modules are opt-in via `--features voice`.
 - **Tight with Arca:** Runs identically bare on a laptop, inside an optional local sandbox, or scaled across Arca Firecracker / Incus containers (Disposable Meeseeks, Permanent Living Boxes, Coworker 1:Many, and hermetically isolated Fractal CX).
 
 ---

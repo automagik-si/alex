@@ -43,6 +43,11 @@ function startMockLlmServer() {
   let reqCount = 0
   let cancelNotified = false
   const server = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data: [] }))
+      return
+    }
     let raw = ''
     req.on('data', (c) => { raw += c })
     req.on('end', () => {

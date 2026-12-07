@@ -14,9 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ChatMessage, ContentPart, LlmError, StreamEvent, StreamTurnOpts,
-    ThinkingLevel, TokenUsage, canonical_model_catalog, default_context_window_for_model,
-    default_max_tokens_for_model, estimate_messages_tokens, fetch_enriched_model_catalog,
-    resolve_api_key_with_source,
+    ThinkingLevel, TokenUsage, default_context_window_for_model, default_max_tokens_for_model,
+    estimate_messages_tokens, fetch_enriched_model_catalog, resolve_api_key_with_source,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::utc_ms;
@@ -358,22 +357,17 @@ impl CodexRpcServer {
     }
 
     async fn handle_model_list(&self) -> Value {
-        let (current, current_thinking, base_url, api_key_env, allow_unauth) = {
+        let (current, current_thinking, base_url, api_key_env) = {
             let cfg = self.cfg.lock().await;
             (
                 cfg.model.clone(),
                 cfg.thinking,
                 cfg.base_url.clone(),
                 cfg.api_key_env.clone(),
-                cfg.allow_unauthenticated,
             )
         };
-        let catalog = if allow_unauth {
-            canonical_model_catalog(&[], Some(&current), current_thinking)
-        } else {
-            let api_key = resolve_api_key_with_source(None, api_key_env.as_deref()).map(|(k, _)| k);
-            fetch_enriched_model_catalog(&base_url, api_key, Some(&current), current_thinking).await
-        };
+        let api_key = resolve_api_key_with_source(None, api_key_env.as_deref()).map(|(k, _)| k);
+        let catalog = fetch_enriched_model_catalog(&base_url, api_key, Some(&current), current_thinking).await;
 
         let models: Vec<Value> = catalog
             .iter()
@@ -489,7 +483,7 @@ impl CodexRpcServer {
         let ephemeral = params.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
 
         let mut system_prompt = resolve_system_prompt(
-            &cfg.cwd,
+            &cwd,
             None,
             PromptProfile {
                 enable_tools: cfg.enable_tools,
