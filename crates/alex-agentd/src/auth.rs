@@ -281,11 +281,12 @@ pub fn save_config_api_base(api_base: &str, base_dir: Option<&Path>) -> Result<P
 
 pub fn clear_credentials(base_dir: Option<&Path>) -> Result<(PathBuf, bool)> {
     let path = credentials_path(base_dir).ok_or_else(|| anyhow!("could not determine Alex config directory (HOME unset)"))?;
-    let mut removed = false;
+    let mut removed_primary = false;
     if path.is_file() {
         fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        removed = true;
+        removed_primary = true;
     }
+    let mut removed_legacy: Option<PathBuf> = None;
     let explicit_config_env = std::env::var_os("ALEX_CONFIG_DIR")
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     if base_dir.is_none()
@@ -295,10 +296,16 @@ pub fn clear_credentials(base_dir: Option<&Path>) -> Result<(PathBuf, bool)> {
         let legacy = legacy_dir.join("credentials.json");
         if legacy != path && legacy.is_file() {
             fs::remove_file(&legacy).with_context(|| format!("removing legacy {}", legacy.display()))?;
-            removed = true;
+            removed_legacy = Some(legacy);
         }
     }
-    Ok((path, removed))
+    if removed_primary {
+        Ok((path, true))
+    } else if let Some(legacy_path) = removed_legacy {
+        Ok((legacy_path, true))
+    } else {
+        Ok((path, false))
+    }
 }
 
 #[cfg(unix)]

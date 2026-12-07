@@ -12,6 +12,7 @@
 //!    boundary marker so pruning/re-attaching images never invalidates the text prefix cache.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 /// Trailing delimiter placed immediately ahead of volatile inline PNG attachments.
@@ -79,14 +80,22 @@ fn read_bounded_markdown(path: &Path, max_bytes: usize) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    // Bound disk read to max_bytes + 4 bytes so oversized files never allocate whole-file buffers.
+    file.take((max_bytes.saturating_add(4)) as u64).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() > max_bytes;
+    let slice = if truncated { &buf[..max_bytes] } else { &buf[..] };
+    let text = match std::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&slice[..err.valid_up_to()]).ok()?,
+    };
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.len() > max_bytes {
-        let cut = trimmed.floor_char_boundary(max_bytes);
-        Some(format!("{}\n... [truncated at {} bytes]", &trimmed[..cut], max_bytes))
+    if truncated {
+        Some(format!("{trimmed}\n... [truncated at {max_bytes} bytes]"))
     } else {
         Some(trimmed.to_string())
     }

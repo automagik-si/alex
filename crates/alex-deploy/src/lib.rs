@@ -20,14 +20,30 @@ pub mod selfrepo;
 pub mod source;
 pub mod store;
 
+fn expand_tilde(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
 /// Host data dir: `ALEX_DATA_DIR`, `RTH_DATA_DIR` (legacy), `ALEX_HOME`, else `~/.alex`.
 pub fn data_dir() -> std::path::PathBuf {
-    if let Some(d) = std::env::var_os("ALEX_DATA_DIR")
-        .or_else(|| std::env::var_os("RTH_DATA_DIR"))
-        .or_else(|| std::env::var_os("ALEX_HOME"))
-        .filter(|v| !v.is_empty())
-    {
-        return d.into();
+    for var in ["ALEX_DATA_DIR", "RTH_DATA_DIR", "ALEX_HOME"] {
+        if let Some(d) = std::env::var_os(var) {
+            let s = d.to_string_lossy();
+            if !s.trim().is_empty() {
+                return expand_tilde(&s);
+            }
+        }
     }
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
     home.join(".alex")

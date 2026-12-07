@@ -231,9 +231,10 @@ pub fn canonical_user_tiers() -> Vec<CanonicalModelSpec> {
     ]
 }
 
-fn spec_for_dynamic_model_id(id: &str, default_effort: ThinkingLevel) -> CanonicalModelSpec {
+fn spec_for_dynamic_model_id(id: &str, requested_default: ThinkingLevel) -> CanonicalModelSpec {
     let lower = id.trim().to_ascii_lowercase();
-    let efforts = if lower == "alex-voice" || lower.ends_with("/alex-voice") {
+    let is_voice = lower == "alex-voice" || lower.ends_with("/alex-voice");
+    let efforts = if is_voice {
         vec![ThinkingLevel::Off, ThinkingLevel::Low]
     } else if lower == "alex-free" || lower.ends_with("/alex-free") {
         vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High]
@@ -244,6 +245,13 @@ fn spec_for_dynamic_model_id(id: &str, default_effort: ThinkingLevel) -> Canonic
             ThinkingLevel::High,
             ThinkingLevel::XHigh,
         ]
+    };
+    let default_effort = if efforts.contains(&requested_default) {
+        requested_default
+    } else if is_voice {
+        ThinkingLevel::Off
+    } else {
+        *efforts.last().unwrap_or(&ThinkingLevel::Low)
     };
     let store_default = !(lower.contains("cyber-blue") || lower.contains("cyber-red"));
     CanonicalModelSpec {
@@ -2861,17 +2869,21 @@ mod tests {
         assert_eq!(base_ids, vec!["alex", "alex-eco", "alex-free"]);
 
         let enriched = canonical_model_catalog(
-            &["alex".into(), "alex-bench-nvfp4".into(), "flint-v1.1".into()],
+            &["alex".into(), "alex-voice".into(), "alex-bench-nvfp4".into(), "flint-v1.1".into()],
             Some("custom-local"),
             ThinkingLevel::Low,
         );
         let ids: Vec<&str> = enriched.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["custom-local", "alex", "alex-eco", "alex-free", "alex-bench-nvfp4", "flint-v1.1"]
+            vec!["custom-local", "alex", "alex-eco", "alex-free", "alex-voice", "alex-bench-nvfp4", "flint-v1.1"]
         );
         assert_eq!(enriched[0].default_effort, ThinkingLevel::Low);
         // Core 3 tiers keep their curated descriptions instead of being overwritten by dynamic stubs.
         assert!(enriched[1].description.contains("auto-routes"));
+        // Dynamic models always normalize default_effort inside their supported efforts (e.g. alex-voice -> Off).
+        let voice = enriched.iter().find(|m| m.id == "alex-voice").unwrap();
+        assert!(voice.efforts.contains(&voice.default_effort));
+        assert_eq!(voice.default_effort, ThinkingLevel::Off);
     }
 }
