@@ -376,3 +376,75 @@ async fn unlock_plugin_enforces_third_party_confirmation_and_read_only_guard() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn read_defaults_to_200_lines_and_caps_dense_output_at_24_kib_on_line_boundaries() {
+    let ws = tmp_ws("read-kv-cap");
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+    // 1. Short lines: default read returns 200 lines (not 250) with continuation offset=201.
+    let short_lines: String = (1..=260).map(|i| format!("row_{i}\n")).collect();
+    std::fs::write(ws.join("short.txt"), &short_lines).unwrap();
+    let r_short = ctx.execute("read", r#"{"path":"short.txt"}"#).await;
+    assert!(r_short.ok, "{}", r_short.output);
+    assert!(
+        r_short.output.starts_with("File: short.txt (lines 1-200 of 260)\n"),
+        "expected default 200-line slice:\n{}",
+        &r_short.output[..r_short.output.len().min(160)]
+    );
+    assert!(
+        r_short.output.contains("... (60 more lines; pass offset=201 to continue)"),
+        "{}",
+        r_short.output.lines().last().unwrap_or("")
+    );
+
+    // 2. Dense file: 120 lines x ~510 bytes (~61 KiB) must cap cleanly at <= 24 KiB on a line boundary
+    //    and report the exact emitted line span + next offset for seamless continuation.
+    let dense_lines: String = (1..=120)
+        .map(|i| format!("L{i:03}_{}\n", "x".repeat(500)))
+        .collect();
+    std::fs::write(ws.join("dense.txt"), &dense_lines).unwrap();
+    let r1 = ctx.execute("read", r#"{"path":"dense.txt","limit":120}"#).await;
+    assert!(r1.ok, "{}", r1.output);
+    assert!(
+        r1.output.len() <= MAX_READ_OUTPUT_BYTES + 256,
+        "read output must obey 24 KiB body cap, got {} bytes",
+        r1.output.len()
+    );
+    assert!(r1.output.contains("output capped at 24 KiB — pass offset="), "{}", r1.output.lines().last().unwrap_or(""));
+
+    // Parse reported `offset=<next>` and confirm continuation starts cleanly at that exact line!
+    let footer = r1.output.lines().last().unwrap();
+    let next_offset: usize = footer
+        .split("pass offset=")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .expect("numeric continuation offset");
+    assert!(next_offset > 1 && next_offset <= 120, "unexpected next_offset={next_offset}");
+    let header_line = r1.output.lines().next().unwrap();
+    assert_eq!(
+        header_line,
+        format!("File: dense.txt (lines 1-{} of 120)", next_offset - 1),
+        "header must accurately match emitted line span"
+    );
+
+    let r2 = ctx
+        .execute("read", &format!(r#"{{"path":"dense.txt","offset":{next_offset},"limit":120}}"#))
+        .await;
+    assert!(r2.ok, "{}", r2.output);
+    assert!(
+        r2.output.contains(&format!("{:>5}: L{next_offset:03}_", next_offset)),
+        "continuation must start cleanly at line {next_offset}"
+    );
+
+    // 3. Single ultra-long line (> MAX_READ_LINE_BYTES) still emits >=1 line and advances cleanly.
+    let giant = format!("{}\nsecond_line\n", "z".repeat(40_000));
+    std::fs::write(ws.join("giant.txt"), &giant).unwrap();
+    let r_giant = ctx.execute("read", r#"{"path":"giant.txt","limit":1}"#).await;
+    assert!(r_giant.ok, "{}", r_giant.output);
+    assert!(r_giant.output.contains("[line truncated: 40000 bytes total]"));
+    assert!(r_giant.output.contains("pass offset=2 to continue"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

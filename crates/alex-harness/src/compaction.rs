@@ -11,7 +11,8 @@
 //!   messages) or cannot reduce below target budget. Tool truncation slices strictly by UTF-8 byte
 //!   budgets so multibyte CJK/emoji outputs are 100% idempotent (`U7`).
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, ChatMessage, ContentPart, RequestOverrides, StreamTurnOpts, ThinkingLevel, ToolDef,
@@ -107,13 +108,251 @@ pub fn enforce_image_working_set(messages: &mut [ChatMessage], context_window: u
     folded
 }
 
+/// Normalize a workspace file path lexically using native `std::path::Path` components
+/// (matching `tools.rs` path resolution), collapsing `.`, redundant separators, and `dir/..`
+/// while strictly preserving native filename distinctions (such as spaces and, on Unix,
+/// literal backslashes).
+fn normalize_read_path(raw: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                has_root = true;
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => {
+                out.push(s);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Parse a `tool_read` text header line: `File: <raw_path> (lines <start>-<end> of <total>)`.
+/// Returns `(raw_path, optional_1based_range, is_full_file)`.
+/// Returns `None` for non-text outputs (PNG JSON, errors, or already-deduplicated stubs).
+fn parse_read_header(content: &str) -> Option<(&str, Option<(usize, usize)>, bool)> {
+    let first_line = content.lines().next()?;
+    let rest = first_line.strip_prefix("File: ")?;
+    let idx = rest.rfind(" (lines ")?;
+    let raw_path = &rest[..idx];
+    if raw_path.is_empty() {
+        return None;
+    }
+    let meta = rest[idx + " (lines ".len()..].strip_suffix(')')?;
+    let (span_part, total_part) = meta.split_once(" of ")?;
+    let (s_str, e_str) = span_part.split_once('-')?;
+    let start: usize = s_str.parse().ok()?;
+    let end: usize = e_str.parse().ok()?;
+    let total: usize = total_part.parse().ok()?;
+    let range = (start > 0 && end >= start).then_some((start, end));
+    let is_full_file = total == 0 || (start == 1 && end == total);
+    Some((raw_path, range, is_full_file))
+}
+
+fn parse_mutation_fallback_path<'a>(tool_name: &str, content: &'a str) -> Option<&'a str> {
+    let first_line = content.lines().next()?;
+    let prefix = match tool_name {
+        "write" => "Wrote ",
+        "edit" => "Edited ",
+        _ => return None,
+    };
+    let rest = first_line.strip_prefix(prefix)?;
+    let idx = rest.rfind(" (")?;
+    let raw_path = &rest[..idx];
+    (!raw_path.is_empty()).then_some(raw_path)
+}
+
+/// Deduplicate strictly superseded earlier `read` tool outputs during compaction (zero-loss):
+/// - Replaces an earlier `read` of path `P` when a later successful `read` of `P` covers its
+///   entire line range (`start2 <= start1 && end2 >= end1`), OR when a later successful `write`
+///   of `P` completely overwrote the file.
+/// - Disjoint paginated slices of the same file (`lines 1-200` followed by `lines 201-400`) are
+///   NEVER dropped, and failed tool outputs (`ERROR: ...`) NEVER supersede prior reads.
+/// - Strictly idempotent: once replaced with `[superseded read of ...]`, subsequent passes are no-ops.
+pub fn deduplicate_superseded_reads(messages: &mut [ChatMessage]) -> usize {
+    deduplicate_superseded_reads_inner(messages, 0)
+}
+
+/// Internal helper supporting an optional `edit_supersede_cutoff`:
+/// - For all messages (`0..messages.len()`), later covering `read` and later full-file `write`
+///   supersede earlier reads with zero information loss.
+/// - Strictly before `edit_supersede_cutoff` (older history already being pruned in Stage 1),
+///   a later successful `edit` also supersedes stale pre-edit reads instead of keeping 900B
+///   head+tail clutter from an outdated file version.
+fn deduplicate_superseded_reads_inner(
+    messages: &mut [ChatMessage],
+    edit_supersede_cutoff: usize,
+) -> usize {
+    struct ReadEntry {
+        msg_idx: usize,
+        norm_path: PathBuf,
+        display_path: String,
+        range: Option<(usize, usize)>,
+    }
+    struct Event {
+        msg_idx: usize,
+        norm_path: PathBuf,
+        kind: &'static str, // "read" | "write" | "edit"
+        range: Option<(usize, usize)>,
+        is_full_file: bool,
+    }
+
+    // Map tool_call_id -> (tool_name, optional normalized path from arguments).
+    let mut call_paths: HashMap<String, (String, Option<PathBuf>)> = HashMap::new();
+    for msg in messages.iter() {
+        if let ChatMessage::Assistant { tool_calls, .. } = msg {
+            for tc in tool_calls {
+                if matches!(tc.name.as_str(), "read" | "write" | "edit") {
+                    let norm = serde_json::from_str::<Value>(&tc.arguments)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("path")
+                                .or_else(|| v.get("file_path"))
+                                .and_then(Value::as_str)
+                                .map(normalize_read_path)
+                        });
+                    call_paths.insert(tc.id.clone(), (tc.name.clone(), norm));
+                }
+            }
+        }
+    }
+
+    let mut reads: Vec<ReadEntry> = Vec::new();
+    let mut events: Vec<Event> = Vec::new();
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let ChatMessage::Tool { tool_call_id, name, content } = msg else {
+            continue;
+        };
+        if content.starts_with("ERROR:") {
+            continue;
+        }
+        let call_meta = call_paths.get(tool_call_id);
+        let effective_name = if !name.is_empty() {
+            name.as_str()
+        } else if let Some((cn, _)) = call_meta {
+            cn.as_str()
+        } else {
+            continue;
+        };
+
+        match effective_name {
+            "read" => {
+                if let Some((raw_path, range, is_full_file)) = parse_read_header(content) {
+                    let norm_path = call_meta
+                        .and_then(|(_, p)| p.clone())
+                        .unwrap_or_else(|| normalize_read_path(raw_path));
+                    reads.push(ReadEntry {
+                        msg_idx: idx,
+                        norm_path: norm_path.clone(),
+                        display_path: raw_path.to_string(),
+                        range,
+                    });
+                    events.push(Event {
+                        msg_idx: idx,
+                        norm_path,
+                        kind: "read",
+                        range,
+                        is_full_file,
+                    });
+                }
+            }
+            "write" | "edit" => {
+                let norm_path = call_meta
+                    .and_then(|(_, p)| p.clone())
+                    .or_else(|| parse_mutation_fallback_path(effective_name, content).map(normalize_read_path));
+                if let Some(norm_path) = norm_path {
+                    events.push(Event {
+                        msg_idx: idx,
+                        norm_path,
+                        kind: if effective_name == "write" { "write" } else { "edit" },
+                        range: None,
+                        is_full_file: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut replacements: Vec<(usize, String)> = Vec::new();
+    for r in &reads {
+        let mut superseded_by: Option<&'static str> = None;
+        for ev in events.iter().filter(|e| e.msg_idx > r.msg_idx && e.norm_path == r.norm_path) {
+            match ev.kind {
+                "write" => {
+                    superseded_by = Some("write");
+                    break;
+                }
+                "read" => {
+                    let covers_range = ev.is_full_file
+                        || matches!((r.range, ev.range), (Some((s1, e1)), Some((s2, e2))) if s2 <= s1 && e2 >= e1);
+                    if covers_range {
+                        superseded_by = Some("read");
+                        break;
+                    }
+                }
+                "edit" if r.msg_idx < edit_supersede_cutoff => {
+                    superseded_by = Some("edit");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(reason) = superseded_by {
+            let stub = match r.range {
+                Some((s, e)) => format!(
+                    "[superseded read of {} (lines {s}-{e}); newer {reason} later in conversation]",
+                    r.display_path
+                ),
+                None => format!(
+                    "[superseded read of {}; newer {reason} later in conversation]",
+                    r.display_path
+                ),
+            };
+            replacements.push((r.msg_idx, stub));
+        }
+    }
+
+    let count = replacements.len();
+    for (idx, stub) in replacements {
+        if let ChatMessage::Tool { content, .. } = &mut messages[idx] {
+            *content = stub;
+        }
+    }
+    count
+}
+
 /// Stage 1 compaction (`P-T4`):
 /// - Keeps at most the 2 newest PNG user messages intact
-/// - Truncates oversized older tool outputs (> 1200 bytes)
+/// - Deduplicates superseded older `read` outputs of the same file into 1-line stubs
+/// - Truncates remaining oversized older tool outputs (> 1200 bytes)
 /// - Trims old `reasoning_content` on assistant turns strictly older than `keep_recent_msgs`
 ///   (leaving recent turns' `reasoning_content` 100% verbatim for Full-Think continuity!).
 pub fn stage1_prune_and_trim_reasoning(messages: &mut [ChatMessage], keep_recent_msgs: usize) -> usize {
     let cutoff = messages.len().saturating_sub(keep_recent_msgs);
+
+    // 0. Deduplicate superseded `read` outputs first so obsolete file reads become tiny 1-line
+    //    stubs instead of 900B head+tail fragments (and duplicate reads inside the recent window
+    //    are also collapsed cleanly with zero information loss).
+    let _ = deduplicate_superseded_reads_inner(messages, cutoff);
 
     // 1. Keep at most the 2 most recent PNG user turns intact anywhere in history.
     let mut png_user_indices: Vec<usize> = messages
@@ -278,8 +517,10 @@ pub async fn compact_messages_tiered_async(
     if let Some(stage2_label) =
         fold_middle_with_model_snapshot(client, messages, context_window, force_fold, session_log_path).await
     {
-        // Fold excess PNGs inside the retained tail ONLY during this compaction event (P0-4).
+        // Fold excess PNGs and collapse strictly superseded duplicate reads inside the retained
+        // verbatim tail ONLY during this compaction event (zero mid-run prefix mutation).
         let _ = enforce_image_working_set(messages, context_window);
+        let _ = deduplicate_superseded_reads(messages);
         let after_stage2 = estimate_messages_tokens(messages, tools);
         if after_stage2 < target_tokens {
             return stage2_label;
@@ -755,5 +996,291 @@ mod tests {
         assert!(serialized.contains("KEEP_TAIL_MARKER_9"), "recent verbatim tail must survive: {serialized}");
         // Oldest folded turn was replaced by snapshot!
         assert!(!serialized.contains("KEEP_TAIL_MARKER_0"), "older middle must be folded: {serialized}");
+    }
+
+    #[test]
+    fn stage1_deduplicates_superseded_reads_while_preserving_disjoint_slices_and_failed_edits() {
+        use alex_agentd::alex_llm::ToolCall;
+
+        let big_body = "    let x = 1;\n".repeat(120); // > 1800 bytes
+        let mut msgs = vec![
+            ChatMessage::System("sys".into()),
+            ChatMessage::user_text("refactor solver"),
+            // Turn 1: read ./src/solver.rs lines 1-200 (will be superseded by later covering read!)
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"./src/solver.rs","offset":1,"limit":200}"#.into(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".into(),
+                name: "read".into(),
+                content: format!("File: ./src/solver.rs (lines 1-200 of 400)\n{big_body}"),
+            },
+            // Turn 2: read src/solver.rs lines 201-400 (DISJOINT slice — must NOT be superseded by lines 1-200!)
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: "c2".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/solver.rs","offset":201,"limit":200}"#.into(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c2".into(),
+                name: "read".into(),
+                content: "File: src/solver.rs (lines 201-400 of 400)\n  201: fn second_half() {}\n".into(),
+            },
+            // Turn 3: read keep.rs + FAILED edit on keep.rs -> read MUST stay intact!
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c3".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"keep.rs"}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c4".into(),
+                        name: "edit".into(),
+                        arguments: r#"{"path":"keep.rs","old_text":"missing","new_text":"ok"}"#.into(),
+                    },
+                ],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c3".into(),
+                name: "read".into(),
+                content: "File: keep.rs (lines 1-10 of 10)\n    1: fn keep() {}\n".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c4".into(),
+                name: "edit".into(),
+                content: "ERROR: old_text not found in keep.rs".into(),
+            },
+            // Turn 4: old read of mutated.rs before cutoff, followed by successful edit -> superseded in Stage 1!
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![ToolCall {
+                    id: "c5".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"mutated.rs"}"#.into(),
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c5".into(),
+                name: "read".into(),
+                content: format!("File: mutated.rs (lines 1-80 of 80)\n{big_body}"),
+            },
+            // Turn 5 (inside recent window): re-read src/solver.rs lines 1-200 + edit mutated.rs + write wiped.rs
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c6".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"src/solver.rs","offset":1,"limit":200}"#.into(),
+                    },
+                    ToolCall {
+                        id: "c7".into(),
+                        name: "edit".into(),
+                        arguments: r#"{"path":"mutated.rs","old_text":"a","new_text":"b"}"#.into(),
+                    },
+                ],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c6".into(),
+                name: "read".into(),
+                content: "File: src/solver.rs (lines 1-200 of 400)\n    1: // fresh snapshot\n".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c7".into(),
+                name: "edit".into(),
+                content: "Edited mutated.rs (1 replacement, exact match, 200 bytes)".into(),
+            },
+        ];
+
+        // Turn 5 is indices 11..14 (3 messages), so keep_recent_msgs = 3 places c5 (idx 10) before cutoff!
+        stage1_prune_and_trim_reasoning(&mut msgs, 3);
+
+        // c1 (./src/solver.rs 1-200) was superseded by c6 (src/solver.rs 1-200)!
+        match &msgs[3] {
+            ChatMessage::Tool { content, .. } => {
+                assert_eq!(
+                    content,
+                    "[superseded read of ./src/solver.rs (lines 1-200); newer read later in conversation]"
+                );
+            }
+            _ => panic!("expected tool"),
+        }
+        // c2 (src/solver.rs 201-400) is a disjoint slice -> MUST remain intact!
+        match &msgs[5] {
+            ChatMessage::Tool { content, .. } => {
+                assert!(content.contains("fn second_half()"), "disjoint slice lost: {content}");
+            }
+            _ => panic!("expected tool"),
+        }
+        // c3 (keep.rs) had only a FAILED edit -> MUST remain intact!
+        match &msgs[7] {
+            ChatMessage::Tool { content, .. } => {
+                assert!(content.contains("fn keep()"), "failed edit must not supersede read: {content}");
+            }
+            _ => panic!("expected tool"),
+        }
+        // c5 (mutated.rs before cutoff) was superseded by successful edit c7!
+        match &msgs[10] {
+            ChatMessage::Tool { content, .. } => {
+                assert_eq!(
+                    content,
+                    "[superseded read of mutated.rs (lines 1-80); newer edit later in conversation]"
+                );
+            }
+            _ => panic!("expected tool"),
+        }
+        // c6 (latest read of src/solver.rs) MUST stay verbatim!
+        match &msgs[12] {
+            ChatMessage::Tool { content, .. } => {
+                assert!(content.contains("// fresh snapshot"), "latest read altered: {content}");
+            }
+            _ => panic!("expected tool"),
+        }
+
+        // Strict idempotency check: second pass changes zero messages!
+        let snapshot = msgs.clone();
+        assert_eq!(deduplicate_superseded_reads(&mut msgs), 0);
+        stage1_prune_and_trim_reasoning(&mut msgs, 3);
+        assert_eq!(msgs, snapshot, "superseded read deduplication must be strictly idempotent");
+    }
+
+    #[test]
+    fn zero_loss_dedupe_collapses_shrunken_file_when_later_read_covers_entire_file() {
+        let mut msgs = vec![
+            ChatMessage::Tool {
+                tool_call_id: "r1".into(),
+                name: "read".into(),
+                content: "File: shrink.py (lines 1-200 of 200)\n    1: old_v1\n".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "e1".into(),
+                name: "edit".into(),
+                content: "Edited shrink.py (1 replacement, exact match, 500 bytes)".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "r2".into(),
+                name: "read".into(),
+                content: "File: shrink.py (lines 1-150 of 150)\n    1: fresh_v2\n".into(),
+            },
+        ];
+        assert_eq!(deduplicate_superseded_reads(&mut msgs), 1);
+        match &msgs[0] {
+            ChatMessage::Tool { content, .. } => {
+                assert_eq!(
+                    content,
+                    "[superseded read of shrink.py (lines 1-200); newer read later in conversation]"
+                );
+            }
+            _ => panic!("expected tool"),
+        }
+        match &msgs[2] {
+            ChatMessage::Tool { content, .. } => assert!(content.contains("fresh_v2")),
+            _ => panic!("expected tool"),
+        }
+    }
+
+    #[test]
+    fn path_normalization_preserves_native_filename_distinctions() {
+        assert_eq!(normalize_read_path("./src/lib.rs"), normalize_read_path("src/lib.rs"));
+        assert_eq!(normalize_read_path("src//a/../lib.rs"), normalize_read_path("src/lib.rs"));
+        // Leading/trailing spaces are distinct filenames on native filesystems.
+        assert_ne!(normalize_read_path(" file.rs "), normalize_read_path("file.rs"));
+        #[cfg(unix)]
+        {
+            // On Unix, backslash is a literal filename character, NOT a path separator!
+            assert_ne!(normalize_read_path(r"src\lib.rs"), normalize_read_path("src/lib.rs"));
+            let mut msgs = vec![
+                ChatMessage::Tool {
+                    tool_call_id: "r1".into(),
+                    name: "read".into(),
+                    content: "File: src\\lib.rs (lines 1-10 of 10)\n    1: backslash_file\n".into(),
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "r2".into(),
+                    name: "read".into(),
+                    content: "File: src/lib.rs (lines 1-10 of 10)\n    1: slash_file\n".into(),
+                },
+            ];
+            assert_eq!(deduplicate_superseded_reads(&mut msgs), 0);
+            match &msgs[0] {
+                ChatMessage::Tool { content, .. } => assert!(content.contains("backslash_file")),
+                _ => panic!("expected tool"),
+            }
+        }
+    }
+
+    #[test]
+    fn zero_loss_dedupe_collapses_written_file_reads_but_keeps_recent_edited_file_reads() {
+        use alex_agentd::alex_llm::ToolCall;
+
+        let mut msgs = vec![
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCall { id: "r1".into(), name: "read".into(), arguments: r#"{"path":"full.rs"}"#.into() },
+                    ToolCall { id: "r2".into(), name: "read".into(), arguments: r#"{"path":"partial.rs"}"#.into() },
+                ],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "r1".into(),
+                name: "read".into(),
+                content: "File: full.rs (lines 1-50 of 50)\n    1: old\n".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "r2".into(),
+                name: "read".into(),
+                content: "File: partial.rs (lines 1-50 of 50)\n    1: surround\n".into(),
+            },
+            ChatMessage::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![
+                    ToolCall { id: "w1".into(), name: "write".into(), arguments: r#"{"path":"full.rs","content":"new"}"#.into() },
+                    ToolCall { id: "e1".into(), name: "edit".into(), arguments: r#"{"path":"partial.rs","old_text":"x","new_text":"y"}"#.into() },
+                ],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "w1".into(),
+                name: "write".into(),
+                content: "Wrote full.rs (3 bytes, 1 lines)".into(),
+            },
+            ChatMessage::Tool {
+                tool_call_id: "e1".into(),
+                name: "edit".into(),
+                content: "Edited partial.rs (1 replacement, exact match, 20 bytes)".into(),
+            },
+        ];
+
+        // Zero-loss dedupe (used on Stage-2 retained verbatim tail): full-file `write` supersedes
+        // r1, while partial `edit` does NOT wipe r2 until a newer read or Stage-1 age-out!
+        assert_eq!(deduplicate_superseded_reads(&mut msgs), 1);
+        match &msgs[1] {
+            ChatMessage::Tool { content, .. } => {
+                assert!(content.contains("[superseded read of full.rs (lines 1-50); newer write"), "{content}");
+            }
+            _ => panic!("expected tool"),
+        }
+        match &msgs[2] {
+            ChatMessage::Tool { content, .. } => {
+                assert!(content.contains("1: surround"), "recent read before single edit must stay: {content}");
+            }
+            _ => panic!("expected tool"),
+        }
     }
 }

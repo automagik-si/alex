@@ -434,6 +434,49 @@ pub fn messages_have_images(messages: &[ChatMessage]) -> bool {
     })
 }
 
+/// Derive the canonical comma-separated `X-Alex-Capabilities` routing header value from the
+/// outgoing conversation messages so multi-expert gateways (e.g. `llm.automagik.si` `adjudex`)
+/// can route pure-text turns to fast text-only experts and multimodal turns to vision/audio
+/// experts without ever sending media payloads to a text-only backend.
+///
+/// Always includes `"text"` first, followed by `"vision"` (for inline images, video, PDFs, or
+/// non-audio binary media) and/or `"audio"` (for `InputAudio` or `audio/*` `MediaFile` parts)
+/// in canonical order: `"text"`, `"text,vision"`, `"text,audio"`, or `"text,vision,audio"`.
+pub fn detect_required_capabilities(messages: &[ChatMessage]) -> &'static str {
+    let mut needs_vision = false;
+    let mut needs_audio = false;
+    for msg in messages {
+        if let ChatMessage::User { parts } = msg {
+            for part in parts {
+                match part {
+                    ContentPart::Text(_) => {}
+                    ContentPart::ImagePng { .. } | ContentPart::ImageUrl { .. } => {
+                        needs_vision = true;
+                    }
+                    ContentPart::InputAudio { .. } => {
+                        needs_audio = true;
+                    }
+                    ContentPart::MediaFile { mime_type, .. } => {
+                        let m = mime_type.trim().to_ascii_lowercase();
+                        if m.starts_with("audio/") {
+                            needs_audio = true;
+                        } else {
+                            // Images, video frames, PDFs, and other multimodal attachments require vision/omni.
+                            needs_vision = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match (needs_vision, needs_audio) {
+        (false, false) => "text",
+        (true, false) => "text,vision",
+        (false, true) => "text,audio",
+        (true, true) => "text,vision,audio",
+    }
+}
+
 /// Replace all inline media parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
 pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
     let mut replaced = 0usize;
@@ -1545,6 +1588,10 @@ impl AlexLlmClient {
         {
             headers.insert(reqwest::header::HeaderName::from_static("x-alex-context-budget"), val);
         }
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-alex-capabilities"),
+            HeaderValue::from_static(detect_required_capabilities(messages)),
+        );
         let ctx_win = opts.context_window_override.unwrap_or(self.config.context_window);
         let effective_tools: &[ToolDef] = if opts.overrides.disable_tools { &[] } else { tools };
         let est_input = estimate_messages_tokens(messages, effective_tools).max(opts.known_input_tokens.unwrap_or(0));
@@ -2827,6 +2874,7 @@ mod tests {
             assert!(head.contains("x-alex-role: subagent"), "missing role header:\n{head}");
             assert!(head.contains("x-alex-speed: fast"), "missing speed header:\n{head}");
             assert!(head.contains("x-alex-context-budget: 65536"), "missing budget header:\n{head}");
+            assert!(head.contains("x-alex-capabilities: text\r\n"), "missing capabilities header:\n{head}");
 
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n";
             let resp = format!(
@@ -2885,5 +2933,127 @@ mod tests {
         let voice = enriched.iter().find(|m| m.id == "alex-voice").unwrap();
         assert!(voice.efforts.contains(&voice.default_effort));
         assert_eq!(voice.default_effort, ThinkingLevel::Off);
+    }
+
+    #[test]
+    fn detect_required_capabilities_covers_text_vision_audio_and_degraded_stubs() {
+        let text_only = vec![
+            ChatMessage::System("sys".into()),
+            ChatMessage::user_text("solve equation"),
+        ];
+        assert_eq!(detect_required_capabilities(&text_only), "text");
+
+        let with_png = vec![ChatMessage::User {
+            parts: vec![
+                ContentPart::Text("inspect".into()),
+                ContentPart::ImagePng {
+                    data_url: "data:image/png;base64,AA==".into(),
+                    sha256: "a".repeat(64),
+                    width: 64,
+                    height: 64,
+                },
+            ],
+        }];
+        assert_eq!(detect_required_capabilities(&with_png), "text,vision");
+
+        let with_img_url = vec![ChatMessage::user_parts(vec![ContentPart::ImageUrl {
+            url: "https://example.invalid/pic.png".into(),
+            detail: Some("high".into()),
+        }])];
+        assert_eq!(detect_required_capabilities(&with_img_url), "text,vision");
+
+        let with_audio = vec![ChatMessage::user_parts(vec![ContentPart::InputAudio {
+            data_base64: "AAAA".into(),
+            format: "wav".into(),
+        }])];
+        assert_eq!(detect_required_capabilities(&with_audio), "text,audio");
+
+        let with_audio_media_file = vec![ChatMessage::user_parts(vec![ContentPart::MediaFile {
+            mime_type: "Audio/MPEG".into(),
+            filename: Some("clip.mp3".into()),
+            url_or_data: "data:audio/mpeg;base64,AA==".into(),
+        }])];
+        assert_eq!(detect_required_capabilities(&with_audio_media_file), "text,audio");
+
+        let with_video_or_pdf = vec![ChatMessage::user_parts(vec![ContentPart::MediaFile {
+            mime_type: "application/pdf".into(),
+            filename: Some("paper.pdf".into()),
+            url_or_data: "data:application/pdf;base64,AA==".into(),
+        }])];
+        assert_eq!(detect_required_capabilities(&with_video_or_pdf), "text,vision");
+
+        let mut both = vec![
+            ChatMessage::user_parts(vec![ContentPart::ImageUrl {
+                url: "data:image/png;base64,AA==".into(),
+                detail: None,
+            }]),
+            ChatMessage::user_parts(vec![ContentPart::InputAudio {
+                data_base64: "AAAA".into(),
+                format: "mp3".into(),
+            }]),
+        ];
+        assert_eq!(detect_required_capabilities(&both), "text,vision,audio");
+
+        // After folding/stubbing media parts into text, capability returns cleanly to "text".
+        assert_eq!(stub_images_in_messages(&mut both), 2);
+        assert_eq!(detect_required_capabilities(&both), "text");
+    }
+
+    #[tokio::test]
+    async fn stream_turn_emits_x_alex_capabilities_header_for_text_vision_and_audio_turns() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = ["text", "text,vision", "text,audio", "text,vision,audio"];
+        let server = tokio::spawn(async move {
+            for want in expected {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                let needle = format!("x-alex-capabilities: {want}\r\n");
+                assert!(head.contains(&needle), "expected `{needle}` in request headers:\n{head}");
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+
+        let cases: Vec<Vec<ChatMessage>> = vec![
+            vec![ChatMessage::user_text("pure text turn")],
+            vec![ChatMessage::user_parts(vec![
+                ContentPart::Text("look".into()),
+                ContentPart::ImageUrl { url: "data:image/png;base64,AA==".into(), detail: None },
+            ])],
+            vec![ChatMessage::user_parts(vec![ContentPart::InputAudio {
+                data_base64: "AAAA".into(),
+                format: "wav".into(),
+            }])],
+            vec![ChatMessage::user_parts(vec![
+                ContentPart::ImageUrl { url: "data:image/png;base64,AA==".into(), detail: None },
+                ContentPart::InputAudio { data_base64: "AAAA".into(), format: "wav".into() },
+            ])],
+        ];
+        for msgs in cases {
+            let res = client.stream_turn(&msgs, &[], |_| {}).await.unwrap();
+            assert_eq!(res.content, "ok");
+        }
+        server.await.unwrap();
     }
 }

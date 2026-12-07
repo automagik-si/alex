@@ -1,7 +1,7 @@
 //! Native Rust local coding & multimodal tools for `alex-harness`.
 //!
 //! Designed for maximum speed and zero-compaction hygiene on Qwen4-35B-A3B:
-//! - `read`: line-numbered text reads (default 250 lines) + automatic native lossless PNG loading.
+//! - `read`: line-numbered text reads (default 200 lines, capped at 24 KiB) + automatic native lossless PNG loading.
 //! - `write`: atomic workspace file creation/overwrite.
 //! - `edit`: strict exact-match replacement (refuses ambiguous matches unless `replace_all: true`).
 //! - `bash`: async shell command with timeout and automatic spill-to-artifact on outputs > 16 KiB.
@@ -37,9 +37,10 @@ use crate::pty_exec::{
     DEFAULT_PTY_START_YIELD_MS, PtyPollOutput, PtySessionRegistry,
 };
 
-const DEFAULT_READ_LIMIT: usize = 250;
+const DEFAULT_READ_LIMIT: usize = 200;
 const MAX_READ_LIMIT: usize = 1000;
 const MAX_READ_LINE_BYTES: usize = 2 * 1024;
+const MAX_READ_OUTPUT_BYTES: usize = 24 * 1024;
 const BASH_SPILL_BYTES: usize = 16 * 1024;
 const BASH_HEAD_LINES: usize = 80;
 const BASH_TAIL_LINES: usize = 120;
@@ -540,21 +541,50 @@ impl ToolContext {
         let start_idx = (offset - 1).min(total);
         let end_idx = (start_idx + limit).min(total);
 
-        let mut out = format!("File: {raw_path} (lines {}-{} of {total})\n", start_idx + 1, end_idx);
+        let mut body = String::new();
+        let mut emitted = 0usize;
         for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-            if line.len() > MAX_READ_LINE_BYTES {
+            let formatted = if line.len() > MAX_READ_LINE_BYTES {
                 let clipped = slice_utf8_prefix(line, MAX_READ_LINE_BYTES);
-                out.push_str(&format!(
+                format!(
                     "{:>5}: {clipped}… [line truncated: {} bytes total]\n",
                     start_idx + idx + 1,
                     line.len()
+                )
+            } else {
+                format!("{:>5}: {line}\n", start_idx + idx + 1)
+            };
+            // Always emit at least 1 line so `offset` strictly advances on ultra-dense files,
+            // then stop cleanly on a line boundary once the 24 KiB output cap would be exceeded.
+            if emitted > 0 && body.len() + formatted.len() > MAX_READ_OUTPUT_BYTES {
+                break;
+            }
+            body.push_str(&formatted);
+            emitted += 1;
+        }
+        let actual_end_idx = start_idx + emitted;
+        let hit_byte_cap = actual_end_idx < end_idx;
+
+        let mut out = format!(
+            "File: {raw_path} (lines {}-{} of {total})\n{body}",
+            start_idx + 1,
+            actual_end_idx
+        );
+        if actual_end_idx < total {
+            if hit_byte_cap {
+                out.push_str(&format!(
+                    "... ({} more lines; output capped at {} KiB — pass offset={} to continue)\n",
+                    total - actual_end_idx,
+                    MAX_READ_OUTPUT_BYTES / 1024,
+                    actual_end_idx + 1
                 ));
             } else {
-                out.push_str(&format!("{:>5}: {line}\n", start_idx + idx + 1));
+                out.push_str(&format!(
+                    "... ({} more lines; pass offset={} to continue)\n",
+                    total - actual_end_idx,
+                    actual_end_idx + 1
+                ));
             }
-        }
-        if end_idx < total {
-            out.push_str(&format!("... ({} more lines; pass offset={} to continue)\n", total - end_idx, end_idx + 1));
         }
         Ok(ToolOutcome::ok(out))
     }
@@ -1132,13 +1162,13 @@ pub fn tool_definitions_with_capabilities(
     let mut defs = vec![
         ToolDef {
             name: "read".into(),
-            description: "Read a file from the workspace (line-numbered text, default 250 lines). For `.png` files, loads the raw lossless PNG inline directly for native vision inspection (zero WebP conversion).".into(),
+            description: "Read a file from the workspace (line-numbered text, default 200 lines, capped at 24 KiB per call). For `.png` files, loads the raw lossless PNG inline directly for native vision inspection (zero WebP conversion).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Relative or absolute path to read." },
                     "offset": { "type": "integer", "description": "1-based starting line number (text files)." },
-                    "limit": { "type": "integer", "description": "Maximum lines to return (default 250, max 1000)." }
+                    "limit": { "type": "integer", "description": "Maximum lines to return (default 200, max 1000; also capped at 24 KiB per call)." }
                 },
                 "required": ["path"]
             }),
