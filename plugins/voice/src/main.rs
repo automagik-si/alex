@@ -3,9 +3,13 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use alex_voice_plugin::audio::data_dir;
-use alex_voice_plugin::devices::{NullCapture, NullPlayout};
+use alex_voice_plugin::call::{Call, CallCapture, CallDevices, CallPlayout, NoSpeaker};
+use alex_voice_plugin::devices::{
+    Capture, CpalCapture, CpalPlayout, FeedCapture, NullCapture, NullPlayout, Playout, WavSink,
+};
 use alex_voice_plugin::host::{Outbox, Shared, StatusSource, run_link, serve, token};
 use alex_voice_plugin::task_bridge::{
     VoiceTaskRequest, resolve_alex_core_binary, run_disposable_voice_task,
@@ -54,8 +58,16 @@ fn print_root_help() {
          USAGE:\n  \
            alex voice devices [--json]                                 inspect audio devices & VPIO readiness\n  \
            alex voice delegate [-m MODEL] [--cwd DIR] [--json] <TEXT>  run async disposable Core `task` with spoken receipt\n  \
-           alex voice host [--agent 127.0.0.1:PORT] [--listen 127.0.0.1:PORT] [--runtime-dir DIR]\n\
-                                                                       run duplex voice host against a live alex/Arca endpoint",
+           alex voice host [OPTIONS]                                   run duplex voice host against a live alex/Arca endpoint\n\n\
+         HOST OPTIONS:\n  \
+           --agent 127.0.0.1:PORT     Target agent protocol endpoint (default: 127.0.0.1:7700)\n  \
+           --listen 127.0.0.1:PORT    Loopback HTTP control endpoint (default: 127.0.0.1:0)\n  \
+           --runtime-dir DIR          Runtime directory for token & outbox (default: ~/.alex/runtime)\n  \
+           --voice                    Open live mic/speaker immediately at launch\n  \
+           --call-ready               Configure live mic/speaker on-demand via POST /v1/call\n  \
+           --voice-io vpio|raw        macOS VoiceProcessingIO (default on macOS) or raw cpal (default on Linux)\n  \
+           --mic-wav PATH[,PATH...]   Scripted WAV microphone input(s)\n  \
+           --speaker-wav PATH         Capture speaker output into WAV file(s)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -147,6 +159,15 @@ async fn cmd_host(args: &[String]) -> Result<()> {
     let mut agent_addr: SocketAddr = "127.0.0.1:7700".parse().expect("loopback addr");
     let mut listen_addr: SocketAddr = "127.0.0.1:0".parse().expect("loopback addr");
     let mut runtime_dir = data_dir().join("runtime");
+    let mut voice_flag = false;
+    let mut call_ready = false;
+    let mut voice_io = if cfg!(target_os = "macos") {
+        "vpio".to_string()
+    } else {
+        "raw".to_string()
+    };
+    let mut mic_wav: Option<String> = None;
+    let mut speaker_wav: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -173,6 +194,17 @@ async fn cmd_host(args: &[String]) -> Result<()> {
                 listen_addr = parsed;
             }
             "--runtime-dir" => runtime_dir = PathBuf::from(next(&mut i, a)?),
+            "--voice" => voice_flag = true,
+            "--call-ready" => call_ready = true,
+            "--voice-io" => {
+                let v = next(&mut i, a)?;
+                if !matches!(v.as_str(), "vpio" | "raw") {
+                    bail!("--voice-io expects `vpio` or `raw`, got `{v}`");
+                }
+                voice_io = v;
+            }
+            "--mic-wav" => mic_wav = Some(next(&mut i, a)?),
+            "--speaker-wav" => speaker_wav = Some(next(&mut i, a)?),
             "-h" | "--help" => {
                 print_root_help();
                 return Ok(());
@@ -182,15 +214,110 @@ async fn cmd_host(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if voice_flag && call_ready {
+        bail!("--voice starts a call at launch while --call-ready waits for POST /v1/call: pick one");
+    }
+    let real = voice_flag || (call_ready && mic_wav.is_none() && speaker_wav.is_none());
+
+    #[cfg(target_os = "macos")]
+    let vpio = (real && voice_io == "vpio").then(|| {
+        alex_voice_plugin::vpio::VpioShared::new(alex_voice_plugin::vpio::VpioOptions::default())
+    });
+    #[cfg(not(target_os = "macos"))]
+    if real && voice_io == "vpio" {
+        bail!("--voice-io vpio requires macOS Apple VoiceProcessingIO; pass `--voice-io raw` on Linux");
+    }
+    if real && voice_io == "raw" && !cfg!(feature = "audio-devices") {
+        bail!(
+            "`--voice-io raw` requires native cpal audio support; rebuild with `cargo build --release -p alex-voice-plugin --features audio-devices --bin alex-voice` (or `--voice-io vpio` on macOS)"
+        );
+    }
+
+    let mut feed_handle = None;
+    let (capture, voice_desc): (Box<dyn Capture>, String) = if real && voice_io == "raw" {
+        (
+            Box::new(CpalCapture::new()),
+            "RAW microphone and speaker (--voice-io raw): NO echo cancellation, headphones only".into(),
+        )
+    } else if real {
+        #[cfg(target_os = "macos")]
+        {
+            let v = vpio.clone().expect("vpio");
+            (
+                Box::new(alex_voice_plugin::vpio::VpioCapture(v)),
+                "Apple VoiceProcessingIO (echo cancellation + noise suppression) microphone and speaker".into(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        unreachable!()
+    } else if let Some(wavs) = &mic_wav {
+        let feed = FeedCapture::new();
+        for w in wavs.split(',') {
+            let samples = alex_voice::wav::read(std::path::Path::new(w))
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("reading mic wav {w}"))?
+                .to_i16_at(16_000);
+            feed.say(&samples);
+            feed.say(&vec![0i16; 16_000 * 2]);
+        }
+        feed_handle = Some(feed.clone());
+        (Box::new(feed), format!("scripted microphone from {wavs}"))
+    } else {
+        (
+            Box::new(NullCapture),
+            "off (pass --voice / --call-ready for native audio, or --mic-wav / --speaker-wav)".into(),
+        )
+    };
+
+    let configured = real || mic_wav.is_some() || speaker_wav.is_some();
+    let real_speaker = real && voice_io == "raw";
+    #[cfg(target_os = "macos")]
+    let vpio_play = vpio.clone();
+    let speaker_wav_clone = speaker_wav.clone();
+    let make_playout = move |n: u64| -> Box<dyn Playout> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = &vpio_play {
+            return Box::new(alex_voice_plugin::vpio::VpioPlayout(v.clone()));
+        }
+        if real_speaker {
+            return match CpalPlayout::new() {
+                Ok(p) => Box::new(p),
+                Err(e) => Box::new(NoSpeaker {
+                    rate: 48_000,
+                    why: format!("speaker unavailable ({e}); speech is not played"),
+                }),
+            };
+        }
+        match &speaker_wav_clone {
+            Some(p) => Box::new(WavSink::new(
+                if n <= 1 {
+                    PathBuf::from(p)
+                } else {
+                    PathBuf::from(format!("{p}.{n}.wav"))
+                },
+                48_000,
+                10,
+            )),
+            None => Box::new(NullPlayout::default()),
+        }
+    };
+    let rate = make_playout(0).rate();
+    let devices = configured.then(|| CallDevices {
+        capture,
+        playout: Box::new(make_playout),
+        rate,
+        describe: voice_desc.clone(),
+    });
+
     std::fs::create_dir_all(&runtime_dir)?;
     let tok = token(&runtime_dir.join("token"))?;
     let outbox = Outbox::open(&runtime_dir.join("outbox.jsonl"))?;
-    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel::<Control>(64);
+    let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel::<Control>(256);
     let shared = Shared::new(
         ctrl_tx,
         outbox,
         agent_addr.to_string(),
-        "null (run with audio-devices feature for native mic/speaker)".into(),
+        voice_desc.clone(),
         Some(StatusSource {
             data: runtime_dir.clone(),
             vm: "arca-voice".into(),
@@ -198,20 +325,59 @@ async fn cmd_host(args: &[String]) -> Result<()> {
         None,
     );
 
+    let opts = VoiceOptions::default();
+    let mut policy = opts.policy_json();
+    policy["voice_io"] = json!(if real {
+        voice_io.as_str()
+    } else if feed_handle.is_some() {
+        "scripted"
+    } else if configured {
+        "wav_speaker"
+    } else {
+        "off"
+    });
+    policy["call_at_launch"] = json!(configured && !call_ready);
+    *shared.voice_policy.lock().unwrap() = policy;
+    *shared.feed.lock().unwrap() = feed_handle;
+    #[cfg(target_os = "macos")]
+    if let Some(v) = &vpio {
+        let v = v.clone();
+        *shared.voice_device.lock().unwrap() = Some(Arc::new(move || v.status()));
+    }
+
+    let weak = Arc::downgrade(&shared);
+    let call = Call::new(
+        devices,
+        shared.urgent.clone(),
+        Box::new(move |kind: &str, v: serde_json::Value| {
+            if let Some(s) = weak.upgrade() {
+                s.note_later(kind, v);
+            }
+        }),
+    );
+    *shared.call.lock().unwrap() = Some(call.clone());
+    if configured && !call_ready {
+        call.request(true, "launch");
+    }
+
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     let bound = listener.local_addr()?;
-    eprintln!("alex-voice host listening on http://{bound} -> agent {agent_addr}");
+    eprintln!(
+        "alex-voice host listening on http://{bound} -> agent {agent_addr} · voice: {voice_desc}"
+    );
 
-    let shared_link = std::sync::Arc::clone(&shared);
+    let shared_link = Arc::clone(&shared);
+    let call_link = call.clone();
     tokio::spawn(async move {
-        let mut capture = NullCapture;
+        let mut cap = CallCapture(call_link.clone());
+        let playout = move |_gen: u64| -> Box<dyn Playout> { Box::new(CallPlayout(call_link.clone())) };
         let _ = run_link(
             shared_link,
             agent_addr,
             "alex-voice".into(),
-            &mut capture,
-            |_gen| Box::new(NullPlayout::default()),
-            VoiceOptions::default(),
+            &mut cap,
+            playout,
+            opts,
             ctrl_rx,
         )
         .await;

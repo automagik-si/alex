@@ -50,6 +50,7 @@ impl VoiceTaskRequest {
 pub struct VoiceTaskCallback {
     pub task_id: String,
     pub ok: bool,
+    pub status: String,
     pub spoken_summary: String,
     pub result_sha256: String,
     pub elapsed_ms: u64,
@@ -190,27 +191,54 @@ pub async fn run_disposable_voice_task(
     };
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let report_answer = std::fs::read_to_string(&report_path)
+    let parsed_report = std::fs::read_to_string(&report_path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("final_answer").and_then(|s| s.as_str()).map(str::to_string));
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
     let _ = std::fs::remove_file(&report_path);
 
-    let ok = output.status.success();
-    let raw_text = report_answer.unwrap_or_else(|| {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !stdout.is_empty() {
-            stdout
-        } else {
-            String::from_utf8_lossy(&output.stderr).trim().to_string()
-        }
-    });
+    let report_status = parsed_report
+        .as_ref()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()))
+        .map(str::to_string);
+    let report_answer = parsed_report
+        .as_ref()
+        .and_then(|v| v.get("final_answer").and_then(|s| s.as_str()))
+        .map(str::to_string);
+    let report_error = parsed_report
+        .as_ref()
+        .and_then(|v| v.get("error").and_then(|s| s.as_str()))
+        .map(str::to_string);
+
+    let report_ok = report_status
+        .as_deref()
+        .map(|s| s == "completed")
+        .unwrap_or(true);
+    let ok = output.status.success() && report_ok;
+    let status = match (output.status.success(), report_status) {
+        (true, Some(s)) => s,
+        (true, None) => "completed".to_string(),
+        (false, Some(s)) => s,
+        (false, None) => "process_error".to_string(),
+    };
+
+    let raw_text = report_answer
+        .filter(|s| !s.trim().is_empty())
+        .or(report_error)
+        .unwrap_or_else(|| {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !stdout.is_empty() {
+                stdout
+            } else {
+                String::from_utf8_lossy(&output.stderr).trim().to_string()
+            }
+        });
     let spoken_summary = format_spoken_summary(&raw_text, 360);
     let result_sha256 = sha256_hex(&spoken_summary);
 
     Ok(VoiceTaskCallback {
         task_id: req.task_id.clone(),
         ok,
+        status,
         spoken_summary,
         result_sha256,
         elapsed_ms,
@@ -232,6 +260,7 @@ pub fn spawn_background_voice_task(
                 VoiceTaskCallback {
                     task_id: req.task_id,
                     ok: false,
+                    status: "spawn_error".into(),
                     result_sha256: sha256_hex(&spoken),
                     spoken_summary: spoken,
                     elapsed_ms: 0,
@@ -263,6 +292,7 @@ mod tests {
         let cb = VoiceTaskCallback {
             task_id: "vtask-1".into(),
             ok: true,
+            status: "completed".into(),
             spoken_summary: "CI is green on dev.".into(),
             result_sha256: sha256_hex("CI is green on dev."),
             elapsed_ms: 420,
@@ -304,8 +334,30 @@ mod tests {
         handle.await.unwrap();
         assert_eq!(cb.task_id, expected_id);
         assert!(cb.ok);
+        assert_eq!(cb.status, "completed");
         assert_eq!(cb.spoken_summary, "Tests are 100% green.");
         assert_eq!(cb.result_sha256, sha256_hex("Tests are 100% green."));
+
+        // Verify non-completed report status marks callback as failed even on exit 0!
+        let fail_alex = dir.join("fail-alex.sh");
+        std::fs::write(
+            &fail_alex,
+            "#!/bin/sh\n\
+             OUT=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--output-json\" ]; then OUT=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf '{\"status\":\"llm_error\",\"error\":\"upstream 503\",\"final_answer\":\"\"}\\n' > \"$OUT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fail_alex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fail_req = VoiceTaskRequest::new("check CI", dir.clone());
+        let fail_cb = run_disposable_voice_task(&fail_alex, &fail_req).await.unwrap();
+        assert!(!fail_cb.ok, "llm_error report must never be marked ok=true");
+        assert_eq!(fail_cb.status, "llm_error");
+        assert!(fail_cb.spoken_summary.contains("upstream 503"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
