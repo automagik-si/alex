@@ -252,12 +252,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn build_http_client() -> Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(120))
-        .use_rustls_tls()
-        .build()
+    crate::alex_llm::build_alex_http_client(Duration::from_secs(15), Duration::from_secs(120))
         .context("building Alex updater HTTP client")
 }
 

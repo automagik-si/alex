@@ -386,12 +386,7 @@ pub fn open_browser_url(url: &str) -> bool {
 }
 
 fn build_auth_http_client() -> Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .use_rustls_tls()
-        .build()
+    crate::alex_llm::build_alex_http_client(Duration::from_secs(15), Duration::from_secs(30))
         .context("building Alex auth HTTP client")
 }
 

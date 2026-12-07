@@ -40,6 +40,32 @@ pub fn ensure_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// Build a universal `rustls::RootCertStore` combining embedded Mozilla WebPKI roots (so slim
+/// `ca-certificates`-free containers, `scratch`, and Arca sandboxes work with zero OS packages)
+/// plus OS native trust anchors (so corporate/custom CAs remain honored).
+pub fn build_root_cert_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let native = rustls_native_certs::load_native_certs();
+    let _ = roots.add_parsable_certificates(native.certs);
+    roots
+}
+
+/// Build an HTTPS-ready `reqwest::Client` backed by `ring` + bundled WebPKI & native roots.
+pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration) -> Result<reqwest::Client> {
+    ensure_rustls_provider();
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(build_root_cert_store())
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .tls_backend_preconfigured(tls)
+        .build()
+        .context("building Alex HTTP client")
+}
+
 /// Canonical Automagik Alex inference endpoint.
 pub const DEFAULT_BASE_URL: &str = "https://llm.automagik.si/v1";
 /// Default Alex model alias on `https://llm.automagik.si/v1`.
@@ -1174,13 +1200,7 @@ pub struct AlexLlmClient {
 
 impl AlexLlmClient {
     pub fn new(config: AlexLlmConfig) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(Duration::from_secs(300))
-            .use_rustls_tls()
-            .build()
-            .context("building Alex HTTP client")?;
+        let http = build_alex_http_client(config.connect_timeout, Duration::from_secs(300))?;
         Ok(Self { http, config })
     }
 
@@ -2465,5 +2485,13 @@ mod tests {
         // Tight remaining budget always clamps both exponential and Retry-After delays.
         let clamped = compute_retry_delay(9, Some(300), opts.retry_base_delay, opts.retry_max_delay, Duration::from_secs(12));
         assert_eq!(clamped, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn embedded_webpki_roots_build_http_client_without_system_ca_certs() {
+        let roots = build_root_cert_store();
+        assert!(roots.len() >= 100, "expected >=100 bundled Mozilla WebPKI roots, got {}", roots.len());
+        let client = build_alex_http_client(Duration::from_secs(5), Duration::from_secs(10));
+        assert!(client.is_ok(), "Alex HTTP client must build even in ca-certificates-free containers: {client:?}");
     }
 }
