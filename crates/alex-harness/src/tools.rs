@@ -21,16 +21,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::codex_exec::{
+    DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, run_shell_command,
+};
 use crate::image_ops::crop_and_zoom_png;
 use crate::multimodal::{MediaKind, classify_media_path, load_local_media_part};
 
 const DEFAULT_READ_LIMIT: usize = 250;
 const MAX_READ_LIMIT: usize = 1000;
+const MAX_READ_LINE_BYTES: usize = 2 * 1024;
 const BASH_SPILL_BYTES: usize = 16 * 1024;
 const BASH_HEAD_LINES: usize = 80;
 const BASH_TAIL_LINES: usize = 120;
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
-const MAX_BASH_TIMEOUT_SECS: u64 = 600;
+const BASH_SPILL_HEAD_BYTES: usize = 8 * 1024;
+const BASH_SPILL_TAIL_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ToolOutcome {
@@ -198,7 +202,16 @@ impl ToolContext {
 
         let mut out = format!("File: {raw_path} (lines {}-{} of {total})\n", start_idx + 1, end_idx);
         for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-            out.push_str(&format!("{:>5}: {line}\n", start_idx + idx + 1));
+            if line.len() > MAX_READ_LINE_BYTES {
+                let clipped = slice_utf8_prefix(line, MAX_READ_LINE_BYTES);
+                out.push_str(&format!(
+                    "{:>5}: {clipped}… [line truncated: {} bytes total]\n",
+                    start_idx + idx + 1,
+                    line.len()
+                ));
+            } else {
+                out.push_str(&format!("{:>5}: {line}\n", start_idx + idx + 1));
+            }
         }
         if end_idx < total {
             out.push_str(&format!("... ({} more lines; pass offset={} to continue)\n", total - end_idx, end_idx + 1));
@@ -379,28 +392,41 @@ impl ToolContext {
 
     async fn tool_bash(&self, args: &Value) -> Result<ToolOutcome> {
         let cmd = str_field(args, &["command", "cmd"]).context("missing string field 'command'")?;
-        let timeout_s = arg_u64(args, "timeout_secs")
-            .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
-            .clamp(1, MAX_BASH_TIMEOUT_SECS);
+        let timeout = if let Some(ms) = arg_u64(args, "timeout_ms") {
+            Duration::from_millis(ms.clamp(100, MAX_SHELL_TIMEOUT_SECS * 1000))
+        } else {
+            let secs = arg_u64(args, "timeout_secs")
+                .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS)
+                .clamp(1, MAX_SHELL_TIMEOUT_SECS);
+            Duration::from_secs(secs)
+        };
 
-        let mut child = Command::new("bash");
-        child.arg("-lc").arg(cmd).current_dir(&self.workspace).kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(timeout_s), child.output())
-            .await
-            .map_err(|_| anyhow!("bash command timed out after {timeout_s}s"))?
-            .context("spawning bash")?;
-
-        let code = output.status.code().unwrap_or(-1);
+        let out = run_shell_command(cmd, &self.workspace, timeout).await?;
+        let code = out.exit_code;
         let mut combined = String::new();
-        if !output.stdout.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output.stdout));
+        if !out.stdout.is_empty() {
+            combined.push_str(&out.stdout);
         }
-        if !output.stderr.is_empty() {
+        if !out.stderr.is_empty() {
             if !combined.is_empty() && !combined.ends_with('\n') {
                 combined.push('\n');
             }
             combined.push_str("[stderr]\n");
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            combined.push_str(&out.stderr);
+        }
+        if out.timed_out {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&format!(
+                "[timed out after {:.1}s — entire process group terminated; partial output above preserved. Pass a narrower command, use `glob`/`grep`, or raise `timeout_secs`.]",
+                timeout.as_secs_f64()
+            ));
+        } else if out.pipes_forced_closed {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("[note: background child kept stdout/stderr open after exit; pipe closed and process group cleaned up]");
         }
 
         let formatted = if combined.len() > BASH_SPILL_BYTES {
@@ -412,7 +438,7 @@ impl ToolContext {
 
         Ok(ToolOutcome {
             output: formatted,
-            ok: code == 0,
+            ok: !out.timed_out && code == 0,
             mutated_workspace: false,
             realism_check_passed: false,
             attached_png: None,
@@ -425,13 +451,17 @@ impl ToolContext {
         let spill_path = self.spill_dir.join(format!("{tool_name}-{seq}.log"));
         let _ = std::fs::write(&spill_path, combined.as_bytes());
         let lines: Vec<&str> = combined.lines().collect();
-        let head = lines.iter().take(BASH_HEAD_LINES).copied().collect::<Vec<_>>().join("\n");
-        let tail = if lines.len() > BASH_HEAD_LINES {
+        let raw_head = lines.iter().take(BASH_HEAD_LINES).copied().collect::<Vec<_>>().join("\n");
+        let head = slice_utf8_prefix(&raw_head, BASH_SPILL_HEAD_BYTES);
+        let raw_tail = if lines.len() > BASH_HEAD_LINES {
             let skip = lines.len().saturating_sub(BASH_TAIL_LINES).max(BASH_HEAD_LINES);
             lines[skip..].join("\n")
+        } else if combined.len() > BASH_SPILL_HEAD_BYTES {
+            combined.to_string()
         } else {
             String::new()
         };
+        let tail = slice_utf8_suffix(&raw_tail, BASH_SPILL_TAIL_BYTES);
         format!(
             "<persisted-output path=\"{}\" bytes=\"{}\" lines=\"{}\">\n{head}\n\n... [{} bytes spilled to disk; inspect specific ranges via `read(path=\"{}\", offset=..., limit=...)`] ...\n\n{tail}\n</persisted-output>",
             spill_path.display(),
@@ -452,6 +482,7 @@ impl ToolContext {
         rg.args(["--no-heading", "--line-number", "--color", "never", "-m", "50", pattern])
             .arg(&target)
             .current_dir(&self.workspace)
+            .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(30), rg.output()).await {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -606,12 +637,12 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "bash".into(),
-            description: "Execute a shell command in the workspace (e.g. build, tests, `realism-bench shot`, `realism-bench check`). Large outputs spill automatically to a log file.".into(),
+            description: "Execute a non-interactive shell command (`bash -c`, isolated process group, stdin=/dev/null) in the workspace for builds, tests, git, and targeted commands. Prefer `glob` and `grep` over `bash` `find`/`grep`. Large outputs spill automatically to a log file; timeouts preserve partial output and kill the entire process tree.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "description": "Shell command executed via `bash -lc`." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600)." }
+                    "command": { "type": "string", "description": "Shell command executed via `bash -c`." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 30, max 600; pass e.g. 180 for long builds/tests)." }
                 },
                 "required": ["command"]
             }),
@@ -1229,4 +1260,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
     }
+
+    #[tokio::test]
+    async fn read_and_spill_cap_giant_single_line_minified_files_by_bytes() {
+        let ws = tmp_ws("bytecaps");
+        let giant_line = "x".repeat(200_000);
+        std::fs::write(ws.join("bundle.min.js"), &giant_line).unwrap();
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+        let read_out = ctx.execute("read", r#"{"path":"bundle.min.js"}"#).await;
+        assert!(read_out.ok);
+        assert!(read_out.output.len() < 4_096, "read must byte-cap minified lines: {}", read_out.output.len());
+        assert!(read_out.output.contains("line truncated"));
+
+        let spilled = ctx.spill_output("bash", &giant_line);
+        assert!(spilled.len() < 20_000, "spill_output must byte-cap single-line output: {}", spilled.len());
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+}
+
+fn slice_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn slice_utf8_suffix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
 }

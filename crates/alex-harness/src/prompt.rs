@@ -41,6 +41,7 @@ pub fn build_system_prompt(profile: PromptProfile) -> String {
     if profile.enable_tools {
         s.push_str(
             "\n\nTool usage:\n\
+             - Prefer native `glob` and `grep` tools over slow `bash` `find`/`grep` traversals; use `bash` for builds, tests, git, and targeted commands (pass `timeout_secs` for long builds).\n\
              - Prefer targeted `read` (`offset`/`limit`) and surgical `edit` over dumping or rewriting entire files.\n\
              - When large command output spills into `<persisted-output path=\"...\">`, inspect specific line ranges via `read` instead of re-running noisy commands.\n\
              - Verify before finishing: run the decisive verification check yourself after your final edit and verify every claim from real exit codes and file state (never trust unverified assumptions or worker summaries).",
