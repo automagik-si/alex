@@ -8,13 +8,14 @@ use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyM
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::color::{accent_cyan, accent_violet, muted_gray};
+use crate::color::{accent_cyan, accent_violet, muted_gray, surface_bg};
 use crate::composer::{Composer, ComposerPopupTrigger, extract_file_mentions};
 use crate::diff_render::render_diff_lines;
 use crate::file_search::{FileMatch, WorkspaceFileIndex};
-use crate::markdown::{MarkdownStreamCollector, render_markdown};
+use crate::markdown::render_markdown;
 use crate::picker::{ModalPicker, ModelChoice, PickerKind, canonical_alex_models};
 use crate::slash::{SlashCommand, SlashKind, filter_slash_commands, parse_slash_line};
+use crate::streaming::StreamController;
 
 /// Configuration passed into `run_tui`.
 #[derive(Debug, Clone)]
@@ -213,7 +214,7 @@ pub struct TuiApp {
     pub turn_started_at: Option<Instant>,
     pub active_reasoning: String,
     pub reasoning_expanded: bool,
-    pub md_stream: MarkdownStreamCollector,
+    pub stream: StreamController,
     pub active_tools: Vec<ActiveTool>,
     pub active_subagents: Vec<ActiveSubagent>,
     pub telemetry: TelemetryMetrics,
@@ -250,7 +251,7 @@ impl TuiApp {
             turn_started_at: None,
             active_reasoning: String::new(),
             reasoning_expanded: false,
-            md_stream: MarkdownStreamCollector::new(),
+            stream: StreamController::new(),
             active_tools: Vec::new(),
             active_subagents: Vec::new(),
             telemetry,
@@ -270,28 +271,23 @@ impl TuiApp {
         let violet = accent_violet();
         let muted = muted_gray();
         self.pending_scrollback.push(Line::from(vec![
-            Span::styled("▶ alex ", Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("v{} ", self.config.version), Style::default().fg(muted)),
-            Span::styled("· ", Style::default().fg(muted)),
+            Span::styled("›_ ", Style::default().fg(cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("Alex ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(format!("v{}  ", self.config.version), Style::default().fg(muted)),
             Span::styled(self.config.model.clone(), Style::default().fg(violet).add_modifier(Modifier::BOLD)),
-            Span::styled(" · effort=", Style::default().fg(muted)),
-            Span::styled(self.config.thinking.as_str().to_string(), Style::default().fg(cyan)),
-            Span::styled(
-                format!(" · tools={}", if self.config.tools_enabled { "on" } else { "off" }),
-                Style::default().fg(muted),
-            ),
+            Span::styled(format!(" ({})", self.config.thinking.as_str()), Style::default().fg(muted)),
+            Span::styled("  ·  ", Style::default().fg(muted)),
+            Span::styled(shorten_home(&self.config.workspace), Style::default().fg(muted)),
         ]));
-        self.pending_scrollback.push(Line::from(vec![
-            Span::styled("  cwd: ", Style::default().fg(muted)),
-            Span::styled(self.config.workspace.display().to_string(), Style::default().fg(Color::Reset)),
-            Span::styled("  ·  endpoint: ", Style::default().fg(muted)),
-            Span::styled(self.config.base_url.clone(), Style::default().fg(muted)),
-        ]));
-        self.pending_scrollback.push(Line::from(Span::styled(
-            "  Type a prompt, @file to fuzzy-attach workspace files, /model or /thinking to switch, Ctrl+T for reasoning drawer.",
-            Style::default().fg(muted),
-        )));
         self.pending_scrollback.push(Line::default());
+    }
+
+    /// Drain smoothly paced lines from Codex's `AdaptiveChunkingPolicy` into scrollback.
+    pub fn on_commit_tick(&mut self) {
+        if self.stream.has_queued() {
+            let drained = self.stream.on_commit_tick(Instant::now());
+            self.pending_scrollback.extend(drained);
+        }
     }
 
     pub fn set_width(&mut self, width: u16) {
@@ -545,18 +541,22 @@ impl TuiApp {
         }
 
         let mentions = extract_file_mentions(trimmed);
-        // Echo user prompt to native scrollback.
-        self.pending_scrollback.push(Line::default());
+        // Echo user prompt in Codex's clean shaded full-width row style.
+        let bg = surface_bg();
+        let row_style = Style::default().bg(bg);
         for (idx, line) in trimmed.lines().enumerate() {
-            let prefix = if idx == 0 { "❯ " } else { "  " };
-            self.pending_scrollback.push(Line::from(vec![
-                Span::styled(prefix, Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
-                Span::styled(line.to_string(), Style::default().add_modifier(Modifier::BOLD)),
-            ]));
+            let prefix = if idx == 0 { "› " } else { "  " };
+            self.pending_scrollback.push(
+                Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(accent_cyan()).bg(bg).add_modifier(Modifier::BOLD)),
+                    Span::styled(line.to_string(), Style::default().bg(bg).add_modifier(Modifier::BOLD)),
+                ])
+                .style(row_style),
+            );
         }
         if !mentions.is_empty() {
             self.pending_scrollback.push(Line::from(Span::styled(
-                format!("  📎 attached: {}", mentions.join(", ")),
+                format!("  attached: {}", mentions.join(", ")),
                 Style::default().fg(muted_gray()),
             )));
         }
@@ -564,10 +564,10 @@ impl TuiApp {
 
         self.busy = true;
         self.active_turn = 0;
-        self.active_phase = "Connecting…".into();
+        self.active_phase = "Working".into();
         self.turn_started_at = Some(Instant::now());
         self.active_reasoning.clear();
-        self.md_stream.clear();
+        self.stream.clear();
         self.active_tools.clear();
         self.active_subagents.clear();
         self.outgoing_commands.push(TuiCommand::Submit {
@@ -618,7 +618,7 @@ impl TuiApp {
                 }
                 self.busy = false;
                 self.active_reasoning.clear();
-                self.md_stream.clear();
+                self.stream.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
                 self.telemetry.last_prompt_tokens = 0;
@@ -644,22 +644,40 @@ impl TuiApp {
                     .config
                     .session_log_path
                     .as_ref()
-                    .map(|p| p.display().to_string())
+                    .map(|p| shorten_home(p))
                     .unwrap_or_else(|| "(in-memory)".into());
-                self.push_notice(format!(
-                    "model={} · effort={} · tools={} · turns={} · ttft={} · decode={:.1} t/s · kv={} · ctx={}/{} ({:.0}%) · session={}",
-                    self.config.model,
-                    self.config.thinking.as_str(),
-                    if self.config.tools_enabled { "on" } else { "off" },
-                    self.telemetry.turns,
-                    ttft,
-                    self.telemetry.last_decode_tok_s,
-                    kv,
-                    fmt_count(self.telemetry.last_prompt_tokens),
-                    fmt_count(self.telemetry.context_window as u64),
-                    self.telemetry.context_pct(),
-                    sess,
-                ));
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("  ℹ ", Style::default().fg(accent_cyan())),
+                    Span::styled("model: ", Style::default().fg(muted_gray())),
+                    Span::styled(self.config.model.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(
+                            " ({}) · tools={} · {}",
+                            self.config.thinking.as_str(),
+                            if self.config.tools_enabled { "on" } else { "off" },
+                            self.config.base_url
+                        ),
+                        Style::default().fg(muted_gray()),
+                    ),
+                ]));
+                self.pending_scrollback.push(Line::from(Span::styled(
+                    format!(
+                        "    turns={} · ttft={} · decode={:.1} t/s · kv={} · ctx={}/{} ({:.0}%)",
+                        self.telemetry.turns,
+                        ttft,
+                        self.telemetry.last_decode_tok_s,
+                        kv,
+                        fmt_count(self.telemetry.last_prompt_tokens),
+                        fmt_count(self.telemetry.context_window as u64),
+                        self.telemetry.context_pct(),
+                    ),
+                    Style::default().fg(muted_gray()),
+                )));
+                self.pending_scrollback.push(Line::from(Span::styled(
+                    format!("    session={sess}"),
+                    Style::default().fg(muted_gray()).add_modifier(Modifier::DIM),
+                )));
+                self.pending_scrollback.push(Line::default());
             }
             SlashKind::Help => {
                 let mut lines = vec![
@@ -722,35 +740,31 @@ impl TuiApp {
 
     /// Process a live streaming event arriving from the Alex harness runner.
     pub fn handle_tui_event(&mut self, ev: TuiEvent) {
-        let width = self.viewport_width.saturating_sub(2).max(20);
+        let width = self.viewport_width.max(24);
         match ev {
             TuiEvent::TurnStart { agent, turn } => {
                 if agent == "orchestrator" {
                     self.active_turn = turn;
-                    self.active_phase = format!("Thinking (t{turn})…");
+                    self.active_phase = "Thinking".into();
                     self.turn_started_at = Some(Instant::now());
                     self.active_reasoning.clear();
-                    self.md_stream.clear();
+                    self.stream.clear();
                 }
             }
             TuiEvent::ReasoningDelta { agent, delta, .. } => {
                 if agent == "orchestrator" {
-                    self.active_phase = format!("Thinking (t{})…", self.active_turn.max(1));
+                    self.active_phase = "Thinking".into();
                     self.active_reasoning.push_str(&delta);
                 }
             }
             TuiEvent::ContentDelta { agent, delta, .. } => {
                 if agent == "orchestrator" {
-                    self.active_phase = format!("Streaming (t{})…", self.active_turn.max(1));
-                    self.md_stream.push_delta(&delta);
-                    let committed = self.md_stream.commit_complete_lines(width);
-                    self.pending_scrollback.extend(committed);
+                    self.active_phase = "Working".into();
+                    self.stream.push_delta(&delta, width);
                 }
             }
             TuiEvent::TurnEnd {
                 agent,
-                turn,
-                elapsed_ms,
                 usage,
                 timing,
                 tool_count,
@@ -777,52 +791,27 @@ impl TuiApp {
                 self.telemetry.total_completion_tokens = self.telemetry.total_completion_tokens.saturating_add(usage.completion_tokens);
                 self.telemetry.total_reasoning_tokens = self.telemetry.total_reasoning_tokens.saturating_add(usage.reasoning_tokens);
 
-                // If reasoning was expanded, archive a compact heading + summary into scrollback before flushing content.
-                if !self.active_reasoning.trim().is_empty() {
+                // Archive expanded reasoning cleanly if the user opened the thought drawer.
+                if !self.active_reasoning.trim().is_empty() && self.reasoning_expanded {
                     let chars = self.active_reasoning.chars().count();
                     self.pending_scrollback.push(Line::from(Span::styled(
-                        format!("  💭 thought ({} chars)", fmt_count(chars as u64)),
+                        format!("  └ thought ({} chars)", fmt_count(chars as u64)),
                         Style::default().fg(muted_gray()).add_modifier(Modifier::ITALIC),
                     )));
-                    if self.reasoning_expanded {
-                        for line in self.active_reasoning.lines().take(24) {
-                            self.pending_scrollback.push(Line::from(Span::styled(
-                                format!("     {line}"),
-                                Style::default().fg(muted_gray()),
-                            )));
-                        }
+                    for line in self.active_reasoning.lines().take(24) {
+                        self.pending_scrollback.push(Line::from(Span::styled(
+                            format!("    {line}"),
+                            Style::default().fg(muted_gray()),
+                        )));
                     }
-                    self.active_reasoning.clear();
                 }
+                self.active_reasoning.clear();
 
-                // Flush remaining markdown lines for this turn.
-                let tail = self.md_stream.finalize(width);
+                // Flush all remaining streamed lines cleanly into scrollback.
+                let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
-
-                // Emit compact turn telemetry line.
-                let mut meta = vec![format!("{:.2}s", elapsed_ms as f64 / 1000.0)];
-                if let Some(ttft) = timing.ttft_ms {
-                    meta.push(format!("ttft {ttft}ms"));
-                }
-                if timing.decode_tok_s > 0.0 {
-                    meta.push(format!("{:.1} tok/s", timing.decode_tok_s));
-                }
-                if usage.prompt_tokens > 0 {
-                    let kv = (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0;
-                    meta.push(format!("in {} (kv {kv:.0}%)", fmt_count(usage.prompt_tokens)));
-                }
-                if usage.completion_tokens > 0 {
-                    meta.push(format!("out {}", fmt_count(usage.completion_tokens)));
-                }
                 if tool_count > 0 {
-                    meta.push(format!("{tool_count} tool{}", if tool_count == 1 { "" } else { "s" }));
-                }
-                self.pending_scrollback.push(Line::from(vec![
-                    Span::styled(format!("  [t{turn}] "), Style::default().fg(accent_cyan())),
-                    Span::styled(meta.join(" · "), Style::default().fg(muted_gray())),
-                ]));
-                if tool_count > 0 {
-                    self.active_phase = format!("Running tools (t{turn})…");
+                    self.active_phase = "Running tools".into();
                 }
             }
             TuiEvent::ToolStart { agent, name, summary, .. } => {
@@ -832,7 +821,7 @@ impl TuiApp {
                     summary: summary.clone(),
                     started_at: Instant::now(),
                 });
-                self.active_phase = format!("Running {name}…");
+                self.active_phase = format!("Running {name}");
             }
             TuiEvent::ToolEnd {
                 agent,
@@ -850,36 +839,33 @@ impl TuiApp {
                 } else {
                     name.clone()
                 };
-                let indent = if agent == "orchestrator" { "  " } else { "    ↳ " };
+                let prefix = if agent == "orchestrator" { "• " } else { "  └ " };
                 let dur = fmt_ms(elapsed_ms);
                 if let Some(png) = png_summary {
                     self.pending_scrollback.push(Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled("🖼 ", Style::default().fg(accent_violet())),
-                        Span::styled(png, Style::default().fg(accent_violet())),
-                        Span::styled(format!(" ({dur})"), Style::default().fg(muted_gray())),
+                        Span::styled(prefix, Style::default().fg(accent_violet())),
+                        Span::styled(format!("Viewed {png}"), Style::default().fg(accent_violet())),
+                        Span::styled(format!("  ({dur})"), Style::default().fg(muted_gray())),
                     ]));
                 } else if ok {
                     self.pending_scrollback.push(Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled("✓ ", Style::default().fg(Color::Green)),
+                        Span::styled(prefix, Style::default().fg(Color::Green)),
                         Span::styled(matched_summary, Style::default().fg(Color::Reset)),
                         Span::styled(
-                            format!(" ({}, {dur})", fmt_bytes(output_bytes)),
+                            format!("  ({}, {dur})", fmt_bytes(output_bytes)),
                             Style::default().fg(muted_gray()),
                         ),
                     ]));
                 } else {
                     let msg = error.unwrap_or_else(|| "failed".into());
                     self.pending_scrollback.push(Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled("✗ ", Style::default().fg(Color::Red)),
+                        Span::styled(prefix, Style::default().fg(Color::Red)),
                         Span::styled(matched_summary, Style::default().fg(Color::Red)),
-                        Span::styled(format!(" ({dur}): {msg}"), Style::default().fg(Color::Red)),
+                        Span::styled(format!("  ({dur}): {msg}"), Style::default().fg(Color::Red)),
                     ]));
                 }
                 if let Some(diff_text) = diff {
-                    self.pending_scrollback.extend(render_diff_lines(&diff_text, "    "));
+                    self.pending_scrollback.extend(render_diff_lines(&diff_text, "  "));
                 }
             }
             TuiEvent::SubagentStart { id, role } => {
@@ -934,7 +920,7 @@ impl TuiApp {
                 ]));
             }
             TuiEvent::RunComplete { .. } => {
-                let tail = self.md_stream.finalize(width);
+                let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
                 self.status_flash = None;
@@ -945,7 +931,7 @@ impl TuiApp {
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunCancelled => {
-                let tail = self.md_stream.finalize(width);
+                let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
                 self.status_flash = None;
@@ -954,20 +940,20 @@ impl TuiApp {
                 self.active_tools.clear();
                 self.active_subagents.clear();
                 self.pending_scrollback.push(Line::from(Span::styled(
-                    "  ■ cancelled (conversation preserved up to last completed turn)",
+                    "  ■ interrupted",
                     Style::default().fg(Color::Yellow),
                 )));
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunError(err) => {
-                self.md_stream.clear();
+                self.stream.clear();
                 self.busy = false;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
-                for line in render_markdown(&format!("**Error:** {err}"), width) {
+                for line in render_markdown(&format!("**Error:** {err}"), width.saturating_sub(2)) {
                     self.pending_scrollback.push(line);
                 }
                 self.pending_scrollback.push(Line::default());
@@ -997,6 +983,20 @@ pub fn fmt_bytes(n: usize) -> String {
     } else {
         format!("{n}B")
     }
+}
+
+pub fn shorten_home(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let home_str = PathBuf::from(home).display().to_string();
+        if raw == home_str {
+            return "~".into();
+        }
+        if let Some(rest) = raw.strip_prefix(&format!("{home_str}/")) {
+            return format!("~/{rest}");
+        }
+    }
+    raw
 }
 
 pub fn fmt_ms(ms: u64) -> String {

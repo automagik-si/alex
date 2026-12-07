@@ -19,6 +19,9 @@ rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1", features = ["std"] }
 # Digests of journaled-out microphone PCM and content-addressed PNG media (pure Rust; same pin as alex-bench).
 sha2 = "=0.10.9"
+# Fail-closed self-updater (`alex update`) tarball decompression (pure Rust, zero external CLI deps).
+flate2 = "1"
+tar = "0.4"
 # Alex-First OpenAI-compatible HTTP/SSE backend (rustls-no-provider uses ring already linked above; zero OpenSSL/cmake).
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset"] }
 

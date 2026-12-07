@@ -3,6 +3,7 @@
 //!   alex login [--api-key KEY] [--create] [--no-browser]
 //!   alex whoami [--json]
 //!   alex logout
+//!   alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]
 //!   alex models [--base-url URL] [--json]
 //!   alex [run] [--model M] [--base-url URL] [--thinking off|low|medium|high|xhigh]
 //!              [--effort LEVEL] [--max-tokens N] [--max-turns N] [--max-parallel N]
@@ -26,6 +27,7 @@ use alex_agentd::auth::{
     load_credentials, mask_secret, portal_token_instructions, run_device_login, save_config_api_base,
     save_credentials, save_direct_api_key,
 };
+use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
 use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon};
 #[cfg(feature = "legacy-microvm")]
@@ -108,6 +110,9 @@ async fn main() -> Result<()> {
         Some("whoami") => return run_whoami(&args[1..]),
         Some("auth") if args.get(1).map(String::as_str) == Some("status") => return run_whoami(&args[2..]),
         Some("logout") => return run_logout(&args[1..]),
+        Some("update") | Some("self-update") | Some("upgrade") => {
+            return run_self_update(&args[1..]).await;
+        }
         Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
         Some("stop") => return run_stop_cmd(),
@@ -126,6 +131,7 @@ fn print_help() {
            alex login [--api-key KEY] [--create] [--no-browser]\n  \
            alex whoami [--json]\n  \
            alex logout\n  \
+           alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]\n  \
            alex models [--base-url URL] [--json]\n  \
            alex app-server [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--no-lifeline]\n  \
            alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n  \
@@ -482,6 +488,103 @@ fn run_logout(raw: &[String]) -> Result<()> {
         .collect();
     if !env_vars.is_empty() {
         println!("note: environment variable(s) still set in this shell: {}", env_vars.join(", "));
+    }
+    Ok(())
+}
+
+async fn run_self_update(raw: &[String]) -> Result<()> {
+    let mut opts = UpdateOptions::default();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  \
+                       alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]\n\n\
+                     Self-update alex, alex-bench, and alex-agentd from prebuilt GitHub Releases\n\
+                     (SHA-256 verified fail-closed before touching disk; preserves alex-harness -> alex).\n\n\
+                     OPTIONS:\n  \
+                       (default)          Update to the latest stable release (v*)\n  \
+                       --edge, --latest   Update to the latest rolling `edge` commit pre-release\n  \
+                       --version <TAG>    Install a specific tagged release (e.g. v0.3.0)\n  \
+                       --check            Read-only check; report current vs latest without modifying disk\n  \
+                       --force            Reinstall even if already up to date\n  \
+                       --prefix <DIR>     Override install directory (default: current binary dir or ~/.local/bin)\n  \
+                       --json             Print structured JSON output"
+                );
+                return Ok(());
+            }
+            "--edge" | "--latest" => opts.channel = UpdateChannel::Edge,
+            "--version" => opts.channel = UpdateChannel::Version(next(&mut i, arg)?),
+            "--check" => opts.check_only = true,
+            "--force" => opts.force = true,
+            "--prefix" => opts.prefix = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--json" => as_json = true,
+            other => bail!("unknown flag for update: {other} (see `alex update --help`)"),
+        }
+        i += 1;
+    }
+
+    let outcome = run_update(&opts).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        return Ok(());
+    }
+
+    let c = &outcome.check;
+    let short_cur = &c.current_git_sha[..c.current_git_sha.len().min(7)];
+    let short_lat = c
+        .latest_commit_sha
+        .as_deref()
+        .map(|s| &s[..s.len().min(7)])
+        .unwrap_or("");
+
+    if opts.check_only {
+        println!("Channel:     {}", c.channel);
+        println!("Target:      {}", c.target);
+        println!("Current:     v{} ({short_cur})", c.current_version);
+        if short_lat.is_empty() {
+            println!("Latest:      {}", c.latest_tag);
+        } else {
+            println!("Latest:      {} ({short_lat})", c.latest_tag);
+        }
+        println!("Install dir: {}", c.install_dir);
+        println!("Status:      {}", if c.update_available { "update available" } else { "up to date" });
+        return Ok(());
+    }
+
+    if !outcome.updated {
+        if short_lat.is_empty() {
+            println!("alex v{} is already up to date ({}).", c.current_version, c.latest_tag);
+        } else {
+            println!(
+                "alex v{} ({short_cur}) is already up to date ({} {short_lat}).",
+                c.current_version, c.latest_tag
+            );
+        }
+        return Ok(());
+    }
+
+    let sha_short = outcome
+        .sha256
+        .as_deref()
+        .map(|s| &s[..s.len().min(12)])
+        .unwrap_or("");
+    println!(
+        "Updated alex ({} -> {}, SHA-256 verified {sha_short}…):",
+        c.current_version, c.latest_tag
+    );
+    for bin in &outcome.installed_binaries {
+        println!("  Installed {bin}");
+    }
+    if let Some(link) = &outcome.compat_symlink {
+        println!("  Linked    {link} -> alex");
     }
     Ok(())
 }

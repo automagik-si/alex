@@ -233,14 +233,12 @@ impl MdRenderer {
                         CodeBlockKind::Indented => None,
                     };
                     self.code_lang = lang.clone();
-                    let header = match lang {
-                        Some(l) => format!("┌─ {l} "),
-                        None => "┌─ code ".to_string(),
-                    };
-                    self.lines.push(Line::from(Span::styled(
-                        header,
-                        Style::default().fg(muted_gray()),
-                    )));
+                    if let Some(l) = lang {
+                        self.lines.push(Line::from(Span::styled(
+                            format!("  {l}"),
+                            Style::default().fg(muted_gray()).add_modifier(Modifier::DIM | Modifier::ITALIC),
+                        )));
+                    }
                 }
                 Tag::List(first) => {
                     if self.list_stack.is_empty() {
@@ -287,10 +285,6 @@ impl MdRenderer {
                 TagEnd::CodeBlock => {
                     self.in_code_block = false;
                     self.code_lang = None;
-                    self.lines.push(Line::from(Span::styled(
-                        "└─",
-                        Style::default().fg(muted_gray()),
-                    )));
                     self.needs_blank_before_block = true;
                 }
                 TagEnd::List(_) => {
@@ -310,13 +304,12 @@ impl MdRenderer {
             },
             Event::Text(text) => {
                 if self.in_code_block {
-                    let bar_style = Style::default().fg(muted_gray());
                     let code_style = Style::default().fg(Color::Yellow);
                     for raw in text.lines() {
-                        self.lines.push(Line::from(vec![
-                            Span::styled("│ ", bar_style),
-                            Span::styled(raw.to_string(), code_style),
-                        ]));
+                        self.lines.push(Line::from(Span::styled(
+                            format!("  {raw}"),
+                            code_style,
+                        )));
                     }
                 } else {
                     if self.cur_spans.is_empty() && self.pending_list_prefix.is_some() {
@@ -401,6 +394,37 @@ pub fn wrap_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'stat
             let tok = &s[start..end];
             let tok_w = UnicodeWidthStr::width(tok);
 
+            if tok_w > max_w {
+                // Hard-wrap oversized tokens (long paths, URLs, hashes) by char display width
+                // so no returned line ever overflows `max_w` and triggers unexpected terminal auto-wrap.
+                // Keep leading indentation on the first chunk instead of flushing an empty indent row!
+                let cur_is_only_ws = cur.iter().all(|sp| sp.content.chars().all(char::is_whitespace));
+                if cur_w > 0 && !cur_is_only_ws {
+                    out.push(Line::from(std::mem::take(&mut cur)));
+                    cur_w = 0;
+                }
+                let mut chunk = String::new();
+                let mut chunk_w = 0usize;
+                for ch in tok.chars() {
+                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    let avail = max_w.saturating_sub(cur_w).max(1);
+                    if chunk_w > 0 && chunk_w + cw > avail {
+                        cur.push(Span::styled(std::mem::take(&mut chunk), style));
+                        out.push(Line::from(std::mem::take(&mut cur)));
+                        cur_w = 0;
+                        chunk_w = 0;
+                    }
+                    chunk.push(ch);
+                    chunk_w += cw;
+                }
+                if !chunk.is_empty() {
+                    cur.push(Span::styled(chunk, style));
+                    cur_w += chunk_w;
+                }
+                start = end;
+                continue;
+            }
+
             if cur_w > 0 && cur_w + tok_w > max_w {
                 out.push(Line::from(std::mem::take(&mut cur)));
                 cur_w = 0;
@@ -438,8 +462,26 @@ mod tests {
         assert!(plain.iter().any(|l| l.contains("Title")));
         assert!(plain.iter().any(|l| l.contains("`inline()`")));
         assert!(plain.iter().any(|l| l.contains("• one")));
-        assert!(plain.iter().any(|l| l.contains("┌─ rust")));
+        assert!(plain.iter().any(|l| l.contains("rust")));
         assert!(plain.iter().any(|l| l.contains("let x = 1;")));
+    }
+
+    #[test]
+    fn wrap_spans_hard_wraps_oversized_paths_within_max_width() {
+        let long_path = format!(
+            "session=/home/user/.alex-harness/sessions/{}/alex-tui-1796608553336-1203867.jsonl",
+            "deeply-nested-workspace-path".repeat(3)
+        );
+        let wrapped = wrap_spans(vec![Span::raw(long_path)], 60);
+        assert!(wrapped.len() >= 3);
+        for line in &wrapped {
+            let w: usize = line
+                .spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.content.as_ref()))
+                .sum();
+            assert!(w <= 60, "wrapped line overflowed width 60: len={w}");
+        }
     }
 
     #[test]

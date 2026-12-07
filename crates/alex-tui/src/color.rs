@@ -93,6 +93,16 @@ pub fn muted_gray() -> Color {
     if supports_truecolor() { Color::Rgb(138, 143, 152) } else { Color::DarkGray }
 }
 
+/// Subtle shaded background for Codex-style borderless composer & user prompt rows.
+pub fn surface_bg() -> Color {
+    if supports_truecolor() { Color::Rgb(34, 37, 44) } else { Color::Reset }
+}
+
+/// Subtle hairline border / divider color.
+pub fn hairline_gray() -> Color {
+    if supports_truecolor() { Color::Rgb(62, 68, 81) } else { Color::DarkGray }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

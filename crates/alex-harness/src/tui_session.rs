@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ChatMessage, SamplingProfile, estimate_messages_tokens,
@@ -116,7 +116,8 @@ pub async fn run_tui_backend(
                     match maybe_cmd {
                         Some(TuiCommand::Cancel) => {
                             flight.handle.abort();
-                            let _ = flight.handle.await;
+                            // Bound join wait so Cancel is ALWAYS instant even if a blocking syscall is unwinding.
+                            let _ = tokio::time::timeout(Duration::from_millis(150), flight.handle).await;
                             // Restore clean pre-turn history so the next prompt never sees an orphan tool_call.
                             messages = flight.rollback_messages;
                             known_input_tokens = flight.rollback_tokens;
@@ -124,7 +125,7 @@ pub async fn run_tui_backend(
                         }
                         Some(TuiCommand::Clear) => {
                             flight.handle.abort();
-                            let _ = flight.handle.await;
+                            let _ = tokio::time::timeout(Duration::from_millis(150), flight.handle).await;
                             messages = vec![ChatMessage::System(build_sys(&opts))];
                             known_input_tokens = 0;
                         }

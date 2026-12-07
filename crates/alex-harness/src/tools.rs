@@ -12,7 +12,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use alex_agentd::alex_llm::ToolDef;
@@ -105,7 +105,7 @@ impl ToolContext {
             "edit" => self.tool_edit(&args),
             "bash" => self.tool_bash(&args).await,
             "grep" => self.tool_grep(&args).await,
-            "glob" => self.tool_glob(&args),
+            "glob" => self.tool_glob(&args).await,
             "view_image" => self.tool_view_image(&args),
             "zoom_image" => self.tool_zoom_image(&args),
             "spawn_agent" => Err(anyhow!(
@@ -350,13 +350,12 @@ impl ToolContext {
         let max_results = arg_u64(args, "max_results").unwrap_or(80).clamp(1, 500) as usize;
         let target = self.resolve_readable(rel)?;
 
-        if let Ok(out) = Command::new("rg")
-            .args(["--no-heading", "--line-number", "--color", "never", "-m", "50", pattern])
+        let mut rg = Command::new("rg");
+        rg.args(["--no-heading", "--line-number", "--color", "never", "-m", "50", pattern])
             .arg(&target)
             .current_dir(&self.workspace)
-            .output()
-            .await
-        {
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(30), rg.output()).await {
             let text = String::from_utf8_lossy(&out.stdout);
             let lines: Vec<&str> = text.lines().take(max_results).collect();
             if lines.is_empty() {
@@ -369,24 +368,40 @@ impl ToolContext {
             return Ok(ToolOutcome::ok(joined));
         }
 
-        // Pure-Rust substring fallback when `rg` is absent.
-        let mut hits = Vec::new();
-        walk_files(&target, &mut |file| {
-            if hits.len() >= max_results {
-                return;
-            }
-            if let Ok(content) = std::fs::read_to_string(file) {
-                let display = file.strip_prefix(&self.workspace).unwrap_or(file).display().to_string();
-                for (i, line) in content.lines().enumerate() {
-                    if line.contains(pattern) {
-                        hits.push(format!("{display}:{}:{line}", i + 1));
-                        if hits.len() >= max_results {
-                            break;
+        // Pure-Rust substring fallback when `rg` is absent (non-blocking, symlink-safe, bounded, cancellable).
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let ws = self.workspace.clone();
+        let pat_owned = pattern.to_string();
+        let hits = tokio::task::spawn_blocking(move || {
+            let mut hits = Vec::new();
+            let mut budget = WalkBudget::new(cancel, 10, 50_000, 20);
+            walk_files(&target, 0, &mut budget, &mut |file| {
+                if hits.len() >= max_results {
+                    return false;
+                }
+                if let Ok(meta) = std::fs::metadata(file)
+                    && meta.len() > 2 * 1024 * 1024
+                {
+                    return true;
+                }
+                if let Ok(content) = std::fs::read_to_string(file) {
+                    let display = file.strip_prefix(&ws).unwrap_or(file).display().to_string();
+                    for (i, line) in content.lines().enumerate() {
+                        if line.contains(&pat_owned) {
+                            hits.push(format!("{display}:{}:{line}", i + 1));
+                            if hits.len() >= max_results {
+                                return false;
+                            }
                         }
                     }
                 }
-            }
-        });
+                true
+            });
+            hits
+        })
+        .await
+        .context("grep worker failed")?;
         if hits.is_empty() {
             Ok(ToolOutcome::ok("(no matches)"))
         } else {
@@ -399,27 +414,50 @@ impl ToolContext {
         }
     }
 
-    fn tool_glob(&self, args: &Value) -> Result<ToolOutcome> {
-        let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+    async fn tool_glob(&self, args: &Value) -> Result<ToolOutcome> {
+        let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("").to_string();
         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
         let max_results = arg_u64(args, "max_results").unwrap_or(200).clamp(1, 1000) as usize;
         let target = self.resolve_readable(rel)?;
-        let mut found = Vec::new();
-        walk_files(&target, &mut |file| {
-            let rel_s = file.strip_prefix(&self.workspace).unwrap_or(file).to_string_lossy().to_string();
-            if pattern.is_empty() || glob_matches(pattern, &rel_s) {
-                found.push(rel_s);
-            }
-        });
+        let ws = self.workspace.clone();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let (mut found, truncated_reason) = tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            let mut budget = WalkBudget::new(cancel, 10, 100_000, 24);
+            let hard_collect_cap = max_results.saturating_mul(4).max(1_000);
+            walk_files(&target, 0, &mut budget, &mut |file| {
+                let rel_s = file.strip_prefix(&ws).unwrap_or(file).to_string_lossy().to_string();
+                if pattern.is_empty() || glob_matches(&pattern, &rel_s) {
+                    found.push(rel_s);
+                    if found.len() >= hard_collect_cap {
+                        return false;
+                    }
+                }
+                true
+            });
+            (found, budget.limit_reason())
+        })
+        .await
+        .context("glob worker failed")?;
+
         found.sort();
         let total = found.len();
         found.truncate(max_results);
         if found.is_empty() {
-            Ok(ToolOutcome::ok("(no files matched)"))
+            if let Some(reason) = truncated_reason {
+                Ok(ToolOutcome::ok(format!("(no files matched before walk stopped: {reason}; pass a narrower `path`)")))
+            } else {
+                Ok(ToolOutcome::ok("(no files matched)"))
+            }
         } else {
             let mut s = found.join("\n");
             if total > max_results {
                 s.push_str(&format!("\n... ({} more files omitted)", total - max_results));
+            }
+            if let Some(reason) = truncated_reason {
+                s.push_str(&format!("\n... (walk stopped early: {reason}; pass a narrower `path` to search deeper)"));
             }
             Ok(ToolOutcome::ok(s))
         }
@@ -766,23 +804,129 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn walk_files(root: &Path, f: &mut impl FnMut(&Path)) {
-    if root.is_file() {
-        f(root);
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct WalkBudget {
+    cancel: Arc<AtomicBool>,
+    deadline: std::time::Instant,
+    visited: usize,
+    max_entries: usize,
+    max_depth: usize,
+    stopped: bool,
+    hit_timeout: bool,
+    hit_entry_cap: bool,
+}
+
+impl WalkBudget {
+    fn new(cancel: Arc<AtomicBool>, timeout_secs: u64, max_entries: usize, max_depth: usize) -> Self {
+        Self {
+            cancel,
+            deadline: std::time::Instant::now() + Duration::from_secs(timeout_secs),
+            visited: 0,
+            max_entries,
+            max_depth,
+            stopped: false,
+            hit_timeout: false,
+            hit_entry_cap: false,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    fn should_stop(&mut self) -> bool {
+        if self.stopped {
+            return true;
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            self.stopped = true;
+            return true;
+        }
+        if self.visited >= self.max_entries {
+            self.hit_entry_cap = true;
+            self.stopped = true;
+            return true;
+        }
+        if (self.visited & 255) == 0 && std::time::Instant::now() >= self.deadline {
+            self.hit_timeout = true;
+            self.stopped = true;
+            return true;
+        }
+        false
+    }
+
+    fn limit_reason(&self) -> Option<&'static str> {
+        if self.hit_timeout {
+            Some("10s time budget reached")
+        } else if self.hit_entry_cap {
+            Some("100k entry limit reached")
+        } else {
+            None
+        }
+    }
+}
+
+const WALK_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".pnpm-store",
+    ".venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".alex-spill",
+    ".tox",
+];
+
+fn walk_files(root: &Path, depth: usize, budget: &mut WalkBudget, f: &mut impl FnMut(&Path) -> bool) {
+    if budget.should_stop() || depth > budget.max_depth {
         return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_file() {
+            if !f(root) {
+                budget.stop();
+            }
+            return;
+        }
     }
     let Ok(rd) = std::fs::read_dir(root) else { return };
     for entry in rd.flatten() {
-        let p = entry.path();
-        if let Some(name) = p.file_name().and_then(|n| n.to_str())
-            && matches!(name, ".git" | "node_modules" | "target")
-        {
+        if budget.should_stop() {
+            return;
+        }
+        budget.visited += 1;
+        let Ok(ft) = entry.file_type() else { continue };
+        // Never follow symlinks (prevents infinite directory symlink loops!).
+        if ft.is_symlink() {
             continue;
         }
-        if p.is_dir() {
-            walk_files(&p, f);
-        } else if p.is_file() {
-            f(&p);
+        let p = entry.path();
+        if ft.is_dir() {
+            if let Some(name) = entry.file_name().to_str()
+                && WALK_SKIP_DIRS.contains(&name)
+            {
+                continue;
+            }
+            walk_files(&p, depth + 1, budget, f);
+        } else if ft.is_file() && !f(&p) {
+            budget.stop();
+            return;
         }
     }
 }
@@ -950,6 +1094,28 @@ mod tests {
             .execute("edit", r#"{"path":"shader.glsl","old_text":"uniform float uTimeSec_MISSING;","new_text":"x"}"#)
             .await;
         assert!(!miss.ok && miss.output.contains("Nearest lines:") && miss.output.contains("L1:"), "{}", miss.output);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_never_follows_symlink_cycles_and_completes_immediately() {
+        let ws = tmp_ws("globcycle");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("sub/my_profile.txt"), "ok\n").unwrap();
+        std::os::unix::fs::symlink(&ws, ws.join("sub/loop_back")).unwrap();
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            ctx.execute("glob", r#"{"pattern":"**/*profile*","path":"."}"#),
+        )
+        .await
+        .expect("glob must not hang on symlink cycle");
+        assert!(out.ok, "{}", out.output);
+        assert!(out.output.contains("sub/my_profile.txt"), "{}", out.output);
+        assert!(!out.output.contains("loop_back"), "{}", out.output);
 
         let _ = std::fs::remove_dir_all(&ws);
     }
