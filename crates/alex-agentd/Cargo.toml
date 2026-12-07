@@ -17,6 +17,7 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["c
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
 # Digests of journaled-out microphone PCM and content-addressed PNG media (pure Rust; same pin as alex-bench).
 sha2 = "=0.10.9"
 # Fail-closed self-updater (`alex update`) tarball decompression (pure Rust, zero external CLI deps).

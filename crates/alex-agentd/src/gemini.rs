@@ -977,18 +977,14 @@ async fn session(st: &mut State, mut ws: Ws, cmd_rx: &mut mpsc::Receiver<Command
     }
 }
 
-/// System roots plus, when given, a PEM file of extra anchors (the sandbox's intercept CA).
+/// Bundled Mozilla WebPKI roots + OS native roots plus, when given, a PEM file of extra anchors.
 pub(crate) fn tls_connector(ca_file: Option<&str>) -> Result<Connector> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let (added, _) = roots.add_parsable_certificates(native.certs);
+    let mut roots = crate::alex_llm::build_root_cert_store();
     if let Some(path) = ca_file {
         use rustls_pki_types::pem::PemObject;
         for cert in rustls_pki_types::CertificateDer::pem_file_iter(path).with_context(|| format!("reading {path}"))? {
             roots.add(cert.with_context(|| format!("parsing {path}"))?).with_context(|| format!("adding {path}"))?;
         }
-    } else if added == 0 {
-        bail!("no system trust anchors found and RTH_CA_FILE unset");
     }
     let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
     Ok(Connector::Rustls(Arc::new(config)))
