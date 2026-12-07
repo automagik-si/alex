@@ -1,0 +1,18 @@
+[package]
+name = "alex-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alex two-tier sandbox plugin: 0ms OS guardrails (Bubblewrap/Landlock, Seatbelt) + Arca-compatible portable Living Box export/import"
+
+[[bin]]
+name = "alex-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tar = "0.4.46"
+flate2 = "1"
