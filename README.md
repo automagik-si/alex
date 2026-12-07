@@ -17,18 +17,18 @@
 
 ```bash
 # Latest stable release (recommended)
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash
 
-# Rolling `edge` channel (latest commit on `main`, prebuilt — no compiler needed)
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --edge
+# Rolling `edge` channel (latest commit on `dev`, prebuilt — no compiler needed)
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge
 
 # Pin a specific version or build a specific commit from source
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --version v0.3.0
-curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --from-source --ref main
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --version v0.4.0
+curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --from-source --ref dev
 
 # Self-update later in place (SHA-256 verified, atomic, zero compiler)
 alex update              # Latest stable release
-alex update --edge       # Latest rolling main commit
+alex update --edge       # Latest rolling dev commit
 alex update --check      # Read-only version check
 ```
 

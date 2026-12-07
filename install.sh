@@ -4,13 +4,13 @@ set -euo pipefail
 # Install alex (plus alex-bench, alex-agentd, and compatibility alias alex-harness) on Linux or macOS.
 #
 # Channels:
-#   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash
-#   Rolling edge:      curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --edge
-#   Commit/source:     curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/main/install.sh | bash -s -- --from-source [--ref <sha|branch|tag>]
+#   Default (stable):  curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash
+#   Rolling edge:      curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --edge
+#   Commit/source:     curl -fsSL https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh | bash -s -- --from-source [--ref <sha|branch|tag>]
 
 REPO_SLUG="${ALEX_GITHUB_REPO:-${ALEX_HARNESS_GITHUB_REPO:-automagik-si/alex}}"
 REPO_URL="${ALEX_REPO:-${ALEX_HARNESS_REPO:-https://github.com/${REPO_SLUG}.git}}"
-REPO_REF="${ALEX_REF:-${ALEX_HARNESS_REF:-main}}"
+REPO_REF="${ALEX_REF:-${ALEX_HARNESS_REF:-dev}}"
 RELEASE_VERSION="${ALEX_VERSION:-${ALEX_HARNESS_VERSION:-stable}}"
 PREFIX="${ALEX_INSTALL_DIR:-$HOME/.local/bin}"
 SYMLINK=0
@@ -27,7 +27,7 @@ Channels & Options:
   --edge, --latest       Install latest rolling prebuilt commit from the `edge` release (no compiler needed)
   --version TAG          Install a specific release tag (e.g. v0.2.0)
   --from-source          Compile from source with cargo (use with --ref <commit|branch|tag>)
-  --ref REF              Git commit SHA, branch, or tag for --from-source installs (default: main)
+  --ref REF              Git commit SHA, branch, or tag for --from-source installs (default: dev)
   --prefix DIR           Install binaries into DIR (default: ~/.local/bin or $ALEX_INSTALL_DIR)
   --symlink              Symlink target/release binaries instead of copying (local checkout only)
   --skip-build           Skip cargo build if release binaries already exist (local checkout only)
