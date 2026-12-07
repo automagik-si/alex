@@ -29,7 +29,8 @@ use alex_agentd::auth::{
 };
 use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
-use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon};
+use alex_harness::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_stdio};
+use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon, start_daemon};
 #[cfg(feature = "legacy-microvm")]
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
         }
         Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
+        Some("codex") => return run_codex_client(&args[1..]).await,
         Some("stop") => return run_stop_cmd(),
         Some("tui") => return run_tui(&args[1..]).await,
         Some("models") => return run_models(&args[1..]).await,
@@ -133,7 +135,8 @@ fn print_help() {
            alex logout\n  \
            alex update [--edge] [--version TAG] [--check] [--force] [--prefix DIR] [--json]\n  \
            alex models [--base-url URL] [--json]\n  \
-           alex app-server [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--no-lifeline]\n  \
+           alex app-server [--listen ws://127.0.0.1:PORT | unix://PATH | stdio://] [--stdio] [--cwd DIR]\n  \
+           alex codex [--model M] [--thinking L] [-- CODEX_ARGS...]  launch official Codex TUI pointed at Alex\n  \
            alex daemon [--listen 127.0.0.1:PORT] [--runtime-dir DIR] [--cwd DIR] [--lifeline-stdin]\n  \
            alex [run] [OPTIONS] [PROMPT]\n  \
            alex [tui] [OPTIONS]          interactive inline Ratatui TUI (default on interactive TTY)\n  \
@@ -643,6 +646,8 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut context_window: Option<u32> = None;
     let mut max_turns: Option<u64> = None;
     let mut enable_tools = true;
+    let mut stdio_mode = false;
+    let mut ws_token_file: Option<PathBuf> = None;
     // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
     let mut lifeline_stdin = mode == ServerMode::AppServer;
     let mut allow_unauthenticated = false;
@@ -660,10 +665,14 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                 println!(
                     "USAGE:\n  \
                        alex {cmd_name} [OPTIONS]\n\n\
-                     Run the Alex Harness OpenAI-compatible HTTP/JSON/SSE + protocol v2 runtime\n\
-                     (native /v1/models, /v1/chat/completions, /v1/responses, /v1/status, /v1/answer-with).\n\n\
+                     Run the Alex Harness server with full Codex app-server JSON-RPC 2.0 parity\n\
+                     (ws://, unix://, stdio://) + OpenAI HTTP/SSE (/v1/models, /v1/chat/completions,\n\
+                     /v1/responses) + native omnipresent multimodal + Automagik protocol v2.\n\n\
                      OPTIONS:\n  \
-                       --listen <ADDR>        Optional loopback TCP HTTP listener (e.g. 127.0.0.1:0 or 127.0.0.1:8787)\n  \
+                       --listen <URL|ADDR>    Listen endpoint: ws://127.0.0.1:PORT, 127.0.0.1:PORT,\n  \
+                                              unix://PATH, or stdio://\n  \
+                       --stdio                Run Codex JSON-RPC 2.0 over stdin/stdout (same as --listen stdio://)\n  \
+                       --ws-token-file <PATH> Require WebSocket clients to send Bearer token from PATH\n  \
                        --runtime-dir <DIR>    Base 0700 runtime directory\n  \
                        --socket <PATH>        Control Unix socket path (0600; default: <runtime-dir>/control.sock)\n  \
                        --token-file <PATH>    Bearer token file path (0600; default: <runtime-dir>/token)\n  \
@@ -678,20 +687,42 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --context-window <N>   Override model context window\n  \
                        --max-turns <N>        Max agent turns per submitted prompt\n  \
                        --no-tools             Disable workspace coding tools\n  \
-                       --lifeline-stdin       Shut down cleanly when stdin hits EOF (default on for app-server)\n  \
+                       --lifeline-stdin       Shut down cleanly when stdin hits EOF\n  \
                        --no-lifeline          Keep running even if stdin is closed\n  \
                        --allow-unauthenticated Allow requests without API key (for local testing)"
                 );
                 return Ok(());
             }
+            "--stdio" => {
+                stdio_mode = true;
+            }
             "--listen" => {
                 let raw_addr = next(&mut i, arg)?;
-                let parsed: std::net::SocketAddr = raw_addr.parse().with_context(|| format!("--listen must be ip:port, got {raw_addr}"))?;
-                if !parsed.ip().is_loopback() {
-                    bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
+                if raw_addr == "stdio://" {
+                    stdio_mode = true;
+                } else if let Some(unix_path) = raw_addr.strip_prefix("unix://") {
+                    if !unix_path.is_empty() {
+                        socket_path = Some(PathBuf::from(unix_path));
+                    }
+                    lifeline_stdin = false;
+                } else {
+                    let host_port = raw_addr
+                        .strip_prefix("ws://")
+                        .or_else(|| raw_addr.strip_prefix("http://"))
+                        .unwrap_or(&raw_addr);
+                    let parsed: std::net::SocketAddr = host_port.parse().with_context(|| {
+                        format!("--listen must be ip:port, ws://ip:port, unix://path, or stdio://, got {raw_addr}")
+                    })?;
+                    if !parsed.ip().is_loopback() {
+                        bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
+                    }
+                    listen_addr = Some(parsed);
+                    if raw_addr.starts_with("ws://") {
+                        lifeline_stdin = false;
+                    }
                 }
-                listen_addr = Some(parsed);
             }
+            "--ws-token-file" => ws_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--runtime-dir" => runtime_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--socket" => socket_path = Some(PathBuf::from(next(&mut i, arg)?)),
             "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
@@ -752,8 +783,136 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     cfg.enable_tools = enable_tools;
     cfg.lifeline_stdin = lifeline_stdin;
     cfg.allow_unauthenticated = allow_unauthenticated;
+    if let Some(p) = ws_token_file {
+        let tok = std::fs::read_to_string(&p)
+            .with_context(|| format!("reading --ws-token-file {}", p.display()))?
+            .trim()
+            .to_string();
+        if tok.is_empty() {
+            bail!("--ws-token-file {} is empty", p.display());
+        }
+        cfg.ws_auth_token = Some(tok);
+    }
+
+    if stdio_mode {
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: cfg.cwd,
+            data_dir: cfg.data_dir,
+            base_url: cfg.base_url,
+            model: cfg.model,
+            thinking: cfg.thinking,
+            api_key_env: cfg.api_key_env,
+            max_tokens: cfg.max_tokens,
+            context_window: cfg.context_window,
+            max_turns: cfg.max_turns,
+            enable_tools: cfg.enable_tools,
+            allow_unauthenticated: cfg.allow_unauthenticated,
+        });
+        return serve_stdio(rpc).await;
+    }
 
     run_daemon(cfg).await
+}
+
+/// Launch the official `codex` TUI pointed at an ephemeral in-process `alex app-server` (`ws://127.0.0.1:<port>`).
+async fn run_codex_client(raw: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir().context("current dir")?;
+    let mut work_cwd: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut thinking: Option<ThinkingLevel> = None;
+    let mut base_url: Option<String> = None;
+    let mut api_key_env: Option<String> = None;
+    let mut codex_bin = std::env::var("ALEX_CODEX_BIN").unwrap_or_else(|_| "codex".into());
+    let mut extra_codex_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  \
+                       alex codex [OPTIONS] [-- CODEX_ARGS...]\n\n\
+                     Launch the official Codex CLI TUI connected over WebSocket to an ephemeral\n\
+                     in-process `alex app-server` (powered by Alex + Qwen4 + native multimodal).\n\n\
+                     OPTIONS:\n  \
+                       -m, --model <ID>         Alex model alias (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+                       --thinking, --effort <L> off | low | medium | high | xhigh (default: high)\n  \
+                       --base-url <URL>         Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
+                       --api-key-env <VAR>      Env var holding API key\n  \
+                       --cwd <DIR>              Workspace directory (default: current dir)\n  \
+                       --codex-bin <PATH>       Override `codex` binary path (default: codex)\n  \
+                       -- <ARGS...>             Forward remaining flags directly to `codex`"
+                );
+                return Ok(());
+            }
+            "--" => {
+                extra_codex_args.extend(raw[i + 1..].iter().cloned());
+                break;
+            }
+            "-m" | "--model" => model = Some(next(&mut i, arg)?),
+            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
+            "--base-url" => base_url = Some(next(&mut i, arg)?),
+            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
+            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--codex-bin" => codex_bin = next(&mut i, arg)?,
+            other => extra_codex_args.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let workspace = work_cwd.unwrap_or(cwd);
+    let runtime_dir = default_alex_data_dir()
+        .join("codex-bridge")
+        .join(format!("p-{}", std::process::id()));
+    let mut cfg = DaemonConfig::from_defaults(runtime_dir.clone(), workspace.clone());
+    cfg.mode = ServerMode::AppServer;
+    cfg.listen_addr = Some("127.0.0.1:0".parse().expect("loopback addr"));
+    cfg.lifeline_stdin = false;
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(t) = thinking {
+        cfg.thinking = t;
+    }
+    if let Some(u) = base_url {
+        cfg.base_url = u;
+    }
+    cfg.api_key_env = api_key_env;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = start_daemon(cfg, shutdown_rx).await?;
+    let addr = handle
+        .listen_addr
+        .context("ephemeral alex app-server did not bind TCP port")?;
+    let ws_url = format!("ws://{addr}");
+
+    let status = tokio::process::Command::new(&codex_bin)
+        .arg("--remote")
+        .arg(&ws_url)
+        .args(&extra_codex_args)
+        .current_dir(&workspace)
+        .status()
+        .await;
+
+    let _ = shutdown_tx.send(true);
+    handle.wait().await;
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "could not find `{codex_bin}` on PATH. Install the official Codex CLI (`npm i -g @openai/codex` or `brew install codex`), or run `alex app-server --listen ws://127.0.0.1:8787` manually."
+            );
+        }
+        Err(e) => Err(e).with_context(|| format!("launching `{codex_bin} --remote {ws_url}`")),
+    }
 }
 
 async fn run_headless(raw: &[String]) -> Result<()> {

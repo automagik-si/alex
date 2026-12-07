@@ -15,13 +15,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use alex_agentd::alex_llm::ToolDef;
+use alex_agentd::alex_llm::{ContentPart, ToolDef};
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::image_ops::crop_and_zoom_png;
+use crate::multimodal::{MediaKind, classify_media_path, load_local_media_part};
 
 const DEFAULT_READ_LIMIT: usize = 250;
 const MAX_READ_LIMIT: usize = 1000;
@@ -38,15 +39,30 @@ pub struct ToolOutcome {
     pub mutated_workspace: bool,
     pub realism_check_passed: bool,
     pub attached_png: Option<(String, StoredPng)>,
+    pub attached_media: Vec<(String, ContentPart)>,
 }
 
 impl ToolOutcome {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { output: output.into(), ok: true, mutated_workspace: false, realism_check_passed: false, attached_png: None }
+        Self {
+            output: output.into(),
+            ok: true,
+            mutated_workspace: false,
+            realism_check_passed: false,
+            attached_png: None,
+            attached_media: Vec::new(),
+        }
     }
 
     pub fn err(msg: impl Into<String>) -> Self {
-        Self { output: format!("ERROR: {}", msg.into()), ok: false, mutated_workspace: false, realism_check_passed: false, attached_png: None }
+        Self {
+            output: format!("ERROR: {}", msg.into()),
+            ok: false,
+            mutated_workspace: false,
+            realism_check_passed: false,
+            attached_png: None,
+            attached_media: Vec::new(),
+        }
     }
 }
 
@@ -107,12 +123,13 @@ impl ToolContext {
             "grep" => self.tool_grep(&args).await,
             "glob" => self.tool_glob(&args).await,
             "view_image" => self.tool_view_image(&args),
+            "view_media" => self.tool_view_media(&args),
             "zoom_image" => self.tool_zoom_image(&args),
             "spawn_agent" => Err(anyhow!(
-                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image, zoom_image"
+                "`spawn_agent` is disabled in this context (workers and --no-subagents runs cannot spawn subagents). Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
             )),
             other => Err(anyhow!(
-                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, zoom_image"
+                "unknown tool {other:?}. Declared tools: read, write, edit, bash, grep, glob, view_image, view_media, zoom_image"
             )),
         };
         match res {
@@ -147,6 +164,25 @@ impl ToolContext {
                 mutated_workspace: false,
                 realism_check_passed: false,
                 attached_png: Some((raw_path.to_string(), png)),
+                attached_media: Vec::new(),
+            });
+        }
+        if classify_media_path(&path, &bytes).is_some()
+            && let Ok(part) = load_local_media_part(&path, None)
+        {
+            let meta = json!({
+                "status": "loaded_media",
+                "path": raw_path,
+                "bytes": bytes.len(),
+                "note": "Native multimodal media attached inline in the next multimodal block."
+            });
+            return Ok(ToolOutcome {
+                output: meta.to_string(),
+                ok: true,
+                mutated_workspace: false,
+                realism_check_passed: false,
+                attached_png: None,
+                attached_media: vec![(raw_path.to_string(), part)],
             });
         }
 
@@ -173,6 +209,28 @@ impl ToolContext {
     fn tool_view_image(&self, args: &Value) -> Result<ToolOutcome> {
         let raw_path = str_field(args, &["path", "file_path", "image_path"]).context("missing string field 'path'")?;
         let path = self.resolve_readable(raw_path)?;
+        let header = std::fs::read(&path)
+            .map(|b| b.into_iter().take(16).collect::<Vec<u8>>())
+            .unwrap_or_default();
+        let is_png = matches!(classify_media_path(&path, &header), Some(MediaKind::Image { is_png: true, .. }));
+        if !is_png && matches!(classify_media_path(&path, &header), Some(MediaKind::Image { .. })) {
+            let part = load_local_media_part(&path, Some("high".into()))?;
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let meta = json!({
+                "status": "loaded_image",
+                "path": raw_path,
+                "bytes": size,
+                "note": "Native image attached inline directly to the model."
+            });
+            return Ok(ToolOutcome {
+                output: meta.to_string(),
+                ok: true,
+                mutated_workspace: false,
+                realism_check_passed: false,
+                attached_png: None,
+                attached_media: vec![(raw_path.to_string(), part)],
+            });
+        }
         let png = self.load_png(&path, raw_path)?;
         let meta = json!({
             "status": "loaded_png",
@@ -190,6 +248,42 @@ impl ToolContext {
             mutated_workspace: false,
             realism_check_passed: false,
             attached_png: Some((raw_path.to_string(), png)),
+            attached_media: Vec::new(),
+        })
+    }
+
+    fn tool_view_media(&self, args: &Value) -> Result<ToolOutcome> {
+        let raw_path = str_field(args, &["path", "file_path", "media_path"]).context("missing string field 'path'")?;
+        let detail = args.get("detail").and_then(Value::as_str).map(str::to_string);
+        let path = self.resolve_readable(raw_path)?;
+        let header = std::fs::read(&path)
+            .map(|b| b.into_iter().take(16).collect::<Vec<u8>>())
+            .unwrap_or_default();
+        if matches!(classify_media_path(&path, &header), Some(MediaKind::Image { is_png: true, .. })) {
+            return self.tool_view_image(args);
+        }
+        let part = load_local_media_part(&path, detail)?;
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let modality = match &part {
+            ContentPart::ImagePng { .. } | ContentPart::ImageUrl { .. } => "image",
+            ContentPart::InputAudio { .. } => "audio",
+            ContentPart::MediaFile { mime_type, .. } if mime_type.starts_with("video/") => "video",
+            _ => "document",
+        };
+        let meta = json!({
+            "status": "loaded_media",
+            "modality": modality,
+            "path": raw_path,
+            "bytes": size,
+            "note": "Native multimodal media attached inline directly to the model."
+        });
+        Ok(ToolOutcome {
+            output: meta.to_string(),
+            ok: true,
+            mutated_workspace: false,
+            realism_check_passed: false,
+            attached_png: None,
+            attached_media: vec![(raw_path.to_string(), part)],
         })
     }
 
@@ -228,6 +322,7 @@ impl ToolContext {
             mutated_workspace: false,
             realism_check_passed: false,
             attached_png: Some((label, png)),
+            attached_media: Vec::new(),
         })
     }
 
@@ -252,6 +347,7 @@ impl ToolContext {
             mutated_workspace: true,
             realism_check_passed: false,
             attached_png: None,
+            attached_media: Vec::new(),
         })
     }
 
@@ -277,6 +373,7 @@ impl ToolContext {
             mutated_workspace: true,
             realism_check_passed: false,
             attached_png: None,
+            attached_media: Vec::new(),
         })
     }
 
@@ -319,6 +416,7 @@ impl ToolContext {
             mutated_workspace: false,
             realism_check_passed: false,
             attached_png: None,
+            attached_media: Vec::new(),
         })
     }
 
@@ -545,11 +643,23 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "view_image".into(),
-            description: "Inspect a rendered PNG image directly with native lossless vision (zero WebP, zero 4-bit sidecar). Required for Visual QC after rendering shots.".into(),
+            description: "Inspect a PNG/JPEG/WebP/GIF image directly with native vision (raw lossless PNG with zero WebP conversion). Required for Visual QC after rendering shots.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to a `.png` file (e.g. from `realism-bench shot`)." }
+                    "path": { "type": "string", "description": "Path to an image file (e.g. `.png`, `.jpg`, `.webp`)." }
+                },
+                "required": ["path"]
+            }),
+        },
+        ToolDef {
+            name: "view_media".into(),
+            description: "Inspect any local multimodal asset inline (images, audio WAV/MP3/OGG/FLAC, video MP4/MOV, or PDF documents) directly with native multimodal perception.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to an image, audio, video, or PDF file." },
+                    "detail": { "type": "string", "description": "Optional image detail level (`low` | `high` | `auto`)." }
                 },
                 "required": ["path"]
             }),
