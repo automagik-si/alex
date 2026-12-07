@@ -190,13 +190,33 @@ try_prebuilt_install() {
   tarball="${CLEANUP_DIR}/${asset}"
   legacy_archive=0
 
-  echo "Downloading prebuilt ${asset} from ${REPO_SLUG} (${tag})..."
-  if ! curl -fsSL "${base_url}/${asset}" -o "$tarball"; then
-    # Back-compat fallback for pre-rename v0.1.0 archives.
-    asset="alex-harness-${tag}-${target}.tar.gz"
-    tarball="${CLEANUP_DIR}/${asset}"
-    legacy_archive=1
-    curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+  # On Linux x86_64, prefer the fully-static musl archive when published (works across every glibc/Alpine container).
+  if [ "$target" = "x86_64-unknown-linux-gnu" ]; then
+    local musl_asset="alex-${tag}-x86_64-unknown-linux-musl.tar.gz"
+    local musl_tarball="${CLEANUP_DIR}/${musl_asset}"
+    echo "Downloading prebuilt ${musl_asset} from ${REPO_SLUG} (${tag})..."
+    if curl -fsSL "${base_url}/${musl_asset}" -o "$musl_tarball"; then
+      asset="$musl_asset"
+      tarball="$musl_tarball"
+    else
+      rm -f "$musl_tarball"
+      echo "Static musl archive unavailable for ${tag}; falling back to ${asset}..."
+      if ! curl -fsSL "${base_url}/${asset}" -o "$tarball"; then
+        asset="alex-harness-${tag}-${target}.tar.gz"
+        tarball="${CLEANUP_DIR}/${asset}"
+        legacy_archive=1
+        curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+      fi
+    fi
+  else
+    echo "Downloading prebuilt ${asset} from ${REPO_SLUG} (${tag})..."
+    if ! curl -fsSL "${base_url}/${asset}" -o "$tarball"; then
+      # Back-compat fallback for pre-rename v0.1.0 archives.
+      asset="alex-harness-${tag}-${target}.tar.gz"
+      tarball="${CLEANUP_DIR}/${asset}"
+      legacy_archive=1
+      curl -fsSL "${base_url}/${asset}" -o "$tarball" || return 1
+    fi
   fi
 
   if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$sums"; then
@@ -212,12 +232,14 @@ try_prebuilt_install() {
     mv "$tmp/alex-harness" "$tmp/alex"
   fi
 
+  if [ ! -x "$tmp/alex" ]; then
+    echo "error: expected binary 'alex' missing in release archive" >&2
+    return 1
+  fi
   for b in "${BINS[@]}"; do
-    if [ ! -x "$tmp/$b" ]; then
-      echo "error: expected binary '$b' missing in release archive" >&2
-      return 1
+    if [ -x "$tmp/$b" ]; then
+      install_binary "$tmp/$b" "$PREFIX/$b"
     fi
-    install_binary "$tmp/$b" "$PREFIX/$b"
   done
   install_compat_alias
   return 0

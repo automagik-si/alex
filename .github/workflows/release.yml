@@ -58,10 +58,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            musl: false
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
           - os: macos-15
             target: aarch64-apple-darwin
+            musl: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -72,27 +77,53 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.94.0"
+          targets: ${{ matrix.musl && 'x86_64-unknown-linux-musl' || '' }}
+
+      - name: Install musl-tools (static Linux build)
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binaries
+      - name: Build release binaries (native)
+        if: ${{ !matrix.musl }}
         run: cargo build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
+
+      - name: Build static musl release binaries (universal Linux container portability)
+        if: matrix.musl
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-agentd --bin alex-agentd
 
       - name: Smoke test built binary
         run: |
-          ./target/release/alex --version
-          ./target/release/alex --help >/dev/null
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            BIN_DIR="target/x86_64-unknown-linux-musl/release"
+            file "$BIN_DIR/alex"
+            ! ldd "$BIN_DIR/alex" 2>&1 | grep -q 'libc\.so'
+          else
+            BIN_DIR="target/release"
+          fi
+          "$BIN_DIR/alex" --version
+          "$BIN_DIR/alex" --help >/dev/null
 
       - name: Package release archive
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.musl }}
         run: |
           mkdir -p dist
-          tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
-            -C target/release alex alex-bench alex-agentd
+          if [ "$IS_MUSL" = "true" ]; then
+            tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
+              -C target/x86_64-unknown-linux-musl/release alex alex-agentd
+          else
+            tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
+              -C target/release alex alex-bench alex-agentd
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
