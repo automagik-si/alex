@@ -46,16 +46,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
-use crate::agent_loop::DEFAULT_MAX_TURNS;
-use crate::prompt::{PromptProfile, resolve_system_prompt};
+use alex_harness::agent_loop::DEFAULT_MAX_TURNS;
+use alex_harness::prompt::{PromptProfile, resolve_system_prompt};
 use crate::anthropic_bridge::{
     AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
-use crate::compaction::compact_messages_tiered_async;
-use crate::runtime_token::load_or_create_token;
-use crate::multimodal::parse_openai_content_parts;
-use crate::tools::{ToolContext, tool_definitions};
+use alex_harness::compaction::compact_messages_tiered_async;
+use alex_harness::runtime_token::load_or_create_token;
+use alex_harness::multimodal::parse_openai_content_parts;
+use alex_harness::tools::{ToolContext, tool_definitions};
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;

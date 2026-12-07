@@ -64,14 +64,14 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
         binary: "alex-serve",
         summary: "Persistent daemon / app-server + Coworker & Fractal CX multi-session hosting",
         subcommands: &["serve", "daemon", "app-server"],
-        builtin_transition: true,
+        builtin_transition: false,
     },
     OfficialPluginSpec {
         name: "bridges",
         binary: "alex-bridges",
         summary: "Local compatibility proxies for official external CLIs (codex, claude)",
         subcommands: &["bridges", "codex", "claude"],
-        builtin_transition: true,
+        builtin_transition: false,
     },
     OfficialPluginSpec {
         name: "voice",
@@ -629,21 +629,43 @@ fn atomic_install_plugin(dst: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Run an installed plugin binary inheriting stdio (direct CLI passthrough: `alex <plugin> <args...>`).
+///
+/// On Unix, replaces the current `alex` process image in-place via `exec()` so parent supervisors
+/// (such as DSH, Arca, systemd, or terminals) deliver `SIGTERM`/`SIGINT`/stdin-EOF/TTY signals
+/// directly to the plugin with zero wrapper process and identical PID.
 pub async fn run_plugin_passthrough(bin: &Path, args: &[String]) -> Result<i32> {
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    if let Some(home) = alex_home_dir() {
-        cmd.env("ALEX_HOME", home);
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args);
+        if let Some(home) = alex_home_dir() {
+            cmd.env("ALEX_HOME", home);
+        }
+        cmd.env("ALEX_PLUGINS_DIR", plugins_dir());
+        let err = cmd.exec();
+        Err(anyhow::Error::new(err)).with_context(|| format!("exec plugin {}", bin.display()))
     }
-    cmd.env("ALEX_PLUGINS_DIR", plugins_dir());
-    let status = cmd
-        .status()
-        .await
-        .with_context(|| format!("executing plugin {}", bin.display()))?;
-    Ok(status.code().unwrap_or(1))
+    #[cfg(not(unix))]
+    {
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        if let Some(home) = alex_home_dir() {
+            cmd.env("ALEX_HOME", home);
+        }
+        cmd.env("ALEX_PLUGINS_DIR", plugins_dir());
+        let status = cmd
+            .status()
+            .await
+            .with_context(|| format!("executing plugin {}", bin.display()))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 /// Run a plugin command capturing stdout/stderr with a hard timeout (used by Core meta-tools).

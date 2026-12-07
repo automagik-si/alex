@@ -30,10 +30,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 
-use crate::prompt::{PromptProfile, resolve_system_prompt};
-use crate::compaction::compact_messages_tiered_async;
-use crate::multimodal::{load_local_media_part, parse_codex_user_inputs};
-use crate::tools::{ToolContext, tool_definitions};
+use alex_harness::prompt::{PromptProfile, resolve_system_prompt};
+use alex_harness::compaction::compact_messages_tiered_async;
+use alex_harness::multimodal::{load_local_media_part, parse_codex_user_inputs};
+use alex_harness::tools::{ToolContext, tool_definitions};
 
 const PROACTIVE_COMPACT_PCT: u64 = 78;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;

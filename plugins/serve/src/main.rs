@@ -1,0 +1,240 @@
+//! `alex-serve` binary — `alex daemon` & `alex app-server` plugin (RFC 0001 §6).
+
+use std::path::PathBuf;
+
+use alex_agentd::alex_llm::{DEFAULT_BASE_URL, DEFAULT_MODEL, ThinkingLevel};
+use alex_serve::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_stdio};
+use alex_serve::daemon::{DaemonConfig, ServerMode, run_daemon};
+use alex_serve::default_alex_data_dir;
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") | Some("help") => {
+            print_root_help();
+            Ok(())
+        }
+        Some("-V") | Some("--version") => {
+            println!("alex-serve {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--alex-manifest") => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "name": "serve",
+                    "binary": "alex-serve",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "subcommands": ["serve", "daemon", "app-server"],
+                    "description": "Persistent daemon & serverless app-server (HTTP/WS/UDS /v1/*, Codex JSON-RPC 2.0, Anthropic bridge, Coworker & Fractal CX)"
+                }))?
+            );
+            Ok(())
+        }
+        Some("app-server") => run_server_cmd(ServerMode::AppServer, &args[1..]).await,
+        Some("daemon") => run_server_cmd(ServerMode::Daemon, &args[1..]).await,
+        Some(other) => bail!("unknown `alex-serve` subcommand `{other}` (expected: app-server | daemon)"),
+    }
+}
+
+fn print_root_help() {
+    println!(
+        "alex-serve {} — Alex daemon & app-server plugin\n\n\
+         USAGE:\n  \
+           alex app-server [OPTIONS]   serverless-first JSON-RPC 2.0 / HTTP / UDS server\n  \
+           alex daemon [OPTIONS]       persistent background server\n\n\
+         Run `alex app-server --help` or `alex daemon --help` for full listener flags.",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir().context("current dir")?;
+    let default_runtime = default_alex_data_dir().join(mode.as_str());
+    let mut runtime_dir: Option<PathBuf> = None;
+    let mut socket_path: Option<PathBuf> = None;
+    let mut listen_addr: Option<std::net::SocketAddr> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut observer_file: Option<PathBuf> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut work_cwd: Option<PathBuf> = None;
+    let mut base_url: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut thinking: Option<ThinkingLevel> = None;
+    let mut api_key_env: Option<String> = None;
+    let mut max_tokens: Option<u32> = None;
+    let mut context_window: Option<u32> = None;
+    let mut max_turns: Option<u64> = None;
+    let mut enable_tools = true;
+    let mut stdio_mode = false;
+    let mut ws_token_file: Option<PathBuf> = None;
+    // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
+    let mut lifeline_stdin = mode == ServerMode::AppServer;
+    let mut allow_unauthenticated = false;
+    let cmd_name = mode.as_str();
+
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        let next = |idx: &mut usize, flag: &str| -> Result<String> {
+            *idx += 1;
+            raw.get(*idx)
+                .cloned()
+                .with_context(|| format!("{flag} requires a value"))
+        };
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n  \
+                       alex {cmd_name} [OPTIONS]\n\n\
+                     Run the Alex Harness server with full Codex app-server JSON-RPC 2.0 parity\n\
+                     (ws://, unix://, stdio://) + OpenAI HTTP/SSE (/v1/models, /v1/chat/completions,\n\
+                     /v1/responses) + native omnipresent multimodal + Automagik protocol v2.\n\n\
+                     OPTIONS:\n  \
+                       --listen <URL|ADDR>    Listen endpoint: ws://127.0.0.1:PORT, 127.0.0.1:PORT,\n  \
+                                              unix://PATH, or stdio://\n  \
+                       --stdio                Run Codex JSON-RPC 2.0 over stdin/stdout (same as --listen stdio://)\n  \
+                       --ws-token-file <PATH> Require WebSocket clients to send Bearer token from PATH\n  \
+                       --runtime-dir <DIR>    Base 0700 runtime directory\n  \
+                       --socket <PATH>        Control Unix socket path (0600; default: <runtime-dir>/control.sock)\n  \
+                       --token-file <PATH>    Bearer token file path (0600; default: <runtime-dir>/token)\n  \
+                       --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
+                       --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
+                       --cwd <DIR>            Workspace directory for coding tools (default: current dir)\n  \
+                       -m, --model <ID>       Initial Alex model (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
+                       --thinking <LEVEL>     off | low | high | xhigh (default: high)\n  \
+                       --base-url <URL>       Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
+                       --api-key-env <VAR>    Env var holding API key\n  \
+                       --max-tokens <N>       Override max completion tokens\n  \
+                       --context-window <N>   Override model context window\n  \
+                       --max-turns <N>        Max agent turns per submitted prompt\n  \
+                       --no-tools             Disable workspace coding tools\n  \
+                       --lifeline-stdin       Shut down cleanly when stdin hits EOF\n  \
+                       --no-lifeline          Keep running even if stdin is closed\n  \
+                       --allow-unauthenticated Allow requests without API key (for local testing)"
+                );
+                return Ok(());
+            }
+            "--stdio" => {
+                stdio_mode = true;
+            }
+            "--listen" => {
+                let raw_addr = next(&mut i, arg)?;
+                if raw_addr == "stdio://" {
+                    stdio_mode = true;
+                } else if let Some(unix_path) = raw_addr.strip_prefix("unix://") {
+                    if !unix_path.is_empty() {
+                        socket_path = Some(PathBuf::from(unix_path));
+                    }
+                    lifeline_stdin = false;
+                } else {
+                    let host_port = raw_addr
+                        .strip_prefix("ws://")
+                        .or_else(|| raw_addr.strip_prefix("http://"))
+                        .unwrap_or(&raw_addr);
+                    let parsed: std::net::SocketAddr = host_port.parse().with_context(|| {
+                        format!("--listen must be ip:port, ws://ip:port, unix://path, or stdio://, got {raw_addr}")
+                    })?;
+                    if !parsed.ip().is_loopback() {
+                        bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
+                    }
+                    listen_addr = Some(parsed);
+                    if raw_addr.starts_with("ws://") {
+                        lifeline_stdin = false;
+                    }
+                }
+            }
+            "--ws-token-file" => ws_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--runtime-dir" => runtime_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--socket" => socket_path = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--base-url" => base_url = Some(next(&mut i, arg)?),
+            "-m" | "--model" => model = Some(next(&mut i, arg)?),
+            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
+            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
+            "--max-tokens" => max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
+            "--context-window" => context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
+            "--max-turns" => max_turns = Some(next(&mut i, arg)?.parse().context("--max-turns must be u64")?),
+            "--no-tools" => enable_tools = false,
+            "--lifeline-stdin" => lifeline_stdin = true,
+            "--no-lifeline" => lifeline_stdin = false,
+            "--allow-unauthenticated" => allow_unauthenticated = true,
+            other => bail!("unknown flag for {cmd_name}: {other} (see `alex {cmd_name} --help`)"),
+        }
+        i += 1;
+    }
+
+    let rt_dir = runtime_dir.unwrap_or(default_runtime);
+    let mut cfg = DaemonConfig::from_defaults(rt_dir, work_cwd.unwrap_or(cwd));
+    cfg.mode = mode;
+    cfg.listen_addr = listen_addr;
+    if let Some(p) = socket_path {
+        cfg.socket_path = p;
+    }
+    if let Some(p) = token_file {
+        cfg.token_file = p;
+    }
+    if let Some(p) = observer_file {
+        cfg.observer_file = p;
+    }
+    if let Some(p) = data_dir {
+        cfg.data_dir = p;
+    }
+    if let Some(u) = base_url {
+        cfg.base_url = u;
+    }
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(t) = thinking {
+        cfg.thinking = t;
+    }
+    cfg.api_key_env = api_key_env;
+    if max_tokens.is_some() {
+        cfg.max_tokens = max_tokens;
+    }
+    if context_window.is_some() {
+        cfg.context_window = context_window;
+    }
+    if let Some(mt) = max_turns {
+        cfg.max_turns = mt;
+    }
+    cfg.enable_tools = enable_tools;
+    cfg.lifeline_stdin = lifeline_stdin;
+    cfg.allow_unauthenticated = allow_unauthenticated;
+    if let Some(p) = ws_token_file {
+        let tok = std::fs::read_to_string(&p)
+            .with_context(|| format!("reading --ws-token-file {}", p.display()))?
+            .trim()
+            .to_string();
+        if tok.is_empty() {
+            bail!("--ws-token-file {} is empty", p.display());
+        }
+        cfg.ws_auth_token = Some(tok);
+    }
+
+    if stdio_mode {
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: cfg.cwd,
+            data_dir: cfg.data_dir,
+            base_url: cfg.base_url,
+            model: cfg.model,
+            thinking: cfg.thinking,
+            api_key_env: cfg.api_key_env,
+            max_tokens: cfg.max_tokens,
+            context_window: cfg.context_window,
+            max_turns: cfg.max_turns,
+            enable_tools: cfg.enable_tools,
+            allow_unauthenticated: cfg.allow_unauthenticated,
+        });
+        return serve_stdio(rpc).await;
+    }
+
+    run_daemon(cfg).await
+}

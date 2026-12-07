@@ -19,8 +19,6 @@ use alex_agentd::auth::{
 };
 use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
-use alex_harness::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_stdio};
-use alex_harness::daemon::{DaemonConfig, ServerMode, run_daemon, start_daemon};
 #[cfg(feature = "legacy-microvm")]
 use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
@@ -67,13 +65,6 @@ pub enum Msg {
     Disconnected(String),
 }
 
-fn default_alex_data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("ALEX_DATA_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(d);
-    }
-    alex_agentd::auth::alex_home_dir().unwrap_or_else(|| PathBuf::from(".alex"))
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -115,13 +106,18 @@ async fn main() -> Result<()> {
             return run_self_update(&args[1..]).await;
         }
         Some("plugins") => return run_plugins_cmd(&args[1..]).await,
-        Some("mcp") | Some("sandbox") | Some("voice") | Some("bench") => {
+        Some("mcp")
+        | Some("sandbox")
+        | Some("serve")
+        | Some("daemon")
+        | Some("app-server")
+        | Some("bridges")
+        | Some("codex")
+        | Some("claude")
+        | Some("voice")
+        | Some("bench") => {
             return run_plugin_subcommand(&args[0], &args[1..]).await;
         }
-        Some("app-server") => return run_server_cmd(ServerMode::AppServer, &args[1..]).await,
-        Some("daemon") => return run_server_cmd(ServerMode::Daemon, &args[1..]).await,
-        Some("codex") => return run_codex_client(&args[1..]).await,
-        Some("claude") => return run_claude_client(&args[1..]).await,
         Some("stop") => return run_stop_cmd(),
         Some("tui") => return run_tui(&args[1..]).await,
         Some("models") => return run_models(&args[1..]).await,
@@ -839,9 +835,20 @@ async fn run_plugins_cmd(raw: &[String]) -> Result<()> {
 }
 
 async fn run_plugin_subcommand(cmd: &str, args: &[String]) -> Result<()> {
-    let bin = if let Some(existing) = resolve_plugin_binary(cmd) {
+    let official = lookup_official_plugin(cmd);
+    let plugin_name = official.map(|s| s.name).unwrap_or(cmd);
+    let forwarded_args: Vec<String> = if plugin_name != cmd {
+        let mut v = Vec::with_capacity(args.len() + 1);
+        v.push(cmd.to_string());
+        v.extend(args.iter().cloned());
+        v
+    } else {
+        args.to_vec()
+    };
+
+    let bin = if let Some(existing) = resolve_plugin_binary(plugin_name) {
         existing
-    } else if let Some(spec) = lookup_official_plugin(cmd) {
+    } else if let Some(spec) = official {
         match ensure_official_plugin_unlocked(spec.name, &UnlockOptions::default()).await? {
             UnlockOutcome::AlreadyInstalled(p) => p,
             UnlockOutcome::Unlocked { path, bytes, .. } => {
@@ -856,7 +863,7 @@ async fn run_plugin_subcommand(cmd: &str, args: &[String]) -> Result<()> {
     } else {
         bail!("plugin `{cmd}` is not installed (see `alex plugins list`)");
     };
-    let code = run_plugin_passthrough(&bin, args).await?;
+    let code = run_plugin_passthrough(&bin, &forwarded_args).await?;
     if code != 0 {
         std::process::exit(code);
     }
@@ -898,403 +905,6 @@ async fn run_models(raw: &[String]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
-    let cwd = std::env::current_dir().context("current dir")?;
-    let default_runtime = default_alex_data_dir().join(mode.as_str());
-    let mut runtime_dir: Option<PathBuf> = None;
-    let mut socket_path: Option<PathBuf> = None;
-    let mut listen_addr: Option<std::net::SocketAddr> = None;
-    let mut token_file: Option<PathBuf> = None;
-    let mut observer_file: Option<PathBuf> = None;
-    let mut data_dir: Option<PathBuf> = None;
-    let mut work_cwd: Option<PathBuf> = None;
-    let mut base_url: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut thinking: Option<ThinkingLevel> = None;
-    let mut api_key_env: Option<String> = None;
-    let mut max_tokens: Option<u32> = None;
-    let mut context_window: Option<u32> = None;
-    let mut max_turns: Option<u64> = None;
-    let mut enable_tools = true;
-    let mut stdio_mode = false;
-    let mut ws_token_file: Option<PathBuf> = None;
-    // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
-    let mut lifeline_stdin = mode == ServerMode::AppServer;
-    let mut allow_unauthenticated = false;
-    let cmd_name = mode.as_str();
-
-    let mut i = 0;
-    while i < raw.len() {
-        let arg = raw[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
-        };
-        match arg {
-            "-h" | "--help" => {
-                println!(
-                    "USAGE:\n  \
-                       alex {cmd_name} [OPTIONS]\n\n\
-                     Run the Alex Harness server with full Codex app-server JSON-RPC 2.0 parity\n\
-                     (ws://, unix://, stdio://) + OpenAI HTTP/SSE (/v1/models, /v1/chat/completions,\n\
-                     /v1/responses) + native omnipresent multimodal + Automagik protocol v2.\n\n\
-                     OPTIONS:\n  \
-                       --listen <URL|ADDR>    Listen endpoint: ws://127.0.0.1:PORT, 127.0.0.1:PORT,\n  \
-                                              unix://PATH, or stdio://\n  \
-                       --stdio                Run Codex JSON-RPC 2.0 over stdin/stdout (same as --listen stdio://)\n  \
-                       --ws-token-file <PATH> Require WebSocket clients to send Bearer token from PATH\n  \
-                       --runtime-dir <DIR>    Base 0700 runtime directory\n  \
-                       --socket <PATH>        Control Unix socket path (0600; default: <runtime-dir>/control.sock)\n  \
-                       --token-file <PATH>    Bearer token file path (0600; default: <runtime-dir>/token)\n  \
-                       --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
-                       --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
-                       --cwd <DIR>            Workspace directory for coding tools (default: current dir)\n  \
-                       -m, --model <ID>       Initial Alex model (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
-                       --thinking <LEVEL>     off | low | high | xhigh (default: high)\n  \
-                       --base-url <URL>       Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
-                       --api-key-env <VAR>    Env var holding API key\n  \
-                       --max-tokens <N>       Override max completion tokens\n  \
-                       --context-window <N>   Override model context window\n  \
-                       --max-turns <N>        Max agent turns per submitted prompt\n  \
-                       --no-tools             Disable workspace coding tools\n  \
-                       --lifeline-stdin       Shut down cleanly when stdin hits EOF\n  \
-                       --no-lifeline          Keep running even if stdin is closed\n  \
-                       --allow-unauthenticated Allow requests without API key (for local testing)"
-                );
-                return Ok(());
-            }
-            "--stdio" => {
-                stdio_mode = true;
-            }
-            "--listen" => {
-                let raw_addr = next(&mut i, arg)?;
-                if raw_addr == "stdio://" {
-                    stdio_mode = true;
-                } else if let Some(unix_path) = raw_addr.strip_prefix("unix://") {
-                    if !unix_path.is_empty() {
-                        socket_path = Some(PathBuf::from(unix_path));
-                    }
-                    lifeline_stdin = false;
-                } else {
-                    let host_port = raw_addr
-                        .strip_prefix("ws://")
-                        .or_else(|| raw_addr.strip_prefix("http://"))
-                        .unwrap_or(&raw_addr);
-                    let parsed: std::net::SocketAddr = host_port.parse().with_context(|| {
-                        format!("--listen must be ip:port, ws://ip:port, unix://path, or stdio://, got {raw_addr}")
-                    })?;
-                    if !parsed.ip().is_loopback() {
-                        bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
-                    }
-                    listen_addr = Some(parsed);
-                    if raw_addr.starts_with("ws://") {
-                        lifeline_stdin = false;
-                    }
-                }
-            }
-            "--ws-token-file" => ws_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--runtime-dir" => runtime_dir = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--socket" => socket_path = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--base-url" => base_url = Some(next(&mut i, arg)?),
-            "-m" | "--model" => model = Some(next(&mut i, arg)?),
-            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
-            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
-            "--max-tokens" => max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
-            "--context-window" => context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
-            "--max-turns" => max_turns = Some(next(&mut i, arg)?.parse().context("--max-turns must be u64")?),
-            "--no-tools" => enable_tools = false,
-            "--lifeline-stdin" => lifeline_stdin = true,
-            "--no-lifeline" => lifeline_stdin = false,
-            "--allow-unauthenticated" => allow_unauthenticated = true,
-            other => bail!("unknown flag for {cmd_name}: {other} (see `alex {cmd_name} --help`)"),
-        }
-        i += 1;
-    }
-
-    let rt_dir = runtime_dir.unwrap_or(default_runtime);
-    let mut cfg = DaemonConfig::from_defaults(rt_dir, work_cwd.unwrap_or(cwd));
-    cfg.mode = mode;
-    cfg.listen_addr = listen_addr;
-    if let Some(p) = socket_path {
-        cfg.socket_path = p;
-    }
-    if let Some(p) = token_file {
-        cfg.token_file = p;
-    }
-    if let Some(p) = observer_file {
-        cfg.observer_file = p;
-    }
-    if let Some(p) = data_dir {
-        cfg.data_dir = p;
-    }
-    if let Some(u) = base_url {
-        cfg.base_url = u;
-    }
-    if let Some(m) = model {
-        cfg.model = m;
-    }
-    if let Some(t) = thinking {
-        cfg.thinking = t;
-    }
-    cfg.api_key_env = api_key_env;
-    if max_tokens.is_some() {
-        cfg.max_tokens = max_tokens;
-    }
-    if context_window.is_some() {
-        cfg.context_window = context_window;
-    }
-    if let Some(mt) = max_turns {
-        cfg.max_turns = mt;
-    }
-    cfg.enable_tools = enable_tools;
-    cfg.lifeline_stdin = lifeline_stdin;
-    cfg.allow_unauthenticated = allow_unauthenticated;
-    if let Some(p) = ws_token_file {
-        let tok = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading --ws-token-file {}", p.display()))?
-            .trim()
-            .to_string();
-        if tok.is_empty() {
-            bail!("--ws-token-file {} is empty", p.display());
-        }
-        cfg.ws_auth_token = Some(tok);
-    }
-
-    if stdio_mode {
-        let rpc = CodexRpcServer::new(CodexRpcConfig {
-            cwd: cfg.cwd,
-            data_dir: cfg.data_dir,
-            base_url: cfg.base_url,
-            model: cfg.model,
-            thinking: cfg.thinking,
-            api_key_env: cfg.api_key_env,
-            max_tokens: cfg.max_tokens,
-            context_window: cfg.context_window,
-            max_turns: cfg.max_turns,
-            enable_tools: cfg.enable_tools,
-            allow_unauthenticated: cfg.allow_unauthenticated,
-        });
-        return serve_stdio(rpc).await;
-    }
-
-    run_daemon(cfg).await
-}
-
-/// Launch the official `codex` TUI pointed at an ephemeral in-process `alex app-server` (`ws://127.0.0.1:<port>`).
-async fn run_codex_client(raw: &[String]) -> Result<()> {
-    let cwd = std::env::current_dir().context("current dir")?;
-    let mut work_cwd: Option<PathBuf> = None;
-    let mut model: Option<String> = None;
-    let mut thinking: Option<ThinkingLevel> = None;
-    let mut base_url: Option<String> = None;
-    let mut api_key_env: Option<String> = None;
-    let mut codex_bin = std::env::var("ALEX_CODEX_BIN").unwrap_or_else(|_| "codex".into());
-    let mut extra_codex_args: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < raw.len() {
-        let arg = raw[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
-        };
-        match arg {
-            "-h" | "--help" => {
-                println!(
-                    "USAGE:\n  \
-                       alex codex [OPTIONS] [-- CODEX_ARGS...]\n\n\
-                     Launch the official Codex CLI TUI connected over WebSocket to an ephemeral\n\
-                     in-process `alex app-server` (powered by Alex + Qwen4 + native multimodal).\n\n\
-                     OPTIONS:\n  \
-                       -m, --model <ID>         Alex model alias (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
-                       --thinking, --effort <L> off | low | medium | high | xhigh (default: high)\n  \
-                       --base-url <URL>         Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
-                       --api-key-env <VAR>      Env var holding API key\n  \
-                       --cwd <DIR>              Workspace directory (default: current dir)\n  \
-                       --codex-bin <PATH>       Override `codex` binary path (default: codex)\n  \
-                       -- <ARGS...>             Forward remaining flags directly to `codex`"
-                );
-                return Ok(());
-            }
-            "--" => {
-                extra_codex_args.extend(raw[i + 1..].iter().cloned());
-                break;
-            }
-            "-m" | "--model" => model = Some(next(&mut i, arg)?),
-            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
-            "--base-url" => base_url = Some(next(&mut i, arg)?),
-            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
-            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--codex-bin" => codex_bin = next(&mut i, arg)?,
-            other => extra_codex_args.push(other.to_string()),
-        }
-        i += 1;
-    }
-
-    let workspace = work_cwd.unwrap_or(cwd);
-    let runtime_dir = default_alex_data_dir()
-        .join("codex-bridge")
-        .join(format!("p-{}", std::process::id()));
-    let mut cfg = DaemonConfig::from_defaults(runtime_dir.clone(), workspace.clone());
-    cfg.mode = ServerMode::AppServer;
-    cfg.listen_addr = Some("127.0.0.1:0".parse().expect("loopback addr"));
-    cfg.lifeline_stdin = false;
-    if let Some(m) = model {
-        cfg.model = m;
-    }
-    if let Some(t) = thinking {
-        cfg.thinking = t;
-    }
-    if let Some(u) = base_url {
-        cfg.base_url = u;
-    }
-    cfg.api_key_env = api_key_env;
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let handle = start_daemon(cfg, shutdown_rx).await?;
-    let addr = handle
-        .listen_addr
-        .context("ephemeral alex app-server did not bind TCP port")?;
-    let ws_url = format!("ws://{addr}");
-
-    let status = tokio::process::Command::new(&codex_bin)
-        .arg("--remote")
-        .arg(&ws_url)
-        .args(&extra_codex_args)
-        .current_dir(&workspace)
-        .status()
-        .await;
-
-    let _ = shutdown_tx.send(true);
-    handle.wait().await;
-    let _ = std::fs::remove_dir_all(&runtime_dir);
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!(
-                "could not find `{codex_bin}` on PATH. Install the official Codex CLI (`npm i -g @openai/codex` or `brew install codex`), or run `alex app-server --listen ws://127.0.0.1:8787` manually."
-            );
-        }
-        Err(e) => Err(e).with_context(|| format!("launching `{codex_bin} --remote {ws_url}`")),
-    }
-}
-
-/// Launch the official `claude` (Claude Code) CLI pointed at an ephemeral in-process
-/// `alex app-server` Anthropic `/v1/messages` ↔ Alex/Qwen4 bridge.
-async fn run_claude_client(raw: &[String]) -> Result<()> {
-    let cwd = std::env::current_dir().context("current dir")?;
-    let mut work_cwd: Option<PathBuf> = None;
-    let mut model: Option<String> = None;
-    let mut thinking: Option<ThinkingLevel> = None;
-    let mut base_url: Option<String> = None;
-    let mut api_key_env: Option<String> = None;
-    let mut claude_bin = std::env::var("ALEX_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-    let mut extra_claude_args: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < raw.len() {
-        let arg = raw[i].as_str();
-        let next = |idx: &mut usize, flag: &str| -> Result<String> {
-            *idx += 1;
-            raw.get(*idx).cloned().with_context(|| format!("{flag} requires a value"))
-        };
-        match arg {
-            "-h" | "--help" => {
-                println!(
-                    "USAGE:\n  \
-                       alex claude [OPTIONS] [-- CLAUDE_ARGS...]\n\n\
-                     Launch the official Claude Code CLI routed through an ephemeral in-process\n\
-                     `alex app-server` Anthropic `/v1/messages` bridge (powered by Alex + Qwen4\n\
-                     Full-Think replay + dynamic context clamping + native multimodal).\n\n\
-                     OPTIONS:\n  \
-                       -m, --model <ID>         Alex model alias (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
-                       --thinking, --effort <L> off | low | medium | high | xhigh (default: high)\n  \
-                       --base-url <URL>         Upstream OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})\n  \
-                       --api-key-env <VAR>      Env var holding API key\n  \
-                       --cwd <DIR>              Workspace directory (default: current dir)\n  \
-                       --claude-bin <PATH>      Override `claude` binary path (default: claude)\n  \
-                       -- <ARGS...>             Forward remaining flags directly to `claude`"
-                );
-                return Ok(());
-            }
-            "--" => {
-                extra_claude_args.extend(raw[i + 1..].iter().cloned());
-                break;
-            }
-            "-m" | "--model" => model = Some(next(&mut i, arg)?),
-            "--thinking" | "--effort" => thinking = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
-            "--base-url" => base_url = Some(next(&mut i, arg)?),
-            "--api-key-env" => api_key_env = Some(next(&mut i, arg)?),
-            "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
-            "--claude-bin" => claude_bin = next(&mut i, arg)?,
-            other => extra_claude_args.push(other.to_string()),
-        }
-        i += 1;
-    }
-
-    let workspace = work_cwd.unwrap_or(cwd);
-    let runtime_dir = default_alex_data_dir()
-        .join("claude-bridge")
-        .join(format!("p-{}", std::process::id()));
-    let mut cfg = DaemonConfig::from_defaults(runtime_dir.clone(), workspace.clone());
-    cfg.mode = ServerMode::AppServer;
-    cfg.listen_addr = Some("127.0.0.1:0".parse().expect("loopback addr"));
-    cfg.lifeline_stdin = false;
-    if let Some(m) = model {
-        cfg.model = m;
-    }
-    if let Some(t) = thinking {
-        cfg.thinking = t;
-    }
-    if let Some(u) = base_url {
-        cfg.base_url = u;
-    }
-    cfg.api_key_env = api_key_env;
-    let chosen_model = cfg.model.clone();
-
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let handle = start_daemon(cfg, shutdown_rx).await?;
-    let addr = handle
-        .listen_addr
-        .context("ephemeral alex app-server did not bind TCP port")?;
-    let http_url = format!("http://{addr}");
-
-    let status = tokio::process::Command::new(&claude_bin)
-        .args(&extra_claude_args)
-        .current_dir(&workspace)
-        .env("ANTHROPIC_BASE_URL", &http_url)
-        .env("ANTHROPIC_AUTH_TOKEN", &handle.token)
-        .env("ANTHROPIC_API_KEY", &handle.token)
-        .env("ANTHROPIC_MODEL", &chosen_model)
-        .env("ANTHROPIC_DEFAULT_SONNET_MODEL", &chosen_model)
-        .env("ANTHROPIC_DEFAULT_OPUS_MODEL", &chosen_model)
-        .env("ANTHROPIC_DEFAULT_HAIKU_MODEL", "alex-fast")
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .status()
-        .await;
-
-    let _ = shutdown_tx.send(true);
-    handle.wait().await;
-    let _ = std::fs::remove_dir_all(&runtime_dir);
-
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!(
-                "could not find `{claude_bin}` on PATH. Install Claude Code (`npm i -g @anthropic-ai/claude-code`), or point any Anthropic client at `alex app-server --listen 127.0.0.1:8787`."
-            );
-        }
-        Err(e) => Err(e).with_context(|| format!("launching `{claude_bin}` against {http_url}")),
-    }
 }
 
 async fn run_headless(raw: &[String]) -> Result<()> {

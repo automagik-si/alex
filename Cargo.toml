@@ -9,6 +9,8 @@ members = [
     "crates/alex-deploy",
     "plugins/mcp",
     "plugins/sandbox",
+    "plugins/serve",
+    "plugins/bridges",
 ]
 resolver = "3"
 
