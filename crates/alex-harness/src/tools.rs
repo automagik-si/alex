@@ -28,6 +28,10 @@ use crate::codex_exec::{
 };
 use crate::image_ops::crop_and_zoom_png;
 use crate::multimodal::{MediaKind, classify_media_path, load_local_media_part};
+use crate::pty_exec::{
+    BackgroundExitNotice, DEFAULT_PTY_COLS, DEFAULT_PTY_INPUT_YIELD_MS, DEFAULT_PTY_ROWS,
+    DEFAULT_PTY_START_YIELD_MS, PtyPollOutput, PtySessionRegistry,
+};
 
 const DEFAULT_READ_LIMIT: usize = 250;
 const MAX_READ_LIMIT: usize = 1000;
@@ -117,6 +121,8 @@ pub struct ToolContext {
     spill_seq: AtomicU64,
     /// SHA-256 digests recorded on `read`/`write`/`edit` for stale-file protection (Lab Job 37 P1-3).
     read_digests: Mutex<HashMap<PathBuf, [u8; 32]>>,
+    /// Live stateful PTY & background session registry (Lab Job 37 P1-1; kills all on Drop).
+    pty_sessions: PtySessionRegistry,
 }
 
 impl ToolContext {
@@ -129,7 +135,12 @@ impl ToolContext {
             media,
             spill_seq: AtomicU64::new(1),
             read_digests: Mutex::new(HashMap::new()),
+            pty_sessions: PtySessionRegistry::new(),
         })
+    }
+
+    pub fn drain_background_exits(&self) -> Vec<BackgroundExitNotice> {
+        self.pty_sessions.drain_background_exits()
     }
 
     fn record_file_digest(&self, path: &Path, bytes: &[u8]) {
@@ -199,6 +210,7 @@ impl ToolContext {
             "write" => self.tool_write(&args),
             "edit" => self.tool_edit(&args),
             "bash" => self.tool_bash(&args).await,
+            "bash_input" => self.tool_bash_input(&args).await,
             "grep" => self.tool_grep(&args).await,
             "glob" => self.tool_glob(&args).await,
             "view_image" => self.tool_view_image(&args),
@@ -580,6 +592,17 @@ impl ToolContext {
 
     async fn tool_bash(&self, args: &Value) -> Result<ToolOutcome> {
         let cmd = str_field(args, &["command", "cmd"]).context("missing string field 'command'")?;
+        let use_pty = arg_bool(args, "pty").unwrap_or(false)
+            || arg_bool(args, "background").unwrap_or(false)
+            || args.get("yield_ms").is_some();
+        if use_pty {
+            let yield_ms = arg_u64(args, "yield_ms").unwrap_or(DEFAULT_PTY_START_YIELD_MS);
+            let cols = arg_u64(args, "cols").map(|v| v as u16).unwrap_or(DEFAULT_PTY_COLS);
+            let rows = arg_u64(args, "rows").map(|v| v as u16).unwrap_or(DEFAULT_PTY_ROWS);
+            let poll = self.pty_sessions.start_session(cmd, &self.workspace, yield_ms, cols, rows).await?;
+            return Ok(self.format_pty_outcome(poll));
+        }
+
         let timeout = if let Some(ms) = arg_u64(args, "timeout_ms") {
             Duration::from_millis(ms.clamp(100, MAX_SHELL_TIMEOUT_SECS * 1000))
         } else {
@@ -634,6 +657,53 @@ impl ToolContext {
             match_kind: None,
             error_class: None,
         })
+    }
+
+    async fn tool_bash_input(&self, args: &Value) -> Result<ToolOutcome> {
+        let session_id = str_field(args, &["session_id", "id"]).context("missing string field 'session_id'")?;
+        let chars = args.get("chars").or_else(|| args.get("input")).and_then(Value::as_str).unwrap_or("");
+        let yield_ms = arg_u64(args, "yield_ms").unwrap_or(DEFAULT_PTY_INPUT_YIELD_MS);
+        let kill = arg_bool(args, "kill").unwrap_or(false);
+        let poll = self.pty_sessions.interact(session_id, chars, yield_ms, kill).await?;
+        Ok(self.format_pty_outcome(poll))
+    }
+
+    fn format_pty_outcome(&self, poll: PtyPollOutput) -> ToolOutcome {
+        let mut body = if poll.output.len() > BASH_SPILL_BYTES {
+            self.spill_output("pty", &poll.output)
+        } else {
+            poll.output
+        };
+        if poll.awaiting_secret {
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str("[awaiting_secret: interactive password/passphrase prompt detected — do NOT type secrets; use non-interactive flags/keys or kill this session]");
+        }
+        let header = match (poll.status, poll.exit_code) {
+            ("running", _) => format!(
+                "status=running session_id={} (call `bash_input(session_id=\"{}\", chars=...)` to send input/poll, or `kill=true` to stop)",
+                poll.session_id, poll.session_id
+            ),
+            (st, Some(code)) => format!("status={st} session_id={} exit_code={code}", poll.session_id),
+            (st, None) => format!("status={st} session_id={}", poll.session_id),
+        };
+        let output = if body.is_empty() {
+            header
+        } else {
+            format!("{header}\n{body}")
+        };
+        let ok = poll.status == "running" || poll.status == "killed" || poll.exit_code == Some(0);
+        ToolOutcome {
+            output,
+            ok,
+            mutated_workspace: false,
+            realism_check_passed: false,
+            attached_png: None,
+            attached_media: Vec::new(),
+            match_kind: None,
+            error_class: None,
+        }
     }
 
     fn spill_output(&self, tool_name: &str, combined: &str) -> String {
@@ -842,14 +912,30 @@ pub fn tool_definitions(include_subagents: bool) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "bash".into(),
-            description: "Execute a non-interactive shell command (`bash -c`, isolated process group, stdin=/dev/null) in the workspace for builds, tests, git, and targeted commands. Prefer `glob` and `grep` over `bash` `find`/`grep`. Large outputs spill automatically to a log file; timeouts preserve partial output and kill the entire process tree.".into(),
+            description: "Execute a shell command (`bash -c`, isolated process group) in the workspace for builds, tests, git, and commands. Default mode is non-interactive (`stdin=/dev/null`, kills tree on timeout while preserving partial output). Pass `pty=true` (and optional `yield_ms`) to start an interactive PTY or background server/REPL (`gdb`, `python3 -i`, dev servers) and receive a `session_id` for `bash_input`. Prefer `glob` and `grep` over `bash` `find`/`grep`.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command executed via `bash -c`." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 30, max 600; pass e.g. 180 for long builds/tests)." }
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds for non-PTY commands (default 30, max 600; pass e.g. 180 for long builds/tests)." },
+                    "pty": { "type": "boolean", "description": "Run attached to a real Unix PTY and keep alive if still running after `yield_ms` (default false)." },
+                    "yield_ms": { "type": "integer", "description": "Milliseconds to wait before returning partial output + `session_id` in PTY mode (default 5000)." }
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolDef {
+            name: "bash_input".into(),
+            description: "Send stdin characters (e.g. commands + `\\n`, `\\u0003` Ctrl-C), poll incremental output (`chars=\"\"`), or terminate (`kill=true`) a running PTY session returned by `bash(pty=true)`.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session ID returned by `bash(pty=true)` (e.g. `pty-1`)." },
+                    "chars": { "type": "string", "description": "Characters to write to PTY stdin (include `\\n` to press Enter; omit or empty to poll output)." },
+                    "yield_ms": { "type": "integer", "description": "Milliseconds to wait for new output (default 2000)." },
+                    "kill": { "type": "boolean", "description": "Terminate the session process group immediately (default false)." }
+                },
+                "required": ["session_id"]
             }),
         },
         ToolDef {
@@ -1881,6 +1967,39 @@ mod tests {
         assert!(!e_stale.ok, "{}", e_stale.output);
         assert_eq!(e_stale.error_class, Some("stale_file"));
         assert!(e_stale.output.contains("stale file"), "{}", e_stale.output);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_pty_and_bash_input_drive_interactive_python_repl() {
+        let ws = tmp_ws("pty-tool");
+        let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+
+        let start = ctx
+            .execute("bash", r#"{"command":"python3 -i -q","pty":true,"yield_ms":2500}"#)
+            .await;
+        assert!(start.ok && start.output.contains("status=running") && start.output.contains("session_id=pty-"), "{}", start.output);
+        let sid = start
+            .output
+            .split("session_id=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+
+        let step = ctx
+            .execute("bash_input", &json!({"session_id": sid, "chars": "print(19 * 23)\n", "yield_ms": 2000}).to_string())
+            .await;
+        assert!(step.ok && step.output.contains("437"), "{}", step.output);
+
+        let exit = ctx
+            .execute("bash_input", &json!({"session_id": sid, "chars": "exit(0)\n", "yield_ms": 2000}).to_string())
+            .await;
+        assert!(exit.ok && exit.output.contains("status=exited") && exit.output.contains("exit_code=0"), "{}", exit.output);
 
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -1129,6 +1129,36 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(media_msg);
         }
 
+        // P1-1: Append compact `<bg_exit>` notifications for any background PTY sessions that finished
+        // between turns (append-only tail -> zero KV prefix invalidation, zero polling turns!).
+        let bg_exits = tool_ctx.drain_background_exits();
+        if !bg_exits.is_empty() {
+            let mut bg_blocks = Vec::with_capacity(bg_exits.len());
+            for ev in &bg_exits {
+                log.write_record(&json!({
+                    "type": "bg_exit",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "session_id": ev.session_id,
+                    "exit_code": ev.exit_code,
+                }));
+                let block = if ev.tail.trim().is_empty() {
+                    format!("<bg_exit session=\"{}\" exit_code=\"{}\"/>", ev.session_id, ev.exit_code)
+                } else {
+                    format!(
+                        "<bg_exit session=\"{}\" exit_code=\"{}\">\n{}\n</bg_exit>",
+                        ev.session_id,
+                        ev.exit_code,
+                        ev.tail.trim_end()
+                    )
+                };
+                bg_blocks.push(block);
+            }
+            let bg_msg = ChatMessage::user_text(bg_blocks.join("\n"));
+            *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&bg_msg), &[]));
+            messages.push(bg_msg);
+        }
+
         // P1-5: Non-blocking 10-turn budget notice on long runs so the agent finishes & verifies cleanly.
         if opts.max_turns >= 25 && opts.max_turns.saturating_sub(turn) == 10 && !budget_notice_sent {
             budget_notice_sent = true;
