@@ -96,17 +96,62 @@ pub fn sensitive_host_masks(home: Option<&Path>) -> SensitiveMasks {
     SensitiveMasks { dirs, files }
 }
 
+/// Reject fail-closed if `cwd` or any explicit bind targets or descends into a protected
+/// credential directory/file (prevents silently disabling credential masking).
+pub fn validate_guard_paths(cfg: &GuardConfig) -> Result<()> {
+    let masks = sensitive_host_masks(cfg.home_dir.as_deref());
+    let normalize = |p: &Path| -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    };
+    let mask_dirs: Vec<PathBuf> = masks.dirs.iter().map(|d| normalize(d)).collect();
+    let mask_files: Vec<PathBuf> = masks.files.iter().map(|f| normalize(f)).collect();
+
+    let check_path = |label: &str, p: &Path| -> Result<()> {
+        let norm = normalize(p);
+        for d in &mask_dirs {
+            if norm == *d || norm.starts_with(d) {
+                bail!(
+                    "{label} `{}` is inside protected credential directory `{}` (fail-closed refusal)",
+                    p.display(),
+                    d.display()
+                );
+            }
+        }
+        for f in &mask_files {
+            if norm == *f || norm.starts_with(f) {
+                bail!(
+                    "{label} `{}` targets protected credential file `{}` (fail-closed refusal)",
+                    p.display(),
+                    f.display()
+                );
+            }
+        }
+        Ok(())
+    };
+
+    check_path("workspace (--cwd)", &cfg.cwd)?;
+    for ro in &cfg.ro_binds {
+        check_path("--ro bind", ro)?;
+    }
+    for rw in &cfg.rw_binds {
+        check_path("--rw bind", rw)?;
+    }
+    Ok(())
+}
+
 /// Build the exact `bwrap` argument list for Linux Tier 1 OS guardrails.
 ///
 /// Order matters:
-/// 1. Read-only rootfs (`--ro-bind / /`) + fresh `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`.
-/// 2. Writable `<cwd>` (`--bind <cwd> <cwd>`) and any explicit `--ro` / `--rw` paths.
-/// 3. Sensitive credential masks applied LAST so even if `<cwd>` is `$HOME`, `~/.ssh`, `~/.aws`,
+/// 1. Validate that `cwd` and explicit binds do not target protected credential paths.
+/// 2. Read-only rootfs (`--ro-bind / /`) + fresh `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`.
+/// 3. Writable `<cwd>` (`--bind <cwd> <cwd>`) and any explicit `--ro` / `--rw` paths.
+/// 4. Sensitive credential masks applied LAST so even if `<cwd>` is `$HOME`, `~/.ssh`, `~/.aws`,
 ///    and `~/.alex/credentials.json` remain hermetically masked!
 pub fn build_bwrap_args(cfg: &GuardConfig) -> Result<Vec<String>> {
     if cfg.command.is_empty() {
         bail!("missing command to run inside sandbox (use `-- <CMD...>`)");
     }
+    validate_guard_paths(cfg)?;
     let cwd_str = path_to_utf8(&cfg.cwd, "cwd")?;
     let mut args: Vec<String> = vec![
         "--unshare-pid".into(),
@@ -144,7 +189,7 @@ pub fn build_bwrap_args(cfg: &GuardConfig) -> Result<Vec<String>> {
     // Mask sensitive directories & files LAST so credentials never leak even if cwd == $HOME.
     let masks = sensitive_host_masks(cfg.home_dir.as_deref());
     for dir in &masks.dirs {
-        if dir.is_dir() && !cfg.cwd.starts_with(dir) {
+        if dir.is_dir() {
             let s = path_to_utf8(dir, "masked_dir")?;
             args.extend(["--tmpfs".into(), s]);
         }
@@ -194,6 +239,7 @@ pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
     if cfg.command.is_empty() {
         bail!("missing command to run inside sandbox (use `-- <CMD...>`)");
     }
+    validate_guard_paths(cfg)?;
     let cwd_esc = escape_sbpl_string(&path_to_utf8(&cfg.cwd, "cwd")?)?;
     let masks = sensitive_host_masks(cfg.home_dir.as_deref());
 
@@ -207,10 +253,8 @@ pub fn build_seatbelt_profile(cfg: &GuardConfig) -> Result<String> {
     // Deny reading host credentials & secrets.
     let mut deny_clauses = Vec::new();
     for dir in &masks.dirs {
-        if !cfg.cwd.starts_with(dir) {
-            let esc = escape_sbpl_string(&path_to_utf8(dir, "masked_dir")?)?;
-            deny_clauses.push(format!("(subpath \"{esc}\")"));
-        }
+        let esc = escape_sbpl_string(&path_to_utf8(dir, "masked_dir")?)?;
+        deny_clauses.push(format!("(subpath \"{esc}\")"));
     }
     for file in &masks.files {
         let esc = escape_sbpl_string(&path_to_utf8(file, "masked_file")?)?;
@@ -389,6 +433,35 @@ mod tests {
         net_cfg.no_net = false;
         let net_profile = build_seatbelt_profile(&net_cfg).unwrap();
         assert!(net_profile.contains("(allow network*)"));
+    }
+
+    #[test]
+    fn both_tier1_backends_reject_workspace_inside_protected_credential_dir() {
+        let bad_ssh = GuardConfig {
+            cwd: PathBuf::from("/Users/dev/.ssh"),
+            no_net: false,
+            ro_binds: vec![],
+            rw_binds: vec![],
+            env_overrides: vec![],
+            clean_env: false,
+            home_dir: Some(PathBuf::from("/Users/dev")),
+            command: vec!["ls".into()],
+        };
+        assert!(build_bwrap_args(&bad_ssh).is_err());
+        assert!(build_seatbelt_profile(&bad_ssh).is_err());
+
+        let bad_rw = GuardConfig {
+            cwd: PathBuf::from("/Users/dev/project"),
+            no_net: false,
+            ro_binds: vec![],
+            rw_binds: vec![PathBuf::from("/Users/dev/.aws/profiles")],
+            env_overrides: vec![],
+            clean_env: false,
+            home_dir: Some(PathBuf::from("/Users/dev")),
+            command: vec!["ls".into()],
+        };
+        assert!(build_bwrap_args(&bad_rw).is_err());
+        assert!(build_seatbelt_profile(&bad_rw).is_err());
     }
 
     #[test]

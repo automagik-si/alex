@@ -114,6 +114,7 @@ pub struct ArcaImportPlan {
     pub peer: Option<String>,
     pub bundle_dir: String,
     pub box_name: String,
+    pub no_net: bool,
 }
 
 pub fn build_arca_import_plan(
@@ -121,6 +122,7 @@ pub fn build_arca_import_plan(
     bundle_dir: &Path,
     peer: Option<&str>,
     meta: &BoxMeta,
+    no_net: bool,
 ) -> ArcaImportPlan {
     let payload = json!({
         "name": box_name,
@@ -128,6 +130,7 @@ pub fn build_arca_import_plan(
         "oci_image_ref": meta.oci_image_ref,
         "topology": meta.topology,
         "lifecycle": meta.lifecycle,
+        "network_isolated": no_net,
         "env": arca_env_for_meta(meta),
     });
     let mut args = vec!["call".to_string()];
@@ -146,10 +149,12 @@ pub fn build_arca_import_plan(
         peer: peer.map(str::to_string),
         bundle_dir: bundle_dir.display().to_string(),
         box_name: box_name.to_string(),
+        no_net,
     }
 }
 
-/// Build a macOS `vfkit` command plan mounting the Living Box `/data` directory over virtio-fs.
+/// Build a macOS `vfkit`/`krunkit` command plan mounting the Living Box `/data` directory over virtio-fs.
+/// Fails closed if `--no-net` is requested on a driver that cannot enforce network isolation.
 #[derive(Debug, Clone, Serialize)]
 pub struct MacosVmPlan {
     pub driver: String,
@@ -157,42 +162,61 @@ pub struct MacosVmPlan {
     pub args: Vec<String>,
     pub data_mount: String,
     pub oci_image_ref: String,
+    pub no_net: bool,
 }
 
-pub fn build_macos_vm_plan(driver: BoxDriver, box_dir: &Path, meta: &BoxMeta) -> MacosVmPlan {
+pub fn build_macos_vm_plan(
+    driver: BoxDriver,
+    box_dir: &Path,
+    meta: &BoxMeta,
+    no_net: bool,
+) -> Result<MacosVmPlan> {
     let data_dir = box_dir.join("data");
     let data_str = data_dir.display().to_string();
     match driver {
-        BoxDriver::Krunkit => MacosVmPlan {
-            driver: "krunkit".into(),
-            executable: "krunkit".into(),
-            args: vec![
+        BoxDriver::Krunkit => {
+            if no_net {
+                bail!(
+                    "`krunkit` driver cannot enforce `--no-net` air-gapping (fail-closed refusal); use `--driver vfkit --no-net`, `--driver arca --no-net`, or `--driver tier1 --no-net`"
+                );
+            }
+            Ok(MacosVmPlan {
+                driver: "krunkit".into(),
+                executable: "krunkit".into(),
+                args: vec![
+                    "--cpus".into(),
+                    "2".into(),
+                    "--memory".into(),
+                    "2048".into(),
+                    "--device".into(),
+                    format!("virtio-fs,sharedDir={data_str},mountTag=arca-data"),
+                ],
+                data_mount: "/data".into(),
+                oci_image_ref: meta.oci_image_ref.clone(),
+                no_net: false,
+            })
+        }
+        _ => {
+            let mut args = vec![
                 "--cpus".into(),
                 "2".into(),
                 "--memory".into(),
                 "2048".into(),
                 "--device".into(),
                 format!("virtio-fs,sharedDir={data_str},mountTag=arca-data"),
-            ],
-            data_mount: "/data".into(),
-            oci_image_ref: meta.oci_image_ref.clone(),
-        },
-        _ => MacosVmPlan {
-            driver: "vfkit".into(),
-            executable: "vfkit".into(),
-            args: vec![
-                "--cpus".into(),
-                "2".into(),
-                "--memory".into(),
-                "2048".into(),
-                "--device".into(),
-                format!("virtio-fs,sharedDir={data_str},mountTag=arca-data"),
-                "--device".into(),
-                "virtio-net,nat".into(),
-            ],
-            data_mount: "/data".into(),
-            oci_image_ref: meta.oci_image_ref.clone(),
-        },
+            ];
+            if !no_net {
+                args.extend(["--device".into(), "virtio-net,nat".into()]);
+            }
+            Ok(MacosVmPlan {
+                driver: "vfkit".into(),
+                executable: "vfkit".into(),
+                args,
+                data_mount: "/data".into(),
+                oci_image_ref: meta.oci_image_ref.clone(),
+                no_net,
+            })
+        }
     }
 }
 
@@ -266,7 +290,7 @@ pub fn run_box(
                 // Always export a fresh secret-hygiene-verified bundle before handing to Arca.
                 export_box(boxes_root, name, &bundle_dir, false)?;
             }
-            let plan = build_arca_import_plan(name, &bundle_dir, peer, &meta);
+            let plan = build_arca_import_plan(name, &bundle_dir, peer, &meta, no_net);
             if dry_run {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -288,7 +312,7 @@ pub fn run_box(
             Ok(status.code().unwrap_or(1))
         }
         BoxDriver::Vfkit | BoxDriver::Krunkit => {
-            let plan = build_macos_vm_plan(resolved_driver, &box_dir, &meta);
+            let plan = build_macos_vm_plan(resolved_driver, &box_dir, &meta, no_net)?;
             if dry_run || find_on_path(&plan.executable).is_none() {
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -359,14 +383,29 @@ mod tests {
             plugins_locked: true,
             policy_locked: true,
         };
-        let arca = build_arca_import_plan("dev-box", Path::new("/tmp/bundle"), Some("ryzen"), &meta);
+        let arca = build_arca_import_plan(
+            "dev-box",
+            Path::new("/tmp/bundle"),
+            Some("ryzen"),
+            &meta,
+            true,
+        );
         assert_eq!(arca.executable, "arca");
+        assert!(arca.no_net);
         assert!(arca.args.contains(&"workspace_import".to_string()));
         assert!(arca.args.contains(&"ryzen".to_string()));
         assert!(arca.args.iter().any(|a| a.contains("ALEX_PLUGINS_LOCKED")));
+        assert!(arca.args.iter().any(|a| a.contains(r#""network_isolated":true"#)));
 
-        let vm = build_macos_vm_plan(BoxDriver::Vfkit, Path::new("/tmp/boxes/dev-box"), &meta);
-        assert_eq!(vm.executable, "vfkit");
-        assert!(vm.args.iter().any(|a| a.contains("virtio-fs,sharedDir=/tmp/boxes/dev-box/data")));
+        let vm_net = build_macos_vm_plan(BoxDriver::Vfkit, Path::new("/tmp/boxes/dev-box"), &meta, false).unwrap();
+        assert_eq!(vm_net.executable, "vfkit");
+        assert!(vm_net.args.iter().any(|a| a.contains("virtio-fs,sharedDir=/tmp/boxes/dev-box/data")));
+        assert!(vm_net.args.contains(&"virtio-net,nat".to_string()));
+
+        let vm_airgap = build_macos_vm_plan(BoxDriver::Vfkit, Path::new("/tmp/boxes/dev-box"), &meta, true).unwrap();
+        assert!(vm_airgap.no_net);
+        assert!(!vm_airgap.args.contains(&"virtio-net,nat".to_string()));
+
+        assert!(build_macos_vm_plan(BoxDriver::Krunkit, Path::new("/tmp/boxes/dev-box"), &meta, true).is_err());
     }
 }
