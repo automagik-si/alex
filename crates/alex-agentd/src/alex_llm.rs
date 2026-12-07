@@ -159,6 +159,8 @@ pub struct StreamTurnOpts {
     pub known_input_tokens: Option<u64>,
     pub context_window_override: Option<u32>,
     pub overrides: RequestOverrides,
+    /// Stable session identifier sent as `X-Session-ID` for KV-cache replica affinity (Lab Job 37 P1-4).
+    pub session_id: Option<String>,
     /// When `true` (headless agent loop), mid-stream drops and incomplete streams (no `finish_reason`
     /// and no `[DONE]`) are replayed cleanly within the retry budget. When `false` (`alex-agentd`
     /// live streaming), never replays once deltas were emitted.
@@ -175,6 +177,7 @@ impl Default for StreamTurnOpts {
             known_input_tokens: None,
             context_window_override: None,
             overrides: RequestOverrides::default(),
+            session_id: None,
             replay_after_deltas: true,
             max_transient_attempts: MAX_TRANSIENT_RETRIES,
             retry_base_delay: Duration::from_millis(DEFAULT_RETRY_BASE_MS),
@@ -1210,7 +1213,12 @@ impl AlexLlmClient {
         mut on_event: impl FnMut(StreamEvent<'_>),
     ) -> Result<TurnResult> {
         let url = self.config.chat_completions_url();
-        let headers = self.auth_headers()?;
+        let mut headers = self.auth_headers()?;
+        if let Some(sid) = opts.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(val) = HeaderValue::from_str(sid)
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-session-id"), val);
+        }
         let ctx_win = opts.context_window_override.unwrap_or(self.config.context_window);
         let effective_tools: &[ToolDef] = if opts.overrides.disable_tools { &[] } else { tools };
         let est_input = estimate_messages_tokens(messages, effective_tools).max(opts.known_input_tokens.unwrap_or(0));

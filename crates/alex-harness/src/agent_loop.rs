@@ -19,12 +19,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use crate::compaction::{compact_messages_tiered_async, enforce_image_working_set};
+use crate::compaction::compact_messages_tiered_async;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
 use crate::prompt::{
-    PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt, build_worker_system_prompt,
-    format_user_turn_with_context,
+    PromptProfile, REATTACH_BOUNDARY, build_initial_user_message, build_system_prompt,
+    build_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
 };
 use crate::session_log::{EditStats, OrchestrationStats, SessionLog, TurnKvMetrics};
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions};
@@ -198,6 +198,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             raw_task_prompt: cfg.prompt.clone(),
             enable_tools: cfg.enable_tools,
             allow_subagents: cfg.enable_tools && cfg.enable_subagents,
+            shared_tool_schema: cfg.enable_tools && cfg.enable_subagents,
             gate: gate_cfg,
             verifier: verifier_cfg,
             max_turns: cfg.max_turns.max(1),
@@ -205,6 +206,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             view: view.clone(),
             sem,
             run_id: cfg.run_id.clone(),
+            session_id: cfg.run_id.clone(),
             workspace: cfg.workspace.clone(),
         },
     )
@@ -349,6 +351,10 @@ pub(crate) struct LoopOpts {
     pub raw_task_prompt: String,
     pub enable_tools: bool,
     pub allow_subagents: bool,
+    /// When true, include `spawn_agent` in the declared tool list even in workers so parent and
+    /// all workers share 100% byte-identical tool schemas in RadixAttention (Lab Job 37 P1-2);
+    /// runtime execution still guards `spawn_agent` strictly via `allow_subagents`.
+    pub shared_tool_schema: bool,
     pub gate: GateConfig,
     pub verifier: VerifierConfig,
     pub max_turns: u64,
@@ -356,6 +362,8 @@ pub(crate) struct LoopOpts {
     pub view: LiveView,
     pub sem: Arc<Semaphore>,
     pub run_id: String,
+    /// Stable session identifier sent via `X-Session-ID` for KV replica affinity (Lab Job 37 P1-4).
+    pub session_id: String,
     pub workspace: PathBuf,
 }
 
@@ -410,7 +418,11 @@ pub(crate) fn run_loop_on_messages<'a>(
     known_input_tokens: &'a mut u64,
 ) -> Pin<Box<dyn Future<Output = Result<LoopOutcome>> + Send + 'a>> {
     Box::pin(async move {
-    let tools = if opts.enable_tools { tool_definitions(opts.allow_subagents) } else { vec![] };
+    let tools = if opts.enable_tools {
+        tool_definitions(opts.allow_subagents || opts.shared_tool_schema)
+    } else {
+        vec![]
+    };
 
     let mut total_usage = TokenUsage::default();
     let mut orch = OrchestrationStats::default();
@@ -434,17 +446,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         turns = turn;
         let mut compacted_before_turn = false;
 
-        // Enforce live image working-set cap (>8 PNGs or >20% window -> keep 3 newest).
-        let folded_imgs = enforce_image_working_set(messages, effective_ctx_window);
-        if folded_imgs > 0 {
-            *known_input_tokens = estimate_messages_tokens(messages, &tools);
-            compacted_before_turn = true;
-            prev_prefix_tokens = None;
-        }
-
-        // Proactive context management: stay 100% append-only below 78% of context window
-        // (preserving 99-100% RadixAttention KV cache), then run H1 P-T4 Stage-1 prune/reasoning trim
-        // or Stage-2 model-written <state_snapshot> with post-compact reattachment.
+        // Strictly append-only below 78% of context window (Lab Job 37 P0-4/P0-5):
+        // NEVER fold images in-place between compactions; let Stage-2 compaction with a
+        // 30K-60K verbatim token tail handle both history & excess image folding in one clean event.
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
         if est_before >= proactive_threshold && messages.len() > 6 {
@@ -471,6 +475,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         let turn_started = Instant::now();
         opts.view.on_turn_start(&opts.agent_label, turn);
         let thinking_override = turn_guard.take_next_thinking_override();
+        let max_tokens_override = turn_guard
+            .take_next_max_tokens_override()
+            .map(|cap| cap.min(client.config.max_tokens));
         let mut emergency_attempts = 0usize;
         let mut tried_media_degrade = false;
         let turn_result = loop {
@@ -485,8 +492,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                 context_window_override: Some(effective_ctx_window),
                 overrides: RequestOverrides {
                     thinking_override,
+                    max_tokens_override,
                     ..RequestOverrides::default()
                 },
+                session_id: Some(opts.session_id.clone()),
                 replay_after_deltas: true,
                 ..StreamTurnOpts::default()
             };
@@ -664,6 +673,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             keep_assistant_turn,
             user_nudge,
             next_turn_thinking_override,
+            next_turn_max_tokens_override,
             kind,
         } = recovery
         {
@@ -673,6 +683,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 "turn": turn,
                 "kind": kind,
                 "next_effort": next_turn_thinking_override.map(|t| t.as_str()),
+                "next_max_tokens": next_turn_max_tokens_override,
             }));
             if keep_assistant_turn {
                 final_answer = result.content.clone();
@@ -1143,6 +1154,7 @@ async fn execute_spawn_agent(
         let sem_c = sem.clone();
         let view_c = view.clone();
         let rid = format!("{run_id}-{id}-{}", utc_ms() % 100_000);
+        let parent_session_id = run_id.to_string();
         let ws = workspace.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem_c.acquire_owned().await.expect("semaphore open");
@@ -1153,8 +1165,9 @@ async fn execute_spawn_agent(
             };
             let log_path = sub_log.path().display().to_string();
             sub_log.record_meta(&rid, &ws, &c.config, false, &role);
-            let sys = build_worker_system_prompt(&id, &role);
-            let worker_prompt = build_initial_user_message(&ws, true, &prompt);
+            // P1-2: byte-identical worker system prompt + shared tool schema; identity sits in tail.
+            let sys = build_worker_system_prompt();
+            let worker_prompt = build_worker_initial_user_message(&ws, &id, &role, &prompt);
             let started = Instant::now();
             match run_loop(
                 &c,
@@ -1166,6 +1179,7 @@ async fn execute_spawn_agent(
                     raw_task_prompt: prompt,
                     enable_tools: true,
                     allow_subagents: false,
+                    shared_tool_schema: true,
                     gate: GateConfig::disabled(),
                     verifier: VerifierConfig::disabled(),
                     max_turns,
@@ -1173,6 +1187,7 @@ async fn execute_spawn_agent(
                     view: view_c.clone(),
                     sem: Arc::new(Semaphore::new(1)),
                     run_id: rid,
+                    session_id: parent_session_id,
                     workspace: ws,
                 },
             )
@@ -1299,7 +1314,7 @@ mod tests {
         raw
     }
 
-    async fn read_body(stream: &mut tokio::net::TcpStream) -> Value {
+    async fn read_request_headers_and_body(stream: &mut tokio::net::TcpStream) -> (String, Value) {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
         let header_end = loop {
@@ -1324,7 +1339,11 @@ mod tests {
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        serde_json::from_slice(&buf[header_end..header_end + cl]).unwrap()
+        (headers, serde_json::from_slice(&buf[header_end..header_end + cl]).unwrap())
+    }
+
+    async fn read_body(stream: &mut tokio::net::TcpStream) -> Value {
+        read_request_headers_and_body(stream).await.1
     }
 
     async fn send_sse(stream: &mut tokio::net::TcpStream, body: &str) {
@@ -1470,7 +1489,12 @@ mod tests {
         let server = tokio::spawn(async move {
             // 1. Orchestrator spawns 2 parallel workers in one batched spawn_agent call
             let (mut s, _) = listener.accept().await.unwrap();
-            let _ = read_body(&mut s).await;
+            let (hdr_parent, req_parent) = read_request_headers_and_body(&mut s).await;
+            assert!(
+                hdr_parent.to_ascii_lowercase().contains("x-session-id: swarm-test"),
+                "P1-4: parent request must send X-Session-ID header: {hdr_parent}"
+            );
+            let parent_tools = req_parent["tools"].clone();
             send_sse(
                 &mut s,
                 concat!(
@@ -1482,12 +1506,20 @@ mod tests {
             )
             .await;
 
-            // 2 & 3. Two worker requests arrive (in any order)
+            // 2 & 3. Two worker requests arrive (in any order) — verify P1-2 shared prefix + P1-4 X-Session-ID!
+            let mut worker_sys_prompts: Vec<String> = Vec::new();
             for _ in 0..2 {
                 let (mut sw, _) = listener.accept().await.unwrap();
-                let body = read_body(&mut sw).await;
-                let sys = body["messages"][0]["content"].as_str().unwrap_or("");
-                let reply = if sys.contains("`w1`") { "rain module ok" } else { "neon module ok" };
+                let (hdr_w, body) = read_request_headers_and_body(&mut sw).await;
+                assert!(
+                    hdr_w.to_ascii_lowercase().contains("x-session-id: swarm-test"),
+                    "P1-4: worker must inherit parent X-Session-ID for replica affinity: {hdr_w}"
+                );
+                assert_eq!(body["tools"], parent_tools, "P1-2: workers MUST share byte-identical tool schema with parent");
+                let sys = body["messages"][0]["content"].as_str().unwrap_or("").to_string();
+                worker_sys_prompts.push(sys);
+                let user_msg = body["messages"][1]["content"].as_str().unwrap_or("");
+                let reply = if user_msg.contains("id=\"w1\"") { "rain module ok" } else { "neon module ok" };
                 let sse = format!(
                     "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
                      data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":40,\"completion_tokens\":5}}}}\n\n\
@@ -1495,6 +1527,10 @@ mod tests {
                 );
                 send_sse(&mut sw, &sse).await;
             }
+            assert_eq!(
+                worker_sys_prompts[0], worker_sys_prompts[1],
+                "P1-2: all parallel workers MUST share byte-identical system prompt"
+            );
 
             // 4. Orchestrator final turn after receiving both worker summaries
             let (mut sf, _) = listener.accept().await.unwrap();
@@ -2110,7 +2146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thinking_spiral_steps_down_effort_to_low_and_recovers_without_blind_replay() {
+    async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_only_nudge() {
         let dir = std::env::temp_dir().join(format!("alex-loop-spiral-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
@@ -2123,6 +2159,7 @@ mod tests {
             let (mut s, _) = listener.accept().await.unwrap();
             let req1 = read_body(&mut s).await;
             assert_eq!(req1["chat_template_kwargs"]["reasoning_effort"], "high");
+            let base_max_tokens = req1["max_tokens"].as_u64().unwrap();
             send_sse(
                 &mut s,
                 concat!(
@@ -2133,10 +2170,19 @@ mod tests {
             )
             .await;
 
-            // Turn 2: MUST NOT replay identical prompt! Must step down effort to "low" AND inject <turn_recovery>!
+            // Turn 2 (P0-3): MUST hold reasoning_effort="high" constant (zero KV prefix bust!),
+            // cap max_tokens to <= SPIRAL_RECOVERY_MAX_TOKENS, and append <turn_recovery>!
             let (mut s, _) = listener.accept().await.unwrap();
             let req2 = read_body(&mut s).await;
-            assert_eq!(req2["chat_template_kwargs"]["reasoning_effort"], "low", "must step down effort on recovery turn");
+            assert_eq!(
+                req2["chat_template_kwargs"]["reasoning_effort"], "high",
+                "P0-3: header reasoning_effort MUST stay constant on spiral recovery"
+            );
+            let rec_max_tokens = req2["max_tokens"].as_u64().unwrap();
+            assert!(
+                rec_max_tokens <= crate::turn_guard::SPIRAL_RECOVERY_MAX_TOKENS as u64,
+                "expected capped recovery max_tokens, got {rec_max_tokens}"
+            );
             let last_msg = req2["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             assert!(last_msg.contains("<turn_recovery kind=\"thinking_spiral\""), "{last_msg}");
             send_sse(
@@ -2148,10 +2194,14 @@ mod tests {
             )
             .await;
 
-            // Turn 3: effort restores to "high" cleanly after recovery turn!
+            // Turn 3: effort stays "high" AND normal max_tokens budget restores cleanly after recovery!
             let (mut s, _) = listener.accept().await.unwrap();
             let req3 = read_body(&mut s).await;
-            assert_eq!(req3["chat_template_kwargs"]["reasoning_effort"], "high", "must restore base effort after recovery");
+            assert_eq!(req3["chat_template_kwargs"]["reasoning_effort"], "high");
+            assert!(
+                req3["max_tokens"].as_u64().unwrap() > rec_max_tokens || base_max_tokens <= rec_max_tokens,
+                "normal max_tokens should restore after recovery turn"
+            );
             send_sse(
                 &mut s,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered from spiral.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
@@ -2449,6 +2499,93 @@ mod tests {
         assert_eq!(report.verifier_calls, 0);
         assert_eq!(report.verifier_rejects, 0);
         assert_eq!(report.verifier_status, "skipped_low_headroom");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn images_remain_append_only_below_compaction_threshold_without_mid_run_folding() {
+        // Lab Job 37 P0-4: loading 9 PNGs below the 78% compaction threshold MUST NOT fold older
+        // PNGs in place mid-run (keeping every prior message byte-identical for RadixAttention).
+        let dir = std::env::temp_dir().join(format!("alex-loop-p04-pngs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        for i in 1..=9 {
+            std::fs::write(ws.join(format!("shot{i}.png")), minimal_png(64, 64)).unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut prev_msgs: Vec<Value> = Vec::new();
+            for i in 1..=9 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_body(&mut s).await;
+                let msgs = req["messages"].as_array().unwrap();
+                if !prev_msgs.is_empty() {
+                    assert_eq!(
+                        &msgs[..prev_msgs.len()],
+                        &prev_msgs[..],
+                        "P0-4: history prefix mutated mid-run on PNG turn {i}!"
+                    );
+                }
+                prev_msgs = msgs.clone();
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"v{i}\",\"type\":\"function\",\"function\":{{\"name\":\"view_image\",\"arguments\":\"{{\\\"path\\\":\\\"shot{i}.png\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":10,\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\n\
+                     data: [DONE]\n\n",
+                    200 * i,
+                    200 * (i - 1)
+                );
+                send_sse(&mut s, &sse).await;
+            }
+
+            // Turn 10: all 9 PNGs are still intact in history (zero mid-run folding!).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req10 = read_body(&mut s).await;
+            let msgs10 = req10["messages"].as_array().unwrap();
+            assert_eq!(&msgs10[..prev_msgs.len()], &prev_msgs[..], "P0-4: turn 10 prefix must remain byte-identical");
+            let serialized = serde_json::to_string(&req10).unwrap();
+            assert_eq!(
+                serialized.matches("data:image/png;base64,").count(),
+                9,
+                "P0-4: all 9 PNGs must remain unfolded below 78% threshold"
+            );
+            assert!(!serialized.contains("folded to stay within image working-set cap"));
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"All 9 shots inspected append-only.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":1800}}}\n\n\
+                 data: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test-key".into());
+        let report = run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            run_id: "p04-append-only".into(),
+            prompt: "Inspect 9 shots".into(),
+            system_prompt: None,
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            visual_verifier: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 12,
+            max_parallel: 2,
+            view_mode: ViewMode::Quiet,
+        })
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.turn_latencies.iter().all(|t| !t.compacted_before_turn));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
