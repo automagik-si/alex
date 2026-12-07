@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Neutral Terminal-Bench 4 (Harbor 0.28+) job summarizer & SHA-256 receipt builder.
+"""Neutral Terminal-Bench 4 (Harbor 0.28+) job summarizer, Feature Audit & Alexandria receipt builder.
 
-Reads a Harbor job directory (e.g. `~/jobs/tb4-full-nvfp4/run1`) and reports:
-- Task resolve rate (`reward >= 1.0`), errored / environment-blocked count, and runnable resolve rate
-- Harness telemetry aggregates: KV cache hit rate, `kv_thrash_turns`, edit match/failure stats,
-  exit/cap reasons, turns, wall-clock P50/P95, and token totals
-- Deterministic SHA-256 receipt digest over trial results, reports, and ATIF trajectories
+Reads one or more Harbor job directories and reports:
+- Task resolve rate (`reward >= 1.0`), environment errors, and evaluated resolve rate
+- Harness telemetry aggregates: KV cache hit rate, `kv_thrash_turns`, edit tiers, time split,
+  retry incidents, recoveries, and token totals
+- `--audit`: Feature Utilization Matrix (every tool/feature's adoption, success rate, wall time,
+  and pass-rate correlation) + 4-Layer Root-Cause Classification (`L1_INFRA_ENV`,
+  `L2_INFERENCE_ENGINE`, `L3_HARNESS_MECHANICS`, `L4_MODEL_CAPABILITY`)
+- `--alexandria-receipt <path>`: Neutral, framing-compliant JSON receipt ready to contribute to
+  `automagik-si/alexandria` (`intelligence-score/alex-bench.json`)
 
 Usage:
-    python3 benchmarks/harbor/summarize_tb4.py /path/to/job_dir [--json /path/to/receipt.json]
+    python3 benchmarks/harbor/summarize_tb4.py /path/to/job_dir [--audit] [--json out.json] [--alexandria-receipt rec.json]
 """
 
 from __future__ import annotations
@@ -17,7 +21,9 @@ import argparse
 import hashlib
 import json
 import statistics
+import subprocess
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,19 +44,148 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def summarize_job(job_dir: Path) -> dict[str, Any]:
+def _find_session_jsonl(trial_dir: Path) -> Path | None:
+    direct = trial_dir / "agent" / "alex-session.jsonl"
+    if direct.is_file():
+        return direct
+    cands = sorted((trial_dir / "agent").glob("sessions/**/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return cands[0] if cands else None
+
+
+def _analyze_session_features(sess_path: Path | None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "tools": {},
+        "edit_match_kinds": Counter(),
+        "edit_error_classes": Counter(),
+        "events": Counter(),
+        "thrash_causes": Counter(),
+        "inline_png_turns": 0,
+        "pty_used": False,
+        "last_10_tools_ok": 0,
+        "last_10_tools_total": 0,
+    }
+    if not sess_path or not sess_path.is_file():
+        return out
+
+    tool_rows: list[dict[str, Any]] = []
+    for raw in sess_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        t = r.get("type")
+        if t:
+            out["events"][str(t)] += 1
+        if t == "message":
+            kv = r.get("kv_cache") or {}
+            if kv.get("inline_images"):
+                out["inline_png_turns"] += 1
+            if kv.get("kv_thrash"):
+                cause = (
+                    "prefix_mutated"
+                    if kv.get("prefix_mutated")
+                    else ("header_changed" if kv.get("header_changed") else "server_or_eviction")
+                )
+                out["thrash_causes"][cause] += 1
+            for blk in (r.get("message") or {}).get("content") or []:
+                if isinstance(blk, dict) and blk.get("type") == "toolCall":
+                    name = blk.get("name")
+                    args = blk.get("arguments") or {}
+                    if name == "bash_input" or (name == "bash" and isinstance(args, dict) and (args.get("pty") or args.get("background"))):
+                        out["pty_used"] = True
+        elif t == "tool_result":
+            tool_rows.append(r)
+            name = str(r.get("name") or "unknown")
+            st = out["tools"].setdefault(name, {"calls": 0, "ok": 0, "errors": 0, "timeouts": 0, "wall_ms": 0})
+            st["calls"] += 1
+            if r.get("ok"):
+                st["ok"] += 1
+            else:
+                st["errors"] += 1
+            if r.get("timed_out"):
+                st["timeouts"] += 1
+            if isinstance(r.get("wall_ms"), int):
+                st["wall_ms"] += r["wall_ms"]
+            if name == "edit":
+                if r.get("ok"):
+                    out["edit_match_kinds"][str(r.get("match_kind") or "unknown")] += 1
+                else:
+                    out["edit_error_classes"][str(r.get("error_class") or "other")] += 1
+
+    tail = tool_rows[-10:]
+    out["last_10_tools_total"] = len(tail)
+    out["last_10_tools_ok"] = sum(1 for r in tail if r.get("ok"))
+    return out
+
+
+def _classify_failure_layer(trial: dict[str, Any], rep: dict[str, Any], feat: dict[str, Any]) -> tuple[str, str]:
+    if trial["passed"]:
+        return ("PASS", "verified reward >= 1.0")
+
+    exc = trial.get("exception_type")
+    status = trial.get("status") or "unknown"
+    inc = rep.get("incident_stats") or {}
+    if exc or status in ("exception", "llm_error") or int(inc.get("fatal_incidents") or 0) > 0:
+        reason = f"exception={exc}" if exc else f"status={status} fatal_incidents={inc.get('fatal_incidents', 0)}"
+        return ("L1_INFRA_ENV", reason)
+
+    thrash = int(trial.get("kv_thrash_turns") or 0)
+    kv_hit = trial.get("kv_cache_hit_pct")
+    tc = feat["thrash_causes"]
+    prefix_mut = int(tc.get("prefix_mutated", 0))
+    header_chg = int(tc.get("header_changed", 0))
+    server_thrash = int(tc.get("server_or_eviction", 0))
+
+    if prefix_mut > 0:
+        return ("L3_HARNESS_MECHANICS", f"client prefix_mutated={prefix_mut}")
+
+    if thrash >= 10 and isinstance(kv_hit, (int, float)) and kv_hit < 85.0 and prefix_mut == 0 and header_chg == 0:
+        return ("L2_INFERENCE_ENGINE", f"kv_hit={kv_hit:.1f}% server_thrash={server_thrash or thrash}")
+
+    es = rep.get("edit_stats") or {}
+    edit_att = int(es.get("attempts") or 0)
+    edit_fail = int(es.get("failed") or 0)
+    bash_timeouts = int((feat["tools"].get("bash") or {}).get("timeouts") or 0)
+
+    if status in ("spiral_exhausted", "empty_turn_exhausted", "length_resume_exhausted"):
+        return ("L3_HARNESS_MECHANICS", f"recovery_cap={status}")
+    if edit_att >= 5 and (edit_fail / edit_att) > 0.20:
+        return ("L3_HARNESS_MECHANICS", f"high edit fail rate {edit_fail}/{edit_att}")
+    if bash_timeouts >= 3:
+        return ("L3_HARNESS_MECHANICS", f"bash_timeouts={bash_timeouts}")
+    if status == "max_turns_reached":
+        tail_ok = feat["last_10_tools_ok"]
+        tail_tot = feat["last_10_tools_total"]
+        if tail_tot >= 5 and tail_ok >= 7:
+            return ("L3_OR_L4_TURN_CAP", f"max_turns_reached while active ({tail_ok}/{tail_tot} tail tools ok)")
+        return ("L4_MODEL_CAPABILITY", f"max_turns_reached ({tail_ok}/{tail_tot} tail tools ok)")
+
+    return ("L4_MODEL_CAPABILITY", f"clean run (status={status}, kv={kv_hit}%, edit_fail={edit_fail}/{edit_att})")
+
+
+def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[str, Any]:
     trials: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
     cap_counts: Counter[str] = Counter()
     exc_counts: Counter[str] = Counter()
     edit_totals: Counter[str] = Counter()
+    edit_match_kinds: Counter[str] = Counter()
+    edit_error_classes: Counter[str] = Counter()
     incident_totals: Counter[str] = Counter()
     incident_by_kind: Counter[str] = Counter()
     time_totals: Counter[str] = Counter()
     recovery_totals: Counter[str] = Counter()
+    layer_counts: Counter[str] = Counter()
+    thrash_cause_totals: Counter[str] = Counter()
+    feature_usage: dict[str, dict[str, Any]] = {}
     kv_hits: list[float] = []
     wall_secs: list[float] = []
     turns_list: list[int] = []
+    models_seen: Counter[str] = Counter()
+    thinking_seen: Counter[str] = Counter()
     total_prompt = 0
     total_cached = 0
     total_completion = 0
@@ -59,91 +194,119 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
     atif_count = 0
     receipt_manifest: list[tuple[str, str]] = []
 
-    for trial_dir in sorted(p for p in job_dir.iterdir() if p.is_dir()):
-        res_path = trial_dir / "result.json"
-        if not res_path.is_file():
+    def bump_feature(name: str, *, calls: int, ok: int, errors: int, timeouts: int, wall_ms: int, passed: bool) -> None:
+        row = feature_usage.setdefault(
+            name,
+            {"trials_used": 0, "trials_passed": 0, "calls": 0, "ok": 0, "errors": 0, "timeouts": 0, "wall_ms": 0},
+        )
+        row["trials_used"] += 1
+        if passed:
+            row["trials_passed"] += 1
+        row["calls"] += calls
+        row["ok"] += ok
+        row["errors"] += errors
+        row["timeouts"] += timeouts
+        row["wall_ms"] += wall_ms
+
+    for job_dir in job_dirs:
+        if not job_dir.is_dir():
             continue
-        res = json.loads(res_path.read_text(encoding="utf-8"))
-        receipt_manifest.append((f"{trial_dir.name}/result.json", _sha256_file(res_path)))
+        prefix = f"{job_dir.name}/" if len(job_dirs) > 1 else ""
+        for trial_dir in sorted(p for p in job_dir.iterdir() if p.is_dir()):
+            res_path = trial_dir / "result.json"
+            if not res_path.is_file():
+                continue
+            res = json.loads(res_path.read_text(encoding="utf-8"))
+            receipt_manifest.append((f"{prefix}{trial_dir.name}/result.json", _sha256_file(res_path)))
 
-        rep_path = trial_dir / "agent" / "alex-report.json"
-        rep: dict[str, Any] = {}
-        if rep_path.is_file():
-            rep = json.loads(rep_path.read_text(encoding="utf-8"))
-            receipt_manifest.append((f"{trial_dir.name}/agent/alex-report.json", _sha256_file(rep_path)))
+            rep_path = trial_dir / "agent" / "alex-report.json"
+            rep: dict[str, Any] = {}
+            if rep_path.is_file():
+                rep = json.loads(rep_path.read_text(encoding="utf-8"))
+                receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/alex-report.json", _sha256_file(rep_path)))
 
-        traj_path = trial_dir / "agent" / "trajectory.json"
-        has_atif = traj_path.is_file()
-        if has_atif:
-            atif_count += 1
-            receipt_manifest.append((f"{trial_dir.name}/agent/trajectory.json", _sha256_file(traj_path)))
+            traj_path = trial_dir / "agent" / "trajectory.json"
+            has_atif = traj_path.is_file()
+            if has_atif:
+                atif_count += 1
+                receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/trajectory.json", _sha256_file(traj_path)))
 
-        rewards = (res.get("verifier_result") or {}).get("rewards") or {}
-        reward_val = rewards.get("reward")
-        passed = isinstance(reward_val, (int, float)) and reward_val >= 1.0
+            if rep.get("model"):
+                models_seen[str(rep["model"])] += 1
+            if rep.get("thinking"):
+                thinking_seen[str(rep["thinking"])] += 1
 
-        exc_info = res.get("exception_info") or {}
-        exc_type = exc_info.get("exception_type") if isinstance(exc_info, dict) else None
-        if exc_type:
-            exc_counts[str(exc_type)] += 1
+            rewards = (res.get("verifier_result") or {}).get("rewards") or {}
+            reward_val = rewards.get("reward")
+            passed = isinstance(reward_val, (int, float)) and reward_val >= 1.0
 
-        st = str(rep.get("status") or ("exception" if exc_type else "unknown"))
-        status_counts[st] += 1
-        cap = rep.get("cap_exit_reason")
-        if cap:
-            cap_counts[str(cap)] += 1
+            exc_info = res.get("exception_info") or {}
+            exc_type = exc_info.get("exception_type") if isinstance(exc_info, dict) else None
+            if exc_type:
+                exc_counts[str(exc_type)] += 1
 
-        kv = rep.get("kv_cache_hit_pct")
-        if isinstance(kv, (int, float)):
-            kv_hits.append(float(kv))
-        thrash = rep.get("kv_thrash_turns")
-        if isinstance(thrash, int):
-            total_thrash_turns += thrash
+            st = str(rep.get("status") or ("exception" if exc_type else "unknown"))
+            status_counts[st] += 1
+            cap = rep.get("cap_exit_reason")
+            if cap:
+                cap_counts[str(cap)] += 1
 
-        wall_ms = rep.get("wall_ms")
-        if isinstance(wall_ms, (int, float)):
-            wall_secs.append(float(wall_ms) / 1000.0)
-        turns = rep.get("turns")
-        if isinstance(turns, int):
-            turns_list.append(turns)
+            kv = rep.get("kv_cache_hit_pct")
+            if isinstance(kv, (int, float)):
+                kv_hits.append(float(kv))
+            thrash = rep.get("kv_thrash_turns")
+            if isinstance(thrash, int):
+                total_thrash_turns += thrash
 
-        usage = rep.get("usage") or {}
-        total_prompt += int(usage.get("prompt_tokens") or 0)
-        total_cached += int(usage.get("cached_tokens") or 0)
-        total_completion += int(usage.get("completion_tokens") or 0)
-        total_reasoning += int(usage.get("reasoning_tokens") or 0)
+            wall_ms = rep.get("wall_ms")
+            if isinstance(wall_ms, (int, float)):
+                wall_secs.append(float(wall_ms) / 1000.0)
+            turns = rep.get("turns")
+            if isinstance(turns, int):
+                turns_list.append(turns)
 
-        es = rep.get("edit_stats")
-        if isinstance(es, dict):
-            for k, v in es.items():
-                if isinstance(v, int):
-                    edit_totals[k] += v
+            usage = rep.get("usage") or {}
+            total_prompt += int(usage.get("prompt_tokens") or 0)
+            total_cached += int(usage.get("cached_tokens") or 0)
+            total_completion += int(usage.get("completion_tokens") or 0)
+            total_reasoning += int(usage.get("reasoning_tokens") or 0)
 
-        tb = rep.get("time_breakdown")
-        if isinstance(tb, dict):
-            for k, v in tb.items():
-                if isinstance(v, int):
-                    time_totals[k] += v
+            es = rep.get("edit_stats")
+            if isinstance(es, dict):
+                for k in ("attempts", "succeeded", "failed"):
+                    if isinstance(es.get(k), int):
+                        edit_totals[k] += es[k]
+                for k, v in (es.get("by_match_kind") or {}).items():
+                    if isinstance(v, int):
+                        edit_match_kinds[k] += v
+                for k, v in (es.get("by_error_class") or {}).items():
+                    if isinstance(v, int):
+                        edit_error_classes[k] += v
 
-        inc = rep.get("incident_stats")
-        if isinstance(inc, dict):
-            for k in ("total_retries", "recovered_turns", "fatal_incidents", "total_outage_ms"):
-                v = inc.get(k)
-                if isinstance(v, int):
-                    incident_totals[k] += v
-            for k, v in (inc.get("by_kind") or {}).items():
-                if isinstance(v, int):
-                    incident_by_kind[k] += v
+            tb = rep.get("time_breakdown")
+            if isinstance(tb, dict):
+                for k, v in tb.items():
+                    if isinstance(v, int):
+                        time_totals[k] += v
 
-        rec = rep.get("recovery_stats")
-        if isinstance(rec, dict):
-            for k, v in rec.items():
-                if isinstance(v, int):
-                    recovery_totals[k] += v
+            inc = rep.get("incident_stats")
+            if isinstance(inc, dict):
+                for k in ("total_retries", "recovered_turns", "fatal_incidents", "total_outage_ms"):
+                    v = inc.get(k)
+                    if isinstance(v, int):
+                        incident_totals[k] += v
+                for k, v in (inc.get("by_kind") or {}).items():
+                    if isinstance(v, int):
+                        incident_by_kind[k] += v
 
-        trials.append(
-            {
-                "trial": trial_dir.name,
+            rec = rep.get("recovery_stats")
+            if isinstance(rec, dict):
+                for k, v in rec.items():
+                    if isinstance(v, int):
+                        recovery_totals[k] += v
+
+            trial_row: dict[str, Any] = {
+                "trial": f"{prefix}{trial_dir.name}",
                 "task_name": res.get("task_name") or trial_dir.name,
                 "passed": passed,
                 "reward": reward_val,
@@ -156,7 +319,39 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
                 "kv_thrash_turns": thrash,
                 "has_atif": has_atif,
             }
-        )
+
+            if include_audit:
+                feat = _analyze_session_features(_find_session_jsonl(trial_dir))
+                thrash_cause_totals.update(feat["thrash_causes"])
+                for tname, tstat in feat["tools"].items():
+                    bump_feature(
+                        f"tool:{tname}",
+                        calls=tstat["calls"],
+                        ok=tstat["ok"],
+                        errors=tstat["errors"],
+                        timeouts=tstat["timeouts"],
+                        wall_ms=tstat["wall_ms"],
+                        passed=passed,
+                    )
+                if feat["pty_used"]:
+                    bump_feature("feature:pty_interactive", calls=1, ok=1, errors=0, timeouts=0, wall_ms=0, passed=passed)
+                for ev_name, label in (
+                    ("compaction", "feature:stage2_compaction"),
+                    ("turn_recovery", "feature:turn_recovery"),
+                    ("stuck_hint", "feature:stuck_hint"),
+                    ("verification_reminder", "feature:verification_reminder"),
+                    ("llm_retry_incident", "feature:retry_incident"),
+                ):
+                    cnt = int(feat["events"].get(ev_name, 0))
+                    if cnt > 0:
+                        bump_feature(label, calls=cnt, ok=cnt, errors=0, timeouts=0, wall_ms=0, passed=passed)
+
+                layer, layer_reason = _classify_failure_layer(trial_row, rep, feat)
+                layer_counts[layer] += 1
+                trial_row["root_cause_layer"] = layer
+                trial_row["root_cause_reason"] = layer_reason
+
+            trials.append(trial_row)
 
     manifest_hasher = hashlib.sha256()
     for rel, digest in sorted(receipt_manifest):
@@ -164,16 +359,14 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
 
     total = len(trials)
     passed_n = sum(1 for t in trials if t["passed"])
-    env_error_n = sum(
-        1
-        for t in trials
-        if t["exception_type"] and t["status"] == "exception"
-    )
+    env_error_n = sum(1 for t in trials if t["exception_type"] and t["status"] == "exception")
     evaluated_n = total - env_error_n
     weighted_kv = (100.0 * total_cached / total_prompt) if total_prompt > 0 else None
 
-    return {
-        "job_dir": str(job_dir.resolve()),
+    result: dict[str, Any] = {
+        "job_dirs": [str(d.resolve()) for d in job_dirs],
+        "models": dict(models_seen),
+        "reasoning_efforts": dict(thinking_seen),
         "total_trials": total,
         "passed": passed_n,
         "resolve_rate_pct": round(100.0 * passed_n / total, 2) if total else 0.0,
@@ -202,7 +395,11 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
         "status_counts": dict(status_counts),
         "cap_exit_reasons": dict(cap_counts),
         "exception_counts": dict(exc_counts),
-        "edit_stats_totals": dict(edit_totals),
+        "edit_stats_totals": {
+            **dict(edit_totals),
+            **({"by_match_kind": dict(edit_match_kinds)} if edit_match_kinds else {}),
+            **({"by_error_class": dict(edit_error_classes)} if edit_error_classes else {}),
+        },
         "time_breakdown_ms": dict(time_totals),
         "incident_stats_totals": {**dict(incident_totals), "by_kind": dict(incident_by_kind)} if incident_totals else {},
         "recovery_stats_totals": dict(recovery_totals),
@@ -210,19 +407,102 @@ def summarize_job(job_dir: Path) -> dict[str, Any]:
         "receipt_files_hashed": len(receipt_manifest),
         "trials": trials,
     }
+    if include_audit:
+        result["audit"] = {
+            "root_cause_layers": dict(layer_counts),
+            "kv_thrash_causes": dict(thrash_cause_totals),
+            "feature_utilization": dict(sorted(feature_usage.items())),
+        }
+    return result
+
+
+def _git_short_sha() -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_version: str) -> dict[str, Any]:
+    """Build a clean, neutral Alexandria `alex-bench.json` contribution receipt."""
+    edit = summary.get("edit_stats_totals") or {}
+    att = int(edit.get("attempts") or 0)
+    ok = int(edit.get("succeeded") or 0)
+    top_model = max((summary.get("models") or {}).items(), key=lambda kv: kv[1])[0] if summary.get("models") else "unknown"
+    top_effort = (
+        max((summary.get("reasoning_efforts") or {}).items(), key=lambda kv: kv[1])[0]
+        if summary.get("reasoning_efforts")
+        else "high"
+    )
+    return {
+        "schema_version": "2.0",
+        "pillar": "terminal_bench_4",
+        "evidence_tag": "live_verified",
+        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "dataset": dataset,
+        "harness": {
+            "name": "alex",
+            "repo": "https://github.com/automagik-si/alex",
+            "version": harness_version,
+            "commit": _git_short_sha(),
+        },
+        "model_alias": top_model,
+        "reasoning_effort": top_effort,
+        "results": {
+            "passed": summary["passed"],
+            "evaluated_trials": summary["evaluated_trials"],
+            "total_trials": summary["total_trials"],
+            "env_errors": summary["env_errors"],
+            "resolve_rate_pct": summary["resolve_rate_pct"],
+            "evaluated_resolve_rate_pct": summary["evaluated_resolve_rate_pct"],
+        },
+        "efficiency": {
+            "kv_cache_weighted_hit_pct": summary["kv_cache"]["weighted_hit_pct"],
+            "kv_thrash_turns": summary["kv_cache"]["total_thrash_turns"],
+            "edit_success_pct": round(100.0 * ok / att, 2) if att else None,
+            "wall_s_p50": summary["latency_and_turns"]["wall_s_p50"],
+            "turns_median": summary["latency_and_turns"]["turns_median"],
+            "tokens": summary["tokens"],
+            "time_breakdown_ms": summary["time_breakdown_ms"],
+        },
+        "provenance": {
+            "atif_trajectories": summary["atif_trajectories"],
+            "receipt_files_hashed": summary["receipt_files_hashed"],
+            "receipt_sha256": summary["receipt_sha256"],
+        },
+    }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Summarize a Harbor Terminal-Bench 4 job directory.")
-    parser.add_argument("job_dir", type=Path, help="Path to Harbor job directory")
-    parser.add_argument("--json", dest="json_out", type=Path, default=None, help="Optional JSON receipt output path")
+    parser = argparse.ArgumentParser(description="Summarize Harbor Terminal-Bench 4 job(s) with optional feature audit.")
+    parser.add_argument("job_dirs", nargs="+", type=Path, help="Path(s) to Harbor job directory")
+    parser.add_argument("--audit", action="store_true", help="Print Feature Utilization Matrix & 4-Layer root-cause audit")
+    parser.add_argument("--json", dest="json_out", type=Path, default=None, help="Optional full JSON summary output path")
+    parser.add_argument(
+        "--alexandria-receipt",
+        dest="alexandria_out",
+        type=Path,
+        default=None,
+        help="Optional neutral Alexandria alex-bench.json receipt output path",
+    )
+    parser.add_argument("--dataset", default="terminal-bench/terminal-bench@4", help="Dataset identifier for receipt")
+    parser.add_argument("--harness-version", default="0.5.0", help="Alex harness version for receipt")
     args = parser.parse_args()
 
-    summary = summarize_job(args.job_dir)
+    summary = summarize_jobs(args.job_dirs, include_audit=args.audit)
     if args.json_out:
         args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if args.alexandria_out:
+        receipt = build_alexandria_receipt(summary, dataset=args.dataset, harness_version=args.harness_version)
+        args.alexandria_out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
-    print(f"Job:             {summary['job_dir']}")
+    print(f"Jobs:            {', '.join(summary['job_dirs'])}")
     print(
         f"Score:           {summary['passed']}/{summary['total_trials']} "
         f"({summary['resolve_rate_pct']:.2f}%)"
@@ -272,13 +552,32 @@ def main() -> None:
         f"ATIF / Receipt:  {summary['atif_trajectories']}/{summary['total_trials']} ATIF | "
         f"sha256={summary['receipt_sha256']} ({summary['receipt_files_hashed']} files)"
     )
+
+    if args.audit and "audit" in summary:
+        aud = summary["audit"]
+        print("\n4-Layer Root-Cause Attribution:")
+        for k, v in sorted(aud["root_cause_layers"].items()):
+            print(f"  {k:26s} {v}")
+        if aud["kv_thrash_causes"]:
+            print(f"KV Thrash Causes: {aud['kv_thrash_causes']}")
+        print("\nFeature Utilization Matrix:")
+        print(f"  {'Feature':30s} {'Trials':>7s} {'Calls':>7s} {'OK%':>7s} {'Timeouts':>8s} {'Wall(s)':>9s}")
+        for fname, fstat in aud["feature_utilization"].items():
+            calls = fstat["calls"]
+            ok_pct = (100.0 * fstat["ok"] / calls) if calls else 0.0
+            print(
+                f"  {fname:30s} {fstat['trials_used']:>7d} {calls:>7d} {ok_pct:>6.1f}% "
+                f"{fstat['timeouts']:>8d} {fstat['wall_ms']/1000.0:>9.1f}"
+            )
+
     print("\nPer-trial breakdown:")
     for t in summary["trials"]:
         mark = "PASS" if t["passed"] else ("ENV!" if t["exception_type"] else "FAIL")
+        extra = f" [{t['root_cause_layer']}: {t['root_cause_reason']}]" if "root_cause_layer" in t else ""
         print(
             f"  [{mark}] {t['task_name']:42s} status={t['status']:18s} "
             f"turns={str(t['turns']):>4s} wall={str(t['wall_s']):>6s}s "
-            f"kv={str(t['kv_cache_hit_pct']):>6s}% thrash={t['kv_thrash_turns']}"
+            f"kv={str(t['kv_cache_hit_pct']):>6s}% thrash={t['kv_thrash_turns']}{extra}"
         )
 
 
