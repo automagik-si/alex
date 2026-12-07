@@ -613,7 +613,14 @@ pub(crate) fn run_loop_on_messages<'a>(
             kv_thrash_turns += 1;
         }
         if result.usage.prompt_tokens > 0 {
-            let next_prefix = result.usage.prompt_tokens.saturating_add(result.usage.completion_tokens);
+            // Exclude internal `reasoning_tokens` from next-turn prompt size estimates: chat templates
+            // strip prior `<think>` blocks on subsequent turns, so counting 30K+ reasoning tokens would
+            // prematurely fire proactive 78% compaction and inflate `prev_prefix_tokens`.
+            let visible_completion = result
+                .usage
+                .completion_tokens
+                .saturating_sub(result.usage.reasoning_tokens);
+            let next_prefix = result.usage.prompt_tokens.saturating_add(visible_completion);
             *known_input_tokens = next_prefix;
             prev_prefix_tokens = Some(next_prefix);
         }
@@ -681,38 +688,6 @@ pub(crate) fn run_loop_on_messages<'a>(
                 final_reasoning = result.reasoning_content.clone();
             }
             status = exhausted_status.to_string();
-            // P1-5: Non-blocking `verified_after_last_edit` reminder for hidden-verifier benchmarks
-            // (e.g. Terminal-Bench / SWE-bench where `--check-cmd` is not passed). Never blocks or loops:
-            // fires at most once per unique edit epoch (capped at 2 per run) and preserves KV prefix.
-            if opts.verify_after_edit
-                && opts.enable_tools
-                && !gate.config.enabled
-                && unverified_edit_epoch > last_verified_epoch
-                && unverified_edit_epoch > last_reminded_epoch
-                && verification_reminders_sent < 2
-                && turn < opts.max_turns
-            {
-                last_reminded_epoch = unverified_edit_epoch;
-                verification_reminders_sent += 1;
-                log.write_record(&json!({
-                    "type": "verification_reminder",
-                    "ts_utc_ms": utc_ms(),
-                    "turn": turn,
-                    "edit_epoch": unverified_edit_epoch,
-                    "attempt": verification_reminders_sent,
-                }));
-                let msg = format_user_turn_with_context(
-                    &[format!(
-                        "<verification_reminder attempt=\"{verification_reminders_sent}/2\">\n\
-                         Workspace files were modified without a subsequent passing `bash` verification (`exit_code=0`).\n\
-                         </verification_reminder>"
-                    )],
-                    "Before concluding, run a decisive end-to-end verification command checking every requirement, output path, format, and edge case in the task. If no runtime check applies, inspect the final outputs on disk and then conclude.",
-                );
-                messages.push(ChatMessage::user_text(msg));
-                continue;
-            }
-
             break;
         }
 
@@ -738,6 +713,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 messages.push(result.into_assistant_message());
             } else if result.usage.prompt_tokens > 0 {
                 // Discarded assistant turn did not enter `messages`; keep only the prior prompt prefix.
+                *known_input_tokens = result.usage.prompt_tokens;
                 prev_prefix_tokens = Some(result.usage.prompt_tokens);
             }
             messages.push(ChatMessage::user_text(user_nudge));
@@ -2343,18 +2319,18 @@ mod tests {
             )
             .await;
 
-            // Turn 2 (P0-3): MUST hold reasoning_effort="high" constant (zero KV prefix bust!),
-            // cap max_tokens to <= SPIRAL_RECOVERY_MAX_TOKENS, and append <turn_recovery>!
+            // Turn 2 (Attempt 1): MUST hold reasoning_effort="high" constant (zero KV prefix bust!),
+            // keep full max_tokens budget (never choke mid-thought!), and append <turn_recovery>!
             let (mut s, _) = listener.accept().await.unwrap();
             let req2 = read_body(&mut s).await;
             assert_eq!(
                 req2["chat_template_kwargs"]["reasoning_effort"], "high",
-                "P0-3: header reasoning_effort MUST stay constant on spiral recovery"
+                "Attempt 1 spiral recovery MUST keep header reasoning_effort constant for KV reuse"
             );
             let rec_max_tokens = req2["max_tokens"].as_u64().unwrap();
-            assert!(
-                rec_max_tokens <= crate::turn_guard::SPIRAL_RECOVERY_MAX_TOKENS as u64,
-                "expected capped recovery max_tokens, got {rec_max_tokens}"
+            assert_eq!(
+                rec_max_tokens, base_max_tokens,
+                "spiral recovery must not choke max_tokens below normal budget ({rec_max_tokens} vs {base_max_tokens})"
             );
             let last_msg = req2["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
             assert!(last_msg.contains("<turn_recovery kind=\"thinking_spiral\""), "{last_msg}");
@@ -2367,14 +2343,11 @@ mod tests {
             )
             .await;
 
-            // Turn 3: effort stays "high" AND normal max_tokens budget restores cleanly after recovery!
+            // Turn 3: effort stays "high" AND normal max_tokens budget stays intact!
             let (mut s, _) = listener.accept().await.unwrap();
             let req3 = read_body(&mut s).await;
             assert_eq!(req3["chat_template_kwargs"]["reasoning_effort"], "high");
-            assert!(
-                req3["max_tokens"].as_u64().unwrap() > rec_max_tokens || base_max_tokens <= rec_max_tokens,
-                "normal max_tokens should restore after recovery turn"
-            );
+            assert_eq!(req3["max_tokens"].as_u64().unwrap(), base_max_tokens);
             send_sse(
                 &mut s,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered from spiral.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
