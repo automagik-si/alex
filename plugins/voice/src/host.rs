@@ -935,57 +935,7 @@ pub fn mic_status(f: &crate::voice::FenceState) -> Value {
     })
 }
 
-/// Read-only controller status, lock-free: the active artifact and its activation receipt,
-/// any pending transition, and the self-repo HEAD/dirty state. Never writes the record.
-#[cfg(feature = "legacy-microvm")]
-pub fn controller_status(src: &StatusSource) -> Value {
-    let layout = alex_deploy::controller::Layout::new(&src.data);
-    let dir = layout.box_dir(&src.vm);
-    let deployment = match alex_deploy::record::load_unlocked(&dir) {
-        Ok(Some(rec)) => {
-            let active = rec.active.as_ref().map(|c| {
-                json!({
-                    "deployment_id": c.deployment.deployment_id,
-                    "kind": c.deployment.kind,
-                    "artifact_id": c.deployment.artifact.artifact_id,
-                    "manifest_sha256": c.deployment.artifact.manifest_sha256,
-                    "attestation": c.deployment.artifact.attestation,
-                    "candidate": c.deployment.candidate,
-                    "record_generation": c.generation,
-                    "receipt": {
-                        "sha256": c.receipt.sha256(),
-                        "boot_id": c.receipt.boot_id,
-                        "pid": c.receipt.pid,
-                        "exe_sha256": c.receipt.exe_sha256,
-                        "backend": c.receipt.backend,
-                        "backend_source": c.receipt.backend_source,
-                        "identity_source": c.receipt.identity_source,
-                        "instance_id": c.receipt.instance_id,
-                        "session_id": c.receipt.session_id,
-                        "hello_deployment_id": c.receipt.hello_deployment_id,
-                        "checked_utc_ms": c.receipt.checked_utc_ms,
-                    },
-                })
-            });
-            json!({"vm": src.vm, "record_generation": rec.generation, "active": active,
-                   "pending": rec.pending.as_ref().map(|p| json!({"deployment_id": p.deployment.deployment_id, "phase": p.phase}))})
-        }
-        Ok(None) => json!({"vm": src.vm, "active": null, "note": "no activation record: this box is not controller-managed"}),
-        Err(e) => json!({"vm": src.vm, "error": e.to_string()}),
-    };
-    let self_repo = match alex_deploy::selfrepo::load_pin(&dir) {
-        Ok(Some(pin)) => match alex_deploy::selfrepo::snapshot(&pin) {
-            Ok(s) => json!({"head": s.head, "dirty": s.dirty, "dirty_paths": s.dirty_paths, "dirty_sha256": s.dirty_sha256}),
-            Err(e) => json!({"error": e.to_string()}),
-        },
-        Ok(None) => json!({"head": null, "note": "this box has no self-repo"}),
-        Err(e) => json!({"error": e.to_string()}),
-    };
-    let recreate = alex_deploy::controller::pending_recreate(&dir).map(|p| json!({"phase": p["phase"], "target_artifact": p["target_artifact"], "original_deployment": p["original_deployment"]}));
-    json!({"deployment": deployment, "self_repo": self_repo, "controller": {"data": src.data, "vm": src.vm, "read": "lock-free (activation.json is replaced atomically)", "recreate_pending": recreate}})
-}
-
-#[cfg(not(feature = "legacy-microvm"))]
+/// Read-only controller status, lock-free: reports Arca-native substrate status.
 pub fn controller_status(src: &StatusSource) -> Value {
     json!({
         "deployment": null,
@@ -994,7 +944,7 @@ pub fn controller_status(src: &StatusSource) -> Value {
             "data": src.data,
             "vm": src.vm,
             "mode": "arca-native",
-            "note": "legacy microVM controller disabled (Arca owns sandboxing)"
+            "note": "legacy microVM controller retired (Arca + plugins/sandbox own isolation)"
         }
     })
 }
@@ -1215,7 +1165,7 @@ pub struct Endpoint {
 }
 
 /// Read or create the token file (0600, 32 random bytes as hex).
-pub use crate::runtime_token::load_or_create_token as token;
+pub use alex_harness::runtime_token::load_or_create_token as token;
 
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0

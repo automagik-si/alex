@@ -6,11 +6,11 @@ members = [
     "crates/alex-tui",
     "crates/alex-bench",
     "crates/alex-voice",
-    "crates/alex-deploy",
     "plugins/mcp",
     "plugins/sandbox",
     "plugins/serve",
     "plugins/bridges",
+    "plugins/voice",
 ]
 resolver = "3"
 

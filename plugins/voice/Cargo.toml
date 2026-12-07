@@ -1,0 +1,39 @@
+[package]
+name = "alex-voice-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Alex live voice plugin: mic/speaker capture (cpal / macOS VPIO), AEC, VAD, duplex host bridge, and async disposable task delegation"
+
+[lib]
+name = "alex_voice_plugin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-voice"
+path = "src/main.rs"
+
+[[example]]
+name = "mic_mode"
+
+[features]
+default = []
+# Real microphone/speaker devices via cpal (needs libasound2-dev on Linux; CoreAudio on macOS).
+audio-devices = ["dep:cpal"]
+
+[dependencies]
+alex-harness = { path = "../../crates/alex-harness" }
+alex-agentd = { path = "../../crates/alex-agentd" }
+alex-protocol.workspace = true
+alex-voice = { path = "../../crates/alex-voice" }
+anyhow.workspace = true
+base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["signal", "process", "io-std"] }
+cpal = { version = "=0.18.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
+objc2 = { version = "=0.6.5" }

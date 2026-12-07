@@ -1,18 +1,13 @@
-//! Host-side pieces and Automagik-native headless coding harness (`alex-harness`).
+//! Automagik-native headless coding, multimodal, and TUI agent runtime Core (`alex-harness`).
+//!
+//! Substrate-agnostic Core (RFC 0001): zero dependencies on MCP (`rmcp`), audio/voice,
+//! HTTP/WebSocket servers, or microVM crates. All optional capabilities live under `plugins/`.
 
 pub mod agent_loop;
-#[cfg(feature = "voice")]
-pub mod audio;
-#[cfg(feature = "voice")]
-pub mod call;
 pub mod codex_exec;
 pub mod compaction;
 pub mod crash;
-#[cfg(feature = "voice")]
-pub mod devices;
 pub mod gate;
-#[cfg(feature = "voice")]
-pub mod host;
 pub mod image_ops;
 pub mod live_view;
 pub mod multimodal;
@@ -26,7 +21,3 @@ pub mod tools;
 pub mod tui_session;
 pub mod turn_guard;
 pub mod verifier;
-#[cfg(feature = "voice")]
-pub mod voice;
-#[cfg(all(feature = "voice", target_os = "macos"))]
-pub mod vpio;

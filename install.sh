@@ -303,10 +303,13 @@ fi
 
 RELEASE_DIR="$SRC_DIR/target/release"
 PLUGIN_BINS=()
+PLUGIN_PKGS=()
 if [ "$CORE_ONLY" -eq 0 ]; then
-  for p in mcp sandbox serve bridges; do
-    if [ -f "$SRC_DIR/plugins/$p/Cargo.toml" ]; then
-      PLUGIN_BINS+=("alex-$p")
+  for pair in "mcp:alex-mcp:alex-mcp" "sandbox:alex-sandbox:alex-sandbox" "serve:alex-serve:alex-serve" "bridges:alex-bridges:alex-bridges" "voice:alex-voice-plugin:alex-voice"; do
+    IFS=: read -r pdir pkg bin <<< "$pair"
+    if [ -f "$SRC_DIR/plugins/$pdir/Cargo.toml" ]; then
+      PLUGIN_PKGS+=("$pkg:$bin")
+      PLUGIN_BINS+=("$bin")
     fi
   done
 fi
@@ -332,11 +335,12 @@ if [ "$need_build" -eq 1 ]; then
     exit 1
   fi
   CARGO_ARGS=(build --release -p alex-harness --bin alex)
-  for pb in "${PLUGIN_BINS[@]}"; do
-    CARGO_ARGS+=(-p "$pb" --bin "$pb")
+  for pair in "${PLUGIN_PKGS[@]}"; do
+    IFS=: read -r pkg bin <<< "$pair"
+    CARGO_ARGS+=(-p "$pkg" --bin "$bin")
   done
-  if [ "$AUDIO_DEVICES" -eq 1 ]; then
-    CARGO_ARGS+=(--features alex-harness/audio-devices)
+  if [ "$AUDIO_DEVICES" -eq 1 ] && [ -f "$SRC_DIR/plugins/voice/Cargo.toml" ]; then
+    CARGO_ARGS+=(--features alex-voice-plugin/audio-devices)
   fi
   echo "Building release binaries in $SRC_DIR..."
   (cd "$SRC_DIR" && cargo "${CARGO_ARGS[@]}")
