@@ -12,7 +12,7 @@
 //!   budgets so multibyte CJK/emoji outputs are 100% idempotent (`U7`).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, ChatMessage, ContentPart, RequestOverrides, StreamTurnOpts, ThinkingLevel, ToolDef,
@@ -108,32 +108,40 @@ pub fn enforce_image_working_set(messages: &mut [ChatMessage], context_window: u
     folded
 }
 
-/// Normalize a workspace file path lexically (collapsing `./`, `//`, `a/..`, and `\`)
-/// so repeated `read`/`write`/`edit` calls on `./src/lib.rs` and `src/lib.rs` match reliably.
-fn normalize_read_path(raw: &str) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
-    let is_abs = trimmed.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in trimmed.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if let Some(last) = parts.last().copied()
-                    && last != ".."
-                {
-                    parts.pop();
-                } else if !is_abs {
-                    parts.push("..");
+/// Normalize a workspace file path lexically using native `std::path::Path` components
+/// (matching `tools.rs` path resolution), collapsing `.`, redundant separators, and `dir/..`
+/// while strictly preserving native filename distinctions (such as spaces and, on Unix,
+/// literal backslashes).
+fn normalize_read_path(raw: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+                has_root = true;
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
                 }
             }
-            other => parts.push(other),
+            Component::Normal(s) => {
+                out.push(s);
+                normal_depth += 1;
+            }
         }
     }
-    if is_abs {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    }
+    out
 }
 
 /// Parse a `tool_read` text header line: `File: <raw_path> (lines <start>-<end> of <total>)`.
@@ -194,20 +202,20 @@ fn deduplicate_superseded_reads_inner(
 ) -> usize {
     struct ReadEntry {
         msg_idx: usize,
-        norm_path: String,
+        norm_path: PathBuf,
         display_path: String,
         range: Option<(usize, usize)>,
     }
     struct Event {
         msg_idx: usize,
-        norm_path: String,
+        norm_path: PathBuf,
         kind: &'static str, // "read" | "write" | "edit"
         range: Option<(usize, usize)>,
         is_full_file: bool,
     }
 
     // Map tool_call_id -> (tool_name, optional normalized path from arguments).
-    let mut call_paths: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut call_paths: HashMap<String, (String, Option<PathBuf>)> = HashMap::new();
     for msg in messages.iter() {
         if let ChatMessage::Assistant { tool_calls, .. } = msg {
             for tc in tool_calls {
@@ -1183,6 +1191,36 @@ mod tests {
         match &msgs[2] {
             ChatMessage::Tool { content, .. } => assert!(content.contains("fresh_v2")),
             _ => panic!("expected tool"),
+        }
+    }
+
+    #[test]
+    fn path_normalization_preserves_native_filename_distinctions() {
+        assert_eq!(normalize_read_path("./src/lib.rs"), normalize_read_path("src/lib.rs"));
+        assert_eq!(normalize_read_path("src//a/../lib.rs"), normalize_read_path("src/lib.rs"));
+        // Leading/trailing spaces are distinct filenames on native filesystems.
+        assert_ne!(normalize_read_path(" file.rs "), normalize_read_path("file.rs"));
+        #[cfg(unix)]
+        {
+            // On Unix, backslash is a literal filename character, NOT a path separator!
+            assert_ne!(normalize_read_path(r"src\lib.rs"), normalize_read_path("src/lib.rs"));
+            let mut msgs = vec![
+                ChatMessage::Tool {
+                    tool_call_id: "r1".into(),
+                    name: "read".into(),
+                    content: "File: src\\lib.rs (lines 1-10 of 10)\n    1: backslash_file\n".into(),
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "r2".into(),
+                    name: "read".into(),
+                    content: "File: src/lib.rs (lines 1-10 of 10)\n    1: slash_file\n".into(),
+                },
+            ];
+            assert_eq!(deduplicate_superseded_reads(&mut msgs), 0);
+            match &msgs[0] {
+                ChatMessage::Tool { content, .. } => assert!(content.contains("backslash_file")),
+                _ => panic!("expected tool"),
+            }
         }
     }
 
