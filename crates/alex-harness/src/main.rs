@@ -4,8 +4,6 @@
 
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
-#[cfg(feature = "legacy-microvm")]
-use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmConfig, DEFAULT_BASE_URL, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, ThinkingLevel,
@@ -19,8 +17,6 @@ use alex_agentd::auth::{
 };
 use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
 use alex_harness::agent_loop::{DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, RunConfig, run_agent};
-#[cfg(feature = "legacy-microvm")]
-use alex_harness::audio::{AudioStore, Chunk, Playback, data_dir};
 use alex_harness::live_view::ViewMode;
 use alex_harness::plugins::{
     UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, is_safe_plugin_name,
@@ -30,40 +26,7 @@ use alex_harness::plugins::{
 use alex_harness::session_log::default_sessions_root;
 use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
 use alex_protocol::utc_ms;
-#[cfg(feature = "legacy-microvm")]
-use alex_protocol::io::read_frame;
-#[cfg(feature = "legacy-microvm")]
-use alex_protocol::{AGENT_PORT, Envelope, Event, MonotonicClock, PROTOCOL_VERSION, Role, Source, Stamper, producer_name};
 use anyhow::{Context, Result, bail};
-#[cfg(feature = "legacy-microvm")]
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-#[cfg(feature = "legacy-microvm")]
-use tokio::io::{AsyncWriteExt, BufReader};
-#[cfg(feature = "legacy-microvm")]
-use tokio::net::TcpStream;
-#[cfg(feature = "legacy-microvm")]
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(feature = "legacy-microvm")]
-use tokio::sync::mpsc;
-
-#[cfg(feature = "legacy-microvm")]
-mod ui;
-#[cfg(feature = "legacy-microvm")]
-mod vm;
-
-#[cfg(feature = "legacy-microvm")]
-use ui::App;
-
-#[cfg(feature = "legacy-microvm")]
-pub enum Msg {
-    Status(String),
-    Booted { boot_ms: u128, agent_started: bool },
-    Ready { attachment_id: String, role: Role },
-    Incoming(Envelope),
-    /// One audio chunk was offered to the store; the view counts it instead of printing it.
-    Audio { accepted: bool },
-    Disconnected(String),
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -990,13 +953,6 @@ async fn run_headless(raw: &[String]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "legacy-microvm")]
-fn run_stop_cmd() -> Result<()> {
-    let status = std::process::Command::new("msb").args(["stop", vm::VM_NAME]).status()?;
-    std::process::exit(status.code().unwrap_or(1));
-}
-
-#[cfg(not(feature = "legacy-microvm"))]
 fn run_stop_cmd() -> Result<()> {
     println!("alex runs ephemerally inside its Arca container or host (no local microVM to stop).");
     println!("Use Ctrl+C or POST /v1/cancel to stop an active turn.");
@@ -1004,11 +960,6 @@ fn run_stop_cmd() -> Result<()> {
 }
 
 async fn run_tui(args: &[String]) -> Result<()> {
-    #[cfg(feature = "legacy-microvm")]
-    if args.iter().any(|a| a == "--legacy-vm" || a == "--restart") {
-        return run_legacy_vm_tui(args).await;
-    }
-
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!("{}", render_help(&["tui"]));
         return Ok(());
@@ -1049,302 +1000,6 @@ async fn run_tui(args: &[String]) -> Result<()> {
         fast: parsed.fast,
     })
     .await
-}
-
-#[cfg(feature = "legacy-microvm")]
-async fn run_legacy_vm_tui(args: &[String]) -> Result<()> {
-    let restart = args.iter().any(|a| a == "--restart");
-    // A controller-managed rth-core (after the council/27 migration) runs the recorded artifact,
-    // so the legacy build-output dir is not required then.
-    let agent_dir = if vm::managed() { PathBuf::new() } else { agent_dir()? };
-
-    let producer = producer_name("host");
-    // The link never waits on the UI: it try_sends here and counts what didn't fit.
-    let (link_tx, mut link_rx) = mpsc::channel::<Msg>(4096);
-    let (key_tx, mut key_rx) = mpsc::channel::<KeyEvent>(64);
-    let (out_tx, out_rx) = mpsc::channel::<Envelope>(64);
-
-    std::thread::spawn(move || {
-        loop {
-            if let Ok(TermEvent::Key(k)) = event::read() {
-                if k.kind == KeyEventKind::Press && key_tx.blocking_send(k).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    tokio::spawn(boot_and_link(agent_dir, restart, producer.clone(), link_tx, out_rx));
-
-    let mut terminal = ratatui::init();
-    let mut app = App::new();
-    let mut stamper = Stamper::new(Source::Host, producer, Box::new(MonotonicClock::start()));
-    let mut redraw = tokio::time::interval(Duration::from_millis(33));
-    let result: Result<()> = loop {
-        tokio::select! {
-            Some(k) = key_rx.recv() => {
-                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-                let command = match k.code {
-                    KeyCode::Esc => break Ok(()),
-                    KeyCode::Char('c') if ctrl => break Ok(()),
-                    KeyCode::Char('x') if ctrl => app.active_response().map(|response_id| Event::Cancel { response_id }),
-                    KeyCode::Enter => app.take_input().map(|text| Event::UserText { request_id: app.next_request_id(), text }),
-                    KeyCode::Backspace => {
-                        app.backspace();
-                        None
-                    }
-                    KeyCode::Char(c) => {
-                        app.type_char(c);
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(event) = command {
-                    let env = stamper.stamp(event, None);
-                    app.sent(&env, Instant::now());
-                    if out_tx.try_send(env).is_err() {
-                        app.note_error("link busy; input not sent");
-                    }
-                }
-            }
-            Some(msg) = link_rx.recv() => app.apply(msg, Instant::now()),
-            _ = redraw.tick() => {
-                if let Err(e) = terminal.draw(|f| ui::draw(f, &app)) {
-                    break Err(e.into());
-                }
-            }
-        }
-    };
-    ratatui::restore();
-    println!("rth: app closed. The agent keeps living in microVM '{}' (stop it with `rth stop`).", vm::VM_NAME);
-    result
-}
-
-/// The cross-compiled guest binary lives next to the workspace target dir unless overridden.
-#[cfg(feature = "legacy-microvm")]
-fn agent_dir() -> Result<PathBuf> {
-    let target = alex_protocol::deploy::DEFAULT_GUEST_TARGET;
-    let dir = match std::env::var_os("ALEX_AGENTD_DIR").or_else(|| std::env::var_os("RTH_AGENTD_DIR")) {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/{target}/release")),
-    };
-    let dir = dir.canonicalize().with_context(|| format!("agent dir {}", dir.display()))?;
-    if !dir.join("alex-agentd").exists() && !dir.join("rth-agentd").exists() {
-        bail!(
-            "no alex-agentd in {}. Build it: cargo build -p alex-agentd --release --target {target}",
-            dir.display()
-        );
-    }
-    Ok(dir)
-}
-
-/// Sends to the UI without ever blocking the link; overflow is counted, not queued.
-#[cfg(feature = "legacy-microvm")]
-struct UiSink {
-    tx: mpsc::Sender<Msg>,
-    dropped: u64,
-}
-
-#[cfg(feature = "legacy-microvm")]
-impl UiSink {
-    fn send(&mut self, msg: Msg) -> bool {
-        match self.tx.try_send(msg) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.dropped += 1;
-                true
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
-    }
-}
-
-#[cfg(feature = "legacy-microvm")]
-async fn boot_and_link(
-    agent_dir: PathBuf,
-    restart: bool,
-    producer: String,
-    tx: mpsc::Sender<Msg>,
-    mut out_rx: mpsc::Receiver<Envelope>,
-) {
-    let mut ui = UiSink { tx, dropped: 0 };
-    let (playback, warning) = Playback::from_env();
-    if let Some(w) = warning {
-        ui.send(Msg::Status(w));
-    }
-    // Speech is saved, never played: one WAV per response under the data dir.
-    let mut audio = match AudioStore::new(data_dir().join("audio")) {
-        Ok(mut store) => {
-            store.playback = playback;
-            Some(store)
-        }
-        Err(e) => {
-            ui.send(Msg::Status(format!("audio store unavailable ({e}); audio chunks will be counted only")));
-            None
-        }
-    };
-    ui.send(Msg::Status(format!("booting microVM {} …", vm::VM_NAME)));
-    match vm::ensure(&agent_dir, restart).await {
-        Ok(b) => {
-            ui.send(Msg::Booted { boot_ms: b.boot_ms, agent_started: b.agent_started });
-        }
-        Err(e) => {
-            ui.send(Msg::Disconnected(format!("VM boot failed: {e:#}")));
-            return;
-        }
-    }
-
-    let mut attempt = 0u64;
-    // The agent keeps living when the link drops, so the host just reattaches.
-    loop {
-        attempt += 1;
-        let attachment_id = format!("{producer}-a{attempt}");
-        let Some((mut reader, mut write)) = attach(&mut ui, &attachment_id).await else { return };
-        let mut buf = Vec::new();
-        let why = loop {
-            tokio::select! {
-                frame = read_frame(&mut reader, &mut buf) => match frame {
-                    Ok(line) => match Envelope::parse_known(&line, Source::Guest) {
-                        // A newer agent's unknown kind: skipped, the link stays up.
-                        Ok(None) => continue,
-                        Ok(Some(env)) => {
-                            if !store_audio(&mut audio, &mut ui, &env) {
-                                continue;
-                            }
-                            if !ui.send(Msg::Incoming(env)) {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            ui.send(Msg::Status(format!("rejected frame from agent: {e}")));
-                        }
-                    },
-                    Err(e) => break e.to_string(),
-                },
-                out = out_rx.recv() => match out {
-                    Some(env) => {
-                        // The host's stop is immediate: once a cancel leaves, no further chunk
-                        // of that response is written, whatever is still in flight.
-                        if let (Event::Cancel { response_id }, Some(store)) = (&env.event, audio.as_mut()) {
-                            let _ = store.end(response_id);
-                        }
-                        if let Err(e) = write.write_all(env.to_line().as_bytes()).await {
-                            break format!("send failed: {e}");
-                        }
-                    }
-                    None => return,
-                },
-            }
-        };
-        if ui.dropped > 0 {
-            ui.send(Msg::Status(format!("view skipped {} events (the journal has them)", ui.dropped)));
-            ui.dropped = 0;
-        }
-        if !ui.send(Msg::Disconnected(format!("{why} · reattaching"))) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-/// Audio chunks go to the store, not the view. Returns whether `env` should still be shown.
-#[cfg(feature = "legacy-microvm")]
-fn store_audio(audio: &mut Option<AudioStore>, ui: &mut UiSink, env: &Envelope) -> bool {
-    match &env.event {
-        Event::AgentAudio { response_id, chunk, sample_offset, sample_rate, format, data } => {
-            let accepted = match audio.as_mut() {
-                Some(store) => store.chunk(response_id, *chunk, *sample_offset, *sample_rate, format, data) == Chunk::Accepted,
-                None => false,
-            };
-            ui.send(Msg::Audio { accepted });
-            false
-        }
-        Event::AgentDone { response_id, .. } => {
-            match audio.as_mut().and_then(|s| s.end(response_id)) {
-                Some(Ok(saved)) => {
-                    let secs = saved.samples as f64 / f64::from(saved.sample_rate.max(1));
-                    ui.send(Msg::Status(format!("saved {} ({secs:.1} s, {} gaps)", saved.path.display(), saved.gaps)));
-                }
-                Some(Err(e)) => {
-                    ui.send(Msg::Status(format!("could not finish the WAV for {response_id}: {e}")));
-                }
-                None => {}
-            }
-            true
-        }
-        _ => true,
-    }
-}
-
-/// Attached means the agent said Hello with our protocol and answered Attach with Ready.
-/// The host-side port proxy accepts TCP before the guest listens, so a connect proves nothing.
-#[cfg(feature = "legacy-microvm")]
-async fn attach(ui: &mut UiSink, attachment_id: &str) -> Option<(BufReader<OwnedReadHalf>, OwnedWriteHalf)> {
-    let mut stamper = Stamper::new(Source::Host, attachment_id, Box::new(MonotonicClock::start()));
-    loop {
-        if let Ok(stream) = TcpStream::connect(("127.0.0.1", AGENT_PORT)).await {
-            let _ = stream.set_nodelay(true);
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            let mut buf = Vec::new();
-            match handshake(&mut reader, &mut write, &mut buf, &mut stamper, attachment_id, ui).await {
-                Ok(true) => return Some((reader, write)),
-                Ok(false) => {}
-                Err(reason) => {
-                    ui.send(Msg::Disconnected(reason));
-                    return None;
-                }
-            }
-        }
-        if ui.tx.is_closed() {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Ok(true) attached, Ok(false) agent not ready yet (retry), Err incompatible (stop).
-#[cfg(feature = "legacy-microvm")]
-async fn handshake(
-    reader: &mut BufReader<OwnedReadHalf>,
-    write: &mut OwnedWriteHalf,
-    buf: &mut Vec<u8>,
-    stamper: &mut Stamper,
-    attachment_id: &str,
-    ui: &mut UiSink,
-) -> Result<bool, String> {
-    let timeout = Duration::from_secs(2);
-    let Ok(Ok(line)) = tokio::time::timeout(timeout, read_frame(reader, buf)).await else { return Ok(false) };
-    let hello = match Envelope::parse_from(&line, Source::Guest) {
-        Ok(env @ Envelope { event: Event::Hello { .. }, .. }) => env,
-        Ok(_) => return Ok(false),
-        Err(e) => return Err(format!("agent speaks an incompatible protocol: {e}")),
-    };
-    ui.send(Msg::Incoming(hello));
-
-    let attach = stamper.stamp(
-        Event::Attach { protocol: PROTOCOL_VERSION, attachment_id: attachment_id.to_string(), role: Role::Controller },
-        None,
-    );
-    if write.write_all(attach.to_line().as_bytes()).await.is_err() {
-        return Ok(false);
-    }
-    // Other events may arrive before Ready; pass them through.
-    loop {
-        let Ok(Ok(line)) = tokio::time::timeout(timeout, read_frame(reader, buf)).await else { return Ok(false) };
-        let Ok(env) = Envelope::parse_from(&line, Source::Guest) else { continue };
-        match &env.event {
-            Event::Ready { attachment_id: id, role } if id == attachment_id => {
-                ui.send(Msg::Ready { attachment_id: id.clone(), role: *role });
-                ui.send(Msg::Incoming(env));
-                return Ok(true);
-            }
-            Event::Rejected { reason } => return Err(format!("agent rejected attach: {reason}")),
-            _ => {
-                ui.send(Msg::Incoming(env));
-            }
-        }
-    }
 }
 
 #[cfg(test)]

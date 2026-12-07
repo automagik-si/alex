@@ -44,6 +44,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::devices::{Capture, Playout};
+use crate::task_bridge::{
+    IdempotentCallbackLedger, VoiceTaskCallback, VoiceTaskRequest, resolve_alex_core_binary,
+    spawn_background_voice_task,
+};
 use crate::voice::{Control, Note, Urgent, VoiceOptions, drive_with};
 
 /// Terminated replies kept for `GET /v1/replies/<response_id>`; the oldest is evicted first.
@@ -400,6 +404,12 @@ pub struct Shared {
     /// Log lines from the native control path go through here, to a logger thread, so a
     /// slow or stuck log file can never delay a stop.
     later: std::sync::mpsc::Sender<(String, Value)>,
+    /// Idempotent `(task_id, result_sha256)` ledger for async background voice tasks (RFC 0001 §6.2).
+    pub voice_tasks_ledger: Mutex<IdempotentCallbackLedger>,
+    /// Recent completed voice background task receipts (newest last, capped at 64).
+    pub voice_task_results: Mutex<std::collections::VecDeque<VoiceTaskCallback>>,
+    /// Core `alex` binary invoked by `POST /v1/task` background voice delegation.
+    pub alex_core_bin: Mutex<PathBuf>,
 }
 
 /// Where the read-only status comes from: the controller store, read without its lock.
@@ -432,6 +442,9 @@ impl Shared {
             call: Mutex::new(None),
             expect: Mutex::new(None),
             status_source,
+            voice_tasks_ledger: Mutex::new(IdempotentCallbackLedger::new()),
+            voice_task_results: Mutex::new(std::collections::VecDeque::new()),
+            alex_core_bin: Mutex::new(resolve_alex_core_binary()),
         });
         let weak = Arc::downgrade(&shared);
         std::thread::spawn(move || {
@@ -873,6 +886,64 @@ impl Shared {
         }
     }
 
+    /// Dispatch a disposable Core `task` non-blockingly for the live voice session (RFC 0001 §6.2).
+    /// Returns immediately with the `task_id`; on completion, deduplicates `(task_id, result_sha256)`
+    /// via `IdempotentCallbackLedger` and injects the concise spoken summary back into the session.
+    pub fn dispatch_voice_task(self: &Arc<Self>, req: VoiceTaskRequest) -> String {
+        let task_id = req.task_id.clone();
+        let alex_bin = self.alex_core_bin.lock().unwrap().clone();
+        let (tx, mut rx) = mpsc::channel::<VoiceTaskCallback>(1);
+        self.note(
+            "voice_task_queued",
+            json!({"task_id": &task_id, "model": &req.model, "read_only": req.read_only}),
+        );
+        spawn_background_voice_task(alex_bin, req, tx);
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Some(cb) = rx.recv().await {
+                shared.deliver_voice_task_callback(cb).await;
+            }
+        });
+        task_id
+    }
+
+    /// Idempotently record and inject a completed voice background task callback into the live session.
+    /// Returns `true` if delivered for the first time, `false` if deduplicated as a replay.
+    pub async fn deliver_voice_task_callback(self: &Arc<Self>, cb: VoiceTaskCallback) -> bool {
+        {
+            let mut ledger = self.voice_tasks_ledger.lock().unwrap();
+            if !ledger.mark_if_new(&cb) {
+                return false;
+            }
+        }
+        {
+            let mut ring = self.voice_task_results.lock().unwrap();
+            if ring.len() >= 64 {
+                ring.pop_front();
+            }
+            ring.push_back(cb.clone());
+        }
+        self.note(
+            "voice_task_callback",
+            json!({
+                "task_id": &cb.task_id,
+                "ok": cb.ok,
+                "status": &cb.status,
+                "result_sha256": &cb.result_sha256,
+                "elapsed_ms": cb.elapsed_ms,
+                "spoken_summary": &cb.spoken_summary,
+            }),
+        );
+        let cmd_id = format!("vtask:{}", cb.task_id);
+        let prompt = if cb.ok {
+            format!("[Background task {} completed]: {}", cb.task_id, cb.spoken_summary)
+        } else {
+            format!("[Background task {} {}]: {}", cb.task_id, cb.status, cb.spoken_summary)
+        };
+        let _ = self.submit(&cmd_id, &prompt).await;
+        true
+    }
+
     pub async fn status(&self) -> Value {
         let link = self.link.lock().unwrap().clone();
         let (count, unfinished) = {
@@ -885,6 +956,8 @@ impl Shared {
         };
         let device = self.voice_device.lock().unwrap().clone().map(|f| f()).unwrap_or(Value::Null);
         let backend_caps = backend_capabilities(link.backend.as_deref());
+        let voice_tasks: Vec<VoiceTaskCallback> =
+            self.voice_task_results.lock().unwrap().iter().cloned().collect();
         json!({
             "host": {"pid": std::process::id(), "uptime_ms": self.started.elapsed().as_millis() as u64, "voice": self.voice,
                      "voice_policy": self.voice_policy.lock().unwrap().clone(),
@@ -895,6 +968,7 @@ impl Shared {
                      "native_stop": "SIGUSR1 or Ctrl-X in the host terminal stops speech and cancels (a call stays up); SIGINT, SIGTERM or q quits"},
             "link": link,
             "commands": {"known": count, "unfinished": unfinished},
+            "voice_tasks": voice_tasks,
             "deployment": controller["deployment"],
             "self_repo": controller["self_repo"],
             "controller": controller["controller"],
@@ -935,57 +1009,7 @@ pub fn mic_status(f: &crate::voice::FenceState) -> Value {
     })
 }
 
-/// Read-only controller status, lock-free: the active artifact and its activation receipt,
-/// any pending transition, and the self-repo HEAD/dirty state. Never writes the record.
-#[cfg(feature = "legacy-microvm")]
-pub fn controller_status(src: &StatusSource) -> Value {
-    let layout = alex_deploy::controller::Layout::new(&src.data);
-    let dir = layout.box_dir(&src.vm);
-    let deployment = match alex_deploy::record::load_unlocked(&dir) {
-        Ok(Some(rec)) => {
-            let active = rec.active.as_ref().map(|c| {
-                json!({
-                    "deployment_id": c.deployment.deployment_id,
-                    "kind": c.deployment.kind,
-                    "artifact_id": c.deployment.artifact.artifact_id,
-                    "manifest_sha256": c.deployment.artifact.manifest_sha256,
-                    "attestation": c.deployment.artifact.attestation,
-                    "candidate": c.deployment.candidate,
-                    "record_generation": c.generation,
-                    "receipt": {
-                        "sha256": c.receipt.sha256(),
-                        "boot_id": c.receipt.boot_id,
-                        "pid": c.receipt.pid,
-                        "exe_sha256": c.receipt.exe_sha256,
-                        "backend": c.receipt.backend,
-                        "backend_source": c.receipt.backend_source,
-                        "identity_source": c.receipt.identity_source,
-                        "instance_id": c.receipt.instance_id,
-                        "session_id": c.receipt.session_id,
-                        "hello_deployment_id": c.receipt.hello_deployment_id,
-                        "checked_utc_ms": c.receipt.checked_utc_ms,
-                    },
-                })
-            });
-            json!({"vm": src.vm, "record_generation": rec.generation, "active": active,
-                   "pending": rec.pending.as_ref().map(|p| json!({"deployment_id": p.deployment.deployment_id, "phase": p.phase}))})
-        }
-        Ok(None) => json!({"vm": src.vm, "active": null, "note": "no activation record: this box is not controller-managed"}),
-        Err(e) => json!({"vm": src.vm, "error": e.to_string()}),
-    };
-    let self_repo = match alex_deploy::selfrepo::load_pin(&dir) {
-        Ok(Some(pin)) => match alex_deploy::selfrepo::snapshot(&pin) {
-            Ok(s) => json!({"head": s.head, "dirty": s.dirty, "dirty_paths": s.dirty_paths, "dirty_sha256": s.dirty_sha256}),
-            Err(e) => json!({"error": e.to_string()}),
-        },
-        Ok(None) => json!({"head": null, "note": "this box has no self-repo"}),
-        Err(e) => json!({"error": e.to_string()}),
-    };
-    let recreate = alex_deploy::controller::pending_recreate(&dir).map(|p| json!({"phase": p["phase"], "target_artifact": p["target_artifact"], "original_deployment": p["original_deployment"]}));
-    json!({"deployment": deployment, "self_repo": self_repo, "controller": {"data": src.data, "vm": src.vm, "read": "lock-free (activation.json is replaced atomically)", "recreate_pending": recreate}})
-}
-
-#[cfg(not(feature = "legacy-microvm"))]
+/// Read-only controller status, lock-free: reports Arca-native substrate status.
 pub fn controller_status(src: &StatusSource) -> Value {
     json!({
         "deployment": null,
@@ -994,7 +1018,7 @@ pub fn controller_status(src: &StatusSource) -> Value {
             "data": src.data,
             "vm": src.vm,
             "mode": "arca-native",
-            "note": "legacy microVM controller disabled (Arca owns sandboxing)"
+            "note": "legacy microVM controller retired (Arca + plugins/sandbox own isolation)"
         }
     })
 }
@@ -1215,7 +1239,7 @@ pub struct Endpoint {
 }
 
 /// Read or create the token file (0600, 32 random bytes as hex).
-pub use crate::runtime_token::load_or_create_token as token;
+pub use alex_harness::runtime_token::load_or_create_token as token;
 
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -1320,6 +1344,31 @@ async fn handle(shared: Arc<Shared>, mut stream: TcpStream, token: &str, port: u
             }
             None => (400, json!({"error": "body must be {\"muted\": true | false}"})),
         },
+        ("POST", "/v1/task") => {
+            let b = json_body();
+            match b["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(prompt) => {
+                    let cwd = b["cwd"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                    let mut req = VoiceTaskRequest::new(prompt, cwd);
+                    if let Some(m) = b["model"].as_str().filter(|s| !s.trim().is_empty()) {
+                        req.model = m.to_string();
+                    }
+                    if let Some(ro) = b["read_only"].as_bool() {
+                        req.read_only = ro;
+                    }
+                    if let Some(t) = b["timeout_secs"].as_u64() {
+                        req.timeout_secs = t.clamp(5, 600);
+                    }
+                    let task_id = shared.dispatch_voice_task(req);
+                    (202, json!({"task_id": task_id, "status": "queued"}))
+                }
+                None => (400, json!({"error": "body must be {\"prompt\": \"...\"}"})),
+            }
+        }
         _ => (404, json!({"error": "no such route"})),
     };
     respond(&mut stream, code, v).await
@@ -1931,5 +1980,82 @@ mod tests {
         }
         ctl_tx.send(Control::Quit).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), driver).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_v1_task_dispatches_non_blocking_and_deduplicates_callbacks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("v1-task");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_alex = dir.join("fake-alex.sh");
+        std::fs::write(
+            &fake_alex,
+            "#!/bin/sh\n\
+             OUT=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--output-json\" ]; then OUT=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf '{\"status\":\"completed\",\"final_answer\":\"Deploy is healthy.\"}\\n' > \"$OUT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_alex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ctl_tx, _ctl_rx) = mpsc::channel::<Control>(8);
+        let shared = Shared::new(
+            ctl_tx,
+            Outbox::open(&dir.join("outbox.jsonl")).unwrap(),
+            "127.0.0.1:1".into(),
+            "test".into(),
+            None,
+            None,
+        );
+        *shared.alex_core_bin.lock().unwrap() = fake_alex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(serve(shared.clone(), listener, "tok123".into()));
+
+        let body = json!({"prompt": "check deploy status", "cwd": dir}).to_string();
+        let req = format!(
+            "POST /v1/task HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 202 Accepted"), "{resp}");
+        let json_part = resp.split("\r\n\r\n").nth(1).unwrap();
+        let v: Value = serde_json::from_str(json_part).unwrap();
+        let task_id = v["task_id"].as_str().unwrap().to_string();
+        assert_eq!(v["status"], json!("queued"));
+
+        // Poll status briefly until the background disposable task completes and delivers.
+        let mut delivered = None;
+        for _ in 0..40 {
+            let st = shared.status().await;
+            if let Some(arr) = st["voice_tasks"].as_array()
+                && let Some(found) = arr.iter().find(|r| r["task_id"].as_str() == Some(&task_id))
+            {
+                delivered = Some(found.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rec = delivered.expect("background voice task callback should appear in status");
+        assert_eq!(rec["ok"], json!(true));
+        assert_eq!(rec["status"], json!("completed"));
+        assert_eq!(rec["spoken_summary"], json!("Deploy is healthy."));
+
+        // Replaying the exact same callback must be deduplicated idempotently!
+        let cb: VoiceTaskCallback = serde_json::from_value(rec).unwrap();
+        assert!(!shared.deliver_voice_task_callback(cb).await);
+        assert_eq!(shared.voice_task_results.lock().unwrap().len(), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

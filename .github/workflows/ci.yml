@@ -35,8 +35,8 @@ jobs:
       - name: Cargo check (all targets, zero warnings)
         run: cargo check --workspace --all-targets
 
-      - name: Cargo check opt-in voice feature
-        run: cargo check -p alex-harness --features voice --all-targets
+      - name: Cargo check voice plugin crate
+        run: cargo check -p alex-voice-plugin --all-targets
 
       - name: Cargo test (workspace)
         run: cargo test --workspace

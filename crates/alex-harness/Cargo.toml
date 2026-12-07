@@ -3,48 +3,11 @@ name = "alex-harness"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-# Primary binary is `alex`; companion bins: `alex-host`, `alex-voice`, `alex-m4`.
 default-run = "alex"
 
 [[bin]]
 name = "alex"
 path = "src/main.rs"
-
-[[bin]]
-name = "alex-host"
-path = "src/bin/alex-host.rs"
-required-features = ["legacy-microvm"]
-
-[[bin]]
-name = "alex-m4"
-path = "src/bin/alex-m4.rs"
-required-features = ["legacy-microvm"]
-
-[[bin]]
-name = "alex-voice"
-path = "src/bin/alex-voice.rs"
-required-features = ["legacy-microvm"]
-
-[[example]]
-name = "mic_mode"
-required-features = ["voice"]
-
-[[test]]
-name = "end_stream"
-required-features = ["legacy-microvm"]
-
-[[test]]
-name = "lifeline"
-required-features = ["legacy-microvm"]
-
-[features]
-default = []
-# Live audio / voice host modules (opt-in while moving into monorepo `plugins/voice/`).
-voice = ["dep:alex-voice", "dep:coreaudio-rs", "dep:objc2"]
-# Real microphone/speaker devices via cpal (needs libasound2-dev on Linux; CoreAudio on macOS).
-audio-devices = ["voice", "dep:cpal"]
-# Legacy local microsandbox/libkrun VM host (off by default: Arca owns sandboxing).
-legacy-microvm = ["voice", "dep:microsandbox", "dep:alex-deploy"]
 
 [dependencies]
 alex-protocol.workspace = true
@@ -59,18 +22,6 @@ png = "0.17"
 ring = "0.17"
 sha2 = "=0.10.9"
 ratatui = "=0.30.2"
-alex-voice = { path = "../alex-voice", optional = true }
-# Legacy microsandbox + deploy controller (strictly opt-in via `--features legacy-microvm`).
-microsandbox = { version = "=0.7.8", default-features = false, features = ["local", "net"], optional = true }
-alex-deploy = { path = "../alex-deploy", optional = true }
-# Native audio (CoreAudio on macOS, ALSA on Linux). Only `devices` touches it, behind `--features audio-devices`.
-cpal = { version = "=0.18.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-# Apple voice processing (council/32): ONE VoiceProcessingIO unit owns capture and render (opt-in behind `voice`).
-[target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"], optional = true }
-objc2 = { version = "=0.6.5", optional = true }
-
