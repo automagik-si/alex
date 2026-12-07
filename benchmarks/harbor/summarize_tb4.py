@@ -27,6 +27,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from benchmarks.harbor.final_answer_slop import (
+        score_corpus as _score_slop_corpus,
+        to_alex_bench_receipt as _to_slop_receipt,
+    )
+except ImportError:
+    from final_answer_slop import (  # type: ignore[no-redef]
+        score_corpus as _score_slop_corpus,
+        to_alex_bench_receipt as _to_slop_receipt,
+    )
+
 
 def _percentile(values: list[float], p: float) -> float | None:
     if not values:
@@ -194,6 +205,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     atif_count = 0
     single_window_passed = 0
     task_bench_records: list[dict[str, Any]] = []
+    final_answers: list[str] = []
     op_economics: dict[str, dict[str, Any]] = {}
     measured_cost_usd = 0.0
     has_measured_cost = False
@@ -326,6 +338,10 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
                     if isinstance(row, dict):
                         task_bench_records.append(row)
 
+            fa = rep.get("final_answer")
+            if isinstance(fa, str) and fa.strip():
+                final_answers.append(fa)
+
             econ = rep.get("economics")
             if isinstance(econ, dict):
                 if isinstance(econ.get("total_cost_usd"), (int, float)):
@@ -453,6 +469,20 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         "by_operation": economics_by_op_clean,
     }
 
+    top_model_seen = max(models_seen.items(), key=lambda kv: kv[1])[0] if models_seen else "unknown"
+    final_answer_slop_receipt: dict[str, Any] | None = None
+    if final_answers:
+        slop_corpus_summary = _score_slop_corpus(
+            final_answers,
+            expected_language="latin",
+            allow_structured=True,
+        )
+        final_answer_slop_receipt = _to_slop_receipt(
+            slop_corpus_summary,
+            suite="terminal_bench_4",
+            model=top_model_seen,
+        )
+
     result: dict[str, Any] = {
         "job_dirs": [str(d.resolve()) for d in job_dirs],
         "models": dict(models_seen),
@@ -496,6 +526,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         "recovery_stats_totals": dict(recovery_totals),
         "task_bench": task_bench_summary,
         "economics": economics_summary,
+        "final_answer_slop": final_answer_slop_receipt,
         "receipt_sha256": manifest_hasher.hexdigest(),
         "receipt_files_hashed": len(receipt_manifest),
         "trials": trials,
@@ -613,6 +644,7 @@ def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_v
         },
         "task_bench": summary.get("task_bench") or {"total_tasks": 0, "by_task_type": {}},
         "economics": summary.get("economics") or {},
+        "final_answer_slop": summary.get("final_answer_slop"),
         "provenance": {
             "atif_trajectories": summary["atif_trajectories"],
             "receipt_files_hashed": summary["receipt_files_hashed"],
@@ -690,6 +722,15 @@ def main() -> None:
         print(f"Incidents:       {summary['incident_stats_totals']}")
     if summary["recovery_stats_totals"]:
         print(f"Recoveries:      {summary['recovery_stats_totals']}")
+    fas = summary.get("final_answer_slop")
+    if isinstance(fas, dict):
+        m = fas.get("metrics") or {}
+        print(
+            f"Final-Answer:    unslop={m.get('unslop_score')}/100 "
+            f"slop_idx={m.get('slop_index')} em_dash/1k={m.get('em_dashes_per_1k')} "
+            f"opener_H={m.get('opener_entropy_norm')} 3gram_reuse={m.get('cross_prompt_trigram_reuse_rate')} "
+            f"script_leaks={m.get('unexpected_script_leak_count')} (n={fas.get('responses_scored')})"
+        )
     print(
         f"ATIF / Receipt:  {summary['atif_trajectories']}/{summary['total_trials']} ATIF | "
         f"sha256={summary['receipt_sha256']} ({summary['receipt_files_hashed']} files)"
