@@ -46,6 +46,9 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::agent_loop::{DEFAULT_MAX_TURNS, default_system_prompt};
+use crate::anthropic_bridge::{
+    AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
+};
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::compaction::compact_messages_tiered_async;
 use crate::host::token as load_or_create_token;
@@ -1496,11 +1499,15 @@ where
     }
 
     let expected = format!("Bearer {}", daemon.token);
-    if !req
+    let bearer_ok = req
         .authorization
         .as_deref()
-        .is_some_and(|auth| constant_time_eq(auth.as_bytes(), expected.as_bytes()))
-    {
+        .is_some_and(|auth| constant_time_eq(auth.as_bytes(), expected.as_bytes()));
+    let api_key_ok = req
+        .x_api_key
+        .as_deref()
+        .is_some_and(|k| constant_time_eq(k.as_bytes(), daemon.token.as_bytes()));
+    if !bearer_ok && !api_key_ok {
         let _ = write_http_json(
             &mut stream,
             401,
@@ -1537,6 +1544,25 @@ where
         }
         ("POST", "/v1/responses") => {
             handle_responses(daemon, &req.body, &mut stream).await;
+        }
+        ("POST", "/v1/messages") => {
+            let (model, thinking) = {
+                let s = daemon.session.lock().await;
+                (s.model.clone(), s.thinking)
+            };
+            let bridge_cfg = AnthropicBridgeConfig {
+                base_url: daemon.cfg.base_url.clone(),
+                default_model: model,
+                default_thinking: thinking,
+                api_key_env: daemon.cfg.api_key_env.clone(),
+                max_tokens: daemon.cfg.max_tokens,
+                context_window: daemon.cfg.context_window,
+            };
+            handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream).await;
+        }
+        ("POST", "/v1/messages/count_tokens") => {
+            let thinking = daemon.session.lock().await.thinking;
+            handle_count_tokens(&req.body, thinking, &mut stream).await;
         }
         ("GET", "/v1/status") => {
             let status = daemon.status_json().await;
@@ -2018,6 +2044,7 @@ struct ParsedHttpRequest {
     method: String,
     path: String,
     authorization: Option<String>,
+    x_api_key: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     body: Vec<u8>,
@@ -2052,6 +2079,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
 
     let mut content_length: usize = 0;
     let mut authorization: Option<String> = None;
+    let mut x_api_key: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     for line in lines {
@@ -2065,6 +2093,8 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                 }
             } else if key == "authorization" {
                 authorization = Some(val.to_string());
+            } else if key == "x-api-key" {
+                x_api_key = Some(val.to_string());
             } else if key == "upgrade" {
                 upgrade = Some(val.to_string());
             } else if key == "sec-websocket-key" {
@@ -2093,6 +2123,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         method,
         path,
         authorization,
+        x_api_key,
         upgrade,
         sec_websocket_key,
         body,

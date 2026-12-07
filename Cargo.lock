@@ -98,6 +98,7 @@ dependencies = [
  "coreaudio-rs",
  "cpal",
  "futures-util",
+ "libc",
  "microsandbox",
  "objc2",
  "png",

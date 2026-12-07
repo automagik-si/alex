@@ -64,6 +64,9 @@ alex-deploy = { path = "../alex-deploy", optional = true }
 # harness use the fake devices.
 cpal = { version = "=0.18.2", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Apple voice processing (council/32): ONE VoiceProcessingIO unit owns capture and render, so the
 # OS cancels the agent's own output (AEC, noise suppression) before the VAD or Gemini hear the
 # microphone. Same versions cpal already locks; only `rth::devices` (behind --voice) uses them.

@@ -264,12 +264,13 @@ impl CodexRpcServer {
             "config/read" => Ok(self.handle_config_read().await),
             "config/value/write" => Ok(self.handle_config_write(&params).await),
             "config/batchWrite" => {
+                let mut last = self.config_write_ok_json().await;
                 if let Some(edits) = params.get("edits").and_then(Value::as_array) {
                     for edit in edits {
-                        let _ = self.handle_config_write(edit).await;
+                        last = self.handle_config_write(edit).await;
                     }
                 }
-                Ok(json!({ "version": "1" }))
+                Ok(last)
             }
             "configRequirements/read" => Ok(json!({ "requirements": Value::Null })),
             "thread/start" => self.handle_thread_start(&params).await,
@@ -437,22 +438,40 @@ impl CodexRpcServer {
         })
     }
 
+    async fn config_write_ok_json(&self) -> Value {
+        let cfg = self.cfg.lock().await;
+        let path = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+            .unwrap_or_else(|| cfg.data_dir.clone())
+            .join("config.toml");
+        json!({
+            "status": "ok",
+            "version": "1",
+            "filePath": path.display().to_string(),
+            "overriddenMetadata": Value::Null,
+        })
+    }
+
     async fn handle_config_write(&self, params: &Value) -> Value {
         let key = params.get("keyPath").and_then(Value::as_str).unwrap_or("");
         let val = params.get("value");
-        let mut cfg = self.cfg.lock().await;
-        if key == "model"
-            && let Some(m) = val.and_then(Value::as_str)
-            && !m.trim().is_empty()
         {
-            cfg.model = m.trim().to_string();
-        } else if (key == "model_reasoning_effort" || key == "reasoning_effort")
-            && let Some(e) = val.and_then(Value::as_str)
-            && let Ok(t) = ThinkingLevel::parse(e)
-        {
-            cfg.thinking = t;
+            let mut cfg = self.cfg.lock().await;
+            if key == "model"
+                && let Some(m) = val.and_then(Value::as_str)
+                && !m.trim().is_empty()
+            {
+                cfg.model = m.trim().to_string();
+            } else if (key == "model_reasoning_effort" || key == "reasoning_effort")
+                && let Some(e) = val.and_then(Value::as_str)
+                && let Ok(t) = ThinkingLevel::parse(e)
+            {
+                cfg.thinking = t;
+            }
         }
-        json!({ "version": "1" })
+        self.config_write_ok_json().await
     }
 
     async fn handle_thread_start(&self, params: &Value) -> std::result::Result<Value, (i64, String)> {
@@ -2459,6 +2478,23 @@ mod tests {
             .await
             .unwrap();
         assert!(voices["result"]["voices"].as_array().unwrap().len() >= 2);
+
+        let batch = rpc
+            .handle_message(json!({
+                "id": 6,
+                "method": "config/batchWrite",
+                "params": {
+                    "edits": [
+                        { "keyPath": "model", "value": "alex-fast" },
+                        { "keyPath": "model_reasoning_effort", "value": "low" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(batch["result"]["status"], "ok");
+        assert!(batch["result"]["filePath"].as_str().unwrap().ends_with("config.toml"));
+        assert_eq!(batch["result"]["version"], "1");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

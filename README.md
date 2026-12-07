@@ -54,10 +54,11 @@ alex whoami
 # Discover live models on https://llm.automagik.si/v1
 alex models
 
-# Use the official Codex TUI pointed directly at Alex (powered by Qwen4 + native multimodal)
+# Use the official Codex TUI or Claude Code CLI pointed directly at Alex (Qwen4 + native multimodal)
 alex codex
+alex claude
 
-# Or run `alex app-server` standalone (Codex JSON-RPC 2.0 ws:// / unix:// / stdio:// + OpenAI /v1/*)
+# Or run `alex app-server` standalone (Codex JSON-RPC 2.0 ws:// / unix:// / stdio:// + OpenAI /v1/* + Anthropic /v1/messages)
 alex app-server --listen ws://127.0.0.1:8787
 # Then connect any Codex client: codex --remote ws://127.0.0.1:8787
 

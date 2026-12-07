@@ -1,8 +1,10 @@
 //! Host-side pieces and Automagik-native headless coding harness (`alex-harness`).
 
 pub mod agent_loop;
+pub mod anthropic_bridge;
 pub mod audio;
 pub mod call;
+pub mod codex_exec;
 pub mod codex_rpc;
 pub mod compaction;
 pub mod crash;
