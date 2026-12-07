@@ -320,3 +320,34 @@ async fn bash_pty_and_bash_input_drive_interactive_python_repl() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn capability_meta_tools_are_opt_in_and_static() {
+    let core = tool_definitions(true);
+    assert!(!core.iter().any(|t| t.name == "tool_search"));
+    assert!(!core.iter().any(|t| t.name == "unlock_plugin"));
+
+    let with_caps = tool_definitions_with_capabilities(true, true);
+    for name in ["unlock_plugin", "tool_search", "tool_call"] {
+        assert!(with_caps.iter().any(|t| t.name == name), "missing meta-tool {name}");
+    }
+}
+
+#[tokio::test]
+async fn unlock_plugin_enforces_third_party_confirmation_and_read_only_guard() {
+    let ws = tmp_ws("plugin-guard");
+    let ro_ctx = ToolContext::new_with_mode(ws.clone(), ws.join(".spill"), None, true).unwrap();
+    let res = ro_ctx
+        .execute("unlock_plugin", r#"{"name":"mcp","pair_target":"linear"}"#)
+        .await;
+    assert!(!res.ok);
+    assert_eq!(res.error_class, Some("read_only"));
+
+    let rw_ctx = ToolContext::new(ws.clone(), ws.join(".spill"), None).unwrap();
+    let bad = rw_ctx
+        .execute("unlock_plugin", r#"{"name":"unknown_plugin"}"#)
+        .await;
+    assert!(!bad.ok && bad.output.contains("not an official Alex plugin"));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -92,28 +92,31 @@ jobs:
       # can `alex update` seamlessly; switch archives to Core-only `alex` in Phase 2.
       - name: Build release binaries (native)
         if: ${{ !matrix.musl }}
-        run: cargo build --release -p alex-harness --bin alex -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
+        run: cargo build --release -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-bench --bin alex-bench -p alex-agentd --bin alex-agentd
 
       - name: Build static musl release binaries (universal Linux container portability)
         if: matrix.musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-agentd --bin alex-agentd
+        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-agentd --bin alex-agentd
 
-      - name: Smoke test built binary
+      - name: Smoke test built binaries
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             BIN_DIR="target/x86_64-unknown-linux-musl/release"
             file "$BIN_DIR/alex"
             ! ldd "$BIN_DIR/alex" 2>&1 | grep -q 'libc\.so'
+            file "$BIN_DIR/alex-mcp"
+            ! ldd "$BIN_DIR/alex-mcp" 2>&1 | grep -q 'libc\.so'
           else
             BIN_DIR="target/release"
           fi
           "$BIN_DIR/alex" --version
           "$BIN_DIR/alex" --help >/dev/null
+          "$BIN_DIR/alex-mcp" --alex-manifest >/dev/null
 
-      - name: Package release archive
+      - name: Package release archive and standalone plugins
         env:
           TAG: ${{ needs.meta.outputs.tag }}
           TARGET: ${{ matrix.target }}
@@ -123,15 +126,17 @@ jobs:
           if [ "$IS_MUSL" = "true" ]; then
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
               -C target/x86_64-unknown-linux-musl/release alex alex-agentd
+            cp target/x86_64-unknown-linux-musl/release/alex-mcp "dist/alex-mcp-${TARGET}"
           else
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
               -C target/release alex alex-bench alex-agentd
+            cp target/release/alex-mcp "dist/alex-mcp-${TARGET}"
           fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/*
 
   publish:
     needs: [meta, build]
@@ -149,7 +154,7 @@ jobs:
       - name: Compute combined SHA256SUMS.txt
         run: |
           cd dist
-          sha256sum alex-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          sha256sum alex-*.tar.gz alex-mcp-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload release assets
