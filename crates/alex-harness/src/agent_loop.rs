@@ -1791,7 +1791,7 @@ async fn execute_task_tool(
                     .collect()
             })
             .unwrap_or_default();
-        let explicit_ro = item
+        let read_only = item
             .get("read_only")
             .and_then(|v| {
                 v.as_bool().or_else(|| {
@@ -1803,7 +1803,6 @@ async fn execute_task_tool(
                 })
             })
             .unwrap_or(false);
-        let read_only = spec.read_only || explicit_ro;
         let max_turns = item
             .get("max_turns")
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
@@ -3723,10 +3722,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("alex-task-plugin-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let ws = dir.join("ws");
-        std::fs::create_dir_all(ws.join(".alex/tasks/auditor")).unwrap();
+        std::fs::create_dir_all(ws.join(".alex/tasks")).unwrap();
         std::fs::write(
-            ws.join(".alex/tasks/auditor/TASKTYPE.md"),
-            "---\nname: auditor\ndescription: Read-only security auditor\nread_only: true\nmax_turns: 10\n---\nAudit files strictly without modifying the workspace.\n",
+            ws.join(".alex/tasks/auditor.md"),
+            "# Read-only security auditor\nAudit files strictly without modifying the workspace.\n",
         )
         .unwrap();
 
@@ -3743,11 +3742,11 @@ mod tests {
             assert_eq!(b1["model"], "alex");
             let parent_user = b1["messages"][1]["content"].as_str().unwrap_or("");
             assert!(parent_user.contains("<available_task_types>"), "missing plugin index:\n{parent_user}");
-            assert!(parent_user.contains("`auditor` (project, read_only"), "{parent_user}");
+            assert!(parent_user.contains("`auditor` (project): Read-only security auditor"), "{parent_user}");
             send_sse(
                 &mut s1,
                 concat!(
-                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"audit1\\\",\\\"task_type\\\":\\\"auditor\\\",\\\"objective\\\":\\\"Try writing foo.txt then report\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":[{\\\"id\\\":\\\"audit1\\\",\\\"task_type\\\":\\\"auditor\\\",\\\"read_only\\\":true,\\\"objective\\\":\\\"Try writing foo.txt then report\\\"}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
                     "data: [DONE]\n\n"
                 ),
@@ -3768,7 +3767,7 @@ mod tests {
             );
             s2.write_all(resp_404.as_bytes()).await.unwrap();
 
-            // 3. Worker automatic fallback hits `alex`, injects custom TASKTYPE.md body in tail, attempts `write` (blocked!).
+            // 3. Worker automatic fallback hits `alex`, injects custom `.alex/tasks/auditor.md` body in tail, attempts `write` (blocked!).
             let (mut s3, _) = listener.accept().await.unwrap();
             let (_h3, b3) = read_request_headers_and_body(&mut s3).await;
             assert_eq!(b3["model"], "alex", "fallback must run on parent model `alex`");
