@@ -13,9 +13,11 @@ REPO_URL="${ALEX_REPO:-${ALEX_HARNESS_REPO:-https://github.com/${REPO_SLUG}.git}
 REPO_REF="${ALEX_REF:-${ALEX_HARNESS_REF:-dev}}"
 RELEASE_VERSION="${ALEX_VERSION:-${ALEX_HARNESS_VERSION:-stable}}"
 PREFIX="${ALEX_INSTALL_DIR:-$HOME/.local/bin}"
+PLUGINS_DIR="${ALEX_PLUGINS_DIR:-${ALEX_HOME:-$HOME/.alex}/plugins}"
 SYMLINK=0
 SKIP_BUILD=0
 FROM_SOURCE=0
+CORE_ONLY=0
 AUDIO_DEVICES=0
 
 usage() {
@@ -28,7 +30,8 @@ Channels & Options:
   --version TAG          Install a specific release tag (e.g. v0.2.0)
   --from-source          Compile from source with cargo (use with --ref <commit|branch|tag>)
   --ref REF              Git commit SHA, branch, or tag for --from-source installs (default: dev)
-  --prefix DIR           Install binaries into DIR (default: ~/.local/bin or $ALEX_INSTALL_DIR)
+  --prefix DIR           Install Core binary into DIR (default: ~/.local/bin or $ALEX_INSTALL_DIR)
+  --core-only            Compile and install only Core `alex` during --from-source builds (skip ~/.alex/plugins/)
   --symlink              Symlink target/release binaries instead of copying (local checkout only)
   --skip-build           Skip cargo build if release binaries already exist (local checkout only)
   --with-audio-devices   Enable optional host audio device capture feature (cpal/ALSA; implies --from-source)
@@ -53,6 +56,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --from-source)
       FROM_SOURCE=1
+      shift
+      ;;
+    --core-only)
+      CORE_ONLY=1
       shift
       ;;
     --symlink)
@@ -295,11 +302,19 @@ else
 fi
 
 RELEASE_DIR="$SRC_DIR/target/release"
+PLUGIN_BINS=()
+if [ "$CORE_ONLY" -eq 0 ]; then
+  for p in mcp sandbox serve bridges; do
+    if [ -f "$SRC_DIR/plugins/$p/Cargo.toml" ]; then
+      PLUGIN_BINS+=("alex-$p")
+    fi
+  done
+fi
 
 need_build=1
 if [ "$SKIP_BUILD" -eq 1 ]; then
   all_present=1
-  for b in "${BINS[@]}"; do
+  for b in "${BINS[@]}" "${PLUGIN_BINS[@]}"; do
     if [ ! -x "$RELEASE_DIR/$b" ]; then
       all_present=0
       break
@@ -317,6 +332,9 @@ if [ "$need_build" -eq 1 ]; then
     exit 1
   fi
   CARGO_ARGS=(build --release -p alex-harness --bin alex)
+  for pb in "${PLUGIN_BINS[@]}"; do
+    CARGO_ARGS+=(-p "$pb" --bin "$pb")
+  done
   if [ "$AUDIO_DEVICES" -eq 1 ]; then
     CARGO_ARGS+=(--features alex-harness/audio-devices)
   fi
@@ -335,6 +353,19 @@ for b in "${BINS[@]}"; do
   install_binary "$src" "$dst"
 done
 install_compat_alias
+
+if [ "${#PLUGIN_BINS[@]}" -gt 0 ]; then
+  mkdir -p "$PLUGINS_DIR"
+  for pb in "${PLUGIN_BINS[@]}"; do
+    src="$RELEASE_DIR/$pb"
+    dst="$PLUGINS_DIR/$pb"
+    if [ ! -x "$src" ]; then
+      echo "error: expected built plugin binary missing: $src" >&2
+      exit 1
+    fi
+    install_binary "$src" "$dst"
+  done
+fi
 
 echo ""
 "$PREFIX/alex" --version
