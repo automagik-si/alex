@@ -16,6 +16,7 @@ pub mod image_ops;
 pub mod live_view;
 pub mod multimodal;
 pub mod prompt;
+pub mod pty_exec;
 pub mod session_log;
 pub mod tools;
 pub mod tui_session;
