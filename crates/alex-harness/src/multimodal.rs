@@ -108,9 +108,12 @@ pub fn load_local_media_part(path: &Path, detail: Option<String>) -> Result<Cont
             if mime == "image/jpeg"
                 && let Some(rgb_png) = crate::image_ops::normalize_jpeg_to_rgb8_png_if_non_rgb(&bytes)
             {
+                let data_url = format!("data:image/png;base64,{}", B64.encode(&rgb_png));
+                if detail.is_some() {
+                    return Ok(ContentPart::ImageUrl { url: data_url, detail });
+                }
                 let (width, height) = png_dimensions(&rgb_png).unwrap_or((1024, 1024));
                 let sha256 = format!("{:x}", Sha256::digest(&rgb_png));
-                let data_url = format!("data:image/png;base64,{}", B64.encode(&rgb_png));
                 return Ok(ContentPart::ImagePng { data_url, sha256, width, height });
             }
             let url = format!("data:{mime};base64,{}", B64.encode(&bytes));
@@ -390,6 +393,35 @@ mod tests {
         assert!(preview.contains("Analyze both"));
         assert!(parts.iter().any(|p| matches!(p, ContentPart::ImagePng { width: 16, height: 9, .. })));
         assert!(parts.iter().any(|p| matches!(p, ContentPart::InputAudio { format, .. } if format == "wav")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_grayscale_jpeg_preserves_explicit_detail_setting() {
+        let dir = std::env::temp_dir().join(format!("alex-mm-gray-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hex = "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affc0000b080008000801011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f002bffd9";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let jpg_path = dir.join("gray.jpg");
+        std::fs::write(&jpg_path, &bytes).unwrap();
+
+        let with_detail = load_local_media_part(&jpg_path, Some("low".into())).unwrap();
+        assert!(matches!(
+            with_detail,
+            ContentPart::ImageUrl { ref url, detail: Some(ref d) }
+                if url.starts_with("data:image/png;base64,") && d == "low"
+        ));
+
+        let no_detail = load_local_media_part(&jpg_path, None).unwrap();
+        assert!(matches!(
+            no_detail,
+            ContentPart::ImagePng { ref data_url, width: 8, height: 8, .. }
+                if data_url.starts_with("data:image/png;base64,")
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
