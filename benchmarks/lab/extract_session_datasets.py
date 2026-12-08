@@ -42,8 +42,10 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{16,}"), "Bearer [REDACTED]"),
     (re.compile(r"\b(?:sk|ghp|gho|ghu|github_pat)_[A-Za-z0-9_\-]{12,}\b"), "[REDACTED_TOKEN]"),
     (
-        re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?[A-Za-z0-9._\-/+=]{12,}['\"]?"),
-        r"\1=[REDACTED]",
+        re.compile(
+            r"(?i)(['\"]?\b(?:api[_-]?key|token|secret|password)\b['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9._\-/+=]{12,}(['\"]?)"
+        ),
+        r"\1[REDACTED]\2",
     ),
     (re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b"), "[PRIVATE_IP]"),
     (re.compile(r"/home/[A-Za-z0-9._\-]+"), "/home/user"),
@@ -408,6 +410,68 @@ def extract_reasoning_controls(
     return picked[:target_count]
 
 
+_BASH_STOP_TOKENS = frozenset(
+    {
+        "cd",
+        "env",
+        "export",
+        "set",
+        "echo",
+        "true",
+        "false",
+        "sudo",
+        "bash",
+        "sh",
+        "then",
+        "else",
+        "done",
+        "grep",
+        "head",
+        "tail",
+        "cat",
+        "ls",
+        "pwd",
+    }
+)
+
+
+def _bash_tokens(cmd: str) -> set[str]:
+    raw = re.findall(r"[A-Za-z0-9_./:-]{2,}", cmd)
+    out: set[str] = set()
+    for tok in raw:
+        t = tok.strip(":.-/")
+        if len(t) >= 3 and t not in _BASH_STOP_TOKENS and not t.startswith("-"):
+            out.add(t)
+    return out
+
+
+def _bash_commands_for_results(
+    tool_calls: list[dict[str, Any]],
+    results: list[dict[str, Any]],
+) -> list[str]:
+    result_ids = {tr.get("tool_call_id") for tr in results if tr.get("tool_call_id")}
+    cmds: list[str] = []
+    for tc in tool_calls:
+        if tc["name"] != "bash":
+            continue
+        if result_ids and tc.get("id") and tc["id"] not in result_ids:
+            continue
+        args = tc.get("arguments")
+        if isinstance(args, dict):
+            cmd = args.get("command") or args.get("cmd")
+            if isinstance(cmd, str) and cmd.strip():
+                cmds.append(cmd.strip())
+    return cmds
+
+
+def _bash_repairs_related(failed_cmds: list[str], ok_cmds: list[str]) -> bool:
+    if not failed_cmds or not ok_cmds:
+        return False
+    fail_toks = set().union(*(_bash_tokens(c) for c in failed_cmds))
+    ok_toks = set().union(*(_bash_tokens(c) for c in ok_cmds))
+    return bool(fail_toks & ok_toks)
+
+
 def extract_self_repair_dpo_pairs(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Harvest natural Self-Repair DPO pairs from edit/bash failures and turn_recovery events."""
     pairs: list[dict[str, Any]] = []
@@ -521,14 +585,19 @@ def extract_self_repair_dpo_pairs(sessions: list[dict[str, Any]]) -> list[dict[s
                         )
                     )
 
-            # 2) Failed bash -> subsequent successful bash within 1..2 turns.
+            # 2) Failed bash -> subsequent related successful bash within 1..2 turns.
             failed_bash = [tr for tr in outcomes if tr.get("name") == "bash" and not tr.get("ok")]
             if failed_bash:
+                failed_cmds = _bash_commands_for_results(rej_tcs, failed_bash)
                 for nxt in msgs[idx + 1 : idx + 3]:
                     nturn = int(nxt.get("turn") or 0)
                     ntrs = tr_by_turn.get(nturn, [])
                     ok_bash = [tr for tr in ntrs if tr.get("name") == "bash" and tr.get("ok")]
-                    if ok_bash:
+                    if not ok_bash:
+                        continue
+                    _, _, ntcs = extract_turn_parts(nxt)
+                    ok_cmds = _bash_commands_for_results(ntcs, ok_bash)
+                    if _bash_repairs_related(failed_cmds, ok_cmds):
                         pairs.append(
                             _make_pair("bash_self_repair", nxt, ok_bash, failed_bash)
                         )
@@ -595,10 +664,9 @@ def extract_aldg_trajectories(
                 prev_fail_bytes = 0
 
             # Deterministic 4-class ALDG cycle label matching Spike 2 spec.
+            # Check A->B->A->B oscillation BEFORE generic idempotent retry (since sig == sig_history[-2] holds for both).
             cycle_class = "NONE"
-            if sig and sig in sig_history[-2:]:
-                cycle_class = "IDEMPOTENT_RETRY"
-            elif (
+            if (
                 len(sig_history) >= 3
                 and sig
                 and sig == sig_history[-2]
@@ -606,6 +674,8 @@ def extract_aldg_trajectories(
                 and sig != sig_history[-1]
             ):
                 cycle_class = "PING_PONG_OSCILLATION"
+            elif sig and sig in sig_history[-2:]:
+                cycle_class = "IDEMPOTENT_RETRY"
             elif consec_failures >= 2 and (fail_bytes >= prev_fail_bytes or len(failed_tools) > 0):
                 cycle_class = "ERROR_ECHO_GROWTH"
 
