@@ -3302,10 +3302,11 @@ mod tests {
 
     #[tokio::test]
     async fn no_journal_and_stateless_turns_write_zero_chat_bytes_to_disk() {
-        let tmp = std::env::temp_dir().join(format!("alex-daemon-nojournal-{}", utc_ms()));
-        let ws = tmp.join("ws");
-        let rt_ephemeral = tmp.join("rt-nojournal");
-        let rt_journaled = tmp.join("rt-journaled");
+        // Keep UDS paths short for macOS SUN_LEN (104-byte) limit.
+        let tmp = std::env::temp_dir().join(format!("anj-{}", utc_ms() % 1_000_000));
+        let ws = tmp.join("w");
+        let rt_ephemeral = tmp.join("r1");
+        let rt_journaled = tmp.join("r2");
         std::fs::create_dir_all(&ws).unwrap();
 
         let sse = concat!(
