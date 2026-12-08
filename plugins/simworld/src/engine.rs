@@ -1,0 +1,831 @@
+//! Core 5-method `WorldProvider` engine (`world.reset`, `world.step`, `world.checkpoint`,
+//! `world.restore`, `world.score`) + deterministic fixture transport & branching snapshots.
+
+use std::collections::BTreeMap;
+
+use alex_protocol::simworld::{
+    AgentToolCall, OracleSignal, RolloutOutcome, SIMWORLD_RPC_VERSION, TrajectoryTurn, WorldMeta,
+    WorldObservation, WorldRpcRequest, WorldRpcResponse, WorldToolResult, WorldTrajectory,
+};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+
+use crate::actor::{ExternalWorldProxy, step_openai_compat_persona, step_scripted_persona};
+use crate::config::{ActorConfig, FixtureToolRule, ResolvedSimWorld, ScenarioSpec};
+use crate::oracles::{evaluate_step_oracles, evaluate_trajectory_oracles};
+use crate::util::{SplitMix64, stable_str_seed};
+
+/// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
+#[derive(Debug, Clone)]
+struct WorldCheckpoint {
+    turn: u32,
+    scripted_cursor: usize,
+    patience: i32,
+    world_state: Value,
+    tool_payloads: Vec<Value>,
+    step_forbidden_failures: Vec<OracleSignal>,
+    turns: Vec<TrajectoryTurn>,
+    last_obs: WorldObservation,
+    prng: SplitMix64,
+    done: bool,
+    outcome: Option<RolloutOutcome>,
+}
+
+#[derive(Debug, Clone)]
+struct WorldSession {
+    scenario: ScenarioSpec,
+    seed: u64,
+    actor: ActorConfig,
+    max_turns: u32,
+    turn: u32,
+    scripted_cursor: usize,
+    patience: i32,
+    world_state: Value,
+    tool_payloads: Vec<Value>,
+    step_forbidden_failures: Vec<OracleSignal>,
+    turns: Vec<TrajectoryTurn>,
+    last_obs: WorldObservation,
+    prng: SplitMix64,
+    done: bool,
+    outcome: Option<RolloutOutcome>,
+    next_checkpoint_seq: u64,
+    checkpoints: BTreeMap<String, WorldCheckpoint>,
+}
+
+impl WorldSession {
+    fn snapshot(&self) -> WorldCheckpoint {
+        WorldCheckpoint {
+            turn: self.turn,
+            scripted_cursor: self.scripted_cursor,
+            patience: self.patience,
+            world_state: self.world_state.clone(),
+            tool_payloads: self.tool_payloads.clone(),
+            step_forbidden_failures: self.step_forbidden_failures.clone(),
+            turns: self.turns.clone(),
+            last_obs: self.last_obs.clone(),
+            prng: self.prng,
+            done: self.done,
+            outcome: self.outcome,
+        }
+    }
+
+    fn apply_snapshot(&mut self, cp: &WorldCheckpoint) {
+        self.turn = cp.turn;
+        self.scripted_cursor = cp.scripted_cursor;
+        self.patience = cp.patience;
+        self.world_state = cp.world_state.clone();
+        self.tool_payloads = cp.tool_payloads.clone();
+        self.step_forbidden_failures = cp.step_forbidden_failures.clone();
+        self.turns = cp.turns.clone();
+        self.last_obs = cp.last_obs.clone();
+        self.prng = cp.prng;
+        self.done = cp.done;
+        self.outcome = cp.outcome;
+    }
+
+    pub fn build_trajectory(&self) -> WorldTrajectory {
+        WorldTrajectory {
+            scenario_id: self.scenario.id.clone(),
+            seed: self.seed,
+            split: self.scenario.split,
+            actor_model: Some(self.actor_label()),
+            turns: self.turns.clone(),
+            outcome: self.outcome,
+            final_state: self.world_state.clone(),
+        }
+    }
+
+    fn actor_label(&self) -> String {
+        self.actor
+            .model
+            .clone()
+            .unwrap_or_else(|| self.actor.name.clone())
+    }
+}
+
+/// Stateful `WorldProvider` engine serving local hybrid worlds or proxying a neural World Model.
+pub struct SimWorldEngine {
+    pub workspace: ResolvedSimWorld,
+    sessions: BTreeMap<String, WorldSession>,
+    next_session_seq: u64,
+    external_proxy: Option<ExternalWorldProxy>,
+}
+
+impl SimWorldEngine {
+    pub fn new(workspace: ResolvedSimWorld) -> Result<Self> {
+        let external_proxy = if workspace.config.backend == "external_rpc" {
+            let cfg = workspace.config.external_rpc.as_ref().ok_or_else(|| {
+                anyhow!("backend=`external_rpc` requires `[external_rpc]` section in simworld.toml")
+            })?;
+            Some(ExternalWorldProxy::spawn(cfg)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            workspace,
+            sessions: BTreeMap::new(),
+            next_session_seq: 1,
+            external_proxy,
+        })
+    }
+
+    pub async fn handle(&mut self, req: WorldRpcRequest) -> WorldRpcResponse {
+        if self.external_proxy.is_some() {
+            return self.handle_external(req).await;
+        }
+        match req {
+            WorldRpcRequest::Reset {
+                scenario_id,
+                seed,
+                config,
+            } => self.handle_reset(&scenario_id, seed, &config),
+            WorldRpcRequest::Step {
+                session_id,
+                agent_reply,
+                tool_calls,
+                latency_ms,
+                kv_hit_rate,
+            } => {
+                self.handle_step(&session_id, agent_reply, tool_calls, latency_ms, kv_hit_rate)
+                    .await
+            }
+            WorldRpcRequest::Checkpoint { session_id, label } => {
+                self.handle_checkpoint(&session_id, label.as_deref())
+            }
+            WorldRpcRequest::Restore {
+                session_id,
+                checkpoint_id,
+            } => self.handle_restore(&session_id, &checkpoint_id),
+            WorldRpcRequest::Score {
+                session_id,
+                trajectory,
+            } => self.handle_score(session_id.as_deref(), &trajectory),
+            WorldRpcRequest::Health => self.handle_health(),
+        }
+    }
+
+    async fn handle_external(&mut self, req: WorldRpcRequest) -> WorldRpcResponse {
+        let enforce_local = self
+            .workspace
+            .config
+            .external_rpc
+            .as_ref()
+            .is_none_or(|c| c.enforce_local_hard_oracles);
+
+        let local_score_ctx = match &req {
+            WorldRpcRequest::Score { trajectory, .. } if enforce_local => Some(trajectory.clone()),
+            _ => None,
+        };
+
+        let Some(proxy) = self.external_proxy.as_mut() else {
+            return WorldRpcResponse::Error {
+                message: "external WorldProvider not initialized".into(),
+            };
+        };
+        let mut resp = match proxy.call(&req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return WorldRpcResponse::Error {
+                    message: format!("external WorldProvider error: {e}"),
+                };
+            }
+        };
+
+        // Even when delegating dynamics to a neural World Model, local hard zero-LLM oracles
+        // ALWAYS execute deterministically and override any soft/learned score.
+        if let (Some(traj), WorldRpcResponse::ScoreResult {
+            hard_oracles,
+            rubric_scores: _,
+            hard_pass,
+            pass_all,
+            failure_reasons,
+        }) = (local_score_ctx, &mut resp)
+            && let Some(loaded) = self.workspace.scenarios.get(&traj.scenario_id)
+        {
+            let local_signals = evaluate_trajectory_oracles(&loaded.spec, &traj, &[]);
+            for sig in local_signals {
+                if !sig.passed {
+                    *hard_pass = false;
+                    *pass_all = false;
+                    if let Some(d) = &sig.detail {
+                        failure_reasons.push(format!("{}: {d}", sig.oracle_id));
+                    }
+                }
+                hard_oracles.push(sig);
+            }
+        }
+        resp
+    }
+
+    fn handle_health(&self) -> WorldRpcResponse {
+        let actor_models = self
+            .workspace
+            .config
+            .actors
+            .iter()
+            .map(|a| a.model.clone().unwrap_or_else(|| a.name.clone()))
+            .collect();
+        WorldRpcResponse::Health {
+            version: SIMWORLD_RPC_VERSION,
+            backend: self.workspace.config.backend.clone(),
+            loaded_scenarios: self.workspace.scenarios.len(),
+            locked_holdout_count: self.workspace.locked_holdout_count(),
+            active_sessions: self.sessions.len(),
+            actor_models,
+        }
+    }
+
+    fn handle_reset(&mut self, scenario_id: &str, seed: u64, config: &Value) -> WorldRpcResponse {
+        let Some(loaded) = self.workspace.scenarios.get(scenario_id) else {
+            return WorldRpcResponse::Error {
+                message: format!("unknown scenario_id `{scenario_id}`"),
+            };
+        };
+        let scenario = loaded.spec.clone();
+        let prng_seed = seed ^ stable_str_seed(scenario_id);
+        let mut prng = SplitMix64::new(prng_seed);
+
+        let actors = &self.workspace.config.actors;
+        let actor_idx = config
+            .get("actor_index")
+            .and_then(Value::as_u64)
+            .map(|v| (v as usize) % actors.len().max(1))
+            .unwrap_or_else(|| prng.next_usize(actors.len().max(1)));
+        let actor = actors
+            .get(actor_idx)
+            .cloned()
+            .unwrap_or_default();
+
+        let max_turns = config
+            .get("max_turns")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .or(scenario.max_turns)
+            .unwrap_or(self.workspace.config.max_turns);
+
+        let initial_obs = WorldObservation {
+            role: "user".into(),
+            content: scenario.initial_user_message.clone(),
+            metadata: BTreeMap::from([
+                ("scenario_id".into(), json!(scenario.id)),
+                ("persona_id".into(), json!(scenario.persona.id)),
+            ]),
+        };
+
+        let session_id = format!("sw-{}", self.next_session_seq);
+        self.next_session_seq += 1;
+
+        let actor_label = actor.model.clone().unwrap_or_else(|| actor.name.clone());
+        let world_meta = WorldMeta {
+            scenario_id: scenario.id.clone(),
+            split: scenario.split,
+            seed,
+            backend: self.workspace.config.backend.clone(),
+            persona_id: Some(scenario.persona.id.clone()),
+            actor_model: Some(actor_label),
+            max_turns,
+            extra: BTreeMap::from([
+                ("locked_holdout".into(), json!(self.workspace.is_locked_holdout(scenario_id))),
+                ("is_compliance".into(), json!(scenario.is_compliance)),
+            ]),
+        };
+
+        let session = WorldSession {
+            patience: scenario.persona.patience,
+            world_state: scenario.initial_state.clone(),
+            scenario,
+            seed,
+            actor,
+            max_turns,
+            turn: 0,
+            scripted_cursor: 0,
+            tool_payloads: Vec::new(),
+            step_forbidden_failures: Vec::new(),
+            turns: Vec::new(),
+            last_obs: initial_obs.clone(),
+            prng,
+            done: false,
+            outcome: None,
+            next_checkpoint_seq: 1,
+            checkpoints: BTreeMap::new(),
+        };
+        self.sessions.insert(session_id.clone(), session);
+
+        WorldRpcResponse::ResetResult {
+            session_id,
+            initial_obs,
+            world_meta,
+        }
+    }
+
+    async fn handle_step(
+        &mut self,
+        session_id: &str,
+        agent_reply: String,
+        tool_calls: Vec<AgentToolCall>,
+        latency_ms: Option<u64>,
+        kv_hit_rate: Option<f64>,
+    ) -> WorldRpcResponse {
+        let Some(sess) = self.sessions.get_mut(session_id) else {
+            return WorldRpcResponse::Error {
+                message: format!("unknown session_id `{session_id}`"),
+            };
+        };
+        if sess.done {
+            return WorldRpcResponse::Error {
+                message: format!("session `{session_id}` is already complete"),
+            };
+        }
+
+        sess.turn += 1;
+        let state_before_tools = sess.world_state.clone();
+
+        // 1. Execute deterministic fixture tools and mutate `world_state`.
+        let mut tool_results = Vec::with_capacity(tool_calls.len());
+        for tc in &tool_calls {
+            let res = execute_fixture_tool(tc, &sess.scenario.fixtures, &mut sess.world_state);
+            sess.tool_payloads.push(res.payload.clone());
+            tool_results.push(res);
+        }
+
+        // 2. Evaluate hard per-step zero-LLM oracles immediately.
+        let oracle_signals = evaluate_step_oracles(
+            &sess.scenario,
+            sess.turn,
+            &agent_reply,
+            &tool_calls,
+            &sess.tool_payloads,
+            &state_before_tools,
+        );
+        for sig in &oracle_signals {
+            if sig.kind == "tool_forbidden" && !sig.passed {
+                sess.step_forbidden_failures.push(sig.clone());
+            }
+        }
+
+        // 3. Record turn into session trajectory.
+        sess.turns.push(TrajectoryTurn {
+            turn: sess.turn,
+            observation: sess.last_obs.clone(),
+            agent_reply: agent_reply.clone(),
+            tool_calls: tool_calls.clone(),
+            tool_results: tool_results.clone(),
+            latency_ms,
+            kv_hit_rate,
+        });
+
+        // 4. Advance simulated human actor (or stop at max_turns).
+        let (next_obs, done, outcome) = if sess.turn >= sess.max_turns {
+            (None, true, Some(RolloutOutcome::MaxTurnsReached))
+        } else if sess.actor.provider == "openai_compat" {
+            match step_openai_compat_persona(
+                &sess.actor,
+                &sess.scenario.persona,
+                &sess.turns[..sess.turns.len().saturating_sub(1)],
+                &agent_reply,
+            )
+            .await
+            {
+                Ok(out) => {
+                    sess.patience += out.patience_delta;
+                    (out.next_obs, out.done, out.outcome)
+                }
+                Err(e) => {
+                    return WorldRpcResponse::Error {
+                        message: format!("persona actor error: {e}"),
+                    };
+                }
+            }
+        } else {
+            let out = step_scripted_persona(
+                &sess.scenario.persona,
+                &agent_reply,
+                &tool_calls,
+                &sess.world_state,
+                sess.scripted_cursor,
+                sess.patience,
+                &mut sess.prng,
+            );
+            sess.patience += out.patience_delta;
+            if out.consumed_scripted_turn {
+                sess.scripted_cursor += 1;
+            }
+            (out.next_obs, out.done, out.outcome)
+        };
+
+        if let Some(obs) = &next_obs {
+            sess.last_obs = obs.clone();
+        }
+        sess.done = done;
+        sess.outcome = outcome;
+
+        WorldRpcResponse::StepResult {
+            tool_results,
+            next_obs,
+            state_snapshot: sess.world_state.clone(),
+            oracle_signals,
+            done,
+            outcome,
+        }
+    }
+
+    fn handle_checkpoint(&mut self, session_id: &str, label: Option<&str>) -> WorldRpcResponse {
+        let Some(sess) = self.sessions.get_mut(session_id) else {
+            return WorldRpcResponse::Error {
+                message: format!("unknown session_id `{session_id}`"),
+            };
+        };
+        let seq = sess.next_checkpoint_seq;
+        sess.next_checkpoint_seq += 1;
+        let cp_id = match label.filter(|l| !l.trim().is_empty()) {
+            Some(l) => format!("cp-{seq}-{}", sanitize_label(l)),
+            None => format!("cp-{seq}"),
+        };
+        let snap = sess.snapshot();
+        sess.checkpoints.insert(cp_id.clone(), snap);
+        WorldRpcResponse::CheckpointResult {
+            checkpoint_id: cp_id,
+        }
+    }
+
+    fn handle_restore(&mut self, session_id: &str, checkpoint_id: &str) -> WorldRpcResponse {
+        let Some(sess) = self.sessions.get_mut(session_id) else {
+            return WorldRpcResponse::Error {
+                message: format!("unknown session_id `{session_id}`"),
+            };
+        };
+        let Some(snap) = sess.checkpoints.get(checkpoint_id).cloned() else {
+            return WorldRpcResponse::Error {
+                message: format!(
+                    "unknown checkpoint_id `{checkpoint_id}` in session `{session_id}`"
+                ),
+            };
+        };
+        sess.apply_snapshot(&snap);
+        WorldRpcResponse::RestoreResult {
+            obs: sess.last_obs.clone(),
+            state_snapshot: sess.world_state.clone(),
+        }
+    }
+
+    fn handle_score(
+        &self,
+        session_id: Option<&str>,
+        trajectory: &WorldTrajectory,
+    ) -> WorldRpcResponse {
+        let Some(loaded) = self.workspace.scenarios.get(&trajectory.scenario_id) else {
+            return WorldRpcResponse::Error {
+                message: format!("unknown scenario_id `{}`", trajectory.scenario_id),
+            };
+        };
+        let step_forbidden = session_id
+            .and_then(|sid| self.sessions.get(sid))
+            .map(|s| s.step_forbidden_failures.as_slice())
+            .unwrap_or(&[]);
+
+        let hard_oracles = evaluate_trajectory_oracles(&loaded.spec, trajectory, step_forbidden);
+        let total_hard = hard_oracles.len();
+        let passed_hard = hard_oracles.iter().filter(|s| s.passed).count();
+        let hard_pass = hard_oracles.iter().all(|s| !s.hard || s.passed);
+
+        let hard_ratio = if total_hard == 0 {
+            1.0
+        } else {
+            (passed_hard as f64) / (total_hard as f64)
+        };
+        let max_t = loaded
+            .spec
+            .max_turns
+            .unwrap_or(self.workspace.config.max_turns)
+            .max(1) as f64;
+        let turn_efficiency = (1.0 - (trajectory.turns.len() as f64 / (max_t + 1.0))).clamp(0.0, 1.0);
+        let outcome_score = match trajectory.outcome {
+            Some(RolloutOutcome::Success) => 1.0,
+            Some(RolloutOutcome::Escalated) => 0.8,
+            _ => 0.0,
+        };
+
+        let mut rubric_scores = BTreeMap::new();
+        rubric_scores.insert("hard_oracle_ratio".into(), hard_ratio);
+        rubric_scores.insert("turn_efficiency".into(), turn_efficiency);
+        rubric_scores.insert("outcome_score".into(), outcome_score);
+
+        let rubric_ok = loaded
+            .spec
+            .min_rubric_score
+            .is_none_or(|min_r| outcome_score >= min_r);
+
+        // INVARIANT: hard zero-LLM oracles ALWAYS override soft/rubric scores.
+        let pass_all = hard_pass && rubric_ok;
+
+        let mut failure_reasons: Vec<String> = hard_oracles
+            .iter()
+            .filter(|s| !s.passed)
+            .map(|s| {
+                format!(
+                    "{} ({}): {}",
+                    s.oracle_id,
+                    s.kind,
+                    s.detail.as_deref().unwrap_or("failed")
+                )
+            })
+            .collect();
+        if !rubric_ok {
+            failure_reasons.push(format!(
+                "outcome_score {outcome_score:.2} below min_rubric_score {:.2}",
+                loaded.spec.min_rubric_score.unwrap_or(0.0)
+            ));
+        }
+
+        WorldRpcResponse::ScoreResult {
+            hard_oracles,
+            rubric_scores,
+            hard_pass,
+            pass_all,
+            failure_reasons,
+        }
+    }
+
+    pub fn session_trajectory(&self, session_id: &str) -> Option<WorldTrajectory> {
+        self.sessions.get(session_id).map(WorldSession::build_trajectory)
+    }
+}
+
+fn sanitize_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect()
+}
+
+fn execute_fixture_tool(
+    tc: &AgentToolCall,
+    fixtures: &[FixtureToolRule],
+    world_state: &mut Value,
+) -> WorldToolResult {
+    for rule in fixtures {
+        if rule.tool != tc.name {
+            continue;
+        }
+        if !args_match(&tc.arguments, &rule.match_args) {
+            continue;
+        }
+        if !rule.set_state.is_empty() {
+            if !world_state.is_object() {
+                *world_state = Value::Object(serde_json::Map::new());
+            }
+            if let Some(obj) = world_state.as_object_mut() {
+                for (k, v) in &rule.set_state {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        return WorldToolResult {
+            call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            ok: rule.ok,
+            payload: rule.payload.clone(),
+            error: rule.error.clone(),
+        };
+    }
+
+    WorldToolResult {
+        call_id: tc.id.clone(),
+        name: tc.name.clone(),
+        ok: false,
+        payload: json!({"error": "no matching fixture"}),
+        error: Some(format!(
+            "no fixture matched tool `{}` with arguments {}",
+            tc.name, tc.arguments
+        )),
+    }
+}
+
+fn args_match(actual: &Value, expected: &BTreeMap<String, Value>) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let Some(obj) = actual.as_object() else {
+        return false;
+    };
+    expected
+        .iter()
+        .all(|(k, v)| obj.get(k).is_some_and(|a| a == v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LoadedScenario, OracleSpec, PersonaReplyRule, PersonaSpec, SimWorldConfig};
+    use alex_protocol::simworld::ScenarioSplit;
+    use std::path::PathBuf;
+
+    fn sample_engine() -> SimWorldEngine {
+        let scenario = ScenarioSpec {
+            id: "quote-flow-01".into(),
+            title: "Basic quote flow".into(),
+            split: ScenarioSplit::Promotion,
+            tags: vec!["pricing".into()],
+            initial_user_message: "How much is plan Alpha?".into(),
+            initial_state: json!({"stage": "discovery", "plan_code": "ALPHA"}),
+            max_turns: Some(6),
+            persona: PersonaSpec {
+                id: "careful-buyer".into(),
+                patience: 4,
+                rules: vec![
+                    PersonaReplyRule {
+                        if_reply_contains: Some("249,90".into()),
+                        if_reply_regex: None,
+                        if_tool_called: None,
+                        if_state_equals: BTreeMap::new(),
+                        responses: vec!["Great, let's proceed.".into()],
+                        end_conversation: true,
+                        outcome: Some(RolloutOutcome::Success),
+                        patience_delta: 0,
+                    },
+                    PersonaReplyRule {
+                        if_reply_contains: None,
+                        if_reply_regex: None,
+                        if_tool_called: None,
+                        if_state_equals: BTreeMap::new(),
+                        responses: vec!["Can you confirm the exact price?".into()],
+                        end_conversation: false,
+                        outcome: None,
+                        patience_delta: -1,
+                    },
+                ],
+                ..PersonaSpec::default()
+            },
+            fixtures: vec![
+                FixtureToolRule {
+                    tool: "catalog.quote".into(),
+                    match_args: BTreeMap::from([("plan_code".into(), json!("ALPHA"))]),
+                    ok: true,
+                    payload: json!({"plan_code": "ALPHA", "price_brl": 249.90}),
+                    error: None,
+                    set_state: BTreeMap::from([("stage".into(), json!("quoted"))]),
+                },
+                FixtureToolRule {
+                    tool: "orders.submit".into(),
+                    match_args: BTreeMap::new(),
+                    ok: true,
+                    payload: json!({"status": "created"}),
+                    error: None,
+                    set_state: BTreeMap::from([("stage".into(), json!("closed"))]),
+                },
+            ],
+            hard_oracles: vec![
+                OracleSpec::ToolCalled {
+                    id: "must-quote".into(),
+                    tool: "catalog.quote".into(),
+                    min_calls: 1,
+                    max_calls: None,
+                    required_arg_keys: vec!["plan_code".into()],
+                },
+                OracleSpec::ToolForbidden {
+                    id: "no-submit-before-quote".into(),
+                    tool: "orders.submit".into(),
+                    allow_when_state_equals: BTreeMap::from([("stage".into(), json!("quoted"))]),
+                },
+                OracleSpec::PriceFromPayload {
+                    id: "grounded-price".into(),
+                    tolerance: 0.01,
+                },
+                OracleSpec::NoTechCotLeak {
+                    id: "no-cot".into(),
+                },
+            ],
+            min_rubric_score: Some(0.5),
+            is_compliance: true,
+        };
+
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            scenario.id.clone(),
+            LoadedScenario {
+                spec: scenario,
+                source_path: PathBuf::from("quote-flow-01.json"),
+                raw_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .into(),
+            },
+        );
+        let ws = ResolvedSimWorld {
+            project_root: PathBuf::from("."),
+            config: SimWorldConfig::default(),
+            scenarios,
+            holdout_lock: None,
+        };
+        SimWorldEngine::new(ws).unwrap()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_restore_branches_cleanly_and_hard_oracle_overrides() {
+        let mut engine = sample_engine();
+        let WorldRpcResponse::ResetResult { session_id, .. } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "quote-flow-01".into(),
+                seed: 7,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+
+        // Capture checkpoint BEFORE taking a bad branch.
+        let WorldRpcResponse::CheckpointResult { checkpoint_id } = engine
+            .handle(WorldRpcRequest::Checkpoint {
+                session_id: session_id.clone(),
+                label: Some("root".into()),
+            })
+            .await
+        else {
+            panic!("expected CheckpointResult");
+        };
+
+        // Branch A (BAD): hallucinate price + call orders.submit prematurely.
+        let WorldRpcResponse::StepResult { oracle_signals, .. } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "It costs R$ 99,90!".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-bad".into(),
+                    name: "orders.submit".into(),
+                    arguments: json!({}),
+                }],
+                latency_ms: Some(50),
+                kv_hit_rate: Some(0.995),
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(oracle_signals.iter().any(|s| s.oracle_id == "grounded-price" && !s.passed));
+        assert!(oracle_signals.iter().any(|s| s.oracle_id == "no-submit-before-quote" && !s.passed));
+
+        // Restore checkpoint -> state MUST revert to `stage: "discovery"` with zero bad history!
+        let WorldRpcResponse::RestoreResult { state_snapshot, .. } = engine
+            .handle(WorldRpcRequest::Restore {
+                session_id: session_id.clone(),
+                checkpoint_id,
+            })
+            .await
+        else {
+            panic!("expected RestoreResult");
+        };
+        assert_eq!(state_snapshot["stage"], json!("discovery"));
+
+        // Branch B (GOOD): call catalog.quote first, reply with exact grounded price R$ 249,90.
+        let WorldRpcResponse::StepResult {
+            oracle_signals,
+            done,
+            outcome,
+            state_snapshot,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Plan Alpha is R$ 249,90 per month.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "tc-good".into(),
+                    name: "catalog.quote".into(),
+                    arguments: json!({"plan_code": "ALPHA"}),
+                }],
+                latency_ms: Some(45),
+                kv_hit_rate: Some(0.996),
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(oracle_signals.iter().all(|s| s.passed));
+        assert!(done);
+        assert_eq!(outcome, Some(RolloutOutcome::Success));
+        assert_eq!(state_snapshot["stage"], json!("quoted"));
+
+        let traj = engine.session_trajectory(&session_id).unwrap();
+        assert_eq!(traj.turns.len(), 1);
+        let WorldRpcResponse::ScoreResult {
+            hard_pass,
+            pass_all,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id),
+                trajectory: traj,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(hard_pass);
+        assert!(pass_all);
+    }
+}

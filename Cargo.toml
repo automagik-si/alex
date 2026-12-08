@@ -13,6 +13,7 @@ members = [
     "plugins/bench",
     "plugins/workflow",
     "plugins/dataguard",
+    "plugins/simworld",
 ]
 resolver = "3"
 

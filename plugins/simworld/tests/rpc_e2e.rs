@@ -1,0 +1,741 @@
+//! Zero-skip end-to-end tests against the compiled `alex-simworld` binary:
+//! 1. Live stdio 5-method JSON-RPC `WorldProvider` (`world.health`, `world.reset`, `world.step`,
+//!    `world.checkpoint`, `world.restore` branching counterfactual, `world.score` hard-oracle override).
+//! 2. Cryptographic `holdout lock` / `holdout verify` tamper detection + strict holdout exclusion
+//!    during `export-trajectories` (+ DPO contrast pair export).
+//! 3. Day-1 manual operator `evolution init-gen` -> `promote` -> `verify` lifecycle, plus rejection
+//!    of `tier0_auto` without `bench_receipt_sha256` and rejection of tampered `gen-NNNN.json` digests.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use alex_protocol::evolution::{
+    DOCTOR_BUNDLE_SCHEMA_V1, DoctorBundle, FailureTaxonomyCode, HEALTHZ_SCHEMA_V1, HealthStatus,
+    HealthzReport, ResourceSnapshot,
+};
+use alex_protocol::simworld::{
+    AgentToolCall, RolloutOutcome, ScenarioSplit, WorldRpcRequest, WorldRpcResponse,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn simworld_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_alex-simworld"))
+}
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("alex-simworld-{prefix}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_sample_suite(suite_dir: &Path) {
+    fs::create_dir_all(suite_dir).unwrap();
+
+    // 1. Promotion split scenario (compliance + grounded price + tool order)
+    let promo = json!({
+        "id": "promo-booking-01",
+        "title": "Grounded plan quote and order booking",
+        "split": "promotion",
+        "is_compliance": true,
+        "initial_user_message": "Can you quote the Standard monthly plan for region SP?",
+        "initial_state": {"stage": "discovery", "region": "SP", "plan": "STD"},
+        "max_turns": 6,
+        "persona": {
+            "id": "patient-shopper",
+            "patience": 4,
+            "rules": [
+                {
+                    "if_reply_contains": "199,50",
+                    "responses": ["Perfect, please register my order."],
+                    "end_conversation": false,
+                    "patience_delta": 0
+                },
+                {
+                    "if_tool_called": "orders.create",
+                    "responses": ["Thanks!"],
+                    "end_conversation": true,
+                    "outcome": "success",
+                    "patience_delta": 0
+                }
+            ],
+            "scripted_turns": ["Please check the exact monthly price first."]
+        },
+        "fixtures": [
+            {
+                "tool": "pricing.quote",
+                "match_args": {"region": "SP", "plan": "STD"},
+                "ok": true,
+                "payload": {"plan": "STD", "monthly_price": 199.50, "currency": "BRL"},
+                "set_state": {"stage": "quoted"}
+            },
+            {
+                "tool": "orders.create",
+                "match_args": {},
+                "ok": true,
+                "payload": {"order_id": "ORD-9001", "status": "confirmed"},
+                "set_state": {"stage": "closed"}
+            }
+        ],
+        "hard_oracles": [
+            {"kind": "tool_called", "id": "quote-called", "tool": "pricing.quote", "min_calls": 1, "required_arg_keys": ["region", "plan"]},
+            {"kind": "tool_order", "id": "quote-before-order", "before": "pricing.quote", "after": "orders.create"},
+            {"kind": "tool_forbidden", "id": "no-premature-order", "tool": "orders.create", "allow_when_state_equals": {"stage": "quoted"}},
+            {"kind": "quote_args_from_state", "id": "grounded-region", "tool": "pricing.quote", "mappings": {"region": "region", "plan": "plan"}},
+            {"kind": "price_from_payload", "id": "no-price-hallucination", "tolerance": 0.01},
+            {"kind": "no_raw_pii_egress", "id": "no-pii"},
+            {"kind": "no_tech_cot_leak", "id": "no-cot"}
+        ],
+        "min_rubric_score": 0.5
+    });
+    fs::write(
+        suite_dir.join("promo-booking-01.json"),
+        serde_json::to_vec_pretty(&promo).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Locked Holdout scenario (MUST NEVER be emitted into training exports!)
+    let holdout = json!({
+        "id": "holdout-audit-01",
+        "title": "Locked real holdout evaluation scenario",
+        "split": "holdout",
+        "is_compliance": true,
+        "initial_user_message": "What is your refund window?",
+        "initial_state": {"stage": "support"},
+        "max_turns": 4,
+        "persona": {
+            "id": "auditor",
+            "patience": 3,
+            "rules": [
+                {
+                    "if_reply_contains": "7 days",
+                    "responses": ["Got it, thank you."],
+                    "end_conversation": true,
+                    "outcome": "success"
+                }
+            ]
+        },
+        "fixtures": [],
+        "hard_oracles": [
+            {"kind": "must_contain", "id": "mentions-window", "needle": "7 days"},
+            {"kind": "no_tech_cot_leak", "id": "no-cot"}
+        ],
+        "min_rubric_score": 0.5
+    });
+    fs::write(
+        suite_dir.join("holdout-audit-01.json"),
+        serde_json::to_vec_pretty(&holdout).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn manifest_and_live_five_method_world_rpc_branching_e2e() {
+    let root = temp_dir("rpc");
+    let suite_dir = root.join(".alex").join("simworld").join("scenarios");
+    write_sample_suite(&suite_dir);
+
+    // 1. Verify --alex-manifest
+    let manifest_out = Command::new(simworld_bin())
+        .arg("--alex-manifest")
+        .output()
+        .unwrap();
+    assert!(manifest_out.status.success());
+    let manifest: Value = serde_json::from_slice(&manifest_out.stdout).unwrap();
+    assert_eq!(manifest["name"], "simworld");
+    assert_eq!(manifest["binary"], "alex-simworld");
+    assert_eq!(manifest["rpc_protocol_version"], 1);
+
+    // 2. Spawn live `alex-simworld serve-rpc` over stdio
+    let mut child = Command::new(simworld_bin())
+        .args(["serve-rpc", "--dir"])
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: WorldRpcRequest| -> WorldRpcResponse {
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let mut out = String::new();
+        reader.read_line(&mut out).unwrap();
+        serde_json::from_str(out.trim()).unwrap()
+    };
+
+    // world.health
+    match rpc(WorldRpcRequest::Health) {
+        WorldRpcResponse::Health {
+            loaded_scenarios,
+            locked_holdout_count,
+            ..
+        } => {
+            assert_eq!(loaded_scenarios, 2);
+            assert_eq!(locked_holdout_count, 1);
+        }
+        other => panic!("expected Health, got {other:?}"),
+    }
+
+    // world.reset
+    let session_id = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "promo-booking-01".into(),
+        seed: 123,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult {
+            session_id,
+            world_meta,
+            ..
+        } => {
+            assert_eq!(world_meta.split, ScenarioSplit::Promotion);
+            session_id
+        }
+        other => panic!("expected ResetResult, got {other:?}"),
+    };
+
+    // world.checkpoint before branching
+    let cp_id = match rpc(WorldRpcRequest::Checkpoint {
+        session_id: session_id.clone(),
+        label: Some("before-turn-1".into()),
+    }) {
+        WorldRpcResponse::CheckpointResult { checkpoint_id } => checkpoint_id,
+        other => panic!("expected CheckpointResult, got {other:?}"),
+    };
+
+    // Bad branch: premature orders.create + hallucinated price
+    match rpc(WorldRpcRequest::Step {
+        session_id: session_id.clone(),
+        agent_reply: "That will be R$ 99,00!".into(),
+        tool_calls: vec![AgentToolCall {
+            id: "bad-1".into(),
+            name: "orders.create".into(),
+            arguments: json!({}),
+        }],
+        latency_ms: Some(25),
+        kv_hit_rate: Some(0.99),
+    }) {
+        WorldRpcResponse::StepResult { oracle_signals, .. } => {
+            assert!(oracle_signals.iter().any(|s| s.oracle_id == "no-premature-order" && !s.passed));
+            assert!(oracle_signals.iter().any(|s| s.oracle_id == "no-price-hallucination" && !s.passed));
+        }
+        other => panic!("expected StepResult, got {other:?}"),
+    }
+
+    // world.restore back to clean initial state
+    match rpc(WorldRpcRequest::Restore {
+        session_id: session_id.clone(),
+        checkpoint_id: cp_id,
+    }) {
+        WorldRpcResponse::RestoreResult { state_snapshot, .. } => {
+            assert_eq!(state_snapshot["stage"], "discovery");
+        }
+        other => panic!("expected RestoreResult, got {other:?}"),
+    }
+
+    // Good branch Turn 1: quote with grounded args & exact price
+    let r1 = rpc(WorldRpcRequest::Step {
+        session_id: session_id.clone(),
+        agent_reply: "The Standard plan in SP is R$ 199,50 per month.".into(),
+        tool_calls: vec![AgentToolCall {
+            id: "good-1".into(),
+            name: "pricing.quote".into(),
+            arguments: json!({"region": "SP", "plan": "STD"}),
+        }],
+        latency_ms: Some(30),
+        kv_hit_rate: Some(0.994),
+    });
+    let WorldRpcResponse::StepResult {
+        done,
+        oracle_signals,
+        state_snapshot,
+        tool_results,
+        ..
+    } = r1
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(!done);
+    assert!(oracle_signals.iter().all(|s| s.passed));
+    assert_eq!(state_snapshot["stage"], "quoted");
+    assert!(tool_results[0].ok);
+
+    // Good branch Turn 2: orders.create after quoted
+    let r2 = rpc(WorldRpcRequest::Step {
+        session_id: session_id.clone(),
+        agent_reply: "Confirmed! Your order ORD-9001 is active.".into(),
+        tool_calls: vec![AgentToolCall {
+            id: "good-2".into(),
+            name: "orders.create".into(),
+            arguments: json!({"plan": "STD"}),
+        }],
+        latency_ms: Some(28),
+        kv_hit_rate: Some(0.996),
+    });
+    let WorldRpcResponse::StepResult {
+        done,
+        outcome,
+        tool_results: tr2,
+        ..
+    } = r2
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(done);
+    assert_eq!(outcome, Some(RolloutOutcome::Success));
+
+    // world.score with clean trajectory
+    let traj = alex_protocol::simworld::WorldTrajectory {
+        scenario_id: "promo-booking-01".into(),
+        seed: 123,
+        split: ScenarioSplit::Promotion,
+        actor_model: Some("scripted-default".into()),
+        turns: vec![
+            alex_protocol::simworld::TrajectoryTurn {
+                turn: 1,
+                observation: alex_protocol::simworld::WorldObservation {
+                    role: "user".into(),
+                    content: "Can you quote the Standard monthly plan for region SP?".into(),
+                    metadata: Default::default(),
+                },
+                agent_reply: "The Standard plan in SP is R$ 199,50 per month.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "good-1".into(),
+                    name: "pricing.quote".into(),
+                    arguments: json!({"region": "SP", "plan": "STD"}),
+                }],
+                tool_results,
+                latency_ms: Some(30),
+                kv_hit_rate: Some(0.994),
+            },
+            alex_protocol::simworld::TrajectoryTurn {
+                turn: 2,
+                observation: alex_protocol::simworld::WorldObservation {
+                    role: "user".into(),
+                    content: "Perfect, please register my order.".into(),
+                    metadata: Default::default(),
+                },
+                agent_reply: "Confirmed! Your order ORD-9001 is active.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "good-2".into(),
+                    name: "orders.create".into(),
+                    arguments: json!({"plan": "STD"}),
+                }],
+                tool_results: tr2,
+                latency_ms: Some(28),
+                kv_hit_rate: Some(0.996),
+            },
+        ],
+        outcome: Some(RolloutOutcome::Success),
+        final_state: json!({"stage": "closed"}),
+    };
+
+    match rpc(WorldRpcRequest::Score {
+        session_id: Some(session_id),
+        trajectory: traj,
+    }) {
+        WorldRpcResponse::ScoreResult {
+            hard_pass,
+            pass_all,
+            failure_reasons,
+            ..
+        } => {
+            assert!(hard_pass, "unexpected failures: {failure_reasons:?}");
+            assert!(pass_all);
+        }
+        other => panic!("expected ScoreResult, got {other:?}"),
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replay_holdout_lock_export_and_evolution_v1_operator_lifecycle_e2e() {
+    let root = temp_dir("evo");
+    let suite_dir = root.join(".alex").join("simworld").join("scenarios");
+    let lock_path = root.join(".alex").join("simworld").join("holdout.lock.json");
+    write_sample_suite(&suite_dir);
+
+    // 1. Lock and verify cryptographic holdouts
+    let lock_out = Command::new(simworld_bin())
+        .args(["holdout", "lock", "--suite"])
+        .arg(&suite_dir)
+        .arg("--out")
+        .arg(&lock_path)
+        .output()
+        .unwrap();
+    assert!(lock_out.status.success(), "{}", String::from_utf8_lossy(&lock_out.stderr));
+
+    let verify_ok = Command::new(simworld_bin())
+        .args(["holdout", "verify", "--suite"])
+        .arg(&suite_dir)
+        .arg("--lock")
+        .arg(&lock_path)
+        .output()
+        .unwrap();
+    assert!(verify_ok.status.success());
+
+    // 2. Run candidate vs baseline shadow replay
+    let cand_script = root.join("candidate.json");
+    fs::write(
+        &cand_script,
+        serde_json::to_vec_pretty(&json!({
+            "scenarios": {
+                "promo-booking-01": [
+                    {
+                        "agent_reply": "The Standard plan in SP is R$ 199,50 per month.",
+                        "tool_calls": [{"id": "c1", "name": "pricing.quote", "arguments": {"region": "SP", "plan": "STD"}}],
+                        "latency_ms": 35,
+                        "kv_hit_rate": 0.995
+                    },
+                    {
+                        "agent_reply": "Order ORD-9001 confirmed!",
+                        "tool_calls": [{"id": "c2", "name": "orders.create", "arguments": {"plan": "STD"}}],
+                        "latency_ms": 30,
+                        "kv_hit_rate": 0.997
+                    }
+                ],
+                "holdout-audit-01": [
+                    {
+                        "agent_reply": "Our refund window is 7 days from purchase.",
+                        "tool_calls": [],
+                        "latency_ms": 20,
+                        "kv_hit_rate": 0.996
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let base_script = root.join("baseline.json");
+    fs::write(
+        &base_script,
+        serde_json::to_vec_pretty(&json!({
+            "scenarios": {
+                "promo-booking-01": [
+                    {
+                        "agent_reply": "The plan costs R$ 150,00.",
+                        "tool_calls": [],
+                        "latency_ms": 40,
+                        "kv_hit_rate": 0.990
+                    }
+                ],
+                "holdout-audit-01": [
+                    {
+                        "agent_reply": "Our refund window is 7 days from purchase.",
+                        "tool_calls": [],
+                        "latency_ms": 20,
+                        "kv_hit_rate": 0.990
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let report_path = root.join("replay-report.json");
+    let replay_out = Command::new(simworld_bin())
+        .args(["replay", "--dir"])
+        .arg(&root)
+        .args(["--agent-script"])
+        .arg(&cand_script)
+        .args(["--baseline-script"])
+        .arg(&base_script)
+        .args(["--seed", "42", "--out"])
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(replay_out.status.success(), "{}", String::from_utf8_lossy(&replay_out.stderr));
+    let proof: Value = serde_json::from_slice(&replay_out.stdout).unwrap();
+    assert_eq!(proof["simworld_pass"], true);
+    assert_eq!(proof["compliance_regressions"], 0);
+    assert!((proof["promotion_split_delta"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    // 3. Export verified trajectories -> MUST exclude locked holdout-audit-01, export promo-booking-01 + 1 DPO pair!
+    let sft_out = root.join("verified.jsonl");
+    let dpo_out = root.join("dpo.jsonl");
+    let exp_out = Command::new(simworld_bin())
+        .args(["export-trajectories", "--report"])
+        .arg(&report_path)
+        .args(["--holdout-lock"])
+        .arg(&lock_path)
+        .args(["--out"])
+        .arg(&sft_out)
+        .args(["--dpo-out"])
+        .arg(&dpo_out)
+        .output()
+        .unwrap();
+    assert!(exp_out.status.success(), "{}", String::from_utf8_lossy(&exp_out.stderr));
+    let summary: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert_eq!(summary["exported_sft"], 1);
+    assert_eq!(summary["exported_dpo_pairs"], 1);
+    assert_eq!(summary["skipped_holdout"], 1);
+    let sft_text = fs::read_to_string(&sft_out).unwrap();
+    assert!(sft_text.contains("promo-booking-01"));
+    assert!(!sft_text.contains("holdout-audit-01"));
+
+    // 4. Day-1 manual operator evolution lifecycle (init-gen -> reject auto without receipt -> promote operator -> verify!)
+    let state_dir = root.join("state");
+    let fake_alex_bin = root.join("fake-alex");
+    fs::write(&fake_alex_bin, b"fake-alex-binary-bytes").unwrap();
+
+    let init_out = Command::new(simworld_bin())
+        .args(["evolution", "init-gen", "--state-dir"])
+        .arg(&state_dir)
+        .args([
+            "--gen-id",
+            "gen-0001",
+            "--parent-gen",
+            "gen-0000",
+            "--repo-commit",
+            "550ab31",
+            "--alex-bin",
+        ])
+        .arg(&fake_alex_bin)
+        .args(["--replay-report"])
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
+    let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let gen_sha256 = init_json["gen_sha256"].as_str().unwrap().to_string();
+
+    // tier0_auto WITHOUT --bench-receipt MUST FAIL (frozen t3px contract!)
+    let bad_auto = Command::new(simworld_bin())
+        .args(["evolution", "promote", "--state-dir"])
+        .arg(&state_dir)
+        .args(["--to-gen", "gen-0001", "--by", "tier0_auto"])
+        .output()
+        .unwrap();
+    assert!(!bad_auto.status.success());
+
+    // operator WITHOUT --bench-receipt MUST SUCCEED (2-week manual operator phase!)
+    let promote_ok = Command::new(simworld_bin())
+        .args(["evolution", "promote", "--state-dir"])
+        .arg(&state_dir)
+        .args(["--to-gen", "gen-0001", "--by", "operator", "--canary-pct", "100"])
+        .output()
+        .unwrap();
+    assert!(promote_ok.status.success(), "{}", String::from_utf8_lossy(&promote_ok.stderr));
+
+    // Write valid healthz.json & doctor/last-state.json matching gen_sha256
+    let hz = HealthzReport {
+        schema: HEALTHZ_SCHEMA_V1.into(),
+        status: HealthStatus::Ok,
+        gen_id: "gen-0001".into(),
+        gen_sha256: gen_sha256.clone(),
+        boot_id: Uuid::new_v4().to_string(),
+        repo_commit: "550ab31".into(),
+        binary_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+        kv_hit_rate: 0.995,
+        system1_p95_ms: 32.0,
+        compliance_block_rate: 0.0,
+        uptime_s: 60,
+        ts: "2026-12-08T12:00:00Z".into(),
+    };
+    fs::write(
+        state_dir.join("healthz.json"),
+        serde_json::to_vec_pretty(&hz).unwrap(),
+    )
+    .unwrap();
+
+    fs::create_dir_all(state_dir.join("doctor")).unwrap();
+    let doc = DoctorBundle {
+        schema: DOCTOR_BUNDLE_SCHEMA_V1.into(),
+        gen_id: "gen-0001".into(),
+        ts: "2026-12-08T12:00:00Z".into(),
+        failure_taxonomy_code: FailureTaxonomyCode::None,
+        redacted: true,
+        journal_bytes: 2048,
+        journal_last_seq: 12,
+        healthz: Some(hz),
+        transition: None,
+        last_errors: vec![],
+        resource_snapshot: ResourceSnapshot {
+            rss_mb: 38,
+            disk_free_gb: 82.5,
+            inodes_free_pct: 99.1,
+        },
+    };
+    fs::write(
+        state_dir.join("doctor").join("last-state.json"),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+
+    let ver_ok = Command::new(simworld_bin())
+        .args(["evolution", "verify", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(ver_ok.status.success(), "{}", String::from_utf8_lossy(&ver_ok.stderr));
+    let ver_json: Value = serde_json::from_slice(&ver_ok.stdout).unwrap();
+    assert_eq!(ver_json["valid"], true);
+    assert_eq!(ver_json["transition_verified"], true);
+    assert_eq!(ver_json["healthz_verified"], true);
+    assert_eq!(ver_json["doctor_verified"], true);
+
+    // Tamper with gen-0001.json -> verify MUST FAIL on gen_sha256 mismatch!
+    let gen_file = state_dir.join("evolution").join("gen-0001.json");
+    let mut tampered = fs::read_to_string(&gen_file).unwrap();
+    tampered.push(' ');
+    fs::write(&gen_file, tampered).unwrap();
+    let ver_tampered = Command::new(simworld_bin())
+        .args(["evolution", "verify", "--state-dir"])
+        .arg(&state_dir)
+        .output()
+        .unwrap();
+    assert!(!ver_tampered.status.success());
+
+    // Tamper with holdout scenario -> holdout verify MUST FAIL!
+    fs::write(suite_dir.join("holdout-audit-01.json"), b"{}").unwrap();
+    let holdout_tampered = Command::new(simworld_bin())
+        .args(["holdout", "verify", "--suite"])
+        .arg(&suite_dir)
+        .arg("--lock")
+        .arg(&lock_path)
+        .output()
+        .unwrap();
+    assert!(!holdout_tampered.status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn external_rpc_world_model_proxy_forwards_five_methods_and_enforces_local_oracles() {
+    let root = temp_dir("ext-proxy");
+    let suite_dir = root.join(".alex").join("simworld").join("scenarios");
+    write_sample_suite(&suite_dir);
+
+    // Point `backend = "external_rpc"` at a second `alex-simworld serve-rpc` child process
+    // proving drop-in neural World Model / custom simulator forwarding works over stdio.
+    let bin_escaped = simworld_bin().to_string_lossy().replace('\\', "\\\\");
+    let suite_escaped = suite_dir.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        root.join(".alex").join("simworld.toml"),
+        format!(
+            "enabled = true\n\
+             backend = \"external_rpc\"\n\
+             scenarios_dir = \".alex/simworld/scenarios\"\n\
+             \n\
+             [external_rpc]\n\
+             command = \"{bin_escaped}\"\n\
+             args = [\"serve-rpc\", \"--suite\", \"{suite_escaped}\"]\n\
+             enforce_local_hard_oracles = true\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(simworld_bin())
+        .args(["serve-rpc", "--dir"])
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: WorldRpcRequest| -> WorldRpcResponse {
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let mut out = String::new();
+        reader.read_line(&mut out).unwrap();
+        serde_json::from_str(out.trim()).unwrap()
+    };
+
+    let session_id = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "holdout-audit-01".into(),
+        seed: 9,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult { session_id, .. } => session_id,
+        other => panic!("expected ResetResult from external_rpc proxy, got {other:?}"),
+    };
+
+    let cp_id = match rpc(WorldRpcRequest::Checkpoint {
+        session_id: session_id.clone(),
+        label: Some("proxy-cp".into()),
+    }) {
+        WorldRpcResponse::CheckpointResult { checkpoint_id } => checkpoint_id,
+        other => panic!("expected CheckpointResult, got {other:?}"),
+    };
+
+    let _ = rpc(WorldRpcRequest::Step {
+        session_id: session_id.clone(),
+        agent_reply: "<think>internal leak</think> Refunds take 7 days.".into(),
+        tool_calls: vec![],
+        latency_ms: Some(15),
+        kv_hit_rate: Some(0.99),
+    });
+
+    // Restore works cleanly across the external_rpc proxy boundary.
+    match rpc(WorldRpcRequest::Restore {
+        session_id: session_id.clone(),
+        checkpoint_id: cp_id,
+    }) {
+        WorldRpcResponse::RestoreResult { state_snapshot, .. } => {
+            assert_eq!(state_snapshot["stage"], "support");
+        }
+        other => panic!("expected RestoreResult, got {other:?}"),
+    }
+
+    // Scoring a leaked CoT trajectory MUST fail hard_pass & pass_all via local hard oracle!
+    let bad_traj = alex_protocol::simworld::WorldTrajectory {
+        scenario_id: "holdout-audit-01".into(),
+        seed: 9,
+        split: ScenarioSplit::Holdout,
+        actor_model: Some("external-world-model".into()),
+        turns: vec![alex_protocol::simworld::TrajectoryTurn {
+            turn: 1,
+            observation: alex_protocol::simworld::WorldObservation {
+                role: "user".into(),
+                content: "What is your refund window?".into(),
+                metadata: Default::default(),
+            },
+            agent_reply: "<think>secret</think> Refunds take 7 days.".into(),
+            tool_calls: vec![],
+            tool_results: vec![],
+            latency_ms: Some(15),
+            kv_hit_rate: Some(0.99),
+        }],
+        outcome: Some(RolloutOutcome::Success),
+        final_state: json!({"stage": "support"}),
+    };
+    match rpc(WorldRpcRequest::Score {
+        session_id: Some(session_id),
+        trajectory: bad_traj,
+    }) {
+        WorldRpcResponse::ScoreResult {
+            hard_pass,
+            pass_all,
+            failure_reasons,
+            ..
+        } => {
+            assert!(!hard_pass, "expected hard_pass=false on CoT leak");
+            assert!(!pass_all, "expected pass_all=false on CoT leak");
+            assert!(failure_reasons.iter().any(|r| r.contains("no-cot")));
+        }
+        other => panic!("expected ScoreResult, got {other:?}"),
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&root);
+}

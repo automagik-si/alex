@@ -105,6 +105,13 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
         subcommands: &["dataguard", "guard", "system1"],
         builtin_transition: false,
     },
+    OfficialPluginSpec {
+        name: "simworld",
+        binary: "alex-simworld",
+        summary: "Pluggable 5-method JSON-RPC WorldProvider Gym, offline shadow-replay & Evolution v1 CLI (RFC 0004)",
+        subcommands: &["simworld"],
+        builtin_transition: false,
+    },
 ];
 
 pub fn lookup_official_plugin(name_or_cmd: &str) -> Option<&'static OfficialPluginSpec> {

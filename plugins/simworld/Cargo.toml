@@ -1,0 +1,25 @@
+[package]
+name = "alex-simworld"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional RFC 0004 Alex plugin: pluggable 5-method JSON-RPC WorldProvider Gym, offline shadow-replay harness, and Living Box Evolution v1 operator CLI (0 B Core bloat)"
+
+[[bin]]
+name = "alex-simworld"
+path = "src/main.rs"
+
+[dependencies]
+alex-protocol.workspace = true
+anyhow.workspace = true
+hex = "0.4"
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["process", "io-std"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
