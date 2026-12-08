@@ -105,6 +105,8 @@ pub struct DaemonConfig {
     pub context_window: Option<u32>,
     pub max_turns: u64,
     pub enable_tools: bool,
+    /// When `false` (`--no-journal`), do not open or write `journal.jsonl` on disk (RAM-only ephemeral mode).
+    pub enable_journal: bool,
     pub lifeline_stdin: bool,
     pub allow_unauthenticated: bool,
     /// Explicitly permit binding non-loopback TCP (e.g. `0.0.0.0:7700` inside Arca).
@@ -157,6 +159,7 @@ impl DaemonConfig {
             context_window,
             max_turns: DEFAULT_MAX_TURNS,
             enable_tools: true,
+            enable_journal: true,
             lifeline_stdin: false,
             allow_unauthenticated: false,
             allow_non_loopback: false,
@@ -869,13 +872,22 @@ impl Daemon {
                                 if let Some(tx) = &live_tx {
                                     let _ = tx.send(LiveTurnEvent::ContentDelta(delta.to_string()));
                                 }
-                                self.stamp_and_publish(
-                                    Event::AgentDelta {
+                                if persist_messages {
+                                    self.stamp_and_publish(
+                                        Event::AgentDelta {
+                                            response_id: rid.to_string(),
+                                            text: delta.to_string(),
+                                        },
+                                        Some(dec.to_string()),
+                                    );
+                                } else {
+                                    // Stateless HTTP turns stay strictly RAM-only: never write visitor reply text to journal.jsonl.
+                                    let env = self.ephemeral_envelope(Event::AgentDelta {
                                         response_id: rid.to_string(),
                                         text: delta.to_string(),
-                                    },
-                                    Some(dec.to_string()),
-                                );
+                                    });
+                                    let _ = self.bus.send(Arc::new(env));
+                                }
                             }
                             _ => {}
                         }
@@ -1306,12 +1318,16 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let instance_id = load_or_create_id(&cfg.data_dir.join("instance.id"), "alex-i")?;
     let session_id = load_or_create_id(&cfg.data_dir.join("session.id"), "alex-s")?;
     let journal_path = cfg.data_dir.join("journal.jsonl");
-    let journal_file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&journal_path)
-        .ok();
+    let journal_file = if cfg.enable_journal {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&journal_path)
+            .ok()
+    } else {
+        None
+    };
 
     let spill_dir = cfg.data_dir.join("tool-outputs");
     let media_dir = cfg.data_dir.join("media");
@@ -3281,6 +3297,80 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         handle.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn no_journal_and_stateless_turns_write_zero_chat_bytes_to_disk() {
+        // Keep UDS paths short for macOS SUN_LEN (104-byte) limit.
+        let tmp = std::env::temp_dir().join(format!("anj-{}", utc_ms() % 1_000_000));
+        let ws = tmp.join("w");
+        let rt_ephemeral = tmp.join("r1");
+        let rt_journaled = tmp.join("r2");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"SECRET_VISITOR_REPLY_ECHO_9911\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let base_url = spawn_mock_sse(vec![sse.into(), sse.into()]).await;
+
+        // 1. Strict `--no-journal` mode: journal.jsonl MUST NOT even be created!
+        let mut cfg1 = DaemonConfig::from_defaults(rt_ephemeral.clone(), ws.clone());
+        cfg1.base_url = base_url.clone();
+        cfg1.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg1.allow_unauthenticated = true;
+        cfg1.enable_tools = false;
+        cfg1.enable_journal = false;
+        let (stx1, srx1) = watch::channel(false);
+        let h1 = start_daemon(cfg1, srx1).await.unwrap();
+        let (code1, body1) = tcp_http_raw(
+            h1.listen_addr.unwrap(),
+            "POST",
+            "/v1/chat/completions",
+            &h1.token,
+            Some(json!({
+                "model": "alex",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "PRIVATE_VISITOR_PROMPT_7744" }]
+            })),
+        )
+        .await;
+        assert_eq!(code1, 200);
+        assert!(body1.contains("SECRET_VISITOR_REPLY_ECHO_9911"));
+        assert!(!rt_ephemeral.join("journal.jsonl").exists(), "journal.jsonl must not exist under --no-journal");
+        let _ = stx1.send(true);
+        h1.wait().await;
+
+        // 2. Default journaled mode with stateless /v1/chat/completions (no `session`):
+        //    journal.jsonl exists for lifecycle metadata, but MUST contain ZERO prompt or reply text!
+        let mut cfg2 = DaemonConfig::from_defaults(rt_journaled.clone(), ws);
+        cfg2.base_url = base_url;
+        cfg2.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg2.allow_unauthenticated = true;
+        cfg2.enable_tools = false;
+        let (stx2, srx2) = watch::channel(false);
+        let h2 = start_daemon(cfg2, srx2).await.unwrap();
+        let (code2, body2) = tcp_http_raw(
+            h2.listen_addr.unwrap(),
+            "POST",
+            "/v1/chat/completions",
+            &h2.token,
+            Some(json!({
+                "model": "alex",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "PRIVATE_VISITOR_PROMPT_7744" }]
+            })),
+        )
+        .await;
+        assert_eq!(code2, 200);
+        assert!(body2.contains("SECRET_VISITOR_REPLY_ECHO_9911"));
+        let journal_txt = std::fs::read_to_string(rt_journaled.join("journal.jsonl")).unwrap_or_default();
+        assert!(!journal_txt.contains("PRIVATE_VISITOR_PROMPT_7744"), "prompt leaked to journal: {journal_txt}");
+        assert!(!journal_txt.contains("SECRET_VISITOR_REPLY_ECHO_9911"), "reply leaked to journal: {journal_txt}");
+        let _ = stx2.send(true);
+        h2.wait().await;
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
