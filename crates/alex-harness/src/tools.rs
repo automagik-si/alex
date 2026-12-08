@@ -462,7 +462,19 @@ impl ToolContext {
             )),
         };
         match res {
-            Ok(out) => out,
+            Ok(mut out) => {
+                if matches!(name, "write" | "edit")
+                    && out.ok
+                    && out.mutated_workspace
+                    && let Some(raw_path) = str_field(&args, &["path", "file_path"])
+                    && let Ok(path) = self.resolve_inside_workspace(raw_path)
+                    && let Some(warning) = fast_post_edit_syntax_warning(&path).await
+                {
+                    out.output.push('\n');
+                    out.output.push_str(&warning);
+                }
+                out
+            }
             Err(e) => {
                 let msg = format!("{e:#}");
                 if name == "edit" {
@@ -2056,6 +2068,101 @@ fn slice_utf8_suffix(s: &str, max_bytes: usize) -> &str {
         start += 1;
     }
     &s[start..]
+}
+
+const SYNTAX_CHECK_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const SYNTAX_CHECK_TIMEOUT_MS: u64 = 2_000;
+const SYNTAX_CHECK_MAX_DIAG_BYTES: usize = 320;
+
+/// Lab Job 38 P1-6: fast (<2s), non-blocking, zero-side-effect syntax-tier check after `edit`/`write`.
+/// Returns `None` when syntax is valid, file type is unsupported, file is >2 MiB, or the checker
+/// binary is unavailable — ensuring zero KV bloat on clean edits and zero `__pycache__` pollution.
+async fn fast_post_edit_syntax_warning(path: &Path) -> Option<String> {
+    if std::env::var("ALEX_DISABLE_SYNTAX_CHECK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > SYNTAX_CHECK_MAX_FILE_BYTES {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => {
+            let text = std::fs::read_to_string(path).ok()?;
+            match serde_json::from_str::<Value>(&text) {
+                Ok(_) => None,
+                Err(err) => Some(format!(
+                    "[syntax_check json] {}",
+                    slice_utf8_prefix(&err.to_string(), SYNTAX_CHECK_MAX_DIAG_BYTES)
+                )),
+            }
+        }
+        "py" => {
+            run_syntax_cmd(
+                "python",
+                "python3",
+                &[
+                    "-B",
+                    "-c",
+                    "import sys\ntry:\n compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')\nexcept SyntaxError as e:\n print(f'SyntaxError: {e.msg} (line {e.lineno})', file=sys.stderr)\n sys.exit(1)",
+                ],
+                path,
+            )
+            .await
+        }
+        "sh" | "bash" => run_syntax_cmd("bash", "bash", &["-n"], path).await,
+        "js" | "mjs" | "cjs" => run_syntax_cmd("node", "node", &["--check"], path).await,
+        "toml" => {
+            run_syntax_cmd(
+                "toml",
+                "python3",
+                &[
+                    "-B",
+                    "-c",
+                    "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\ntry:\n with open(sys.argv[1], 'rb') as f:\n  tomllib.load(f)\nexcept Exception as e:\n print(f'{type(e).__name__}: {e}', file=sys.stderr)\n sys.exit(1)",
+                ],
+                path,
+            )
+            .await
+        }
+        _ => None,
+    }
+}
+
+async fn run_syntax_cmd(label: &str, program: &str, args: &[&str], path: &Path) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_millis(SYNTAX_CHECK_TIMEOUT_MS), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if output.status.success() {
+        return None;
+    }
+    let raw = if !output.stderr.is_empty() {
+        String::from_utf8_lossy(&output.stderr)
+    } else {
+        String::from_utf8_lossy(&output.stdout)
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Prefer tail when capping diagnostics so tracebacks keep the actual parser error message.
+    let snippet = if trimmed.len() > SYNTAX_CHECK_MAX_DIAG_BYTES {
+        slice_utf8_suffix(trimmed, SYNTAX_CHECK_MAX_DIAG_BYTES)
+    } else {
+        trimmed
+    };
+    Some(format!("[syntax_check {label}] {snippet}"))
 }
 
 #[cfg(test)]

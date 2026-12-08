@@ -448,3 +448,69 @@ async fn read_defaults_to_200_lines_and_caps_dense_output_at_24_kib_on_line_boun
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn p16_post_edit_syntax_check_warns_non_blocking_with_zero_bloat_when_valid() {
+    let ws = std::env::temp_dir().join(format!("alex-p16-syntax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let ctx = ToolContext::new(ws.clone(), ws.join("spill"), None).unwrap();
+
+    // 1. Valid JSON -> zero extra syntax_check output.
+    let ok_json = ctx
+        .execute("write", r#"{"path":"cfg.json","content":"{\"ok\": true}\n"}"#)
+        .await;
+    assert!(ok_json.ok);
+    assert!(!ok_json.output.contains("[syntax_check"), "{}", ok_json.output);
+
+    // 2. Broken JSON -> non-blocking warning appended while ok remains true.
+    let bad_json = ctx
+        .execute("write", r#"{"path":"bad.json","content":"{\"ok\": }\n"}"#)
+        .await;
+    assert!(bad_json.ok, "syntax check must stay non-blocking");
+    assert!(bad_json.output.contains("[syntax_check json]"), "{}", bad_json.output);
+
+    // 3. Broken Python via edit -> warning appended AND zero __pycache__ directory created!
+    let _ = ctx
+        .execute("write", r#"{"path":"app.py","content":"def f(x):\n    return x + 1\n"}"#)
+        .await;
+    let bad_py = ctx
+        .execute(
+            "edit",
+            r#"{"path":"app.py","old_text":"def f(x):","new_text":"def f(x"}"#,
+        )
+        .await;
+    assert!(bad_py.ok, "syntax check must stay non-blocking: {}", bad_py.output);
+    if std::process::Command::new("python3").arg("--version").output().is_ok() {
+        assert!(bad_py.output.contains("[syntax_check python]"), "{}", bad_py.output);
+        assert!(
+            !ws.join("__pycache__").exists(),
+            "python syntax check must not pollute workspace with __pycache__"
+        );
+    }
+
+    // 4. Broken bash script -> bash -n warning appended cleanly.
+    let bad_sh = ctx
+        .execute("write", r#"{"path":"run.sh","content":"if [ 1 -eq 1 ]; then\n  echo hi\n"}"#)
+        .await;
+    assert!(bad_sh.ok);
+    if std::process::Command::new("bash").arg("--version").output().is_ok() {
+        assert!(bad_sh.output.contains("[syntax_check bash]"), "{}", bad_sh.output);
+    }
+
+    // 5. Broken TOML -> actual parser error preserved (not truncated to traceback header).
+    let bad_toml = ctx
+        .execute("write", r#"{"path":"broken.toml","content":"[pkg\nname = \"x\"\n"}"#)
+        .await;
+    assert!(bad_toml.ok);
+    if std::process::Command::new("python3")
+        .args(["-c", "import tomllib"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        assert!(bad_toml.output.contains("[syntax_check toml]"), "{}", bad_toml.output);
+        assert!(bad_toml.output.contains("TOMLDecodeError"), "{}", bad_toml.output);
+    }
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
