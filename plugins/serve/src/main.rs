@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 
 use alex_agentd::alex_llm::{DEFAULT_BASE_URL, DEFAULT_MODEL, ThinkingLevel};
+use alex_protocol::fractal_cx::{MicroVmNetworkPolicy, MicroVmResources};
 use alex_serve::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_stdio};
 use alex_serve::daemon::{DaemonConfig, ServerMode, run_daemon};
 use alex_serve::default_alex_data_dir;
+use alex_serve::fractal_cx::FractalCxConfig;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
@@ -76,6 +78,14 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut lifeline_stdin = mode == ServerMode::AppServer;
     let mut allow_unauthenticated = false;
     let mut allow_non_loopback = false;
+    let mut fcx_arca: Option<String> = std::env::var("ALEX_FRACTAL_CX_ARCA").ok().filter(|s| !s.trim().is_empty());
+    let mut fcx_arca_token_file: Option<PathBuf> = std::env::var_os("ALEX_FRACTAL_CX_ARCA_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut fcx_tenant: Option<String> = std::env::var("ALEX_FRACTAL_CX_TENANT").ok().filter(|s| !s.trim().is_empty());
+    let mut fcx_rootfs: Option<String> = std::env::var("ALEX_FRACTAL_CX_ROOTFS").ok().filter(|s| !s.trim().is_empty());
+    let mut fcx_pepper_file: Option<PathBuf> = std::env::var_os("ALEX_FRACTAL_CX_PEPPER_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut fcx_secrets: Vec<String> = Vec::new();
+    let mut fcx_resources = MicroVmResources::default();
+    let mut fcx_network_policy = MicroVmNetworkPolicy::EgressAllowlist;
     let cmd_name = mode.as_str();
 
     let mut i = 0;
@@ -109,6 +119,15 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
                        --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
                        --evolution-dir <DIR>  Living Box evolution state dir containing active.json/transition.json\n  \
+                       --fractal-cx-arca <EP> Enable live per-person FractalCx Firecracker dispatcher (unix:///run/arca/services.sock or https://...)\n  \
+                       --fractal-cx-arca-token-file <PATH> Arca Bearer token file (0400/0600, e.g. /run/arca-secrets/arca_api_token)\n  \
+                       --fractal-cx-tenant <ID> Tenant ID enforced by Arca\n  \
+                       --fractal-cx-rootfs <REF> Pinned rootfs catalog ref (e.g. ghcr.io/automagik-si/alex@sha256:...)\n  \
+                       --fractal-cx-pepper-file <PATH> HMAC pepper file for zero-PII person_key_hmac\n  \
+                       --fractal-cx-secret <NAME> Repeatable tenant secret name forwarded to guest tmpfs\n  \
+                       --fractal-cx-idle-ttl-s <N> Per-person VM idle TTL in seconds (default: 300)\n  \
+                       --fractal-cx-max-ttl-s <N> Per-person VM max TTL in seconds (default: 3600, cap: 86400)\n  \
+                       --fractal-cx-airgapped Run per-person VMs with network_policy=airgapped\n  \
                        --cwd <DIR>            Workspace directory for coding tools (default: current dir)\n  \
                        -m, --model <ID>       Initial Alex model (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
                        --thinking <LEVEL>     off | low | high | xhigh (default: high)\n  \
@@ -158,6 +177,19 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--evolution-dir" => evolution_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--fractal-cx-arca" => fcx_arca = Some(next(&mut i, arg)?),
+            "--fractal-cx-arca-token-file" => fcx_arca_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--fractal-cx-tenant" => fcx_tenant = Some(next(&mut i, arg)?),
+            "--fractal-cx-rootfs" => fcx_rootfs = Some(next(&mut i, arg)?),
+            "--fractal-cx-pepper-file" => fcx_pepper_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--fractal-cx-secret" => fcx_secrets.push(next(&mut i, arg)?),
+            "--fractal-cx-idle-ttl-s" => {
+                fcx_resources.idle_ttl_s = next(&mut i, arg)?.parse().context("--fractal-cx-idle-ttl-s must be u64")?;
+            }
+            "--fractal-cx-max-ttl-s" => {
+                fcx_resources.max_ttl_s = next(&mut i, arg)?.parse().context("--fractal-cx-max-ttl-s must be u64")?;
+            }
+            "--fractal-cx-airgapped" => fcx_network_policy = MicroVmNetworkPolicy::Airgapped,
             "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
             "--base-url" => base_url = Some(next(&mut i, arg)?),
             "-m" | "--model" => model = Some(next(&mut i, arg)?),
@@ -212,6 +244,48 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     }
     if let Some(p) = evolution_dir {
         cfg.evolution_dir = Some(p);
+    }
+    if let Some(arca_ep) = fcx_arca {
+        let arca_token = if let Some(tok_path) = fcx_arca_token_file {
+            std::fs::read_to_string(&tok_path)
+                .with_context(|| format!("reading --fractal-cx-arca-token-file {}", tok_path.display()))?
+                .trim()
+                .to_string()
+        } else if let Ok(v) = std::env::var("ALEX_FRACTAL_CX_ARCA_TOKEN") {
+            v.trim().to_string()
+        } else {
+            bail!("--fractal-cx-arca requires --fractal-cx-arca-token-file <PATH> (or ALEX_FRACTAL_CX_ARCA_TOKEN)");
+        };
+        if arca_token.is_empty() {
+            bail!("Arca Bearer token for FractalCx must not be empty");
+        }
+        let tenant_id = fcx_tenant
+            .ok_or_else(|| anyhow::anyhow!("--fractal-cx-arca requires --fractal-cx-tenant <ID>"))?;
+        let rootfs_ref = fcx_rootfs
+            .ok_or_else(|| anyhow::anyhow!("--fractal-cx-arca requires --fractal-cx-rootfs <REF>"))?;
+        let hmac_pepper = if let Some(pf) = fcx_pepper_file {
+            std::fs::read(&pf)
+                .with_context(|| format!("reading --fractal-cx-pepper-file {}", pf.display()))?
+        } else {
+            uuid::Uuid::new_v4().as_bytes().to_vec()
+        };
+        if let Err(errs) = fcx_resources.validate() {
+            bail!("invalid FractalCx microVM resources: {}", errs.join("; "));
+        }
+        cfg.fractal_cx = Some(FractalCxConfig {
+            arca_endpoint: arca_ep,
+            arca_token,
+            tenant_id,
+            rootfs_ref,
+            evolution_dir: cfg.evolution_dir.clone().unwrap_or_default(),
+            fallback_gen_id: "gen-0000".into(),
+            fallback_gen_sha256: String::new(),
+            hmac_pepper,
+            resources: fcx_resources,
+            network_policy: fcx_network_policy,
+            secret_names: fcx_secrets,
+            request_timeout: std::time::Duration::from_secs(30),
+        });
     }
     if let Some(u) = base_url {
         cfg.base_url = u;

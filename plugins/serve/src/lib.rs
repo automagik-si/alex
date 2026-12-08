@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod anthropic_bridge;
 pub mod codex_rpc;
 pub mod daemon;
+pub mod fractal_cx;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.
 pub fn default_alex_data_dir() -> PathBuf {
