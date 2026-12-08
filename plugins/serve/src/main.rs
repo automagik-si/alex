@@ -81,6 +81,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut fcx_arca: Option<String> = std::env::var("ALEX_FRACTAL_CX_ARCA").ok().filter(|s| !s.trim().is_empty());
     let mut fcx_arca_token_file: Option<PathBuf> = std::env::var_os("ALEX_FRACTAL_CX_ARCA_TOKEN_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut fcx_tenant: Option<String> = std::env::var("ALEX_FRACTAL_CX_TENANT").ok().filter(|s| !s.trim().is_empty());
+    let mut fcx_pool: Option<String> = std::env::var("ALEX_FRACTAL_CX_POOL").ok().filter(|s| !s.trim().is_empty());
     let mut fcx_rootfs: Option<String> = std::env::var("ALEX_FRACTAL_CX_ROOTFS").ok().filter(|s| !s.trim().is_empty());
     let mut fcx_pepper_file: Option<PathBuf> = std::env::var_os("ALEX_FRACTAL_CX_PEPPER_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut fcx_secrets: Vec<String> = Vec::new();
@@ -122,6 +123,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --fractal-cx-arca <EP> Enable live per-person FractalCx Firecracker dispatcher (unix:///run/arca/services.sock or https://...)\n  \
                        --fractal-cx-arca-token-file <PATH> Arca Bearer token file (0400/0600, e.g. /run/arca-secrets/arca_api_token)\n  \
                        --fractal-cx-tenant <ID> Tenant ID enforced by Arca\n  \
+                       --fractal-cx-pool <NAME> Arca PoolAdmission pool class name (Role::Cx)\n  \
                        --fractal-cx-rootfs <REF> Pinned rootfs catalog ref (e.g. ghcr.io/automagik-si/alex@sha256:...)\n  \
                        --fractal-cx-pepper-file <PATH> HMAC pepper file for zero-PII person_key_hmac\n  \
                        --fractal-cx-secret <NAME> Repeatable tenant secret name forwarded to guest tmpfs\n  \
@@ -180,6 +182,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--fractal-cx-arca" => fcx_arca = Some(next(&mut i, arg)?),
             "--fractal-cx-arca-token-file" => fcx_arca_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--fractal-cx-tenant" => fcx_tenant = Some(next(&mut i, arg)?),
+            "--fractal-cx-pool" => fcx_pool = Some(next(&mut i, arg)?),
             "--fractal-cx-rootfs" => fcx_rootfs = Some(next(&mut i, arg)?),
             "--fractal-cx-pepper-file" => fcx_pepper_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--fractal-cx-secret" => fcx_secrets.push(next(&mut i, arg)?),
@@ -276,6 +279,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             arca_endpoint: arca_ep,
             arca_token,
             tenant_id,
+            pool: fcx_pool,
             rootfs_ref,
             evolution_dir: cfg.evolution_dir.clone().unwrap_or_default(),
             fallback_gen_id: "gen-0000".into(),

@@ -26,9 +26,11 @@ use std::time::Duration;
 
 use alex_protocol::evolution::{EvolutionActive, is_valid_gen_id, is_valid_sha256_ref};
 use alex_protocol::fractal_cx::{
-    FRACTAL_CX_SPAWN_SCHEMA_V1, MicroVmLifecycleEvent, MicroVmNetworkPolicy, MicroVmResources,
+    CX_SESSION_HANDLE_HEADER, FRACTAL_CX_SPAWN_SCHEMA_V1, FleetInstanceLifecycleEvent,
+    MicroVmLifecycleEvent, MicroVmNetworkPolicy, MicroVmResources, MicroVmRole,
     MicroVmSpawnRequest, MicroVmSpawnResponse, MicroVmState, MicroVmTouchRequest,
-    MicroVmTouchResponse, is_valid_person_key_hmac, parse_sse_microvm_block,
+    MicroVmTouchResponse, is_valid_person_key_hmac, parse_sse_fleet_lifecycle_block,
+    parse_sse_microvm_block,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -47,6 +49,8 @@ pub struct FractalCxConfig {
     pub arca_token: String,
     /// Tenant identifier enforced by Arca (`tenant_id == caller's token tenant`).
     pub tenant_id: String,
+    /// Optional Arca `PoolAdmission` pool class name (`§3.10`: `cx_open { pool, image, ttl }`).
+    pub pool: Option<String>,
     /// Pinned rootfs catalog reference approved on the Arca node (`ghcr.io/.../alex@sha256:...` or catalog ID).
     pub rootfs_ref: String,
     /// Living Box evolution dir (`active.json`, `gen-NNNN.json`) consulted read-only on spawn.
@@ -88,6 +92,9 @@ struct CachedMicroVm {
     endpoint: String,
     /// Private per-VM ephemeral Bearer token — NEVER exposed outside `forward_http`.
     daemon_token: String,
+    /// Optional kernel-signed session handle (`§5.6`: `cx1.<payload>.<sig>`), pinning routing to
+    /// the issuing node without re-placement (never exposed in Canvas SSE or inventory!).
+    session_handle: Option<String>,
     state: MicroVmState,
     expires_at: String,
     boot_ms: u64,
@@ -182,6 +189,13 @@ pub struct ArcaMicroVmClient {
     https_client: Option<reqwest::Client>,
 }
 
+/// Incoming event emitted by Arca's SSE stream (either `event: microvm` or `§5.8` `event: instance.lifecycle`).
+#[derive(Debug, Clone)]
+pub enum ArcaStreamEvent {
+    MicroVm(MicroVmLifecycleEvent),
+    FleetLifecycle(FleetInstanceLifecycleEvent),
+}
+
 impl ArcaMicroVmClient {
     pub fn new(endpoint: &str, token: String, timeout: Duration) -> Result<Self> {
         let transport = ArcaTransport::parse(endpoint)?;
@@ -245,8 +259,8 @@ impl ArcaMicroVmClient {
         Ok(())
     }
 
-    /// Connect to `GET /v1/microvms/events?since_seq=<since_seq>` and invoke `on_event` for each
-    /// parsed `alex.fractal_cx.event.v1` frame until EOF or shutdown.
+    /// Connect to `GET /v1/microvms/events?since_seq=<since_seq>` (or unified fleet stream) and
+    /// invoke `on_event` for each parsed `event: microvm` or `§5.8` `event: instance.lifecycle` frame.
     pub async fn stream_events<F>(
         &self,
         since_seq: u64,
@@ -254,7 +268,7 @@ impl ArcaMicroVmClient {
         mut on_event: F,
     ) -> Result<()>
     where
-        F: FnMut(MicroVmLifecycleEvent),
+        F: FnMut(ArcaStreamEvent),
     {
         let path = if since_seq > 0 {
             format!("/v1/microvms/events?since_seq={since_seq}")
@@ -535,7 +549,12 @@ impl FractalCxDispatcher {
                     .stream_events(since, shutdown_rx.clone(), move |ev| {
                         let d = Arc::clone(&this_ev);
                         tokio::spawn(async move {
-                            d.apply_lifecycle_event(ev).await;
+                            match ev {
+                                ArcaStreamEvent::MicroVm(m) => d.apply_lifecycle_event(m).await,
+                                ArcaStreamEvent::FleetLifecycle(f) => {
+                                    d.apply_fleet_lifecycle_event(f).await
+                                }
+                            }
                         });
                     })
                     .await;
@@ -578,6 +597,14 @@ impl FractalCxDispatcher {
         let _ = self.events_tx.send(ev);
     }
 
+    /// Apply an incoming `§5.8` `event: instance.lifecycle` event: evict cached VM on `draining`/`destroyed`.
+    pub async fn apply_fleet_lifecycle_event(&self, ev: FleetInstanceLifecycleEvent) {
+        if ev.is_evictable() {
+            let mut guard = self.sessions.write().await;
+            guard.retain(|_, vm| vm.vm_id != ev.instance_id);
+        }
+    }
+
     /// Ensure an active Firecracker microVM exists for `raw_or_hmac_person` pinned to the current
     /// operator-approved generation, coalescing concurrent spawns via per-person lock & extending
     /// lease via `POST /v1/microvms/{vm_id}/touch` on warm hits.
@@ -615,9 +642,20 @@ impl FractalCxDispatcher {
                             .insert(person_hmac.clone(), vm.clone());
                         return Ok(vm);
                     }
-                    Err(_) => {
-                        // VM was reaped or became unreachable — evict and respawn cleanly.
+                    Err(touch_err) => {
+                        // §5.6 split-brain prevention: when holding a kernel-signed `cx1.*` session
+                        // handle, an unreachable pinned node MUST surface `session_lost` rather than
+                        // silently placing a duplicate second copy on another node!
+                        let had_signed_handle = vm.session_handle.is_some();
+                        let explicit_gone = touch_err.to_string().contains("HTTP 404")
+                            || touch_err.to_string().contains("HTTP 410");
                         self.sessions.write().await.remove(&person_hmac);
+                        if had_signed_handle && !explicit_gone {
+                            bail!(
+                                "session_lost: pinned node unreachable for signed handle on vm `{}` (refusing duplicate re-placement): {touch_err:#}",
+                                vm.vm_id
+                            );
+                        }
                     }
                 }
             } else {
@@ -638,6 +676,8 @@ impl FractalCxDispatcher {
         let spawn_req = MicroVmSpawnRequest {
             schema: FRACTAL_CX_SPAWN_SCHEMA_V1.into(),
             tenant_id: self.cfg.tenant_id.clone(),
+            pool: self.cfg.pool.clone(),
+            role: MicroVmRole::Cx,
             person_key_hmac: person_hmac.clone(),
             session_id,
             idempotency_key,
@@ -657,6 +697,7 @@ impl FractalCxDispatcher {
             gen_sha256: target_gen_sha,
             endpoint: spawned.endpoint,
             daemon_token: spawned.daemon_token,
+            session_handle: spawned.session_handle,
             state: spawned.state,
             expires_at: spawned.expires_at,
             boot_ms: spawned.boot_ms,
@@ -701,6 +742,7 @@ impl FractalCxDispatcher {
                     method,
                     &full_path,
                     &vm.daemon_token,
+                    vm.session_handle.as_deref(),
                     body,
                     self.cfg.request_timeout,
                 )
@@ -801,17 +843,28 @@ async fn raw_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
-    let (status, _ct, bytes) =
-        raw_http_request_with_ct(stream, host, method, path, bearer_token, body, timeout).await?;
+    let (status, _ct, bytes) = raw_http_request_with_ct(
+        stream,
+        host,
+        method,
+        path,
+        bearer_token,
+        None,
+        body,
+        timeout,
+    )
+    .await?;
     Ok((status, bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn raw_http_request_with_ct<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     host: &str,
     method: &str,
     path: &str,
     bearer_token: &str,
+    session_handle: Option<&str>,
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, String, Vec<u8>)> {
@@ -819,6 +872,9 @@ async fn raw_http_request_with_ct<S: AsyncRead + AsyncWrite + Unpin>(
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\n"
     );
+    if let Some(handle) = session_handle {
+        req.push_str(&format!("{CX_SESSION_HANDLE_HEADER}: {handle}\r\n"));
+    }
     if !body_bytes.is_empty() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -919,7 +975,7 @@ async fn stream_sse_over_io<S, F>(
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: FnMut(MicroVmLifecycleEvent),
+    F: FnMut(ArcaStreamEvent),
 {
     let mut req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
@@ -966,17 +1022,13 @@ where
             read_res = reader.read_line(&mut line) => {
                 let bytes = read_res?;
                 if bytes == 0 {
-                    if !block.trim().is_empty()
-                        && let Ok(Some(ev)) = parse_sse_microvm_block(&block)
-                    {
-                        on_event(ev);
+                    if !block.trim().is_empty() {
+                        emit_parsed_sse_block(&block, on_event);
                     }
                     return Ok(());
                 }
                 if line == "\n" || line == "\r\n" {
-                    if let Ok(Some(ev)) = parse_sse_microvm_block(&block) {
-                        on_event(ev);
-                    }
+                    emit_parsed_sse_block(&block, on_event);
                     block.clear();
                 } else {
                     block.push_str(&line);
@@ -986,15 +1038,21 @@ where
     }
 }
 
-fn drain_sse_blocks<F: FnMut(MicroVmLifecycleEvent)>(buf: &mut String, on_event: &mut F) {
+fn emit_parsed_sse_block<F: FnMut(ArcaStreamEvent)>(block: &str, on_event: &mut F) {
+    if let Ok(Some(ev)) = parse_sse_microvm_block(block) {
+        on_event(ArcaStreamEvent::MicroVm(ev));
+    } else if let Ok(Some(ev)) = parse_sse_fleet_lifecycle_block(block) {
+        on_event(ArcaStreamEvent::FleetLifecycle(ev));
+    }
+}
+
+fn drain_sse_blocks<F: FnMut(ArcaStreamEvent)>(buf: &mut String, on_event: &mut F) {
     let normalized = buf.replace("\r\n", "\n");
     let mut rest = normalized.as_str();
     let mut consumed = 0usize;
     while let Some(pos) = rest.find("\n\n") {
         let block = &rest[..pos];
-        if let Ok(Some(ev)) = parse_sse_microvm_block(block) {
-            on_event(ev);
-        }
+        emit_parsed_sse_block(block, on_event);
         consumed += pos + 2;
         rest = &rest[pos + 2..];
     }
@@ -1187,6 +1245,7 @@ mod tests {
                                 "state": "ready",
                                 "endpoint": vm_ep,
                                 "daemon_token": vm_token,
+                                "session_handle": format!("cx1.eyJub2RlSWQiOiJnOSJ9.sig{}", g.next_vm_seq),
                                 "expires_at": "2026-12-08T15:00:00Z",
                                 "boot_ms": 115
                             }),
@@ -1227,6 +1286,7 @@ mod tests {
             arca_endpoint: format!("unix://{}", arca_sock.display()),
             arca_token: arca_token.into(),
             tenant_id: "tenant-demo".into(),
+            pool: Some("cx-default".into()),
             rootfs_ref: "ghcr.io/automagik-si/alex@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             evolution_dir: evo_dir.clone(),
             fallback_gen_id: "gen-0000".into(),
@@ -1271,9 +1331,10 @@ mod tests {
             assert!(st.spawns.iter().all(|s| s.person_key_hmac.starts_with("hmac:")));
         }
 
-        // Verify zero daemon_token in public inventory!
+        // Verify zero daemon_token and zero signed handle in public inventory!
         let inv_json = serde_json::to_string(&disp.list_sessions().await).unwrap();
         assert!(!inv_json.contains(vm_token));
+        assert!(!inv_json.contains("cx1."));
         assert!(!inv_json.contains("person-raw-phone"));
 
         // 6. Emit Arca SSE `destroyed` event for Person A -> dispatcher MUST auto-evict Person A!
@@ -1323,6 +1384,241 @@ mod tests {
         let _ = vm_shutdown_tx.send(true);
         vm_handle.wait().await;
         let _ = std::fs::set_permissions(&vm_tok_file, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn fractal_cx_signed_handle_session_lost_prevents_split_brain_and_fleet_sse_evicts() {
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let tmp = PathBuf::from("/tmp").join(format!("afcx-sl-{short_id}"));
+        let evo_dir = tmp.join("evo");
+        std::fs::create_dir_all(&evo_dir).unwrap();
+
+        // 1. Lightweight mock guest HTTP server that records the forwarded `X-Arca-Session-Handle` header.
+        let guest_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest_addr = guest_listener.local_addr().unwrap();
+        let guest_endpoint = format!("http://{guest_addr}");
+        let seen_handles = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_handles_srv = Arc::clone(&seen_handles);
+        let guest_server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = guest_listener.accept().await {
+                let seen = Arc::clone(&seen_handles_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let mut handle = None;
+                    for line in req_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case(CX_SESSION_HANDLE_HEADER)
+                        {
+                            handle = Some(v.trim().to_string());
+                        }
+                    }
+                    seen.lock().await.push(handle);
+                    let body = br#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                });
+            }
+        });
+
+        // 2. Mock Arca UDS server supporting `pool`/`role` assertions, raw SSE frames (`§5.8`
+        //    `event: instance.lifecycle`), and toggleable `touch` 503 failure to simulate partition.
+        let arca_sock = tmp.join("services.sock");
+        let arca_token = "arca-tenant-bearer-token-abcdef0123456789";
+        let listener = UnixListener::bind(&arca_sock).unwrap();
+
+        #[derive(Default)]
+        struct State {
+            spawns: Vec<MicroVmSpawnRequest>,
+            fail_touch_503: bool,
+            next_seq: u64,
+        }
+        let state = Arc::new(Mutex::new(State::default()));
+        let (raw_sse_tx, _) = broadcast::channel::<String>(16);
+
+        let st_srv = Arc::clone(&state);
+        let sse_srv = raw_sse_tx.clone();
+        let ep_srv = guest_endpoint.clone();
+        let mock_arca = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let st = Arc::clone(&st_srv);
+                let sse_tx = sse_srv.clone();
+                let ep = ep_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let mut total = 0usize;
+                    let header_end = loop {
+                        let n = stream.read(&mut buf[total..]).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        total += n;
+                        if let Some(p) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let mut content_len = 0usize;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[header_end + 4..total].to_vec();
+                    while body.len() < content_len {
+                        let mut chunk = vec![0u8; 4096];
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    if method == "GET" && path.starts_with("/v1/microvms/events") {
+                        let mut rx = sse_tx.subscribe();
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n: keepalive\n\n")
+                            .await;
+                        let _ = stream.flush().await;
+                        while let Ok(frame) = rx.recv().await {
+                            if stream.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                        return;
+                    }
+
+                    let (code, resp_val) = if method == "POST" && path == "/v1/microvms/spawn" {
+                        let req: MicroVmSpawnRequest = serde_json::from_slice(&body).unwrap();
+                        req.validate().unwrap();
+                        let mut g = st.lock().await;
+                        g.next_seq += 1;
+                        let seq = g.next_seq;
+                        g.spawns.push(req);
+                        (
+                            201u16,
+                            json!({
+                                "vm_id": format!("fc-vm-{seq}"),
+                                "boot_id": format!("boot-{seq}"),
+                                "state": "ready",
+                                "endpoint": ep,
+                                "daemon_token": "guest-tok-0123456789abcdef",
+                                "session_handle": format!("cx1.eyJub2RlSWQiOiJnOSJ9.sig{seq}"),
+                                "expires_at": "2026-12-08T15:00:00Z",
+                                "boot_ms": 95
+                            }),
+                        )
+                    } else if method == "POST" && path.ends_with("/touch") {
+                        let fail = st.lock().await.fail_touch_503;
+                        if fail {
+                            (503u16, json!({"error": "node_unreachable"}))
+                        } else {
+                            let vm_id = path
+                                .trim_start_matches("/v1/microvms/")
+                                .trim_end_matches("/touch");
+                            (200u16, json!({"vm_id": vm_id, "expires_at": "2026-12-08T15:10:00Z"}))
+                        }
+                    } else {
+                        (404u16, json!({"error": "not_found"}))
+                    };
+                    let bytes = serde_json::to_vec(&resp_val).unwrap();
+                    let hdr = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let disp = FractalCxDispatcher::new(FractalCxConfig {
+            arca_endpoint: format!("unix://{}", arca_sock.display()),
+            arca_token: arca_token.into(),
+            tenant_id: "tenant-demo".into(),
+            pool: Some("cx-default".into()),
+            rootfs_ref: "ghcr.io/automagik-si/alex@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            evolution_dir: evo_dir,
+            fallback_gen_id: "gen-0000".into(),
+            fallback_gen_sha256: format!("sha256:{}", "a".repeat(64)),
+            hmac_pepper: b"pepper-bytes".to_vec(),
+            resources: MicroVmResources::default(),
+            network_policy: MicroVmNetworkPolicy::EgressAllowlist,
+            secret_names: vec![],
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+
+        let (sse_stop_tx, sse_stop_rx) = watch::channel(false);
+        let sse_task = disp.spawn_sse_listener(sse_stop_rx);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Turn 1: spawns with PoolAdmission `pool: Some("cx-default")` + `role: Cx` and forwards signed handle.
+        let r1 = disp.route_http("person-1", "GET", "/v1/status", None).await.unwrap();
+        assert_eq!(r1.vm_id, "fc-vm-1");
+        {
+            let st = state.lock().await;
+            assert_eq!(st.spawns.len(), 1);
+            assert_eq!(st.spawns[0].pool.as_deref(), Some("cx-default"));
+            assert_eq!(st.spawns[0].role, MicroVmRole::Cx);
+        }
+        assert_eq!(
+            seen_handles.lock().await.as_slice(),
+            &[Some("cx1.eyJub2RlSWQiOiJnOSJ9.sig1".to_string())]
+        );
+
+        // Turn 2: simulate pinned node partition (`touch` -> HTTP 503).
+        // §5.6 invariant: MUST fail closed with `session_lost` and MUST NOT spawn a duplicate second VM!
+        state.lock().await.fail_touch_503 = true;
+        let err = disp
+            .route_http("person-1", "GET", "/v1/status", None)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session_lost:"),
+            "expected session_lost on unreachable pinned node, got: {err:#}"
+        );
+        assert_eq!(
+            state.lock().await.spawns.len(),
+            1,
+            "must NOT silently re-place duplicate VM on unreachable signed-handle node"
+        );
+
+        // Turn 3: after recovery/fresh session, spawn fc-vm-2, then evict it via §5.8 `event: instance.lifecycle` `draining`.
+        state.lock().await.fail_touch_503 = false;
+        let r2 = disp.route_http("person-1", "GET", "/v1/status", None).await.unwrap();
+        assert_eq!(r2.vm_id, "fc-vm-2");
+        assert_eq!(disp.list_sessions().await.len(), 1);
+
+        let _ = raw_sse_tx.send(
+            "id: 77\nevent: instance.lifecycle\ndata: {\"nodeId\":\"g9\",\"pool\":\"cx-default\",\"instanceId\":\"fc-vm-2\",\"state\":\"draining\",\"bootMs\":95,\"ramMib\":64,\"atMs\":1796750000000}\n\n"
+                .to_string(),
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            disp.list_sessions().await.is_empty(),
+            "§5.8 instance.lifecycle draining event must auto-evict cached VM"
+        );
+
+        let _ = sse_stop_tx.send(true);
+        let _ = sse_task.await;
+        mock_arca.abort();
+        guest_server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

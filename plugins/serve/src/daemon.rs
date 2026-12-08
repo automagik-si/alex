@@ -1647,10 +1647,16 @@ where
                 let _ = stream.shutdown().await;
             }
             Err(e) => {
+                let msg = format!("{e:#}");
+                let (status, err_type) = if msg.contains("session_lost:") {
+                    (503u16, "session_lost")
+                } else {
+                    (502u16, "fractal_cx_error")
+                };
                 let _ = write_http_json(
                     &mut stream,
-                    502,
-                    &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {e:#}"), "type": "fractal_cx_error" } }),
+                    status,
+                    &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
                 )
                 .await;
             }
