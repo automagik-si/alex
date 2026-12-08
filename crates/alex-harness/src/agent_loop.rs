@@ -1,7 +1,7 @@
 //! Automagik-native append-only agent loop with Full-Think replay, native lossless PNG vision,
 //! parallel N-slot subagent orchestration, and mandatory Visual QC loop gating.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -36,7 +36,7 @@ use crate::prompt::{
 };
 use crate::session_log::{
     EditStats, EconomicsLedger, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord,
-    TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview,
+    TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview, env_checkpoint_gen_id,
 };
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions_with_capabilities};
@@ -120,6 +120,8 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_exit_reason: Option<String>,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_gen_id: Option<String>,
     pub base_url: String,
     pub thinking: String,
     #[serde(default)]
@@ -343,11 +345,16 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         &outcome.economics,
     );
 
+    let checkpoint_gen_id = gateway_headers
+        .x_alex_checkpoint_gen
+        .clone()
+        .or_else(env_checkpoint_gen_id);
     let report = RunReport {
         run_id: cfg.run_id,
         status: outcome.status,
         cap_exit_reason,
         model: cfg.llm.model,
+        checkpoint_gen_id,
         base_url: cfg.llm.base_url,
         thinking: cfg.llm.thinking.as_str().to_string(),
         fast: cfg.fast,
@@ -428,10 +435,21 @@ fn cap_exit_reason_for_status(status: &str) -> Option<String> {
     }
 }
 
+fn hex_prefix8(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(16);
+    for b in &bytes[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 struct PrefixFingerprint {
     msg_hashes: Vec<[u8; 32]>,
     header_hash: [u8; 32],
+    prior_prefix_hash: Option<[u8; 32]>,
     inline_images: usize,
+    media_set_hash: Option<[u8; 32]>,
     request_effort: String,
     request_max_tokens: u32,
 }
@@ -462,9 +480,36 @@ fn compute_prefix_fingerprint(
 
     let mut msg_hashes = Vec::with_capacity(messages.len());
     let mut inline_images = 0usize;
+    let mut media_hasher = Sha256::new();
     for m in messages {
         if let ChatMessage::User { parts } = m {
-            inline_images += parts.iter().filter(|p| p.is_multimodal()).count();
+            for p in parts {
+                if p.is_multimodal() {
+                    inline_images += 1;
+                    match p {
+                        ContentPart::ImagePng { sha256, .. } => {
+                            media_hasher.update(b"png:");
+                            media_hasher.update(sha256.as_bytes());
+                        }
+                        ContentPart::ImageUrl { url, .. } => {
+                            media_hasher.update(b"url:");
+                            media_hasher.update(url.as_bytes());
+                        }
+                        ContentPart::InputAudio { format, data_base64 } => {
+                            media_hasher.update(b"aud:");
+                            media_hasher.update(format.as_bytes());
+                            media_hasher.update(data_base64.as_bytes());
+                        }
+                        ContentPart::MediaFile { mime_type, url_or_data, .. } => {
+                            media_hasher.update(b"file:");
+                            media_hasher.update(mime_type.as_bytes());
+                            media_hasher.update(url_or_data.as_bytes());
+                        }
+                        ContentPart::Text(_) => {}
+                    }
+                    media_hasher.update(b"|");
+                }
+            }
         }
         let mut h = Sha256::new();
         if let Ok(bytes) = serde_json::to_vec(&m.to_wire_json()) {
@@ -473,23 +518,80 @@ fn compute_prefix_fingerprint(
         msg_hashes.push(h.finalize().into());
     }
 
+    let media_set_hash = (inline_images > 0).then(|| media_hasher.finalize().into());
+    let prior_prefix_hash = if msg_hashes.len() >= 2 {
+        let mut ph = Sha256::new();
+        ph.update(header_hash);
+        for mh in &msg_hashes[..msg_hashes.len() - 1] {
+            ph.update(mh);
+        }
+        Some(ph.finalize().into())
+    } else {
+        None
+    };
+
     PrefixFingerprint {
         msg_hashes,
         header_hash,
+        prior_prefix_hash,
         inline_images,
+        media_set_hash,
         request_effort: effort_str,
         request_max_tokens,
     }
 }
 
+/// Deterministic 6-class KV-miss attribution waterfall (Lab Job 38 Telemetry v2).
+#[allow(clippy::too_many_arguments)]
+fn classify_kv_miss(
+    kv_thrash: bool,
+    compacted_before_turn: bool,
+    had_prev_turn: bool,
+    cached_tokens: u64,
+    prefix_mutated: bool,
+    header_changed: bool,
+    media_set_changed: bool,
+    served_by_changed: bool,
+    prior_prompt_boundaries: &[u64],
+) -> Option<&'static str> {
+    if compacted_before_turn || !had_prev_turn {
+        return None;
+    }
+    if !kv_thrash && cached_tokens > 0 {
+        return None;
+    }
+    if prefix_mutated || header_changed {
+        return Some("client");
+    }
+    if media_set_changed && cached_tokens == 0 {
+        return Some("engine_image_namespace");
+    }
+    if served_by_changed {
+        return Some("replica_bounce");
+    }
+    if cached_tokens > 0
+        && prior_prompt_boundaries
+            .iter()
+            .any(|&b| b > 0 && cached_tokens.abs_diff(b) <= 64)
+    {
+        return Some("engine_checkpoint_fallback");
+    }
+    Some("engine_eviction")
+}
+
 /// Compute per-turn actual vs predicted KV-cache hit rate `(N - delta) / N` plus mathematical
-/// prefix-mutation attribution (Telemetry v2 / P0-1).
+/// prefix-mutation attribution and Lab Job 38 6-class miss waterfall (Telemetry v2).
+#[allow(clippy::too_many_arguments)]
 fn compute_turn_kv_metrics(
     usage: &TokenUsage,
     prev_prefix_tokens: Option<u64>,
     compacted_before_turn: bool,
     prev_fp: Option<&PrefixFingerprint>,
     cur_fp: &PrefixFingerprint,
+    prev_served_by: Option<&str>,
+    cur_served_by: Option<&str>,
+    prior_prompt_boundaries: &[u64],
+    turn_compaction: Option<(u64, &str)>,
 ) -> TurnKvMetrics {
     let kv_hit_pct = compute_overall_kv_hit_pct(usage);
     let predicted_kv_hit_pct = if !compacted_before_turn {
@@ -508,7 +610,7 @@ fn compute_turn_kv_metrics(
         (Some(actual), Some(pred)) if !compacted_before_turn => actual + 5.0 < pred,
         _ => false,
     };
-    let (prefix_mutated, first_diff_msg_idx, header_changed) = match prev_fp {
+    let (prefix_mutated, first_diff_msg_idx, header_changed, new_media_count, media_set_changed) = match prev_fp {
         Some(prev) => {
             let hdr_diff = prev.header_hash != cur_fp.header_hash;
             let mut diff_idx = None;
@@ -522,10 +624,29 @@ fn compute_turn_kv_metrics(
             if diff_idx.is_none() && cur_fp.msg_hashes.len() < prev.msg_hashes.len() {
                 diff_idx = Some(cur_fp.msg_hashes.len());
             }
-            (diff_idx.is_some(), diff_idx, hdr_diff)
+            let new_media = cur_fp.inline_images.saturating_sub(prev.inline_images);
+            let media_changed = prev.media_set_hash != cur_fp.media_set_hash;
+            (diff_idx.is_some(), diff_idx, hdr_diff, new_media, media_changed)
         }
-        None => (false, None, false),
+        None => (false, None, false, cur_fp.inline_images, cur_fp.media_set_hash.is_some()),
     };
+    let served_by_changed = match (prev_served_by, cur_served_by) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    let kv_miss_class = classify_kv_miss(
+        kv_thrash,
+        compacted_before_turn,
+        prev_fp.is_some(),
+        usage.cached_tokens,
+        prefix_mutated,
+        header_changed,
+        media_set_changed,
+        served_by_changed,
+        prior_prompt_boundaries,
+    )
+    .map(str::to_string);
+
     TurnKvMetrics {
         prompt_tokens: usage.prompt_tokens,
         cached_tokens: usage.cached_tokens,
@@ -536,10 +657,49 @@ fn compute_turn_kv_metrics(
         prefix_mutated,
         first_diff_msg_idx,
         header_changed,
+        header_sha256: Some(hex_prefix8(&cur_fp.header_hash)),
+        msg_count: cur_fp.msg_hashes.len(),
+        prior_prefix_sha256: cur_fp.prior_prefix_hash.as_ref().map(hex_prefix8),
         inline_images: cur_fp.inline_images,
+        new_media_count,
+        media_set_sha256: cur_fp.media_set_hash.as_ref().map(hex_prefix8),
+        served_by: cur_served_by.map(str::to_string),
+        compaction_wall_ms: turn_compaction.map(|(ms, _)| ms),
+        compaction_stage: turn_compaction.map(|(_, st)| st.to_string()),
+        kv_miss_class,
         request_effort: Some(cur_fp.request_effort.clone()),
         request_max_tokens: Some(cur_fp.request_max_tokens),
     }
+}
+
+/// Build the append-only user message attaching `pending_pngs`, deduplicating any PNG whose
+/// `sha256` is already live in the active message history with a compact text back-reference
+/// (Lab Job 38 H-a: prevents redundant multimodal token bloat and image-namespace churn).
+fn build_pending_png_message(
+    pending_pngs: Vec<(String, StoredPng)>,
+    turn: u64,
+    after_last_edit: &str,
+    live_png_turns: &mut HashMap<String, (u64, String)>,
+) -> ChatMessage {
+    let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_pngs.len() * 2 + 1);
+    parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
+    for (label, png) in pending_pngs {
+        let sha12 = &png.sha256[..png.sha256.len().min(12)];
+        if let Some((prev_turn, prev_label)) = live_png_turns.get(&png.sha256) {
+            parts.push(ContentPart::Text(format!(
+                "Lossless PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={sha12}) is byte-identical to previously attached image `{prev_label}` from turn={prev_turn}; duplicate image payload omitted.",
+                png.width, png.height
+            )));
+        } else {
+            parts.push(ContentPart::Text(format!(
+                "Lossless native PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={sha12} — zero WebP conversion):",
+                png.width, png.height
+            )));
+            parts.push(ContentPart::from_png(&png));
+            live_png_turns.insert(png.sha256.clone(), (turn, label));
+        }
+    }
+    ChatMessage::User { parts }
 }
 
 fn summarize_run_latency(
@@ -681,6 +841,9 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut active_op_tokens: BTreeMap<String, u64> = BTreeMap::new();
     let mut outage_budget_remaining = Duration::from_secs(DEFAULT_OUTAGE_BUDGET_SECS);
     let mut prev_prefix_fp: Option<PrefixFingerprint> = None;
+    let mut prev_served_by: Option<String> = None;
+    let mut prior_prompt_boundaries: Vec<u64> = Vec::new();
+    let mut live_png_turns: HashMap<String, (u64, String)> = HashMap::new();
     let mut kv_thrash_turns: u64 = 0;
     let mut prev_prefix_tokens: Option<u64> = None;
     let mut peak_context_tokens: u64 = 0;
@@ -713,6 +876,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     for turn in 1..=opts.max_turns {
         turns = turn;
         let mut compacted_before_turn = false;
+        let mut turn_compaction: Option<(u64, String)> = None;
 
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         if let Some((soft_tokens, hard_window)) = opts.single_window_budget {
@@ -762,7 +926,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 if est_after < est_before || messages.len() < before_msgs {
                     *known_input_tokens = est_after;
                     compacted_before_turn = true;
+                    turn_compaction = Some((comp_wall_ms, stage.to_string()));
                     prev_prefix_tokens = None;
+                    live_png_turns.clear();
                     time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                     recovery_stats.compactions += 1;
                     record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, est_before, est_after);
@@ -809,6 +975,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 parent_session_id: opts.parent_session_id.clone(),
                 alex_role: Some(opts.alex_role),
                 alex_speed: Some(if opts.fast { "fast" } else { "standard" }),
+                alex_lane: Some(if opts.enable_tools { "coding" } else { "reasoning" }),
+                alex_turn: Some(turn),
+                alex_turn_kind: Some(if opts.alex_role == "orchestrator" { "main" } else { "worker" }),
                 context_budget_hint: Some(
                     opts.single_window_budget
                         .map(|(_, hard)| hard as u64)
@@ -871,7 +1040,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                         let after_tokens = estimate_messages_tokens(messages, &tools);
                         *known_input_tokens = after_tokens;
                         compacted_before_turn = true;
+                        turn_compaction = Some((comp_wall_ms, stage.to_string()));
                         prev_prefix_tokens = None;
+                        live_png_turns.clear();
                         time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                         recovery_stats.compactions += 1;
                         record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, before_tokens, after_tokens);
@@ -895,6 +1066,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             media_degraded = true;
                             compacted_before_turn = true;
                             prev_prefix_tokens = None;
+                            live_png_turns.clear();
                             log.write_record(&json!({
                                 "type": "media_degraded",
                                 "ts_utc_ms": utc_ms(),
@@ -966,13 +1138,24 @@ pub(crate) fn run_loop_on_messages<'a>(
         let cur_fp = cur_prefix_fp.unwrap_or_else(|| {
             compute_prefix_fingerprint(messages, &tools, &client.config, thinking_override, client.config.max_tokens)
         });
+        let cur_served_by = result.timing.gateway_headers.x_alex_replica.as_deref();
         let kv_metrics = compute_turn_kv_metrics(
             &result.usage,
             prev_prefix_tokens,
             compacted_before_turn,
             prev_prefix_fp.as_ref(),
             &cur_fp,
+            prev_served_by.as_deref(),
+            cur_served_by,
+            &prior_prompt_boundaries,
+            turn_compaction.as_ref().map(|(ms, st)| (*ms, st.as_str())),
         );
+        if let Some(sb) = cur_served_by {
+            prev_served_by = Some(sb.to_string());
+        }
+        if result.usage.prompt_tokens > 0 {
+            prior_prompt_boundaries.push(result.usage.prompt_tokens);
+        }
         prev_prefix_fp = Some(cur_fp);
         if kv_metrics.kv_thrash {
             kv_thrash_turns += 1;
@@ -1522,25 +1705,15 @@ pub(crate) fn run_loop_on_messages<'a>(
             messages.push(msg);
         }
 
-        // Attach all lossless PNG frames inline behind REATTACH_BOUNDARY with turn & freshness metadata.
+        // Attach all lossless PNG frames inline behind REATTACH_BOUNDARY with turn & freshness metadata,
+        // deduplicating identical live PNG sha256s with a compact text back-reference (Lab Job 38 H-a).
         if !pending_pngs.is_empty() {
             let after_last_edit = if gate.config.enabled {
                 if gate.last_png_digest.as_deref() == Some(last_seen_digest.as_str()) { "yes" } else { "no" }
             } else {
                 "yes"
             };
-            let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_pngs.len() * 2 + 1);
-            parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
-            for (label, png) in pending_pngs {
-                parts.push(ContentPart::Text(format!(
-                    "Lossless native PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={} — zero WebP conversion):",
-                    png.width,
-                    png.height,
-                    &png.sha256[..12]
-                )));
-                parts.push(ContentPart::from_png(&png));
-            }
-            let png_msg = ChatMessage::User { parts };
+            let png_msg = build_pending_png_message(pending_pngs, turn, after_last_edit, &mut live_png_turns);
             *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&png_msg), &[]));
             messages.push(png_msg);
         }

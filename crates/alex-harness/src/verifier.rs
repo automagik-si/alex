@@ -178,6 +178,7 @@ pub async fn run_visual_verifier(
             max_tokens_override: Some(2_048),
             disable_tools: true,
         },
+        alex_turn_kind: Some("verifier"),
         replay_after_deltas: false,
         max_transient_attempts: 1,
         ..StreamTurnOpts::default()
