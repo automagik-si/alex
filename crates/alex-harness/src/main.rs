@@ -78,7 +78,9 @@ async fn main() -> Result<()> {
         | Some("codex")
         | Some("claude")
         | Some("voice")
-        | Some("bench") => {
+        | Some("bench")
+        | Some("workflow")
+        | Some("workflows") => {
             return run_plugin_subcommand(&args[0], &args[1..]).await;
         }
         Some("stop") => return run_stop_cmd(),

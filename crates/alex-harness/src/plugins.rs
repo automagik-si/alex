@@ -91,6 +91,13 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
         subcommands: &["bench"],
         builtin_transition: false,
     },
+    OfficialPluginSpec {
+        name: "workflow",
+        binary: "alex-workflow",
+        summary: "Dynamic semi-deterministic 6-primitive JS workflows (embedded QuickJS-NG, zero external runtime)",
+        subcommands: &["workflow", "workflows"],
+        builtin_transition: false,
+    },
 ];
 
 pub fn lookup_official_plugin(name_or_cmd: &str) -> Option<&'static OfficialPluginSpec> {
