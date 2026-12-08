@@ -158,6 +158,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-simworld"
+version = "0.5.0"
+dependencies = [
+ "alex-protocol",
+ "anyhow",
+ "hex",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "alex-tui"
 version = "0.5.0"
 dependencies = [

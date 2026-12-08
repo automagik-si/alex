@@ -1,0 +1,617 @@
+//! `alex-simworld`: Optional RFC 0004 Alex plugin — pluggable 5-method JSON-RPC
+//! `WorldProvider` Gym, offline shadow-replay harness, and Day-1 manual operator Living Box
+//! Evolution v1 CLI (`0 B` Core bloat).
+
+mod actor;
+mod config;
+mod engine;
+mod oracles;
+mod replay;
+mod util;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use alex_protocol::evolution::PromotedBy;
+use alex_protocol::simworld::{SIMWORLD_RPC_VERSION, WorldRpcRequest, WorldRpcResponse};
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::config::{
+    HoldoutLockfile, ResolvedSimWorld, default_global_alex_dir, verify_holdout_lock,
+    write_holdout_lock,
+};
+use crate::engine::SimWorldEngine;
+use crate::replay::{
+    AgentDriver, AgentScriptFile, InitGenArgs, ShadowReplayReport, evolution_init_gen,
+    evolution_promote, evolution_verify_state_dir, export_verified_trajectories, run_shadow_replay,
+};
+use crate::util::write_file_atomic;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") | Some("help") => {
+            print_help();
+            Ok(())
+        }
+        Some("-V") | Some("--version") => {
+            println!("alex-simworld {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--alex-manifest") => {
+            let manifest = json!({
+                "name": "simworld",
+                "binary": "alex-simworld",
+                "version": env!("CARGO_PKG_VERSION"),
+                "description": "Pluggable 5-method JSON-RPC WorldProvider Gym, offline shadow-replay harness & Evolution v1 operator CLI (RFC 0004)",
+                "subcommands": ["simworld"],
+                "rpc_protocol_version": SIMWORLD_RPC_VERSION,
+                "world_methods": [
+                    "world.reset",
+                    "world.step",
+                    "world.checkpoint",
+                    "world.restore",
+                    "world.score",
+                    "world.health"
+                ],
+                "backends": ["hybrid", "external_rpc"],
+                "evolution_schemas": [
+                    alex_protocol::evolution::HEALTHZ_SCHEMA_V1,
+                    alex_protocol::evolution::EVOLUTION_ACTIVE_SCHEMA_V1,
+                    alex_protocol::evolution::EVOLUTION_GEN_SCHEMA_V1,
+                    alex_protocol::evolution::EVOLUTION_TRANSITION_SCHEMA_V1,
+                    alex_protocol::evolution::DOCTOR_BUNDLE_SCHEMA_V1
+                ]
+            });
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Some("validate") => run_validate(&args[1..]),
+        Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
+        Some("replay") => run_replay_cmd(&args[1..]).await,
+        Some("export-trajectories") => run_export_cmd(&args[1..]),
+        Some("holdout") => run_holdout_cmd(&args[1..]),
+        Some("evolution") => run_evolution_cmd(&args[1..]),
+        Some(other) => bail!("unknown alex-simworld subcommand `{other}` (run `alex-simworld --help`)"),
+    }
+}
+
+fn print_help() {
+    println!(
+        "alex-simworld {} — Pluggable WorldProvider Gym & Living Box Evolution v1 CLI (RFC 0004)\n\n\
+         USAGE:\n  \
+           alex-simworld validate [--dir PATH] [--json]\n  \
+           alex-simworld serve-rpc [--dir PATH]\n  \
+           alex-simworld replay [--dir PATH] [--suite DIR] (--agent-script FILE | --agent-cmd CMD)\n                       \
+                                [--baseline-script FILE | --baseline-cmd CMD] [--seed N] [--out FILE]\n  \
+           alex-simworld export-trajectories --report FILE --out FILE [--dpo-out FILE] [--holdout-lock FILE]\n  \
+           alex-simworld holdout lock --suite DIR --out FILE\n  \
+           alex-simworld holdout verify --suite DIR --lock FILE\n  \
+           alex-simworld evolution init-gen --state-dir DIR --gen-id gen-NNNN --repo-commit SHA --alex-bin FILE\n                                   \
+                                            [--parent-gen gen-NNNN] [--dataguard-bin FILE] [--workflow-bin FILE]\n                                   \
+                                            [--simworld-bin FILE] [--expert-cartridge FILE] [--ple-ngram-patch FILE]\n                                   \
+                                            [--system1 ALIAS=PATH_OR_SHA ...] [--replay-report FILE]\n  \
+           alex-simworld evolution promote --state-dir DIR --to-gen gen-NNNN [--by operator|tier0_auto|tier1_approved]\n                                  \
+                                           [--canary-pct 100] [--lease-ttl-s 300] [--bench-receipt sha256:...]\n  \
+           alex-simworld evolution verify --state-dir DIR",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn load_ws(dir_opt: Option<&Path>) -> Result<ResolvedSimWorld> {
+    let root = match dir_opt {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir().context("failed determining cwd")?,
+    };
+    ResolvedSimWorld::load(&root, default_global_alex_dir().as_deref())
+}
+
+fn run_validate(args: &[String]) -> Result<()> {
+    let mut dir: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let ws = load_ws(dir.as_deref())?;
+    let lock_path = crate::config::resolve_rel(&ws.project_root, &ws.config.holdout_lock);
+    let scenarios_dir = crate::config::resolve_rel(&ws.project_root, &ws.config.scenarios_dir);
+    let holdout_verified = if lock_path.is_file() && scenarios_dir.is_dir() {
+        verify_holdout_lock(&scenarios_dir, &lock_path)?;
+        true
+    } else {
+        false
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "valid": true,
+                "enabled": ws.config.enabled,
+                "backend": ws.config.backend,
+                "scenarios": ws.scenarios.len(),
+                "locked_holdouts": ws.locked_holdout_count(),
+                "holdout_lock_verified": holdout_verified,
+                "actors": ws.config.actors.iter().map(|a| &a.name).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        println!(
+            "OK: backend={} scenarios={} locked_holdouts={} holdout_lock_verified={} actors={}",
+            ws.config.backend,
+            ws.scenarios.len(),
+            ws.locked_holdout_count(),
+            holdout_verified,
+            ws.config.actors.len(),
+        );
+    }
+    Ok(())
+}
+
+async fn run_serve_rpc(args: &[String]) -> Result<()> {
+    let mut dir: Option<PathBuf> = None;
+    let mut suite: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                ));
+            }
+            "--suite" => {
+                i += 1;
+                suite = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--suite needs a path"))?,
+                ));
+            }
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let mut ws = load_ws(dir.as_deref())?;
+    if let Some(sdir) = suite {
+        ws.scenarios = crate::config::load_scenarios_from_dir(&sdir)?;
+    }
+    let mut engine = SimWorldEngine::new(ws)?;
+
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut reader = BufReader::new(stdin);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<WorldRpcRequest>(trimmed) {
+            Ok(req) => engine.handle(req).await,
+            Err(e) => WorldRpcResponse::Error {
+                message: format!("invalid JSON-RPC request: {e}"),
+            },
+        };
+        let mut wire = serde_json::to_string(&resp)?;
+        wire.push('\n');
+        stdout.write_all(wire.as_bytes()).await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+async fn run_replay_cmd(args: &[String]) -> Result<()> {
+    let mut dir: Option<PathBuf> = None;
+    let mut suite: Option<PathBuf> = None;
+    let mut agent_script: Option<PathBuf> = None;
+    let mut agent_cmd: Option<String> = None;
+    let mut baseline_script: Option<PathBuf> = None;
+    let mut baseline_cmd: Option<String> = None;
+    let mut seed: u64 = 1;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?));
+            }
+            "--suite" => {
+                i += 1;
+                suite = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--suite needs a path"))?));
+            }
+            "--agent-script" => {
+                i += 1;
+                agent_script = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--agent-script needs a path"))?,
+                ));
+            }
+            "--agent-cmd" => {
+                i += 1;
+                agent_cmd = Some(args.get(i).ok_or_else(|| anyhow!("--agent-cmd needs a command"))?.clone());
+            }
+            "--baseline-script" => {
+                i += 1;
+                baseline_script = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--baseline-script needs a path"))?,
+                ));
+            }
+            "--baseline-cmd" => {
+                i += 1;
+                baseline_cmd = Some(
+                    args.get(i).ok_or_else(|| anyhow!("--baseline-cmd needs a command"))?.clone(),
+                );
+            }
+            "--seed" => {
+                i += 1;
+                seed = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--seed needs a number"))?
+                    .parse()
+                    .context("invalid --seed u64")?;
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs a path"))?));
+            }
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let candidate = match (agent_script, agent_cmd) {
+        (Some(p), None) => {
+            let raw = fs::read_to_string(&p)
+                .with_context(|| format!("failed reading --agent-script `{}`", p.display()))?;
+            AgentDriver::Script(serde_json::from_str::<AgentScriptFile>(&raw)?)
+        }
+        (None, Some(c)) => AgentDriver::Command(c),
+        _ => bail!("specify exactly one of --agent-script or --agent-cmd"),
+    };
+
+    let baseline = match (baseline_script, baseline_cmd) {
+        (Some(p), None) => {
+            let raw = fs::read_to_string(&p)
+                .with_context(|| format!("failed reading --baseline-script `{}`", p.display()))?;
+            Some(AgentDriver::Script(serde_json::from_str::<AgentScriptFile>(&raw)?))
+        }
+        (None, Some(c)) => Some(AgentDriver::Command(c)),
+        (None, None) => None,
+        (Some(_), Some(_)) => bail!("specify at most one of --baseline-script or --baseline-cmd"),
+    };
+
+    let ws = load_ws(dir.as_deref())?;
+    let report = run_shadow_replay(ws, suite.as_deref(), seed, &candidate, baseline.as_ref()).await?;
+
+    let mut pretty = serde_json::to_vec_pretty(&report)?;
+    pretty.push(b'\n');
+    if let Some(p) = out_path {
+        write_file_atomic(&p, &pretty)?;
+    }
+    println!("{}", serde_json::to_string_pretty(&report.shadow_proof)?);
+    Ok(())
+}
+
+fn run_export_cmd(args: &[String]) -> Result<()> {
+    let mut report_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut dpo_out: Option<PathBuf> = None;
+    let mut lock_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--report" => {
+                i += 1;
+                report_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--report needs a path"))?,
+                ));
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--out needs a path"))?,
+                ));
+            }
+            "--dpo-out" => {
+                i += 1;
+                dpo_out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dpo-out needs a path"))?,
+                ));
+            }
+            "--holdout-lock" => {
+                i += 1;
+                lock_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--holdout-lock needs a path"))?,
+                ));
+            }
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let report_path = report_path.ok_or_else(|| anyhow!("--report is required"))?;
+    let out_path = out_path.ok_or_else(|| anyhow!("--out is required"))?;
+    let report: ShadowReplayReport = serde_json::from_str(&fs::read_to_string(&report_path)?)?;
+    let lock = match lock_path {
+        Some(p) => Some(serde_json::from_str::<HoldoutLockfile>(&fs::read_to_string(&p)?)?),
+        None => None,
+    };
+    let summary = export_verified_trajectories(&report, lock.as_ref(), &out_path, dpo_out.as_deref())?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn run_holdout_cmd(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("lock") => {
+            let mut suite: Option<PathBuf> = None;
+            let mut out: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--suite" => {
+                        i += 1;
+                        suite = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--suite needs a path"))?));
+                    }
+                    "--out" => {
+                        i += 1;
+                        out = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--out needs a path"))?));
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+                i += 1;
+            }
+            let lock = write_holdout_lock(
+                suite.as_deref().ok_or_else(|| anyhow!("--suite is required"))?,
+                out.as_deref().ok_or_else(|| anyhow!("--out is required"))?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&lock)?);
+            Ok(())
+        }
+        Some("verify") => {
+            let mut suite: Option<PathBuf> = None;
+            let mut lock: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--suite" => {
+                        i += 1;
+                        suite = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--suite needs a path"))?));
+                    }
+                    "--lock" => {
+                        i += 1;
+                        lock = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--lock needs a path"))?));
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+                i += 1;
+            }
+            let count = verify_holdout_lock(
+                suite.as_deref().ok_or_else(|| anyhow!("--suite is required"))?,
+                lock.as_deref().ok_or_else(|| anyhow!("--lock is required"))?,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"valid": true, "verified_holdouts": count}))?
+            );
+            Ok(())
+        }
+        other => bail!("unknown holdout subcommand `{:?}` (expected `lock` or `verify`)", other),
+    }
+}
+
+fn run_evolution_cmd(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("init-gen") => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut gen_id: Option<String> = None;
+            let mut parent_gen: Option<String> = None;
+            let mut repo_commit: Option<String> = None;
+            let mut alex_bin: Option<PathBuf> = None;
+            let mut dataguard_bin: Option<PathBuf> = None;
+            let mut workflow_bin: Option<PathBuf> = None;
+            let mut simworld_bin: Option<PathBuf> = None;
+            let mut expert_cartridge: Option<PathBuf> = None;
+            let mut ple_ngram_patch: Option<PathBuf> = None;
+            let mut system1_models = BTreeMap::new();
+            let mut replay_report: Option<PathBuf> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state-dir" => {
+                        i += 1;
+                        state_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--state-dir needs a path"))?));
+                    }
+                    "--gen-id" => {
+                        i += 1;
+                        gen_id = Some(args.get(i).ok_or_else(|| anyhow!("--gen-id needs a value"))?.clone());
+                    }
+                    "--parent-gen" => {
+                        i += 1;
+                        parent_gen = Some(args.get(i).ok_or_else(|| anyhow!("--parent-gen needs a value"))?.clone());
+                    }
+                    "--repo-commit" => {
+                        i += 1;
+                        repo_commit = Some(args.get(i).ok_or_else(|| anyhow!("--repo-commit needs a value"))?.clone());
+                    }
+                    "--alex-bin" => {
+                        i += 1;
+                        alex_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--alex-bin needs a path"))?));
+                    }
+                    "--dataguard-bin" => {
+                        i += 1;
+                        dataguard_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dataguard-bin needs a path"))?));
+                    }
+                    "--workflow-bin" => {
+                        i += 1;
+                        workflow_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--workflow-bin needs a path"))?));
+                    }
+                    "--simworld-bin" => {
+                        i += 1;
+                        simworld_bin = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--simworld-bin needs a path"))?));
+                    }
+                    "--expert-cartridge" => {
+                        i += 1;
+                        expert_cartridge = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--expert-cartridge needs a path"))?));
+                    }
+                    "--ple-ngram-patch" => {
+                        i += 1;
+                        ple_ngram_patch = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--ple-ngram-patch needs a path"))?));
+                    }
+                    "--system1" => {
+                        i += 1;
+                        let kv = args.get(i).ok_or_else(|| anyhow!("--system1 needs ALIAS=PATH_OR_SHA"))?;
+                        let (k, v) = kv
+                            .split_once('=')
+                            .ok_or_else(|| anyhow!("--system1 `{kv}` must be ALIAS=PATH_OR_SHA"))?;
+                        system1_models.insert(k.to_string(), v.to_string());
+                    }
+                    "--replay-report" => {
+                        i += 1;
+                        replay_report = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--replay-report needs a path"))?));
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+                i += 1;
+            }
+
+            let (path, gen_sha256) = evolution_init_gen(InitGenArgs {
+                state_dir: state_dir.as_deref().ok_or_else(|| anyhow!("--state-dir is required"))?,
+                gen_id: gen_id.as_deref().ok_or_else(|| anyhow!("--gen-id is required"))?,
+                parent_gen_id: parent_gen.as_deref(),
+                repo_commit: repo_commit.as_deref().ok_or_else(|| anyhow!("--repo-commit is required"))?,
+                alex_bin: alex_bin.as_deref().ok_or_else(|| anyhow!("--alex-bin is required"))?,
+                dataguard_bin: dataguard_bin.as_deref(),
+                workflow_bin: workflow_bin.as_deref(),
+                simworld_bin: simworld_bin.as_deref(),
+                expert_cartridge: expert_cartridge.as_deref(),
+                ple_ngram_patch: ple_ngram_patch.as_deref(),
+                system1_models: &system1_models,
+                replay_report: replay_report.as_deref(),
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "path": path,
+                    "gen_sha256": gen_sha256,
+                }))?
+            );
+            Ok(())
+        }
+        Some("promote") => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut to_gen: Option<String> = None;
+            let mut promoted_by = PromotedBy::Operator;
+            let mut canary_pct: u8 = 100;
+            let mut lease_ttl_s: u64 = 300;
+            let mut bench_receipt: Option<String> = None;
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state-dir" => {
+                        i += 1;
+                        state_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--state-dir needs a path"))?));
+                    }
+                    "--to-gen" => {
+                        i += 1;
+                        to_gen = Some(args.get(i).ok_or_else(|| anyhow!("--to-gen needs a value"))?.clone());
+                    }
+                    "--by" => {
+                        i += 1;
+                        promoted_by = match args.get(i).map(String::as_str) {
+                            Some("operator") => PromotedBy::Operator,
+                            Some("tier0_auto") => PromotedBy::Tier0Auto,
+                            Some("tier1_approved") => PromotedBy::Tier1Approved,
+                            other => bail!("invalid --by `{:?}` (expected operator|tier0_auto|tier1_approved)", other),
+                        };
+                    }
+                    "--canary-pct" => {
+                        i += 1;
+                        canary_pct = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--canary-pct needs 0..=100"))?
+                            .parse()?;
+                    }
+                    "--lease-ttl-s" => {
+                        i += 1;
+                        lease_ttl_s = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--lease-ttl-s needs seconds"))?
+                            .parse()?;
+                    }
+                    "--bench-receipt" => {
+                        i += 1;
+                        bench_receipt = Some(
+                            args.get(i).ok_or_else(|| anyhow!("--bench-receipt needs sha256:..."))?.clone(),
+                        );
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+                i += 1;
+            }
+
+            let (active, transition) = evolution_promote(
+                state_dir.as_deref().ok_or_else(|| anyhow!("--state-dir is required"))?,
+                to_gen.as_deref().ok_or_else(|| anyhow!("--to-gen is required"))?,
+                promoted_by,
+                canary_pct,
+                lease_ttl_s,
+                bench_receipt,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "active": active,
+                    "transition": transition,
+                }))?
+            );
+            Ok(())
+        }
+        Some("verify") => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--state-dir" => {
+                        i += 1;
+                        state_dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--state-dir needs a path"))?));
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+                i += 1;
+            }
+            let summary = evolution_verify_state_dir(
+                state_dir.as_deref().ok_or_else(|| anyhow!("--state-dir is required"))?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        other => bail!("unknown evolution subcommand `{:?}` (expected init-gen|promote|verify)", other),
+    }
+}
