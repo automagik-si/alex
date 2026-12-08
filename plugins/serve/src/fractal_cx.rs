@@ -1016,17 +1016,19 @@ mod tests {
 
     #[tokio::test]
     async fn fractal_cx_uds_spawn_coalescing_touch_sse_eviction_and_gen_swap_e2e() {
-        let tmp = std::env::temp_dir().join(format!("alex-fcx-e2e-{}", uuid::Uuid::new_v4()));
-        let evo_dir = tmp.join("evolution");
+        // Keep UDS path short (<104B) for macOS SUN_LEN compatibility.
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let tmp = PathBuf::from("/tmp").join(format!("afcx-{short_id}"));
+        let evo_dir = tmp.join("evo");
         std::fs::create_dir_all(&evo_dir).unwrap();
 
         // 1. Start a real guest `alex-serve` daemon representing the spawned Firecracker microVM.
         let vm_token = "ephemeral-guest-vm-token-0123456789abcdef";
-        let vm_tok_file = tmp.join("guest_vm_token");
+        let vm_tok_file = tmp.join("vm.tok");
         std::fs::write(&vm_tok_file, format!("{vm_token}\n")).unwrap();
         let _ = std::fs::set_permissions(&vm_tok_file, std::fs::Permissions::from_mode(0o400));
 
-        let mut vm_cfg = DaemonConfig::from_defaults(tmp.join("guest-daemon"), tmp.clone());
+        let mut vm_cfg = DaemonConfig::from_defaults(tmp.join("gd"), tmp.clone());
         vm_cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
         vm_cfg.token_file = vm_tok_file.clone();
         vm_cfg.evolution_dir = Some(evo_dir.clone());
