@@ -72,6 +72,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut context_window: Option<u32> = None;
     let mut max_turns: Option<u64> = None;
     let mut enable_tools = true;
+    let mut enable_journal = true;
     let mut stdio_mode = false;
     let mut ws_token_file: Option<PathBuf> = None;
     // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
@@ -139,6 +140,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --context-window <N>   Override model context window\n  \
                        --max-turns <N>        Max agent turns per submitted prompt\n  \
                        --no-tools             Disable workspace coding tools\n  \
+                       --no-journal           Disable on-disk journal.jsonl writes (strict RAM-only ephemeral mode)\n  \
                        --lifeline-stdin       Shut down cleanly when stdin hits EOF\n  \
                        --no-lifeline          Keep running even if stdin is closed\n  \
                        --allow-unauthenticated Allow requests without API key (for local testing)"
@@ -202,6 +204,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--context-window" => context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
             "--max-turns" => max_turns = Some(next(&mut i, arg)?.parse().context("--max-turns must be u64")?),
             "--no-tools" => enable_tools = false,
+            "--no-journal" => enable_journal = false,
             "--lifeline-stdin" => lifeline_stdin = true,
             "--no-lifeline" => lifeline_stdin = false,
             "--allow-unauthenticated" => allow_unauthenticated = true,
@@ -311,6 +314,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
         cfg.max_turns = mt;
     }
     cfg.enable_tools = enable_tools;
+    cfg.enable_journal = enable_journal;
     cfg.lifeline_stdin = lifeline_stdin;
     cfg.allow_unauthenticated = allow_unauthenticated;
     if let Some(p) = ws_token_file {
