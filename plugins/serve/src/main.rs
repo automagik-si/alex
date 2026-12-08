@@ -60,6 +60,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut token_file: Option<PathBuf> = None;
     let mut observer_file: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut evolution_dir: Option<PathBuf> = None;
     let mut work_cwd: Option<PathBuf> = None;
     let mut base_url: Option<String> = None;
     let mut model: Option<String> = None;
@@ -74,6 +75,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     // Serverless-first: `app-server` defaults to exiting cleanly when parent stdin closes.
     let mut lifeline_stdin = mode == ServerMode::AppServer;
     let mut allow_unauthenticated = false;
+    let mut allow_non_loopback = false;
     let cmd_name = mode.as_str();
 
     let mut i = 0;
@@ -95,14 +97,18 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                      /v1/responses) + native omnipresent multimodal + Automagik protocol v2.\n\n\
                      OPTIONS:\n  \
                        --listen <URL|ADDR>    Listen endpoint: ws://127.0.0.1:PORT, 127.0.0.1:PORT,\n  \
+                                              0.0.0.0:PORT (requires --allow-non-loopback + --token-file),\n  \
                                               unix://PATH, or stdio://\n  \
+                       --allow-non-loopback   Allow binding non-loopback TCP (e.g. 0.0.0.0:7700 inside Arca);\n  \
+                                              strictly requires --token-file and enforces Bearer auth on HTTP & WS\n  \
                        --stdio                Run Codex JSON-RPC 2.0 over stdin/stdout (same as --listen stdio://)\n  \
                        --ws-token-file <PATH> Require WebSocket clients to send Bearer token from PATH\n  \
                        --runtime-dir <DIR>    Base 0700 runtime directory\n  \
                        --socket <PATH>        Control Unix socket path (0600; default: <runtime-dir>/control.sock)\n  \
-                       --token-file <PATH>    Bearer token file path (0600; default: <runtime-dir>/token)\n  \
+                       --token-file <PATH>    Bearer token file path (0600/0400; default: <runtime-dir>/token)\n  \
                        --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
                        --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
+                       --evolution-dir <DIR>  Living Box evolution state dir containing active.json/transition.json\n  \
                        --cwd <DIR>            Workspace directory for coding tools (default: current dir)\n  \
                        -m, --model <ID>       Initial Alex model (default: ALEX_MODEL or {DEFAULT_MODEL})\n  \
                        --thinking <LEVEL>     off | low | high | xhigh (default: high)\n  \
@@ -138,21 +144,20 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                     let parsed: std::net::SocketAddr = host_port.parse().with_context(|| {
                         format!("--listen must be ip:port, ws://ip:port, unix://path, or stdio://, got {raw_addr}")
                     })?;
-                    if !parsed.ip().is_loopback() {
-                        bail!("--listen refuses non-loopback address {parsed}; bind 127.0.0.1:<port> or [::1]:<port>");
-                    }
                     listen_addr = Some(parsed);
                     if raw_addr.starts_with("ws://") {
                         lifeline_stdin = false;
                     }
                 }
             }
+            "--allow-non-loopback" => allow_non_loopback = true,
             "--ws-token-file" => ws_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--runtime-dir" => runtime_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--socket" => socket_path = Some(PathBuf::from(next(&mut i, arg)?)),
             "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--evolution-dir" => evolution_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--cwd" => work_cwd = Some(PathBuf::from(next(&mut i, arg)?)),
             "--base-url" => base_url = Some(next(&mut i, arg)?),
             "-m" | "--model" => model = Some(next(&mut i, arg)?),
@@ -170,10 +175,29 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if let Some(addr) = listen_addr
+        && !addr.ip().is_loopback()
+    {
+        if !allow_non_loopback {
+            bail!(
+                "--listen refuses non-loopback address {addr}; pass --allow-non-loopback together with --token-file <PATH> (or bind 127.0.0.1:<port>)"
+            );
+        }
+        if token_file.is_none() {
+            bail!(
+                "--allow-non-loopback on {addr} strictly requires an explicit --token-file <PATH>"
+            );
+        }
+        if allow_unauthenticated {
+            bail!("--allow-non-loopback cannot be combined with --allow-unauthenticated");
+        }
+    }
+
     let rt_dir = runtime_dir.unwrap_or(default_runtime);
     let mut cfg = DaemonConfig::from_defaults(rt_dir, work_cwd.unwrap_or(cwd));
     cfg.mode = mode;
     cfg.listen_addr = listen_addr;
+    cfg.allow_non_loopback = allow_non_loopback;
     if let Some(p) = socket_path {
         cfg.socket_path = p;
     }
@@ -185,6 +209,9 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     }
     if let Some(p) = data_dir {
         cfg.data_dir = p;
+    }
+    if let Some(p) = evolution_dir {
+        cfg.evolution_dir = Some(p);
     }
     if let Some(u) = base_url {
         cfg.base_url = u;
