@@ -27,7 +27,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Populated automatically at release build time via `ALEX_BUILTIN_PLUGIN_PUBKEY_HEX`
 /// (derived from `secrets.ALEX_PLUGIN_SIGNING_KEY_PEM` in `.github/workflows/release.yml`),
 /// plus any statically pinned rotation keys here and runtime overrides via `ALEX_PLUGIN_PUBKEY_HEX`.
-pub const OFFICIAL_RELEASE_PUBKEYS_HEX: &[&str] = &[];
+pub const OFFICIAL_RELEASE_PUBKEYS_HEX: &[&str] = &[
+    // Official Automagik v0.5.0+ Ed25519 release signing public key (private key stored solely
+    // in GitHub Actions secret `ALEX_PLUGIN_SIGNING_KEY_PEM`).
+    "ae73b07a86b79f5da3d8a13f446e6ab001a5337697fa1c5fce6d4e37a2c05368",
+];
 pub const COMPILE_TIME_PLUGIN_PUBKEYS_HEX: Option<&str> = option_env!("ALEX_BUILTIN_PLUGIN_PUBKEY_HEX");
 
 pub const DEFAULT_PLUGIN_RELEASE_BASE: &str =
@@ -460,12 +464,16 @@ impl Default for UnlockOptions {
             .collect();
         if let Some(baked) = COMPILE_TIME_PLUGIN_PUBKEYS_HEX {
             for k in baked.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                keys.push(k.to_string());
+                if !keys.iter().any(|existing| existing.eq_ignore_ascii_case(k)) {
+                    keys.push(k.to_string());
+                }
             }
         }
         if let Ok(extra) = std::env::var("ALEX_PLUGIN_PUBKEY_HEX") {
             for k in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                keys.push(k.to_string());
+                if !keys.iter().any(|existing| existing.eq_ignore_ascii_case(k)) {
+                    keys.push(k.to_string());
+                }
             }
         }
         let release_base_url = std::env::var("ALEX_PLUGINS_BASE_URL")
@@ -741,6 +749,14 @@ mod tests {
         assert!(verify_ed25519_signature(b"tampered", sig.as_ref(), std::slice::from_ref(&pub_hex)).is_err());
         // Missing trusted keys fails closed!
         assert!(verify_ed25519_signature(msg, sig.as_ref(), &[]).is_err());
+
+        // Built-in official release public key(s) must be valid 32-byte lowercase Ed25519 hex.
+        assert!(!OFFICIAL_RELEASE_PUBKEYS_HEX.is_empty());
+        for key in OFFICIAL_RELEASE_PUBKEYS_HEX {
+            assert_eq!(key.len(), 64, "official Ed25519 pubkey must be 64 hex chars");
+            assert!(key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            assert_eq!(decode_hex_bytes(key).expect("valid 32-byte pubkey").len(), 32);
+        }
     }
 
     #[test]
