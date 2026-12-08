@@ -228,7 +228,7 @@ impl ToolContext {
 
         let Some(spec) = lookup_official_plugin(&name) else {
             return Ok(ToolOutcome::err(format!(
-                "`{name}` is not an official Alex plugin (official: mcp, sandbox, serve, bridges, voice, bench). To pair an external MCP service, call `unlock_plugin` with `name: \"mcp\"` and `pair_target`."
+                "`{name}` is not an official Alex plugin (official: mcp, sandbox, serve, bridges, voice, bench, workflow). To pair an external MCP service, call `unlock_plugin` with `name: \"mcp\"` and `pair_target`."
             )));
         };
 
@@ -1324,10 +1324,17 @@ pub fn tool_definitions_with_capabilities(
     if include_subagents {
         defs.push(ToolDef {
             name: "task".into(),
-            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (default task_type='standard'; custom .alex/tasks/<name>.md prompts are also supported). Use situationally: execute small surgical edits directly, and batch independent modules or noisy investigations into one `tasks` array so workers run concurrently and keep the orchestrator context clean.".into(),
+            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (`tasks`), OR spawn a dynamic workflow (`workflow` + optional `args`, from <available_workflows>). Use situationally: execute small surgical edits directly, batch independent modules into `tasks`, and invoke a workflow when a reusable multi-stage orchestration matches.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "workflow": {
+                        "type": "string",
+                        "description": "Optional dynamic workflow name from <available_workflows> (.alex/workflows/<name>.js) executed via alex-workflow."
+                    },
+                    "args": {
+                        "description": "Optional JSON arguments passed to `workflow` (read-only inside the workflow)."
+                    },
                     "tasks": {
                         "type": "array",
                         "description": "Independent disposable tasks to run concurrently (each gets one bounded single-window context without compaction).",
@@ -1348,19 +1355,18 @@ pub fn tool_definitions_with_capabilities(
                             "required": ["id", "objective"]
                         }
                     }
-                },
-                "required": ["tasks"]
+                }
             }),
         });
     }
     if include_capabilities {
         defs.push(ToolDef {
             name: "unlock_plugin".into(),
-            description: "Unlock an official Alex plugin (mcp, sandbox, voice, serve, bridges, bench) or conversationally pair an external MCP tool/service (`name: \"mcp\"`, `pair_target: \"linear\"|\"github\"|...`) without manual config. Third-party MCP servers require user confirmation (`confirmed: true`).".into(),
+            description: "Unlock an official Alex plugin (mcp, sandbox, voice, serve, bridges, bench, workflow) or conversationally pair an external MCP tool/service (`name: \"mcp\"`, `pair_target: \"linear\"|\"github\"|...`) without manual config. Third-party MCP servers require user confirmation (`confirmed: true`).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Official plugin name: mcp, sandbox, serve, bridges, voice, or bench." },
+                    "name": { "type": "string", "description": "Official plugin name: mcp, sandbox, serve, bridges, voice, bench, or workflow." },
                     "reason": { "type": "string", "description": "Brief reason the user needs this capability." },
                     "pair_target": { "type": "string", "description": "Optional external MCP connector name to pair via `mcp` (e.g. 'linear', 'github', 'notion', 'arca', or custom name)." },
                     "url": { "type": "string", "description": "Optional Streamable HTTP MCP endpoint URL." },

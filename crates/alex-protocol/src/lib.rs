@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub mod deploy;
 #[cfg(feature = "io")]
 pub mod io;
+pub mod workflow;
 
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const AGENT_PORT: u16 = 7700;

@@ -33,6 +33,7 @@ use crate::live_view::LiveView;
 use crate::session_log::SessionLog;
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, tool_definitions};
+use crate::workflows::WorkflowRegistry;
 use crate::verifier::VerifierConfig;
 
 const MAX_ATTACHED_FILE_BYTES: u64 = 64 * 1024;
@@ -271,14 +272,29 @@ pub async fn run_tui_backend(
                 let plugins_locked = alex_agentd::auth::is_plugins_locked();
                 let include_capabilities =
                     opts.enable_tools && (!plugins_locked || has_paired_mcp_tools(&cache_path));
+                let task_types = Arc::new(TaskTypeRegistry::discover(&opts.workspace));
+                let workflows = Arc::new(WorkflowRegistry::discover(&opts.workspace));
                 let first_user_turn = !turn_messages.iter().any(|m| matches!(m, ChatMessage::User { .. }));
-                let user_text = if first_user_turn && include_capabilities {
-                    if let Some(cap_idx) =
-                        format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
+                let user_text = if first_user_turn {
+                    let mut idx_parts = Vec::new();
+                    if opts.enable_tools && opts.enable_subagents {
+                        if let Some(tt) = task_types.format_available_index() {
+                            idx_parts.push(tt);
+                        }
+                        if let Some(wf) = workflows.format_available_index() {
+                            idx_parts.push(wf);
+                        }
+                    }
+                    if include_capabilities
+                        && let Some(cap_idx) =
+                            format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
                     {
-                        format!("{cap_idx}\n\n{prompt}")
-                    } else {
+                        idx_parts.push(cap_idx);
+                    }
+                    if idx_parts.is_empty() {
                         prompt.clone()
+                    } else {
+                        format!("{}\n\n{prompt}", idx_parts.join("\n\n"))
                     }
                 } else {
                     prompt.clone()
@@ -288,7 +304,6 @@ pub async fn run_tui_backend(
 
                 let flexible_turns = opts.max_turns == 0;
                 let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { opts.max_turns };
-                let task_types = Arc::new(TaskTypeRegistry::discover(&opts.workspace));
                 let loop_opts = LoopOpts {
                     system_prompt: build_sys(&opts),
                     user_prompt: prompt,
@@ -312,6 +327,7 @@ pub async fn run_tui_backend(
                     parent_session_id: None,
                     single_window_budget: None,
                     task_types,
+                    workflows,
                     agent_label: "orchestrator".to_string(),
                     view: LiveView::for_tui(ev_tx.clone()),
                     sem: Arc::new(Semaphore::new(opts.max_parallel.max(1))),
