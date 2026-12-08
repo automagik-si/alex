@@ -7,6 +7,7 @@ pub mod agent_loop;
 pub mod codex_exec;
 pub mod compaction;
 pub mod crash;
+pub mod dataguard_bridge;
 pub mod gate;
 pub mod image_ops;
 pub mod live_view;

@@ -98,6 +98,13 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
         subcommands: &["workflow", "workflows"],
         builtin_transition: false,
     },
+    OfficialPluginSpec {
+        name: "dataguard",
+        binary: "alex-dataguard",
+        summary: "Invisible PII/secret DataGuard & composable System-1 Lego wave pipeline (RFC 0003)",
+        subcommands: &["dataguard", "guard", "system1"],
+        builtin_transition: false,
+    },
 ];
 
 pub fn lookup_official_plugin(name_or_cmd: &str) -> Option<&'static OfficialPluginSpec> {

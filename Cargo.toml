@@ -12,6 +12,7 @@ members = [
     "plugins/voice",
     "plugins/bench",
     "plugins/workflow",
+    "plugins/dataguard",
 ]
 resolver = "3"
 
