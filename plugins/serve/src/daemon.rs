@@ -1231,6 +1231,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating daemon data dir {}", cfg.data_dir.display()))?;
     let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::create_dir_all(&cfg.cwd)
+        .with_context(|| format!("creating daemon workspace dir {}", cfg.cwd.display()))?;
     if let Some(p) = cfg.socket_path.parent() {
         std::fs::create_dir_all(p)?;
         let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
