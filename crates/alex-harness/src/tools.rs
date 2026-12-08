@@ -26,7 +26,7 @@ use tokio::process::Command;
 use crate::codex_exec::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, run_shell_command,
 };
-use crate::image_ops::crop_and_zoom_png;
+use crate::image_ops::{crop_and_zoom_png, normalize_png_to_rgb8};
 use crate::multimodal::{MediaKind, classify_media_path, load_local_media_part};
 use crate::plugins::{
     UnlockOptions, UnlockOutcome, ensure_official_plugin_unlocked, lookup_official_plugin,
@@ -408,6 +408,7 @@ impl ToolContext {
 
     fn load_png(&self, path: &Path, label: &str) -> Result<StoredPng> {
         let bytes = std::fs::read(path).with_context(|| format!("reading PNG {label}"))?;
+        let bytes = normalize_png_to_rgb8(&bytes).unwrap_or(bytes);
         match &self.media {
             Some(store) => store.put_png(&bytes).with_context(|| format!("storing lossless PNG {label}")),
             None => StoredPng::from_bytes(bytes).map_err(|e| anyhow!("{label}: {e}")),
@@ -481,6 +482,7 @@ impl ToolContext {
         let is_png = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
             || (bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         if is_png {
+            let bytes = normalize_png_to_rgb8(&bytes).unwrap_or(bytes);
             let png = match &self.media {
                 Some(store) => store.put_png(&bytes)?,
                 None => StoredPng::from_bytes(bytes).map_err(anyhow::Error::msg)?,

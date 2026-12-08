@@ -425,6 +425,33 @@ impl Default for StreamTurnOpts {
     }
 }
 
+/// Detect deterministic upstream vision/media preprocessor HTTP 500 errors (e.g. SGLang
+/// channel-broadcast shape crashes on 1-channel images or unparseable image payloads) so the
+/// harness immediately triggers `LlmError::MediaBadRequest` instead of burning 20m retrying
+/// the exact same crashing payload.
+pub fn is_deterministic_media_server_error(body: &str) -> bool {
+    let low = body.to_ascii_lowercase();
+    if low.contains("doesn't match the broadcast shape")
+        || low.contains("does not match the broadcast shape")
+        || low.contains("cannot identify image file")
+        || low.contains("invalid image")
+        || low.contains("unsupported image")
+        || low.contains("corrupt image")
+        || low.contains("truncated image")
+    {
+        return true;
+    }
+    let mentions_media = low.contains("image") || low.contains("vision") || low.contains("pixel_values");
+    let mentions_shape = low.contains("shape") || low.contains("channel") || low.contains("broadcast");
+    mentions_media && mentions_shape
+}
+
+/// Non-overflow HTTP 400 (or deterministic upstream vision-preprocessor HTTP 500)
+/// when carrying inline media -> allow caller 1 degraded retry.
+fn should_treat_as_media_bad_request(code: u16, has_images: bool, err_body: &str) -> bool {
+    has_images && (code == 400 || (code == 500 && is_deterministic_media_server_error(err_body)))
+}
+
 /// Returns true if any message currently carries an inline multimodal media attachment
 /// (image, audio, video, or media file).
 pub fn messages_have_images(messages: &[ChatMessage]) -> bool {
@@ -1687,8 +1714,10 @@ impl AlexLlmClient {
                             })));
                         }
 
-                        // Non-overflow HTTP 400 when carrying inline PNGs -> allow caller 1 degraded retry.
-                        if code == 400 && has_images {
+                        // Non-overflow HTTP 400 (or deterministic upstream vision-preprocessor
+                        // HTTP 500 shape/decode crash) when carrying inline media -> allow caller
+                        // 1 degraded retry immediately instead of burning 20m on futile retries.
+                        if should_treat_as_media_bad_request(code, has_images, &err_body) {
                             return Err(anyhow::Error::new(LlmError::MediaBadRequest {
                                 status: code,
                                 detail: snippet,
@@ -2784,6 +2813,43 @@ mod tests {
         assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::MediaBadRequest { status: 400, .. })));
         assert_eq!(stub_images_in_messages(&mut msgs), 1);
         assert!(!messages_have_images(&msgs));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deterministic_vision_http_500_with_images_emits_media_bad_request_without_retrying() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Only ONE connection is accepted; if the client retries, the test fails!
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request_body(&mut s).await;
+            let body = r#"{"error":{"message":"Internal server error: output with shape [1, 1, 128, 608] doesn't match the broadcast shape [1, 3, 128, 608]"}}"#;
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-vision", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let msgs = vec![ChatMessage::user_png("inspect", &sample_png())];
+        let opts = StreamTurnOpts {
+            max_transient_attempts: 5,
+            retry_base_delay: Duration::from_millis(5),
+            retry_max_delay: Duration::from_millis(10),
+            ..StreamTurnOpts::default()
+        };
+        let err = client.stream_turn_with_opts(&msgs, &[], opts, |_| {}).await.unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<LlmError>(), Some(LlmError::MediaBadRequest { status: 500, .. })),
+            "expected MediaBadRequest(500), got {err:#}"
+        );
+        // Generic transient 500s are NOT classified as deterministic media errors.
+        assert!(!is_deterministic_media_server_error("upstream gateway timeout"));
+        assert!(is_deterministic_media_server_error("output with shape [1, 1, 128, 608] doesn't match the broadcast shape [1, 3, 128, 608]"));
         server.await.unwrap();
     }
 
