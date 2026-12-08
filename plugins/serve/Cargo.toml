@@ -24,5 +24,6 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["signal", "process", "io-std"] }
 base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+libc = "0.2"
 sha2 = "=0.10.9"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }

@@ -35,13 +35,19 @@ use alex_agentd::alex_llm::{
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::deploy::{CONTEXT_NONE, InstanceIdentity};
+use alex_protocol::evolution::{
+    DOCTOR_BUNDLE_SCHEMA_V1, DoctorBundle, EvolutionActive, EvolutionGeneration,
+    EvolutionTransition, FailureTaxonomyCode, HEALTHZ_SCHEMA_V1, HealthStatus, HealthzReport,
+    MAX_DOCTOR_BUNDLE_BYTES, ResourceSnapshot,
+};
 use alex_protocol::io::read_frame;
 use alex_protocol::{
     CommandStatus, Envelope, Event, MonotonicClock, PROTOCOL_VERSION, ResponseStatus, Role, Source,
     Stamper, producer_name, utc_ms,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
@@ -100,6 +106,11 @@ pub struct DaemonConfig {
     pub enable_tools: bool,
     pub lifeline_stdin: bool,
     pub allow_unauthenticated: bool,
+    /// Explicitly permit binding non-loopback TCP (e.g. `0.0.0.0:7700` inside Arca).
+    /// Strictly requires a pre-provisioned `--token-file` and enforces Bearer auth on HTTP & WS.
+    pub allow_non_loopback: bool,
+    /// Optional Living Box evolution directory (`active.json`, `gen-NNNN.json`, `transition.json`).
+    pub evolution_dir: Option<PathBuf>,
     /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
     /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
     pub ws_auth_token: Option<String>,
@@ -124,6 +135,9 @@ impl DaemonConfig {
             .unwrap_or(ThinkingLevel::High);
         let max_tokens = std::env::var("ALEX_MAX_TOKENS").ok().and_then(|s| s.trim().parse().ok());
         let context_window = std::env::var("ALEX_CONTEXT_WINDOW").ok().and_then(|s| s.trim().parse().ok());
+        let evolution_dir = std::env::var_os("ALEX_EVOLUTION_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             mode: ServerMode::AppServer,
             socket_path: runtime_dir.join("control.sock"),
@@ -142,6 +156,8 @@ impl DaemonConfig {
             enable_tools: true,
             lifeline_stdin: false,
             allow_unauthenticated: false,
+            allow_non_loopback: false,
+            evolution_dir,
             ws_auth_token: None,
         }
     }
@@ -209,6 +225,8 @@ struct Daemon {
     cfg: DaemonConfig,
     token: String,
     boot_id: String,
+    binary_sha256: String,
+    evolution_dir: PathBuf,
     instance_id: String,
     session_id: String,
     utc_ms_at_origin: u64,
@@ -216,6 +234,7 @@ struct Daemon {
     observer_addr: SocketAddr,
     listen_addr: Option<SocketAddr>,
     journal_path: PathBuf,
+    journal_last_seq: AtomicU64,
     journal_file: std::sync::Mutex<Option<std::fs::File>>,
     stamper: std::sync::Mutex<Stamper>,
     bus: broadcast::Sender<Arc<Envelope>>,
@@ -231,6 +250,7 @@ struct Daemon {
 impl Daemon {
     fn stamp_and_publish(&self, event: Event, cause: Option<String>) -> Envelope {
         let env = self.stamper.lock().expect("stamper").stamp(event, cause);
+        self.journal_last_seq.store(env.seq, Ordering::Relaxed);
         if let Ok(mut guard) = self.journal_file.lock()
             && let Some(file) = guard.as_mut()
         {
@@ -1189,7 +1209,20 @@ impl DaemonHandle {
 }
 
 /// Start the daemon bound to its UDS + loopback TCP ports (testable with a `watch::Receiver<bool>` shutdown).
-pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bool>) -> Result<DaemonHandle> {
+pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bool>) -> Result<DaemonHandle> {
+    let non_loopback_listen = cfg.listen_addr.is_some_and(|addr| !addr.ip().is_loopback());
+    if non_loopback_listen {
+        if !cfg.allow_non_loopback {
+            bail!(
+                "refusing non-loopback listen address {:?} without allow_non_loopback=true",
+                cfg.listen_addr
+            );
+        }
+        if cfg.allow_unauthenticated {
+            bail!("allow_non_loopback cannot be combined with allow_unauthenticated");
+        }
+    }
+
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating daemon data dir {}", cfg.data_dir.display()))?;
     let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
@@ -1201,7 +1234,28 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
         std::fs::create_dir_all(p)?;
     }
 
-    let token = load_or_create_token(&cfg.token_file)?;
+    let token = if non_loopback_listen {
+        let raw = std::fs::read_to_string(&cfg.token_file).with_context(|| {
+            format!(
+                "allow_non_loopback strictly requires a pre-provisioned readable --token-file at {}",
+                cfg.token_file.display()
+            )
+        })?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.len() < 16 {
+            bail!(
+                "--token-file {} must contain at least 16 non-whitespace characters for non-loopback binding",
+                cfg.token_file.display()
+            );
+        }
+        trimmed
+    } else {
+        load_or_create_token(&cfg.token_file)?
+    };
+    // On non-loopback binds, never leave WebSocket upgrades unauthenticated.
+    if non_loopback_listen && cfg.ws_auth_token.is_none() {
+        cfg.ws_auth_token = Some(token.clone());
+    }
     let _ = std::fs::remove_file(&cfg.socket_path);
     let uds = UnixListener::bind(&cfg.socket_path)
         .with_context(|| format!("binding UDS {}", cfg.socket_path.display()))?;
@@ -1280,10 +1334,14 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
         allow_unauthenticated: cfg.allow_unauthenticated,
     });
     let producer = producer_name("guest");
+    let binary_sha256 = compute_self_binary_sha256();
+    let evolution_dir = resolve_evolution_dir(&cfg);
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
         boot_id: boot_id.clone(),
+        binary_sha256,
+        evolution_dir,
         instance_id,
         session_id: session_id.clone(),
         utc_ms_at_origin: utc_ms(),
@@ -1291,6 +1349,7 @@ pub async fn start_daemon(cfg: DaemonConfig, mut shutdown_rx: watch::Receiver<bo
         observer_addr,
         listen_addr,
         journal_path,
+        journal_last_seq: AtomicU64::new(0),
         journal_file: std::sync::Mutex::new(journal_file),
         stamper: std::sync::Mutex::new(Stamper::new(Source::Guest, producer, Box::new(MonotonicClock::start()))),
         bus,
@@ -1499,6 +1558,17 @@ where
         return;
     }
 
+    let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+
+    // Frozen Arca v1 liveness probe (`GET /_alex/healthz`, `alex.healthz.v1`):
+    // MUST remain unauthenticated with zero secrets/PII, returning 200 OK or 503 Degraded (no redirects).
+    if req.method == "GET" && path == "/_alex/healthz" {
+        let (code, report) = daemon.build_healthz_v1().await;
+        let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({"schema": HEALTHZ_SCHEMA_V1, "status": "degraded"}));
+        let _ = write_http_json(&mut stream, code, &payload).await;
+        return;
+    }
+
     let expected = format!("Bearer {}", daemon.token);
     let bearer_ok = req
         .authorization
@@ -1518,8 +1588,14 @@ where
         return;
     }
 
-    let path = req.path.split('?').next().unwrap_or(req.path.as_str());
     match (req.method.as_str(), path) {
+        ("GET", "/_alex/doctor/bundle") => {
+            let bundle = daemon.build_doctor_bundle_v1().await;
+            let payload = serde_json::to_value(&bundle).unwrap_or_else(|_| {
+                json!({"schema": DOCTOR_BUNDLE_SCHEMA_V1, "redacted": true, "failure_taxonomy_code": "none"})
+            });
+            let _ = write_http_json(&mut stream, 200, &payload).await;
+        }
         ("GET", "/health") => {
             let _ = write_http_json(
                 &mut stream,
@@ -2157,6 +2233,212 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+fn resolve_evolution_dir(cfg: &DaemonConfig) -> PathBuf {
+    if let Some(d) = &cfg.evolution_dir {
+        return d.clone();
+    }
+    if cfg.data_dir.file_name().and_then(|s| s.to_str()) == Some("daemon")
+        && let Some(parent) = cfg.data_dir.parent()
+    {
+        return parent.join("evolution");
+    }
+    cfg.data_dir.join("evolution")
+}
+
+fn sha256_prefixed(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn compute_self_binary_sha256() -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(bytes) = std::fs::read(&exe)
+    {
+        return sha256_prefixed(&bytes);
+    }
+    sha256_prefixed(env!("CARGO_PKG_VERSION").as_bytes())
+}
+
+fn now_rfc3339_utc() -> String {
+    let secs = utc_ms() / 1_000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn read_process_rss_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return kb / 1024;
+            }
+        }
+    }
+    0
+}
+
+fn collect_resource_snapshot(path: &Path) -> ResourceSnapshot {
+    let mut disk_free_gb = 0.0f64;
+    let mut inodes_free_pct = 100.0f64;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+            let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
+                let frsize = if stat.f_frsize > 0 {
+                    stat.f_frsize as f64
+                } else {
+                    stat.f_bsize as f64
+                };
+                disk_free_gb = ((stat.f_bavail as f64) * frsize) / (1024.0 * 1024.0 * 1024.0);
+                if stat.f_files > 0 {
+                    inodes_free_pct =
+                        (((stat.f_favail as f64) / (stat.f_files as f64)) * 100.0).clamp(0.0, 100.0);
+                }
+            }
+        }
+    }
+    ResourceSnapshot {
+        rss_mb: read_process_rss_mb(),
+        disk_free_gb: (disk_free_gb * 100.0).round() / 100.0,
+        inodes_free_pct: (inodes_free_pct * 100.0).round() / 100.0,
+    }
+}
+
+impl Daemon {
+    async fn build_healthz_v1(&self) -> (u16, HealthzReport) {
+        let mut status = HealthStatus::Ok;
+        let mut gen_id = "gen-0000".to_string();
+        let mut gen_sha256 = self.binary_sha256.clone();
+        let mut repo_commit = option_env!("ALEX_GIT_SHA")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string();
+
+        let active_path = self.evolution_dir.join("active.json");
+        if active_path.is_file() {
+            match std::fs::read_to_string(&active_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<EvolutionActive>(&raw).ok())
+            {
+                Some(active) if active.validate().is_ok() => {
+                    gen_id = active.gen_id.clone();
+                    gen_sha256 = active.gen_sha256.clone();
+                    let gen_path = self.evolution_dir.join(format!("{}.json", active.gen_id));
+                    match std::fs::read(&gen_path) {
+                        Ok(bytes) if sha256_prefixed(&bytes) == active.gen_sha256 => {
+                            if let Ok(gen_bundle) = serde_json::from_slice::<EvolutionGeneration>(&bytes)
+                                && !gen_bundle.repo_commit.trim().is_empty()
+                            {
+                                repo_commit = gen_bundle.repo_commit;
+                            }
+                        }
+                        _ => {
+                            status = HealthStatus::Degraded;
+                        }
+                    }
+                }
+                _ => {
+                    status = HealthStatus::Degraded;
+                }
+            }
+        }
+
+        let kv_hit_rate = {
+            let s = self.session.lock().await;
+            let inp = s.telemetry.usage.prompt_tokens;
+            if inp == 0 {
+                1.0
+            } else {
+                ((s.telemetry.usage.cached_tokens as f64) / (inp as f64)).clamp(0.0, 1.0)
+            }
+        };
+
+        let report = HealthzReport {
+            schema: HEALTHZ_SCHEMA_V1.into(),
+            status,
+            gen_id,
+            gen_sha256,
+            boot_id: self.boot_id.clone(),
+            repo_commit,
+            binary_sha256: self.binary_sha256.clone(),
+            kv_hit_rate,
+            system1_p95_ms: 0.0,
+            compliance_block_rate: 0.0,
+            uptime_s: self.started.elapsed().as_secs(),
+            ts: now_rfc3339_utc(),
+        };
+        let code = if status == HealthStatus::Ok { 200 } else { 503 };
+        (code, report)
+    }
+
+    async fn build_doctor_bundle_v1(&self) -> DoctorBundle {
+        let (_code, healthz) = self.build_healthz_v1().await;
+        let transition_path = self.evolution_dir.join("transition.json");
+        let transition = std::fs::read_to_string(&transition_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<EvolutionTransition>(&raw).ok())
+            .filter(|t| t.validate().is_ok());
+
+        let failure_taxonomy_code = transition
+            .as_ref()
+            .map(|t| t.failure_code)
+            .unwrap_or(FailureTaxonomyCode::None);
+        let journal_bytes = std::fs::metadata(&self.journal_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let journal_last_seq = self.journal_last_seq.load(Ordering::Relaxed);
+        let resource_snapshot = collect_resource_snapshot(&self.cfg.data_dir);
+
+        let mut bundle = DoctorBundle {
+            schema: DOCTOR_BUNDLE_SCHEMA_V1.into(),
+            gen_id: healthz.gen_id.clone(),
+            ts: now_rfc3339_utc(),
+            failure_taxonomy_code,
+            redacted: true,
+            journal_bytes,
+            journal_last_seq,
+            healthz: Some(healthz),
+            transition,
+            last_errors: vec![],
+            resource_snapshot,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&bundle)
+            && bytes.len() > MAX_DOCTOR_BUNDLE_BYTES
+        {
+            bundle.last_errors.clear();
+        }
+        bundle
+    }
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -2619,6 +2901,137 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         handle.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn arca_non_loopback_gate_unauthenticated_healthz_v1_and_authenticated_doctor_bundle() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alex-serve-arca-{}-{}",
+            std::process::id(),
+            utc_ms()
+        ));
+        let daemon_dir = tmp.join("daemon");
+        let evo_dir = tmp.join("evolution");
+        std::fs::create_dir_all(&evo_dir).unwrap();
+
+        // 1. Non-loopback without allow_non_loopback MUST fail closed.
+        let mut denied_cfg = DaemonConfig::from_defaults(daemon_dir.clone(), tmp.clone());
+        denied_cfg.listen_addr = Some("0.0.0.0:0".parse().unwrap());
+        let (_tx0, rx0) = watch::channel(false);
+        assert!(start_daemon(denied_cfg, rx0).await.is_err());
+
+        // 2. Non-loopback with allow_non_loopback but missing token file MUST fail closed.
+        let token_path = tmp.join("alex_daemon_token");
+        let mut missing_tok_cfg = DaemonConfig::from_defaults(daemon_dir.clone(), tmp.clone());
+        missing_tok_cfg.listen_addr = Some("0.0.0.0:0".parse().unwrap());
+        missing_tok_cfg.allow_non_loopback = true;
+        missing_tok_cfg.token_file = token_path.clone();
+        let (_tx1, rx1) = watch::channel(false);
+        assert!(start_daemon(missing_tok_cfg, rx1).await.is_err());
+
+        // 3. Pre-provision a 0400 Arca-style token file and valid active.json + gen-0001.json.
+        let secret = "arca-test-daemon-token-0123456789abcdef";
+        std::fs::write(&token_path, format!("{secret}\n")).unwrap();
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o400));
+
+        let gen_bytes = serde_json::to_vec_pretty(&json!({
+            "schema": "alex.evolution.gen.v1",
+            "gen_id": "gen-0001",
+            "parent_gen_id": "gen-0000",
+            "created_at": "2026-12-08T12:00:00Z",
+            "repo_commit": "3fbf335",
+            "artifacts": {
+                "alex_bin": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "expert_cartridge": null,
+                "ple_ngram_patch": null,
+                "system1_models": {}
+            },
+            "shadow_proof": {
+                "simworld_pass": true,
+                "promotion_split_delta": 0.05,
+                "compliance_regressions": 0,
+                "anchor_canary_drop_pp": 0.0,
+                "kv_hit_rate": 0.994
+            }
+        }))
+        .unwrap();
+        let gen_sha = sha256_prefixed(&gen_bytes);
+        std::fs::write(evo_dir.join("gen-0001.json"), &gen_bytes).unwrap();
+        std::fs::write(
+            evo_dir.join("active.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "alex.evolution.active.v1",
+                "gen_id": "gen-0001",
+                "gen_sha256": gen_sha,
+                "prev_gen_id": "gen-0000",
+                "activated_at": "2026-12-08T12:00:00Z",
+                "promoted_by": "operator",
+                "canary_pct": 100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = DaemonConfig::from_defaults(daemon_dir.clone(), tmp.clone());
+        cfg.listen_addr = Some("0.0.0.0:0".parse().unwrap());
+        cfg.allow_non_loopback = true;
+        cfg.token_file = token_path.clone();
+        cfg.evolution_dir = Some(evo_dir.clone());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = start_daemon(cfg, shutdown_rx).await.unwrap();
+        let port = handle.listen_addr.unwrap().port();
+        let probe_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        // 4. Plain unauthenticated GET /_alex/healthz MUST return 200 OK + valid alex.healthz.v1!
+        let mut s = TcpStream::connect(probe_addr).await.unwrap();
+        s.write_all(b"GET /_alex/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let raw_str = String::from_utf8_lossy(&raw);
+        assert!(raw_str.starts_with("HTTP/1.1 200 OK\r\n"), "got: {raw_str}");
+        let body = raw_str.split_once("\r\n\r\n").unwrap().1;
+        let hz: HealthzReport = serde_json::from_str(body).unwrap();
+        hz.validate().unwrap();
+        assert_eq!(hz.status, HealthStatus::Ok);
+        assert_eq!(hz.gen_id, "gen-0001");
+        assert_eq!(hz.gen_sha256, gen_sha);
+        assert_eq!(hz.boot_id, handle.boot_id);
+        assert_eq!(hz.repo_commit, "3fbf335");
+
+        // 5. Unauthenticated GET /_alex/doctor/bundle MUST be rejected (401)!
+        let (code, _) = tcp_http_raw(probe_addr, "GET", "/_alex/doctor/bundle", "wrong-token", None).await;
+        assert_eq!(code, 401);
+
+        // 6. Authenticated GET /_alex/doctor/bundle MUST return 200 OK + valid redacted alex.doctor.bundle.v1!
+        let (code, body) = tcp_http_raw(probe_addr, "GET", "/_alex/doctor/bundle", secret, None).await;
+        assert_eq!(code, 200);
+        let doc: DoctorBundle = serde_json::from_str(&body).unwrap();
+        doc.validate().unwrap();
+        assert!(doc.redacted);
+        assert_eq!(doc.gen_id, "gen-0001");
+        assert_eq!(doc.failure_taxonomy_code, FailureTaxonomyCode::None);
+        assert!(doc.journal_bytes > 0);
+        assert!(doc.journal_last_seq >= 1);
+
+        // 7. Tampering with gen-0001.json MUST flip /_alex/healthz to HTTP 503 degraded!
+        std::fs::write(evo_dir.join("gen-0001.json"), b"{}").unwrap();
+        let mut s2 = TcpStream::connect(probe_addr).await.unwrap();
+        s2.write_all(b"GET /_alex/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw2 = Vec::new();
+        s2.read_to_end(&mut raw2).await.unwrap();
+        let raw2_str = String::from_utf8_lossy(&raw2);
+        assert!(raw2_str.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "got: {raw2_str}");
+        let hz2: HealthzReport = serde_json::from_str(raw2_str.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(hz2.status, HealthStatus::Degraded);
+
+        let _ = shutdown_tx.send(true);
+        handle.wait().await;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

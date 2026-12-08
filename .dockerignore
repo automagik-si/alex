@@ -1,0 +1,6 @@
+target/
+.git/
+.pytest_cache/
+benchmarks/
+docs/
+plugins/alex-harness-dsh/node_modules/
