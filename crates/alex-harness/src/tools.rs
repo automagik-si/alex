@@ -2107,7 +2107,7 @@ async fn fast_post_edit_syntax_warning(path: &Path) -> Option<String> {
                 &[
                     "-B",
                     "-c",
-                    "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')",
+                    "import sys\ntry:\n compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')\nexcept SyntaxError as e:\n print(f'SyntaxError: {e.msg} (line {e.lineno})', file=sys.stderr)\n sys.exit(1)",
                 ],
                 path,
             )
@@ -2122,7 +2122,7 @@ async fn fast_post_edit_syntax_warning(path: &Path) -> Option<String> {
                 &[
                     "-B",
                     "-c",
-                    "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\nwith open(sys.argv[1], 'rb') as f:\n tomllib.load(f)",
+                    "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\ntry:\n with open(sys.argv[1], 'rb') as f:\n  tomllib.load(f)\nexcept Exception as e:\n print(f'{type(e).__name__}: {e}', file=sys.stderr)\n sys.exit(1)",
                 ],
                 path,
             )
@@ -2156,10 +2156,13 @@ async fn run_syntax_cmd(label: &str, program: &str, args: &[&str], path: &Path) 
     if trimmed.is_empty() {
         return None;
     }
-    Some(format!(
-        "[syntax_check {label}] {}",
-        slice_utf8_prefix(trimmed, SYNTAX_CHECK_MAX_DIAG_BYTES)
-    ))
+    // Prefer tail when capping diagnostics so tracebacks keep the actual parser error message.
+    let snippet = if trimmed.len() > SYNTAX_CHECK_MAX_DIAG_BYTES {
+        slice_utf8_suffix(trimmed, SYNTAX_CHECK_MAX_DIAG_BYTES)
+    } else {
+        trimmed
+    };
+    Some(format!("[syntax_check {label}] {snippet}"))
 }
 
 #[cfg(test)]

@@ -498,5 +498,19 @@ async fn p16_post_edit_syntax_check_warns_non_blocking_with_zero_bloat_when_vali
         assert!(bad_sh.output.contains("[syntax_check bash]"), "{}", bad_sh.output);
     }
 
+    // 5. Broken TOML -> actual parser error preserved (not truncated to traceback header).
+    let bad_toml = ctx
+        .execute("write", r#"{"path":"broken.toml","content":"[pkg\nname = \"x\"\n"}"#)
+        .await;
+    assert!(bad_toml.ok);
+    if std::process::Command::new("python3")
+        .args(["-c", "import tomllib"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        assert!(bad_toml.output.contains("[syntax_check toml]"), "{}", bad_toml.output);
+        assert!(bad_toml.output.contains("TOMLDecodeError"), "{}", bad_toml.output);
+    }
+
     let _ = std::fs::remove_dir_all(&ws);
 }
