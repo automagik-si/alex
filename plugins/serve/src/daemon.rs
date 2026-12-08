@@ -622,7 +622,9 @@ impl Daemon {
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
 
-        if let Some(prev_tx) = self.cancel_tx.lock().await.take() {
+        if persist_to_session
+            && let Some(prev_tx) = self.cancel_tx.lock().await.take()
+        {
             let _ = prev_tx.send(true);
         }
 
@@ -637,9 +639,11 @@ impl Daemon {
                 .and_then(|e| ThinkingLevel::parse(e).ok())
                 .map(normalize_thinking)
                 .unwrap_or(s.thinking);
-            s.busy = true;
-            s.active_turn_id = Some(turn_id.clone());
-            s.active_response_id = Some(response_id.clone());
+            if persist_to_session {
+                s.busy = true;
+                s.active_turn_id = Some(turn_id.clone());
+                s.active_response_id = Some(response_id.clone());
+            }
             let msgs = if persist_to_session {
                 for m in messages_override {
                     s.messages.push(m);
@@ -670,7 +674,9 @@ impl Daemon {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        *self.cancel_tx.lock().await = Some(cancel_tx.clone());
+        if persist_to_session {
+            *self.cancel_tx.lock().await = Some(cancel_tx.clone());
+        }
         let (live_tx, live_rx) = mpsc::unbounded_channel();
 
         let admitted_env = self.stamp_and_publish(
@@ -1034,14 +1040,18 @@ impl Daemon {
         }
 
         let est_after = estimate_messages_tokens(&messages, &tools);
+        let mut clear_cancel = false;
         {
             let mut s = self.session.lock().await;
             if persist_messages {
                 s.messages = messages;
+                if s.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                    s.busy = false;
+                    s.active_turn_id = None;
+                    s.active_response_id = None;
+                    clear_cancel = true;
+                }
             }
-            s.busy = false;
-            s.active_turn_id = None;
-            s.active_response_id = None;
             s.telemetry.turns += 1;
             if last_ttft_ms.is_some() {
                 s.telemetry.last_ttft_ms = last_ttft_ms;
@@ -1053,7 +1063,9 @@ impl Daemon {
             s.telemetry.estimated_context_tokens = est_after;
             s.telemetry.context_window = effective_ctx_window;
         }
-        *self.cancel_tx.lock().await = None;
+        if clear_cancel {
+            *self.cancel_tx.lock().await = None;
+        }
 
         if let Some(tx) = &live_tx {
             let _ = tx.send(LiveTurnEvent::Finished {
@@ -1092,23 +1104,29 @@ impl Daemon {
 
     async fn finish_turn_error(
         &self,
-        _turn_id: &str,
+        turn_id: &str,
         response_id: &str,
         decision_env_id: &str,
         detail: String,
         messages: Vec<ChatMessage>,
         persist_messages: bool,
     ) {
+        let mut clear_cancel = false;
         {
             let mut s = self.session.lock().await;
             if persist_messages {
                 s.messages = messages;
+                if s.active_turn_id.as_deref() == Some(turn_id) {
+                    s.busy = false;
+                    s.active_turn_id = None;
+                    s.active_response_id = None;
+                    clear_cancel = true;
+                }
             }
-            s.busy = false;
-            s.active_turn_id = None;
-            s.active_response_id = None;
         }
-        *self.cancel_tx.lock().await = None;
+        if clear_cancel {
+            *self.cancel_tx.lock().await = None;
+        }
         let done_env = self.stamp_and_publish(
             Event::AgentDone {
                 response_id: response_id.to_string(),
@@ -3180,6 +3198,89 @@ mod tests {
         let _ = shutdown_tx.send(true);
         handle.wait().await;
         let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stateless_chat_completions_do_not_cancel_each_other() {
+        let tmp = std::env::temp_dir().join(format!("alex-daemon-concurrent-{}", utc_ms()));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Concurrent mock SSE server: holds each request open for 150ms so two overlapping
+        // clients are guaranteed to be in flight simultaneously.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let tag = if req_txt.contains("visitor-alpha") {
+                        "alpha-ok"
+                    } else {
+                        "beta-ok"
+                    };
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let chunk1 = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"hello \"}},\"finish_reason\":null}}]}}\n\n"
+                    );
+                    let _ = sock.write_all(chunk1.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let chunk2 = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{tag}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = sock.write_all(chunk2.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.base_url = format!("http://{mock_addr}/v1");
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = start_daemon(cfg, shutdown_rx).await.unwrap();
+        let http_addr = handle.listen_addr.unwrap();
+
+        let body_a = json!({
+            "model": "alex",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "visitor-alpha" }]
+        });
+        let body_b = json!({
+            "model": "alex",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "visitor-beta" }]
+        });
+        let tok_a = handle.token.clone();
+        let tok_b = handle.token.clone();
+        let ((code_a, sse_a), (code_b, sse_b)) = tokio::join!(
+            tcp_http_raw(http_addr, "POST", "/v1/chat/completions", &tok_a, Some(body_a)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                tcp_http_raw(http_addr, "POST", "/v1/chat/completions", &tok_b, Some(body_b)).await
+            }
+        );
+
+        assert_eq!(code_a, 200, "visitor A failed: {sse_a}");
+        assert_eq!(code_b, 200, "visitor B failed: {sse_b}");
+        assert!(sse_a.contains("alpha-ok"), "visitor A lost stream: {sse_a}");
+        assert!(sse_b.contains("beta-ok"), "visitor B lost stream: {sse_b}");
+        assert!(sse_a.contains("\"finish_reason\":\"stop\""), "visitor A cancelled: {sse_a}");
+        assert!(sse_b.contains("\"finish_reason\":\"stop\""), "visitor B cancelled: {sse_b}");
+        assert!(!sse_a.contains("\"finish_reason\":\"cancelled\""), "visitor A cancelled: {sse_a}");
+        assert!(!sse_b.contains("\"finish_reason\":\"cancelled\""), "visitor B cancelled: {sse_b}");
+
+        let _ = shutdown_tx.send(true);
+        handle.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
