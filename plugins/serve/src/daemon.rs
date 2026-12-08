@@ -58,6 +58,7 @@ use crate::anthropic_bridge::{
     AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
+use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use alex_harness::compaction::compact_messages_tiered_async;
 use alex_harness::runtime_token::load_or_create_token;
 use alex_harness::multimodal::parse_openai_content_parts;
@@ -111,6 +112,8 @@ pub struct DaemonConfig {
     pub allow_non_loopback: bool,
     /// Optional Living Box evolution directory (`active.json`, `gen-NNNN.json`, `transition.json`).
     pub evolution_dir: Option<PathBuf>,
+    /// Optional live per-person `FractalCx` Firecracker microVM dispatcher config.
+    pub fractal_cx: Option<FractalCxConfig>,
     /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
     /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
     pub ws_auth_token: Option<String>,
@@ -158,6 +161,7 @@ impl DaemonConfig {
             allow_unauthenticated: false,
             allow_non_loopback: false,
             evolution_dir,
+            fractal_cx: None,
             ws_auth_token: None,
         }
     }
@@ -245,6 +249,7 @@ struct Daemon {
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     tool_ctx: Arc<ToolContext>,
     codex_rpc: Arc<CodexRpcServer>,
+    fractal_cx: Option<Arc<FractalCxDispatcher>>,
 }
 
 impl Daemon {
@@ -1226,6 +1231,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating daemon data dir {}", cfg.data_dir.display()))?;
     let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+    std::fs::create_dir_all(&cfg.cwd)
+        .with_context(|| format!("creating daemon workspace dir {}", cfg.cwd.display()))?;
     if let Some(p) = cfg.socket_path.parent() {
         std::fs::create_dir_all(p)?;
         let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
@@ -1336,6 +1343,21 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let producer = producer_name("guest");
     let binary_sha256 = compute_self_binary_sha256();
     let evolution_dir = resolve_evolution_dir(&cfg);
+    let fractal_cx = match &cfg.fractal_cx {
+        Some(fcx_cfg) => {
+            let mut resolved = fcx_cfg.clone();
+            if resolved.evolution_dir.as_os_str().is_empty() {
+                resolved.evolution_dir = evolution_dir.clone();
+            }
+            if resolved.fallback_gen_sha256.trim().is_empty() {
+                resolved.fallback_gen_sha256 = binary_sha256.clone();
+            }
+            let disp = FractalCxDispatcher::new(resolved)?;
+            let _sse_task = disp.spawn_sse_listener(shutdown_rx.clone());
+            Some(disp)
+        }
+        None => None,
+    };
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -1373,6 +1395,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         cancel_tx: Mutex::new(None),
         tool_ctx,
         codex_rpc,
+        fractal_cx,
     });
 
     daemon.stamp_and_publish(
@@ -1588,7 +1611,119 @@ where
         return;
     }
 
+    // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
+    if let (Some(disp), Some(person_key)) = (&daemon.fractal_cx, req.person_key.as_deref())
+        && matches!(
+            path,
+            "/v1/models"
+                | "/v1/chat/completions"
+                | "/v1/responses"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/status"
+                | "/v1/cancel"
+                | "/cancel"
+        )
+    {
+        let body_opt = if req.body.is_empty() {
+            None
+        } else {
+            Some(req.body.as_slice())
+        };
+        match disp.route_http(person_key, &req.method, path, body_opt).await {
+            Ok(proxied) => {
+                let reason = http_reason_phrase(proxied.status);
+                let header = format!(
+                    "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nX-Alex-Vm-Id: {}\r\nX-Alex-Gen-Id: {}\r\nX-Alex-Person-Hmac: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    proxied.status,
+                    proxied.content_type,
+                    proxied.vm_id,
+                    proxied.gen_id,
+                    proxied.person_key_hmac,
+                    proxied.body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&proxied.body).await;
+                let _ = stream.shutdown().await;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let (status, err_type) = if msg.contains("session_lost:") {
+                    (503u16, "session_lost")
+                } else {
+                    (502u16, "fractal_cx_error")
+                };
+                let _ = write_http_json(
+                    &mut stream,
+                    status,
+                    &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     match (req.method.as_str(), path) {
+        ("GET", "/v1/fractal-cx/sessions") => {
+            if let Some(disp) = &daemon.fractal_cx {
+                let sessions = disp.list_sessions().await;
+                let _ = write_http_json(&mut stream, 200, &json!({ "enabled": true, "sessions": sessions })).await;
+            } else {
+                let _ = write_http_json(&mut stream, 200, &json!({ "enabled": false, "sessions": [] })).await;
+            }
+        }
+        ("GET", "/v1/fractal-cx/events") => {
+            let Some(disp) = &daemon.fractal_cx else {
+                let _ = write_http_json(&mut stream, 404, &json!({ "error": "fractal_cx dispatcher not enabled" })).await;
+                return;
+            };
+            let mut rx = disp.subscribe_events();
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: keepalive\n\n";
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(event) => {
+                                if let Ok(frame) = event.to_sse_frame() {
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/fractal-cx/sessions/") => {
+            let Some(disp) = &daemon.fractal_cx else {
+                let _ = write_http_json(&mut stream, 404, &json!({ "error": "fractal_cx dispatcher not enabled" })).await;
+                return;
+            };
+            let key = p.trim_start_matches("/v1/fractal-cx/sessions/");
+            match disp.destroy_person(key).await {
+                Ok(destroyed) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "destroyed": destroyed })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 502, &json!({ "error": format!("{e:#}") })).await;
+                }
+            }
+        }
         ("GET", "/_alex/doctor/bundle") => {
             let bundle = daemon.build_doctor_bundle_v1().await;
             let payload = serde_json::to_value(&bundle).unwrap_or_else(|_| {
@@ -2122,6 +2257,7 @@ struct ParsedHttpRequest {
     path: String,
     authorization: Option<String>,
     x_api_key: Option<String>,
+    person_key: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     body: Vec<u8>,
@@ -2157,6 +2293,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut content_length: usize = 0;
     let mut authorization: Option<String> = None;
     let mut x_api_key: Option<String> = None;
+    let mut person_key: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     for line in lines {
@@ -2172,6 +2309,8 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                 authorization = Some(val.to_string());
             } else if key == "x-api-key" {
                 x_api_key = Some(val.to_string());
+            } else if key == "x-alex-person-key" && !val.is_empty() {
+                person_key = Some(val.to_string());
             } else if key == "upgrade" {
                 upgrade = Some(val.to_string());
             } else if key == "sec-websocket-key" {
@@ -2201,23 +2340,32 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         path,
         authorization,
         x_api_key,
+        person_key,
         upgrade,
         sec_websocket_key,
         body,
     })
 }
 
-async fn write_http_json<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &Value) -> Result<()> {
-    let reason = match code {
+fn http_reason_phrase(code: u16) -> &'static str {
+    match code {
         200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
-    };
+    }
+}
+
+async fn write_http_json<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &Value) -> Result<()> {
+    let reason = http_reason_phrase(code);
     let payload = serde_json::to_vec(body)?;
     let header = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

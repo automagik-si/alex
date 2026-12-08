@@ -46,7 +46,9 @@ ENV ALEX_HOME=/data/alex-home \
     ALEX_EVOLUTION_DIR=/data/state/evolution \
     ARCA_SANDBOX=1
 
-WORKDIR /data/workspace
+# Keep WORKDIR `/` so LXC 4 hosts (which do not mkdir_p oci.cwd before chdir) can mount an empty
+# persistent volume directly at `/data` without failing startup; `alex-serve` creates `--cwd` on boot.
+WORKDIR /
 VOLUME ["/data"]
 EXPOSE 7700
 

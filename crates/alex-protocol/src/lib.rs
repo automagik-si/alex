@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub mod dataguard;
 pub mod deploy;
 pub mod evolution;
+pub mod fractal_cx;
 #[cfg(feature = "io")]
 pub mod io;
 pub mod simworld;
