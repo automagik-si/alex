@@ -378,6 +378,32 @@ pub struct RequestOverrides {
     pub disable_tools: bool,
 }
 
+/// Resolve the 4-bucket `x-alex-lane` traffic tag (`coding` | `voice` | `reasoning` | `anchor`)
+/// for SGLang `ExpertDistributionRecorder` telemetry (Lab Job 42).
+/// Precedence: allowlisted `ALEX_LANE` env override -> explicit caller hint -> model heuristic.
+pub fn resolve_alex_lane(model: &str, explicit: Option<&'static str>) -> &'static str {
+    if let Ok(raw) = std::env::var("ALEX_LANE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "coding" => return "coding",
+            "voice" => return "voice",
+            "reasoning" => return "reasoning",
+            "anchor" => return "anchor",
+            _ => {}
+        }
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if m == "alex-voice" || m.ends_with("/alex-voice") {
+        return "voice";
+    }
+    if let Some(lane) = explicit {
+        match lane {
+            "coding" | "voice" | "reasoning" | "anchor" => return lane,
+            _ => {}
+        }
+    }
+    "coding"
+}
+
 /// Per-call retry and budget controls for `stream_turn_with_opts`.
 #[derive(Debug, Clone)]
 pub struct StreamTurnOpts {
@@ -392,6 +418,12 @@ pub struct StreamTurnOpts {
     pub alex_role: Option<&'static str>,
     /// Speed tier mode (`X-Alex-Speed`: `"fast"` or `"standard"`).
     pub alex_speed: Option<&'static str>,
+    /// Traffic lane tag (`x-alex-lane`: `"coding"` | `"voice"` | `"reasoning"` | `"anchor"`).
+    pub alex_lane: Option<&'static str>,
+    /// 1-indexed turn counter within the active session (`x-alex-turn`).
+    pub alex_turn: Option<u64>,
+    /// Turn kind tag (`x-alex-turn-kind`: `"main"` | `"worker"` | `"verifier"` | `"snapshot"`).
+    pub alex_turn_kind: Option<&'static str>,
     /// Hard context ceiling hint (`X-Alex-Context-Budget`: e.g. `65536` on disposable workers, `131072` on parent)
     /// so edge clamping never starves the 16K handoff room past the local `49152` soft wrap-up trigger.
     pub context_budget_hint: Option<u64>,
@@ -415,6 +447,9 @@ impl Default for StreamTurnOpts {
             parent_session_id: None,
             alex_role: None,
             alex_speed: None,
+            alex_lane: None,
+            alex_turn: None,
+            alex_turn_kind: None,
             context_budget_hint: None,
             replay_after_deltas: true,
             max_transient_attempts: MAX_TRANSIENT_RETRIES,
@@ -1155,6 +1190,20 @@ pub struct GatewayHeaders {
     pub x_alex_energy_wh: Option<f64>,
     #[serde(rename = "x-alex-cost-usd", skip_serializing_if = "Option::is_none")]
     pub x_alex_cost_usd: Option<f64>,
+    /// Served checkpoint generation identifier (`x-alex-checkpoint-gen`, Lab Job 42).
+    #[serde(rename = "x-alex-checkpoint-gen", skip_serializing_if = "Option::is_none")]
+    pub x_alex_checkpoint_gen: Option<String>,
+    /// Gateway KV-contract capability (`x-alex-kv-contract`, e.g. `"h0-frozen/1"`, Lab Job 38).
+    #[serde(rename = "x-alex-kv-contract", skip_serializing_if = "Option::is_none")]
+    pub x_alex_kv_contract: Option<String>,
+    #[serde(rename = "x-alex-h0-sha", skip_serializing_if = "Option::is_none")]
+    pub x_alex_h0_sha: Option<String>,
+    #[serde(rename = "x-alex-replica", skip_serializing_if = "Option::is_none")]
+    pub x_alex_replica: Option<String>,
+    #[serde(rename = "x-alex-render", skip_serializing_if = "Option::is_none")]
+    pub x_alex_render: Option<String>,
+    #[serde(rename = "x-alex-effort-applied", skip_serializing_if = "Option::is_none")]
+    pub x_alex_effort_applied: Option<String>,
 }
 
 impl GatewayHeaders {
@@ -1191,7 +1240,18 @@ impl GatewayHeaders {
             x_alex_recommended_workers: get_usize("x-alex-recommended-workers"),
             x_alex_energy_wh: get_nonneg_f64("x-alex-energy-wh"),
             x_alex_cost_usd: get_nonneg_f64("x-alex-cost-usd"),
+            x_alex_checkpoint_gen: get_str("x-alex-checkpoint-gen"),
+            x_alex_kv_contract: get_str("x-alex-kv-contract"),
+            x_alex_h0_sha: get_str("x-alex-h0-sha"),
+            x_alex_replica: get_str("x-alex-replica"),
+            x_alex_render: get_str("x-alex-render"),
+            x_alex_effort_applied: get_str("x-alex-effort-applied"),
         }
+    }
+
+    /// True when the gateway advertises frozen-H0 KV-safe mid-session reasoning-effort switching.
+    pub fn has_h0_frozen_contract(&self) -> bool {
+        self.x_alex_kv_contract.as_deref() == Some("h0-frozen/1")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1208,6 +1268,12 @@ impl GatewayHeaders {
             && self.x_alex_recommended_workers.is_none()
             && self.x_alex_energy_wh.is_none()
             && self.x_alex_cost_usd.is_none()
+            && self.x_alex_checkpoint_gen.is_none()
+            && self.x_alex_kv_contract.is_none()
+            && self.x_alex_h0_sha.is_none()
+            && self.x_alex_replica.is_none()
+            && self.x_alex_render.is_none()
+            && self.x_alex_effort_applied.is_none()
     }
 }
 
@@ -1614,6 +1680,20 @@ impl AlexLlmClient {
             && let Ok(val) = HeaderValue::from_str(&budget.to_string())
         {
             headers.insert(reqwest::header::HeaderName::from_static("x-alex-context-budget"), val);
+        }
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-alex-lane"),
+            HeaderValue::from_static(resolve_alex_lane(&self.config.model, opts.alex_lane)),
+        );
+        if let Some(turn) = opts.alex_turn
+            && let Ok(val) = HeaderValue::from_str(&turn.to_string())
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-turn"), val);
+        }
+        if let Some(kind) = opts.alex_turn_kind
+            && let Ok(val) = HeaderValue::from_str(kind)
+        {
+            headers.insert(reqwest::header::HeaderName::from_static("x-alex-turn-kind"), val);
         }
         headers.insert(
             reqwest::header::HeaderName::from_static("x-alex-capabilities"),
@@ -3121,5 +3201,79 @@ mod tests {
             assert_eq!(res.content, "ok");
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_turn_emits_lane_and_turn_headers_and_parses_checkpoint_and_kv_contract() {
+        assert_eq!(resolve_alex_lane("alex", Some("coding")), "coding");
+        assert_eq!(resolve_alex_lane("alex-voice", Some("coding")), "voice");
+        assert_eq!(resolve_alex_lane("alex", Some("reasoning")), "reasoning");
+        assert_eq!(resolve_alex_lane("alex", None), "coding");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = s.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            assert!(head.contains("x-alex-lane: coding\r\n"), "missing x-alex-lane:\n{head}");
+            assert!(head.contains("x-alex-turn: 7\r\n"), "missing x-alex-turn:\n{head}");
+            assert!(head.contains("x-alex-turn-kind: main\r\n"), "missing x-alex-turn-kind:\n{head}");
+            assert!(head.contains("x-session-id: sess-42\r\n"), "missing x-session-id:\n{head}");
+            assert!(head.contains("x-alex-session-id: sess-42\r\n"), "missing x-alex-session-id:\n{head}");
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream\r\n\
+                 x-alex-checkpoint-gen: alex-qwen4-gen03-sha256:9a4f\r\n\
+                 x-alex-kv-contract: h0-frozen/1\r\n\
+                 x-alex-h0-sha: deadbeef1234\r\n\
+                 x-alex-replica: pro6000-br1\r\n\
+                 x-alex-render: messages-custom\r\n\
+                 x-alex-effort-applied: high\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        cfg.api_key = Some("test-key".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let res = client
+            .stream_turn_with_opts(
+                &[ChatMessage::user_text("hi")],
+                &[],
+                StreamTurnOpts {
+                    session_id: Some("sess-42".into()),
+                    alex_lane: Some("coding"),
+                    alex_turn: Some(7),
+                    alex_turn_kind: Some("main"),
+                    ..StreamTurnOpts::default()
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let gh = &res.timing.gateway_headers;
+        assert_eq!(gh.x_alex_checkpoint_gen.as_deref(), Some("alex-qwen4-gen03-sha256:9a4f"));
+        assert!(gh.has_h0_frozen_contract());
+        assert_eq!(gh.x_alex_h0_sha.as_deref(), Some("deadbeef1234"));
+        assert_eq!(gh.x_alex_replica.as_deref(), Some("pro6000-br1"));
+        assert_eq!(gh.x_alex_render.as_deref(), Some("messages-custom"));
+        assert_eq!(gh.x_alex_effort_applied.as_deref(), Some("high"));
     }
 }

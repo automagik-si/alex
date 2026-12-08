@@ -12,7 +12,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use alex_agentd::alex_llm::{AlexLlmConfig, GatewayHeaders, RetryIncident, TokenUsage, ToolCall, TurnTiming};
+use alex_agentd::alex_llm::{
+    AlexLlmConfig, GatewayHeaders, RetryIncident, TokenUsage, ToolCall, TurnTiming, resolve_alex_lane,
+};
 use alex_protocol::utc_ms;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -57,7 +59,16 @@ impl EditStats {
     }
 }
 
-/// Per-turn KV-cache & prefix-fingerprint observability snapshot (Telemetry v2 / P0-1).
+/// Optional checkpoint generation identifier configured via `ALEX_CHECKPOINT_GEN_ID`
+/// (fallback when the upstream server has not yet emitted `x-alex-checkpoint-gen`).
+pub fn env_checkpoint_gen_id() -> Option<String> {
+    std::env::var("ALEX_CHECKPOINT_GEN_ID")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Per-turn KV-cache & prefix-fingerprint observability snapshot (Telemetry v2 / Lab Job 38).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TurnKvMetrics {
     pub prompt_tokens: u64,
@@ -74,8 +85,26 @@ pub struct TurnKvMetrics {
     pub first_diff_msg_idx: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub header_changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub msg_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_prefix_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub inline_images: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub new_media_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_set_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_wall_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_miss_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,11 +451,12 @@ impl SessionLog {
     }
 
     pub fn record_meta(&self, run_id: &str, cwd: &Path, cfg: &AlexLlmConfig, visual_qc: bool, role: &str) {
-        self.write_record(&json!({
+        let mut rec = json!({
             "type": "session_meta",
             "ts_utc_ms": utc_ms(),
             "run_id": run_id,
             "role": role,
+            "lane": resolve_alex_lane(&cfg.model, None),
             "cwd": cwd.display().to_string(),
             "model": cfg.model,
             "base_url": cfg.base_url,
@@ -443,7 +473,11 @@ impl SessionLog {
                 "max_tokens": cfg.max_tokens,
                 "store": cfg.store,
             }
-        }));
+        });
+        if let Some(gen_id) = env_checkpoint_gen_id() {
+            rec["checkpoint_gen_id"] = json!(gen_id);
+        }
+        self.write_record(&rec);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -685,6 +719,13 @@ impl SessionLog {
             },
             "orchestration": orch,
         });
+        if let Some(gen_id) = gateway_headers
+            .x_alex_checkpoint_gen
+            .clone()
+            .or_else(env_checkpoint_gen_id)
+        {
+            rec["checkpoint_gen_id"] = json!(gen_id);
+        }
         if let Some(reason) = cap_exit_reason {
             rec["cap_exit_reason"] = json!(reason);
         }
@@ -779,6 +820,51 @@ mod tests {
         let raw = std::fs::read_to_string(log.path()).unwrap();
         assert!(raw.contains("\"type\":\"llm_retry_incident\""));
         assert!(raw.contains("\"kind\":\"http_502\""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_meta_and_summary_emit_lane_and_checkpoint_gen_id() {
+        let root = std::env::temp_dir().join(format!("alex-gen-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let log = SessionLog::open_parent(&root, &ws, "gen-run").unwrap();
+        let cfg = AlexLlmConfig::new("https://llm.automagik.si/v1", "alex", alex_agentd::alex_llm::ThinkingLevel::High);
+        log.record_meta("gen-run", &ws, &cfg, false, "orchestrator");
+
+        let mut gh = GatewayHeaders::default();
+        gh.x_alex_checkpoint_gen = Some("alex-qwen4-gen04-sha256:cafe".into());
+        log.record_summary(
+            "completed",
+            None,
+            3,
+            1200,
+            Some(100),
+            Some(200),
+            85.0,
+            40.0,
+            &gh,
+            &TokenUsage::default(),
+            Some(98.5),
+            0,
+            &EditStats::default(),
+            &OrchestrationStats::default(),
+            &TimeBreakdown::default(),
+            &IncidentStats::default(),
+            &RecoveryStats::default(),
+            &BTreeMap::new(),
+            false,
+            1,
+            4096,
+            3.1,
+            true,
+            &[],
+            &EconomicsLedger::default(),
+        );
+        let raw = std::fs::read_to_string(log.path()).unwrap();
+        assert!(raw.contains("\"lane\":\"coding\""));
+        assert!(raw.contains("\"checkpoint_gen_id\":\"alex-qwen4-gen04-sha256:cafe\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

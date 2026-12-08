@@ -31,20 +31,20 @@ const STAGE1_TOOL_TRIGGER_BYTES: usize = 1_200;
 const STAGE1_TOOL_HEAD_BYTES: usize = 500;
 const STAGE1_TOOL_TAIL_BYTES: usize = 400;
 
-/// Compute the verbatim recent-tail token budget retained across Stage-2 compaction:
-/// - Proactive compaction on >=100K windows keeps 30K–60K tokens verbatim (~28% of W, clamped
-///   to `[30_000, 60_000]` -> ~36.7K on 131K Qwen4, 60K on 256K), giving a continuous context feel
-///   that preserves 85%+ of repeat file touches while resetting occupancy to ~30–35% of W.
-/// - Proactive compaction on smaller windows keeps 25% of W.
+/// Compute the verbatim recent-tail token budget retained across Stage-2 compaction (Lab Job 38):
+/// - Proactive compaction on >=100K windows keeps ~23% of W clamped to `[30_000, 60_000]`
+///   (`~30K` at 131K -> R ≈ 0.56, `~45K` at 196K -> R ≈ 0.50, `60K` at 262K -> R ≈ 0.48),
+///   giving a continuous context feel without compaction-ratio thrash.
+/// - Proactive compaction on smaller windows keeps 23% of W.
 /// - Emergency HTTP 400 overflow recovery (`force_fold`) keeps 15% of W (capped at 24K).
 pub fn compute_verbatim_tail_budget(context_window: u32, force_fold: bool) -> u64 {
     let w = context_window as u64;
     if force_fold {
         ((w * 15) / 100).min(24_000)
     } else if w >= 100_000 {
-        ((w * 28) / 100).clamp(30_000, 60_000)
+        ((w * 23) / 100).clamp(30_000, 60_000)
     } else {
-        (w * 25) / 100
+        (w * 23) / 100
     }
 }
 
@@ -648,6 +648,7 @@ async fn request_model_state_snapshot(client: &AlexLlmClient, transcript: &str) 
             max_tokens_override: Some(2_048),
             disable_tools: true,
         },
+        alex_turn_kind: Some("snapshot"),
         replay_after_deltas: false,
         max_transient_attempts: 1,
         ..StreamTurnOpts::default()
@@ -939,9 +940,12 @@ mod tests {
 
     #[test]
     fn continuous_context_tail_budget_matches_langwatch_sweet_spot() {
-        // 131K Qwen4 Pure BF16 KV window -> ~36.7K verbatim tail (in 30K-60K sweet spot!)
+        // Lab Job 38 Qwen4-35B-A3B profiles: T ≈ 0.23W holds R ≈ 0.50 across all windows!
+        // 131K -> ~30.1K (R=0.56), 196K -> ~45.2K (R=0.50), 262K -> 60K (R=0.48).
         let b_128k = compute_verbatim_tail_budget(131_072, false);
-        assert!((30_000..=60_000).contains(&b_128k), "got {b_128k}");
+        assert!((30_000..=32_000).contains(&b_128k), "got {b_128k}");
+        let b_192k = compute_verbatim_tail_budget(196_608, false);
+        assert!((44_000..=46_000).contains(&b_192k), "got {b_192k}");
         // 256K window -> capped at 60K verbatim tail
         assert_eq!(compute_verbatim_tail_budget(262_144, false), 60_000);
         // Emergency overflow -> 15% capped at 24K

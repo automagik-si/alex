@@ -1259,7 +1259,7 @@ async fn images_remain_append_only_below_compaction_threshold_without_mid_run_fo
     let ws = dir.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
     for i in 1..=9 {
-        std::fs::write(ws.join(format!("shot{i}.png")), minimal_png(64, 64)).unwrap();
+        std::fs::write(ws.join(format!("shot{i}.png")), minimal_png(64 + i as u32, 64)).unwrap();
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1837,4 +1837,107 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
     let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
     assert!(jsonl.contains("\"economics\""));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
+    let mut live: HashMap<String, (u64, String)> = HashMap::new();
+    let png_a = StoredPng {
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        width: 512,
+        height: 512,
+        bytes: 128,
+        path: Some("/tmp/a.png".into()),
+        raw_png: vec![0x89, 0x50, 0x4E, 0x47],
+    };
+    let png_b = StoredPng {
+        sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        width: 512,
+        height: 512,
+        bytes: 128,
+        path: Some("/tmp/b.png".into()),
+        raw_png: vec![0x89, 0x50, 0x4E, 0x48],
+    };
+
+    // Turn 2 attaches png_a (new) + duplicate png_a in same batch -> only 1 image part!
+    let msg1 = build_pending_png_message(
+        vec![("frame_1".into(), png_a.clone()), ("frame_1_again".into(), png_a.clone())],
+        2,
+        "yes",
+        &mut live,
+    );
+    match msg1 {
+        ChatMessage::User { parts } => {
+            let img_count = parts.iter().filter(|p| p.is_multimodal()).count();
+            assert_eq!(img_count, 1, "same-turn duplicate PNG sha256 must be deduplicated");
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| match p {
+                    ContentPart::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains("byte-identical to previously attached image `frame_1` from turn=2"));
+        }
+        _ => panic!("expected user message"),
+    }
+
+    // Turn 5 re-views png_a (already live -> deduped!) and views new png_b (attached!)
+    let msg2 = build_pending_png_message(
+        vec![("recheck_a".into(), png_a), ("frame_2".into(), png_b)],
+        5,
+        "yes",
+        &mut live,
+    );
+    match msg2 {
+        ChatMessage::User { parts } => {
+            let img_count = parts.iter().filter(|p| p.is_multimodal()).count();
+            assert_eq!(img_count, 1, "only novel png_b should emit an image payload");
+        }
+        _ => panic!("expected user message"),
+    }
+}
+
+#[test]
+fn kv_miss_waterfall_follows_job38_deterministic_priority() {
+    // 1) Client prefix/header mutation takes top priority.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 0, true, false, true, true, &[1000]),
+        Some("client")
+    );
+    assert_eq!(
+        classify_kv_miss(true, false, true, 0, false, true, true, true, &[1000]),
+        Some("client")
+    );
+    // 2) New media set with 0 cached tokens -> engine_image_namespace.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 0, false, false, true, true, &[1000]),
+        Some("engine_image_namespace")
+    );
+    // 3) Replica bounce when served_by changed.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 500, false, false, false, true, &[1000]),
+        Some("replica_bounce")
+    );
+    // 4) Earlier turn boundary match -> engine_checkpoint_fallback.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 1024, false, false, false, false, &[1000, 4096]),
+        Some("engine_checkpoint_fallback")
+    );
+    // 5) Otherwise -> engine_eviction.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 256, false, false, false, false, &[4096]),
+        Some("engine_eviction")
+    );
+    // Warm turn (not thrashing, cached > 0) -> None.
+    assert_eq!(
+        classify_kv_miss(false, false, true, 4096, false, false, false, false, &[4096]),
+        None
+    );
+    // Post-compaction turn -> None (expected cold rebuild).
+    assert_eq!(
+        classify_kv_miss(true, true, true, 0, true, false, false, false, &[4096]),
+        None
+    );
 }
