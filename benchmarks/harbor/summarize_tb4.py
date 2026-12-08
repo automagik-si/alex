@@ -177,7 +177,28 @@ def _classify_failure_layer(trial: dict[str, Any], rep: dict[str, Any], feat: di
     return ("L4_MODEL_CAPABILITY", f"clean run (status={status}, kv={kv_hit}%, edit_fail={edit_fail}/{edit_att})")
 
 
-def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[str, Any]:
+def _is_infra_or_env_failure(res: dict[str, Any], rep: dict[str, Any]) -> bool:
+    """Return True only when a trial failed due to infra/env/LLM outage rather than model capability."""
+    rewards = (res.get("verifier_result") or {}).get("rewards") or {}
+    reward_val = rewards.get("reward")
+    passed = isinstance(reward_val, (int, float)) and reward_val >= 1.0
+    if passed:
+        return False
+    exc_info = res.get("exception_info") or {}
+    exc_type = exc_info.get("exception_type") if isinstance(exc_info, dict) else None
+    status = str(rep.get("status") or ("exception" if exc_type else "unknown"))
+    inc = rep.get("incident_stats") or {}
+    fatal_inc = int(inc.get("fatal_incidents") or 0) if isinstance(inc, dict) else 0
+    return bool(exc_type) or status in ("exception", "llm_error", "unknown") or fatal_inc > 0 or reward_val is None
+
+
+def summarize_jobs(
+    job_dirs: list[Path],
+    include_audit: bool = False,
+    *,
+    merge_retries: bool = False,
+    allow_overwrite_completed: bool = False,
+) -> dict[str, Any]:
     trials: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
     cap_counts: Counter[str] = Counter()
@@ -213,6 +234,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
     has_measured_energy = False
     kv_avoided_prefill_tokens = 0
     receipt_manifest: list[tuple[str, str]] = []
+    superseded_infra_retries: list[dict[str, Any]] = []
 
     def bump_feature(name: str, *, calls: int, ok: int, errors: int, timeouts: int, wall_ms: int, passed: bool) -> None:
         row = feature_usage.setdefault(
@@ -228,6 +250,9 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         row["timeouts"] += timeouts
         row["wall_ms"] += wall_ms
 
+    # Collect trials first so optional `--merge-retries` deduplicates cleanly by task_name
+    # BEFORE accumulating counts, tokens, receipt_sha256, economics, and Final-Answer Unslop!
+    raw_entries: list[tuple[float, Path, str, Path, dict[str, Any], dict[str, Any], str]] = []
     for job_dir in job_dirs:
         if not job_dir.is_dir():
             continue
@@ -236,197 +261,238 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
             res_path = trial_dir / "result.json"
             if not res_path.is_file():
                 continue
+            mtime = res_path.stat().st_mtime
             res = json.loads(res_path.read_text(encoding="utf-8"))
-            receipt_manifest.append((f"{prefix}{trial_dir.name}/result.json", _sha256_file(res_path)))
-
             rep_path = trial_dir / "agent" / "alex-report.json"
             rep: dict[str, Any] = {}
             if rep_path.is_file():
                 rep = json.loads(rep_path.read_text(encoding="utf-8"))
-                receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/alex-report.json", _sha256_file(rep_path)))
+            task_name = str(res.get("task_name") or trial_dir.name)
+            raw_entries.append((mtime, trial_dir, prefix, res_path, res, rep, task_name))
 
-            traj_path = trial_dir / "agent" / "trajectory.json"
-            has_atif = traj_path.is_file()
-            if has_atif:
-                atif_count += 1
-                receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/trajectory.json", _sha256_file(traj_path)))
-
-            if rep.get("model"):
-                models_seen[str(rep["model"])] += 1
-            if rep.get("thinking"):
-                thinking_seen[str(rep["thinking"])] += 1
-
-            rewards = (res.get("verifier_result") or {}).get("rewards") or {}
-            reward_val = rewards.get("reward")
-            passed = isinstance(reward_val, (int, float)) and reward_val >= 1.0
-
-            exc_info = res.get("exception_info") or {}
-            exc_type = exc_info.get("exception_type") if isinstance(exc_info, dict) else None
-            if exc_type:
-                exc_counts[str(exc_type)] += 1
-
-            st = str(rep.get("status") or ("exception" if exc_type else "unknown"))
-            status_counts[st] += 1
-            cap = rep.get("cap_exit_reason")
-            if cap:
-                cap_counts[str(cap)] += 1
-
-            kv = rep.get("kv_cache_hit_pct")
-            if isinstance(kv, (int, float)):
-                kv_hits.append(float(kv))
-            thrash = rep.get("kv_thrash_turns")
-            if isinstance(thrash, int):
-                total_thrash_turns += thrash
-
-            wall_ms = rep.get("wall_ms")
-            if isinstance(wall_ms, (int, float)):
-                wall_secs.append(float(wall_ms) / 1000.0)
-            turns = rep.get("turns")
-            if isinstance(turns, int):
-                turns_list.append(turns)
-
-            usage = rep.get("usage") or {}
-            total_prompt += int(usage.get("prompt_tokens") or 0)
-            total_cached += int(usage.get("cached_tokens") or 0)
-            total_completion += int(usage.get("completion_tokens") or 0)
-            total_reasoning += int(usage.get("reasoning_tokens") or 0)
-
-            es = rep.get("edit_stats")
-            if isinstance(es, dict):
-                for k in ("attempts", "succeeded", "failed"):
-                    if isinstance(es.get(k), int):
-                        edit_totals[k] += es[k]
-                for k, v in (es.get("by_match_kind") or {}).items():
-                    if isinstance(v, int):
-                        edit_match_kinds[k] += v
-                for k, v in (es.get("by_error_class") or {}).items():
-                    if isinstance(v, int):
-                        edit_error_classes[k] += v
-
-            tb = rep.get("time_breakdown")
-            if isinstance(tb, dict):
-                for k, v in tb.items():
-                    if isinstance(v, int):
-                        time_totals[k] += v
-
-            inc = rep.get("incident_stats")
-            if isinstance(inc, dict):
-                for k in ("total_retries", "recovered_turns", "fatal_incidents", "total_outage_ms"):
-                    v = inc.get(k)
-                    if isinstance(v, int):
-                        incident_totals[k] += v
-                for k, v in (inc.get("by_kind") or {}).items():
-                    if isinstance(v, int):
-                        incident_by_kind[k] += v
-
-            rec = rep.get("recovery_stats")
-            if isinstance(rec, dict):
-                for k, v in rec.items():
-                    if isinstance(v, int):
-                        recovery_totals[k] += v
-
-            sw_flag = rep.get("single_window_solved")
-            if sw_flag is None:
-                compactions_in_trial = int((rec or {}).get("compactions") or 0) if isinstance(rec, dict) else 0
-                sw_flag = passed and compactions_in_trial == 0
-            if passed and sw_flag:
-                single_window_passed += 1
-
-            tb_rows = rep.get("task_bench")
-            if isinstance(tb_rows, list):
-                for row in tb_rows:
-                    if isinstance(row, dict):
-                        task_bench_records.append(row)
-
-            fa = rep.get("final_answer")
-            if isinstance(fa, str) and fa.strip():
-                final_answers.append(fa)
-
-            econ = rep.get("economics")
-            if isinstance(econ, dict):
-                if isinstance(econ.get("total_cost_usd"), (int, float)):
-                    measured_cost_usd += float(econ["total_cost_usd"])
-                    has_measured_cost = True
-                if isinstance(econ.get("total_energy_wh"), (int, float)):
-                    measured_energy_wh += float(econ["total_energy_wh"])
-                    has_measured_energy = True
-                kv_avoided_prefill_tokens += int(econ.get("kv_cache_avoided_prefill_tokens") or 0)
-                for op_name, op_stat in (econ.get("by_operation") or {}).items():
-                    if not isinstance(op_stat, dict):
-                        continue
-                    agg = op_economics.setdefault(
-                        str(op_name),
-                        {
-                            "calls": 0,
-                            "wall_ms": 0,
-                            "output_bytes": 0,
-                            "injected_tokens": 0,
-                            "carried_kv_token_turns": 0,
-                            "attributed_cost_usd": 0.0,
-                            "attributed_energy_wh": 0.0,
-                            "_has_cost": False,
-                            "_has_wh": False,
-                        },
+    if merge_retries:
+        # Sort globally across ALL job directories chronologically by result.json mtime so
+        # CLI argument ordering never misclassifies a newer retry as older than an infra failure.
+        raw_entries.sort(key=lambda item: (item[0], item[2], item[1].name))
+        selected_by_task: dict[str, tuple[float, Path, str, Path, dict[str, Any], dict[str, Any], str]] = {}
+        task_order: list[str] = []
+        for entry in raw_entries:
+            _mtime, trial_dir, prefix, _res_path, res, rep, task_name = entry
+            if task_name in selected_by_task:
+                _, prev_dir, prev_prefix, _, prev_res, prev_rep, _ = selected_by_task[task_name]
+                if not allow_overwrite_completed and not _is_infra_or_env_failure(prev_res, prev_rep):
+                    prev_status = prev_rep.get("status") or "unknown"
+                    raise ValueError(
+                        f"Refusing to overwrite non-infra completed trial for task `{task_name}` "
+                        f"({prev_prefix}{prev_dir.name}, status={prev_status}); pass "
+                        "--allow-overwrite-completed only for intentional replacement runs."
                     )
-                    agg["calls"] += int(op_stat.get("calls") or 0)
-                    agg["wall_ms"] += int(op_stat.get("wall_ms") or 0)
-                    agg["output_bytes"] += int(op_stat.get("output_bytes") or 0)
-                    agg["injected_tokens"] += int(op_stat.get("injected_tokens") or 0)
-                    agg["carried_kv_token_turns"] += int(op_stat.get("carried_kv_token_turns") or 0)
-                    if isinstance(op_stat.get("attributed_cost_usd"), (int, float)):
-                        agg["attributed_cost_usd"] += float(op_stat["attributed_cost_usd"])
-                        agg["_has_cost"] = True
-                    if isinstance(op_stat.get("attributed_energy_wh"), (int, float)):
-                        agg["attributed_energy_wh"] += float(op_stat["attributed_energy_wh"])
-                        agg["_has_wh"] = True
+                prev_exc = (prev_res.get("exception_info") or {}).get("exception_type")
+                superseded_infra_retries.append(
+                    {
+                        "task_name": task_name,
+                        "previous_trial": f"{prev_prefix}{prev_dir.name}",
+                        "previous_status": str(prev_rep.get("status") or ("exception" if prev_exc else "unknown")),
+                        "previous_exception_type": prev_exc,
+                        "replaced_by_trial": f"{prefix}{trial_dir.name}",
+                    }
+                )
+            else:
+                task_order.append(task_name)
+            selected_by_task[task_name] = entry
+        active_entries = [selected_by_task[t] for t in task_order]
+    else:
+        active_entries = raw_entries
 
-            trial_row: dict[str, Any] = {
-                "trial": f"{prefix}{trial_dir.name}",
-                "task_name": res.get("task_name") or trial_dir.name,
-                "passed": passed,
-                "reward": reward_val,
-                "exception_type": exc_type,
-                "status": st,
-                "cap_exit_reason": cap,
-                "turns": turns,
-                "wall_s": round(wall_ms / 1000.0, 1) if isinstance(wall_ms, (int, float)) else None,
-                "kv_cache_hit_pct": round(kv, 2) if isinstance(kv, (int, float)) else None,
-                "kv_thrash_turns": thrash,
-                "has_atif": has_atif,
-            }
+    for _mtime, trial_dir, prefix, res_path, res, rep, _task_name in active_entries:
+        receipt_manifest.append((f"{prefix}{trial_dir.name}/result.json", _sha256_file(res_path)))
 
-            if include_audit:
-                feat = _analyze_session_features(_find_session_jsonl(trial_dir))
-                thrash_cause_totals.update(feat["thrash_causes"])
-                for tname, tstat in feat["tools"].items():
-                    bump_feature(
-                        f"tool:{tname}",
-                        calls=tstat["calls"],
-                        ok=tstat["ok"],
-                        errors=tstat["errors"],
-                        timeouts=tstat["timeouts"],
-                        wall_ms=tstat["wall_ms"],
-                        passed=passed,
-                    )
-                if feat["pty_used"]:
-                    bump_feature("feature:pty_interactive", calls=1, ok=1, errors=0, timeouts=0, wall_ms=0, passed=passed)
-                for ev_name, label in (
-                    ("compaction", "feature:stage2_compaction"),
-                    ("turn_recovery", "feature:turn_recovery"),
-                    ("stuck_hint", "feature:stuck_hint"),
-                    ("verification_reminder", "feature:verification_reminder"),
-                    ("llm_retry_incident", "feature:retry_incident"),
-                ):
-                    cnt = int(feat["events"].get(ev_name, 0))
-                    if cnt > 0:
-                        bump_feature(label, calls=cnt, ok=cnt, errors=0, timeouts=0, wall_ms=0, passed=passed)
+        rep_path = trial_dir / "agent" / "alex-report.json"
+        if rep_path.is_file():
+            receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/alex-report.json", _sha256_file(rep_path)))
 
-                layer, layer_reason = _classify_failure_layer(trial_row, rep, feat)
-                layer_counts[layer] += 1
-                trial_row["root_cause_layer"] = layer
-                trial_row["root_cause_reason"] = layer_reason
+        traj_path = trial_dir / "agent" / "trajectory.json"
+        has_atif = traj_path.is_file()
+        if has_atif:
+            atif_count += 1
+            receipt_manifest.append((f"{prefix}{trial_dir.name}/agent/trajectory.json", _sha256_file(traj_path)))
 
-            trials.append(trial_row)
+        if rep.get("model"):
+            models_seen[str(rep["model"])] += 1
+        if rep.get("thinking"):
+            thinking_seen[str(rep["thinking"])] += 1
+
+        rewards = (res.get("verifier_result") or {}).get("rewards") or {}
+        reward_val = rewards.get("reward")
+        passed = isinstance(reward_val, (int, float)) and reward_val >= 1.0
+
+        exc_info = res.get("exception_info") or {}
+        exc_type = exc_info.get("exception_type") if isinstance(exc_info, dict) else None
+        if exc_type:
+            exc_counts[str(exc_type)] += 1
+
+        st = str(rep.get("status") or ("exception" if exc_type else "unknown"))
+        status_counts[st] += 1
+        cap = rep.get("cap_exit_reason")
+        if cap:
+            cap_counts[str(cap)] += 1
+
+        kv = rep.get("kv_cache_hit_pct")
+        if isinstance(kv, (int, float)):
+            kv_hits.append(float(kv))
+        thrash = rep.get("kv_thrash_turns")
+        if isinstance(thrash, int):
+            total_thrash_turns += thrash
+
+        wall_ms = rep.get("wall_ms")
+        if isinstance(wall_ms, (int, float)):
+            wall_secs.append(float(wall_ms) / 1000.0)
+        turns = rep.get("turns")
+        if isinstance(turns, int):
+            turns_list.append(turns)
+
+        usage = rep.get("usage") or {}
+        total_prompt += int(usage.get("prompt_tokens") or 0)
+        total_cached += int(usage.get("cached_tokens") or 0)
+        total_completion += int(usage.get("completion_tokens") or 0)
+        total_reasoning += int(usage.get("reasoning_tokens") or 0)
+
+        es = rep.get("edit_stats")
+        if isinstance(es, dict):
+            for k in ("attempts", "succeeded", "failed"):
+                if isinstance(es.get(k), int):
+                    edit_totals[k] += es[k]
+            for k, v in (es.get("by_match_kind") or {}).items():
+                if isinstance(v, int):
+                    edit_match_kinds[k] += v
+            for k, v in (es.get("by_error_class") or {}).items():
+                if isinstance(v, int):
+                    edit_error_classes[k] += v
+
+        tb = rep.get("time_breakdown")
+        if isinstance(tb, dict):
+            for k, v in tb.items():
+                if isinstance(v, int):
+                    time_totals[k] += v
+
+        inc = rep.get("incident_stats")
+        if isinstance(inc, dict):
+            for k in ("total_retries", "recovered_turns", "fatal_incidents", "total_outage_ms"):
+                v = inc.get(k)
+                if isinstance(v, int):
+                    incident_totals[k] += v
+            for k, v in (inc.get("by_kind") or {}).items():
+                if isinstance(v, int):
+                    incident_by_kind[k] += v
+
+        rec = rep.get("recovery_stats")
+        if isinstance(rec, dict):
+            for k, v in rec.items():
+                if isinstance(v, int):
+                    recovery_totals[k] += v
+
+        sw_flag = rep.get("single_window_solved")
+        if sw_flag is None:
+            compactions_in_trial = int((rec or {}).get("compactions") or 0) if isinstance(rec, dict) else 0
+            sw_flag = passed and compactions_in_trial == 0
+        if passed and sw_flag:
+            single_window_passed += 1
+
+        tb_rows = rep.get("task_bench")
+        if isinstance(tb_rows, list):
+            for row in tb_rows:
+                if isinstance(row, dict):
+                    task_bench_records.append(row)
+
+        fa = rep.get("final_answer")
+        if isinstance(fa, str) and fa.strip():
+            final_answers.append(fa)
+
+        econ = rep.get("economics")
+        if isinstance(econ, dict):
+            if isinstance(econ.get("total_cost_usd"), (int, float)):
+                measured_cost_usd += float(econ["total_cost_usd"])
+                has_measured_cost = True
+            if isinstance(econ.get("total_energy_wh"), (int, float)):
+                measured_energy_wh += float(econ["total_energy_wh"])
+                has_measured_energy = True
+            kv_avoided_prefill_tokens += int(econ.get("kv_cache_avoided_prefill_tokens") or 0)
+            for op_name, op_stat in (econ.get("by_operation") or {}).items():
+                if not isinstance(op_stat, dict):
+                    continue
+                agg = op_economics.setdefault(
+                    str(op_name),
+                    {
+                        "calls": 0,
+                        "wall_ms": 0,
+                        "output_bytes": 0,
+                        "injected_tokens": 0,
+                        "carried_kv_token_turns": 0,
+                        "attributed_cost_usd": 0.0,
+                        "attributed_energy_wh": 0.0,
+                        "_has_cost": False,
+                        "_has_wh": False,
+                    },
+                )
+                agg["calls"] += int(op_stat.get("calls") or 0)
+                agg["wall_ms"] += int(op_stat.get("wall_ms") or 0)
+                agg["output_bytes"] += int(op_stat.get("output_bytes") or 0)
+                agg["injected_tokens"] += int(op_stat.get("injected_tokens") or 0)
+                agg["carried_kv_token_turns"] += int(op_stat.get("carried_kv_token_turns") or 0)
+                if isinstance(op_stat.get("attributed_cost_usd"), (int, float)):
+                    agg["attributed_cost_usd"] += float(op_stat["attributed_cost_usd"])
+                    agg["_has_cost"] = True
+                if isinstance(op_stat.get("attributed_energy_wh"), (int, float)):
+                    agg["attributed_energy_wh"] += float(op_stat["attributed_energy_wh"])
+                    agg["_has_wh"] = True
+
+        trial_row: dict[str, Any] = {
+            "trial": f"{prefix}{trial_dir.name}",
+            "task_name": res.get("task_name") or trial_dir.name,
+            "passed": passed,
+            "reward": reward_val,
+            "exception_type": exc_type,
+            "status": st,
+            "cap_exit_reason": cap,
+            "turns": turns,
+            "wall_s": round(wall_ms / 1000.0, 1) if isinstance(wall_ms, (int, float)) else None,
+            "kv_cache_hit_pct": round(kv, 2) if isinstance(kv, (int, float)) else None,
+            "kv_thrash_turns": thrash,
+            "has_atif": has_atif,
+        }
+
+        if include_audit:
+            feat = _analyze_session_features(_find_session_jsonl(trial_dir))
+            thrash_cause_totals.update(feat["thrash_causes"])
+            for tname, tstat in feat["tools"].items():
+                bump_feature(
+                    f"tool:{tname}",
+                    calls=tstat["calls"],
+                    ok=tstat["ok"],
+                    errors=tstat["errors"],
+                    timeouts=tstat["timeouts"],
+                    wall_ms=tstat["wall_ms"],
+                    passed=passed,
+                )
+            if feat["pty_used"]:
+                bump_feature("feature:pty_interactive", calls=1, ok=1, errors=0, timeouts=0, wall_ms=0, passed=passed)
+            for ev_name, label in (
+                ("compaction", "feature:stage2_compaction"),
+                ("turn_recovery", "feature:turn_recovery"),
+                ("stuck_hint", "feature:stuck_hint"),
+                ("verification_reminder", "feature:verification_reminder"),
+                ("llm_retry_incident", "feature:retry_incident"),
+            ):
+                cnt = int(feat["events"].get(ev_name, 0))
+                if cnt > 0:
+                    bump_feature(label, calls=cnt, ok=cnt, errors=0, timeouts=0, wall_ms=0, passed=passed)
+
+            layer, layer_reason = _classify_failure_layer(trial_row, rep, feat)
+            layer_counts[layer] += 1
+            trial_row["root_cause_layer"] = layer
+            trial_row["root_cause_reason"] = layer_reason
+
+        trials.append(trial_row)
 
     manifest_hasher = hashlib.sha256()
     for rel, digest in sorted(receipt_manifest):
@@ -529,6 +595,7 @@ def summarize_jobs(job_dirs: list[Path], include_audit: bool = False) -> dict[st
         "final_answer_slop": final_answer_slop_receipt,
         "receipt_sha256": manifest_hasher.hexdigest(),
         "receipt_files_hashed": len(receipt_manifest),
+        "superseded_infra_retries": superseded_infra_retries,
         "trials": trials,
     }
     if include_audit:
@@ -599,22 +666,113 @@ def _git_short_sha() -> str | None:
         return None
 
 
-def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_version: str) -> dict[str, Any]:
-    """Build a clean, neutral Alexandria `alex-bench.json` contribution receipt."""
+def build_alexandria_receipt(
+    summary: dict[str, Any],
+    *,
+    dataset: str,
+    harness_version: str,
+    routing_mode: str = "gateway",
+) -> dict[str, Any]:
+    """Build a canonical `bench_receipt_v1` v2.0 Alexandria `alex-bench.json` receipt.
+
+    Aligned with `plugins/bench/src/receipt.rs` (`alex bench verify-receipt` fail-closed gate):
+    - Top-level `test_type: "harbor_tb4"`, `scorer_id`, `scorer_version`, `trace_sha256` (64-hex),
+      `routing_mode`, `alex_bench_model`, `eligible`, and non-compensable `critical_vetoes`.
+    - Zero raw prompts/completions/reasoning/secrets/private IPs; token counters use unambiguous
+      `prompt_tokens`/`completion_tokens` keys so they never trip raw-text key filters.
+    """
     edit = summary.get("edit_stats_totals") or {}
     att = int(edit.get("attempts") or 0)
     ok = int(edit.get("succeeded") or 0)
-    top_model = max((summary.get("models") or {}).items(), key=lambda kv: kv[1])[0] if summary.get("models") else "unknown"
+    models_map = summary.get("models") or {}
+    top_model = max(models_map.items(), key=lambda kv: kv[1])[0] if models_map else "unknown"
     top_effort = (
         max((summary.get("reasoning_efforts") or {}).items(), key=lambda kv: kv[1])[0]
         if summary.get("reasoning_efforts")
         else "high"
     )
+
+    critical_vetoes: list[dict[str, str]] = []
+    total_trials = int(summary.get("total_trials") or 0)
+    if total_trials == 0:
+        critical_vetoes.append({"id": "empty_run", "detail": "zero Harbor trials found"})
+    if len(models_map) > 1:
+        critical_vetoes.append(
+            {
+                "id": "mixed_models",
+                "detail": f"refusing to mix multiple model aliases in one eligible receipt: {sorted(models_map.keys())}",
+            }
+        )
+    attributed_trials = sum(int(v) for v in models_map.values())
+    if total_trials > 0 and (top_model == "unknown" or attributed_trials < total_trials):
+        missing_n = total_trials - attributed_trials
+        critical_vetoes.append(
+            {
+                "id": "missing_model_pin",
+                "detail": f"{missing_n}/{total_trials} trials lack immutable model attribution",
+            }
+        )
+
+    trials_list = summary.get("trials") or []
+    status_counts = summary.get("status_counts") or {}
+    llm_error_n = int(status_counts.get("llm_error") or 0)
+    env_errors_n = int(summary.get("env_errors") or 0)
+    exc_trials_n = sum(1 for t in trials_list if t.get("exception_type"))
+    missing_reward_n = sum(1 for t in trials_list if t.get("reward") is None)
+    unknown_status_n = int(status_counts.get("unknown") or 0)
+    fatal_incidents_n = int((summary.get("incident_stats_totals") or {}).get("fatal_incidents") or 0)
+    if (
+        env_errors_n > 0
+        or exc_trials_n > 0
+        or missing_reward_n > 0
+        or llm_error_n > 0
+        or unknown_status_n > 0
+        or fatal_incidents_n > 0
+    ):
+        critical_vetoes.append(
+            {
+                "id": "unresolved_infra_errors",
+                "detail": (
+                    f"env_errors={env_errors_n}, exceptions={exc_trials_n}, "
+                    f"missing_reward={missing_reward_n}, llm_error={llm_error_n}, "
+                    f"unknown_status={unknown_status_n}, fatal_incidents={fatal_incidents_n}; "
+                    "retry infra failures and merge cleanly"
+                ),
+            }
+        )
+
+    raw_tokens = summary.get("tokens") or {}
+    safe_tokens = {
+        "prompt_tokens": int(raw_tokens.get("prompt") or 0),
+        "cached_tokens": int(raw_tokens.get("cached") or 0),
+        "completion_tokens": int(raw_tokens.get("completion") or 0),
+        "reasoning_tokens": int(raw_tokens.get("reasoning") or 0),
+    }
+    now = datetime.now(timezone.utc)
+    provenance: dict[str, Any] = {
+        "atif_trajectories": summary["atif_trajectories"],
+        "receipt_files_hashed": summary["receipt_files_hashed"],
+        "receipt_sha256": summary["receipt_sha256"],
+    }
+    if summary.get("superseded_infra_retries"):
+        provenance["superseded_infra_retries"] = summary["superseded_infra_retries"]
+
     return {
         "schema_version": "2.0",
+        "test_type": "harbor_tb4",
+        "scorer_id": "alex-bench.harbor-tb4",
+        "scorer_version": harness_version,
+        "suite": dataset,
+        "routing_mode": routing_mode,
+        "alex_bench_model": top_model,
+        "harness_version": harness_version,
+        "eligible": len(critical_vetoes) == 0,
+        "critical_vetoes": critical_vetoes,
+        "trace_sha256": summary["receipt_sha256"],
+        "measured_utc_ms": int(now.timestamp() * 1000),
         "pillar": "terminal_bench_4",
         "evidence_tag": "live_verified",
-        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "recorded_at_utc": now.isoformat(),
         "dataset": dataset,
         "harness": {
             "name": "alex",
@@ -639,17 +797,13 @@ def build_alexandria_receipt(summary: dict[str, Any], *, dataset: str, harness_v
             "single_window_passed": summary.get("single_window_passed", 0),
             "wall_s_p50": summary["latency_and_turns"]["wall_s_p50"],
             "turns_median": summary["latency_and_turns"]["turns_median"],
-            "tokens": summary["tokens"],
+            "tokens": safe_tokens,
             "time_breakdown_ms": summary["time_breakdown_ms"],
         },
         "task_bench": summary.get("task_bench") or {"total_tasks": 0, "by_task_type": {}},
         "economics": summary.get("economics") or {},
         "final_answer_slop": summary.get("final_answer_slop"),
-        "provenance": {
-            "atif_trajectories": summary["atif_trajectories"],
-            "receipt_files_hashed": summary["receipt_files_hashed"],
-            "receipt_sha256": summary["receipt_sha256"],
-        },
+        "provenance": provenance,
     }
 
 
@@ -657,24 +811,54 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Summarize Harbor Terminal-Bench 4 job(s) with optional feature audit.")
     parser.add_argument("job_dirs", nargs="+", type=Path, help="Path(s) to Harbor job directory")
     parser.add_argument("--audit", action="store_true", help="Print Feature Utilization Matrix & 4-Layer root-cause audit")
+    parser.add_argument(
+        "--merge-retries",
+        action="store_true",
+        help="Deduplicate by task_name chronologically across job dirs (only replacing infra/env/llm_error trials)",
+    )
+    parser.add_argument(
+        "--allow-overwrite-completed",
+        action="store_true",
+        help="With --merge-retries, allow replacing non-infra completed trials (disabled by default to prevent cherry-picking)",
+    )
     parser.add_argument("--json", dest="json_out", type=Path, default=None, help="Optional full JSON summary output path")
     parser.add_argument(
         "--alexandria-receipt",
         dest="alexandria_out",
         type=Path,
         default=None,
-        help="Optional neutral Alexandria alex-bench.json receipt output path",
+        help="Optional neutral Alexandria bench_receipt_v1 v2.0 receipt output path",
     )
     parser.add_argument("--dataset", default="terminal-bench/terminal-bench@4", help="Dataset identifier for receipt")
     parser.add_argument("--harness-version", default="0.5.0", help="Alex harness version for receipt")
+    parser.add_argument(
+        "--routing-mode",
+        default="gateway",
+        help="Routing mode recorded in bench_receipt_v1 v2.0 (e.g. gateway, direct)",
+    )
     args = parser.parse_args()
 
-    summary = summarize_jobs(args.job_dirs, include_audit=args.audit)
+    summary = summarize_jobs(
+        args.job_dirs,
+        include_audit=args.audit,
+        merge_retries=args.merge_retries,
+        allow_overwrite_completed=args.allow_overwrite_completed,
+    )
     if args.json_out:
         args.json_out.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if args.alexandria_out:
-        receipt = build_alexandria_receipt(summary, dataset=args.dataset, harness_version=args.harness_version)
+        receipt = build_alexandria_receipt(
+            summary,
+            dataset=args.dataset,
+            harness_version=args.harness_version,
+            routing_mode=args.routing_mode,
+        )
         args.alexandria_out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"Alexandria v2.0: {args.alexandria_out} "
+            f"(eligible={receipt['eligible']}, vetoes={len(receipt['critical_vetoes'])}, "
+            f"trace_sha256={receipt['trace_sha256'][:12]}...)"
+        )
 
     print(f"Jobs:            {', '.join(summary['job_dirs'])}")
     print(

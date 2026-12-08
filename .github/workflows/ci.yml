@@ -41,6 +41,11 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace
 
+      - name: Verify TB4 receipt v2.0 parity with Rust alex-bench gate
+        run: |
+          cargo build -p alex-bench --bin alex-bench
+          ALEX_BENCH_BIN="target/debug/alex-bench" python3 benchmarks/harbor/test_summarize_tb4.py
+
   alex-harness-dsh:
     runs-on: ubuntu-latest
     steps:
