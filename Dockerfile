@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Multi-arch (linux/amd64, linux/arm64) Arca-ready OCI image for `alex` + official standalone plugins.
+# Built natively on amd64 + arm64 runners (zero QEMU emulation).
 # Ships `/bin/sh` + `git` + `ca-certificates` so Arca OCI templates can write 0400 secret files
 # under `/run/arca-secrets/*` and unset secret env vars before `exec`.
 
@@ -7,6 +8,7 @@ FROM rust:1.94.0-bookworm AS builder
 
 WORKDIR /src
 
+ARG TARGETARCH
 ARG ALEX_GIT_SHA=""
 ENV ALEX_GIT_SHA=${ALEX_GIT_SHA}
 
@@ -14,7 +16,10 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY plugins ./plugins
 
-RUN set -eux; \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
+    set -eux; \
     BUILD_ARGS="-p alex-harness --bin alex -p alex-serve --bin alex-serve -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-bridges --bin alex-bridges -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd"; \
     if [ -d plugins/workflow ]; then BUILD_ARGS="$BUILD_ARGS -p alex-workflow --bin alex-workflow"; fi; \
     if [ -d plugins/dataguard ]; then BUILD_ARGS="$BUILD_ARGS -p alex-dataguard --bin alex-dataguard"; fi; \

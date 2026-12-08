@@ -17,12 +17,20 @@ concurrency:
   cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch_id: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch_id: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: docker/setup-qemu-action@v3
 
       - uses: docker/setup-buildx-action@v3
 
@@ -32,7 +40,54 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image tags
+      - name: Build and push native ${{ matrix.platform }} image by digest (zero QEMU)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=ghcr.io/automagik-si/alex,push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          sbom: false
+          build-args: |
+            ALEX_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=oci-${{ matrix.arch_id }}
+          cache-to: type=gha,mode=max,scope=oci-${{ matrix.arch_id }}
+
+      - name: Record image digest
+        run: |
+          mkdir -p digests
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.arch_id }}"
+          cat "digests/${{ matrix.arch_id }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch_id }}
+          path: digests/${{ matrix.arch_id }}
+          retention-days: 1
+
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute multi-arch tags
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -43,22 +98,27 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and push multi-arch OCI image (amd64 + arm64)
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            ALEX_GIT_SHA=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Print pinned OCI digest
+      - name: Create and push multi-arch manifest list (amd64 + arm64)
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          echo "Published pinned image: ghcr.io/automagik-si/alex@${{ steps.build.outputs.digest }}"
-          echo "Published pinned image: \`ghcr.io/automagik-si/alex@${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          AMD64_DIGEST="$(tr -d '\r\n' < digests/amd64)"
+          ARM64_DIGEST="$(tr -d '\r\n' < digests/arm64)"
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            TAG_ARGS+=(-t "$tag")
+            if [ -z "$FIRST_TAG" ]; then
+              FIRST_TAG="$tag"
+            fi
+          done <<< "$TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" \
+            "ghcr.io/automagik-si/alex@${AMD64_DIGEST}" \
+            "ghcr.io/automagik-si/alex@${ARM64_DIGEST}"
+          INDEX_DIGEST="$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "Published pinned image: ghcr.io/automagik-si/alex@${INDEX_DIGEST}"
+          echo "Published pinned image: \`ghcr.io/automagik-si/alex@${INDEX_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "  - linux/amd64: \`ghcr.io/automagik-si/alex@${AMD64_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "  - linux/arm64: \`ghcr.io/automagik-si/alex@${ARM64_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
