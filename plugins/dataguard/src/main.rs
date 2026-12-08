@@ -122,11 +122,13 @@ fn run_validate(args: &[String]) -> Result<()> {
     }
 
     let cfg = load_cfg(dir.as_deref())?;
+    let diag = cfg.privacy_diagnostics();
+    let valid = !cfg.fail_closed() || diag.errors.is_empty();
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
-                "valid": true,
+                "valid": valid,
                 "active": cfg.is_active(),
                 "fail_closed": cfg.fail_closed(),
                 "dataguard_enabled": cfg.dataguard.enabled,
@@ -136,17 +138,39 @@ fn run_validate(args: &[String]) -> Result<()> {
                 "outbound_waves": cfg.pipeline.outbound.wave.len(),
                 "guard_categories": cfg.dataguard.guard,
                 "rule_cards": cfg.rule_cards.keys().collect::<Vec<_>>(),
+                "errors": diag.errors,
+                "warnings": diag.warnings,
             }))?
         );
-    } else {
+    } else if valid {
         println!(
-            "OK: active={} fail_closed={} models={} inbound_waves={} outbound_waves={} rule_cards={}",
+            "OK: active={} fail_closed={} models={} inbound_waves={} outbound_waves={} rule_cards={} warnings={}",
             cfg.is_active(),
             cfg.fail_closed(),
             cfg.models.models.len(),
             cfg.pipeline.inbound.wave.len(),
             cfg.pipeline.outbound.wave.len(),
             cfg.rule_cards.len(),
+            diag.warnings.len(),
+        );
+        for w in &diag.warnings {
+            eprintln!("WARN: {w}");
+        }
+        for e in &diag.errors {
+            eprintln!("WARN (fail_open): {e}");
+        }
+    } else {
+        for e in &diag.errors {
+            eprintln!("ERROR: {e}");
+        }
+        for w in &diag.warnings {
+            eprintln!("WARN: {w}");
+        }
+    }
+    if !valid {
+        bail!(
+            "dataguard validation failed with {} privacy boundary error(s)",
+            diag.errors.len()
         );
     }
     Ok(())

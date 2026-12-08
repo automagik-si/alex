@@ -239,6 +239,15 @@ pub struct ResolvedConfig {
     pub rule_cards: BTreeMap<String, String>,
 }
 
+/// Privacy boundary & coverage diagnostics emitted by `alex-dataguard validate`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PrivacyDiagnostics {
+    /// Hard privacy boundary violations (fail `validate` when `fail_closed = true`).
+    pub errors: Vec<String>,
+    /// Advisory coverage gaps (e.g. semantic guard categories with only Tier-1 extraction).
+    pub warnings: Vec<String>,
+}
+
 impl ResolvedConfig {
     pub fn is_active(&self) -> bool {
         self.dataguard.enabled || self.pipeline.enabled
@@ -246,6 +255,102 @@ impl ResolvedConfig {
 
     pub fn fail_closed(&self) -> bool {
         self.dataguard.fail_closed || self.pipeline.fail_closed
+    }
+
+    /// Audit inbound waves for privacy-boundary violations and Tier-1/Tier-2 semantic coverage gaps.
+    pub fn privacy_diagnostics(&self) -> PrivacyDiagnostics {
+        let mut diag = PrivacyDiagnostics::default();
+        if !self.is_active() {
+            return diag;
+        }
+
+        let is_remote_http = |b: &BlockConfig| -> bool {
+            let Some(alias) = b.model.as_deref() else {
+                return false;
+            };
+            matches!(
+                self.models.models.get(alias).map(|m| m.provider),
+                Some(ModelProvider::OpenaiCompat | ModelProvider::D3System1)
+            )
+        };
+
+        let first_extract_wave = self
+            .pipeline
+            .inbound
+            .wave
+            .iter()
+            .position(|w| w.blocks.iter().any(|b| b.kind == BlockKind::Extract));
+
+        for (w_idx, wave) in self.pipeline.inbound.wave.iter().enumerate() {
+            let has_extract = wave.blocks.iter().any(|b| b.kind == BlockKind::Extract);
+            for block in &wave.blocks {
+                if block.kind == BlockKind::Extract || !is_remote_http(block) {
+                    continue;
+                }
+                if has_extract {
+                    diag.errors.push(format!(
+                        "inbound wave `{}` mixes `kind = \"extract\"` with remote HTTP block `{}` in the same parallel wave (remote block receives unscrubbed input before extraction finishes); move `{}` to a subsequent wave",
+                        wave.name, block.id, block.id
+                    ));
+                } else if first_extract_wave.is_some_and(|e_idx| w_idx < e_idx) {
+                    diag.errors.push(format!(
+                        "inbound wave `{}` runs remote HTTP block `{}` before the first `kind = \"extract\"` wave (receives unscrubbed PII); place PII extraction in Wave 1 first",
+                        wave.name, block.id
+                    ));
+                }
+            }
+        }
+
+        // Check whether semantic unstructured categories are guarded with only Tier-1 regex/check-digits.
+        const SEMANTIC_CATEGORIES: &[&str] = &[
+            "person_name",
+            "name",
+            "address",
+            "health_condition",
+            "medical_condition",
+            "dob",
+        ];
+        let semantic_guarded: Vec<&str> = self
+            .dataguard
+            .guard
+            .iter()
+            .filter_map(|c| {
+                let norm = c.trim().to_ascii_lowercase();
+                SEMANTIC_CATEGORIES
+                    .iter()
+                    .copied()
+                    .find(|&s| s == norm)
+            })
+            .collect();
+
+        if self.dataguard.enabled && !semantic_guarded.is_empty() {
+            let has_tier2_extractor = self.pipeline.inbound.wave.iter().any(|w| {
+                w.blocks.iter().any(|b| {
+                    if b.kind != BlockKind::Extract {
+                        return false;
+                    }
+                    let Some(alias) = b.model.as_deref() else {
+                        return false;
+                    };
+                    matches!(
+                        self.models.models.get(alias).map(|m| m.provider),
+                        Some(
+                            ModelProvider::LocalCmd
+                                | ModelProvider::OpenaiCompat
+                                | ModelProvider::D3System1
+                        )
+                    )
+                })
+            });
+            if !has_tier2_extractor {
+                diag.warnings.push(format!(
+                    "dataguard.guard includes semantic categories [{}] but inbound waves only run `builtin_tier1` (deterministic regex/check-digits); free-text names/addresses/health conditions will pass unchanged until a local Tier-2 `kind = \"extract\"` model is added to Wave 1",
+                    semantic_guarded.join(", ")
+                ));
+            }
+        }
+
+        diag
     }
 
     /// Resolve `.alex/` in `project_root` overlaying `~/.alex/` global config.
@@ -442,4 +547,144 @@ pub fn default_global_alex_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(h));
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".alex"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cfg(waves: Vec<WaveConfig>, guard: Vec<&str>, extra_models: Vec<(&str, ModelProvider)>) -> ResolvedConfig {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "builtin_tier1".to_string(),
+            ModelSpec {
+                provider: ModelProvider::BuiltinTier1,
+                base_url: None,
+                model: None,
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 1000,
+                max_tokens: None,
+                temperature: None,
+            },
+        );
+        for (alias, provider) in extra_models {
+            models.insert(
+                alias.to_string(),
+                ModelSpec {
+                    provider,
+                    base_url: Some("https://llm.example/v1".into()),
+                    model: Some("guard-v1".into()),
+                    api_key_env: None,
+                    arca_secret: None,
+                    command: Some("local-ner".into()),
+                    args: vec![],
+                    timeout_ms: 1000,
+                    max_tokens: None,
+                    temperature: None,
+                },
+            );
+        }
+        ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                guard: guard.into_iter().map(String::from).collect(),
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves { wave: waves },
+                outbound: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+        }
+    }
+
+    fn blk(id: &str, kind: BlockKind, model: &str) -> BlockConfig {
+        BlockConfig {
+            id: id.into(),
+            kind,
+            model: Some(model.into()),
+            prompt_file: None,
+            rules: vec![],
+            fail_closed: None,
+            threshold: None,
+        }
+    }
+
+    #[test]
+    fn flags_same_wave_extract_plus_remote_and_clears_when_isolated_to_wave2() {
+        let bad = mk_cfg(
+            vec![WaveConfig {
+                name: "wave1".into(),
+                blocks: vec![
+                    blk("pii", BlockKind::Extract, "builtin_tier1"),
+                    blk("inj", BlockKind::Decide, "remote_guard"),
+                ],
+            }],
+            vec!["cpf", "email"],
+            vec![("remote_guard", ModelProvider::OpenaiCompat)],
+        );
+        let d_bad = bad.privacy_diagnostics();
+        assert_eq!(d_bad.errors.len(), 1);
+        assert!(d_bad.errors[0].contains("wave1"));
+        assert!(d_bad.errors[0].contains("inj"));
+        assert!(d_bad.warnings.is_empty());
+
+        let good = mk_cfg(
+            vec![
+                WaveConfig {
+                    name: "wave1".into(),
+                    blocks: vec![blk("pii", BlockKind::Extract, "builtin_tier1")],
+                },
+                WaveConfig {
+                    name: "wave2".into(),
+                    blocks: vec![blk("inj", BlockKind::Decide, "remote_guard")],
+                },
+            ],
+            vec!["cpf", "email"],
+            vec![("remote_guard", ModelProvider::OpenaiCompat)],
+        );
+        let d_good = good.privacy_diagnostics();
+        assert!(d_good.errors.is_empty());
+        assert!(d_good.warnings.is_empty());
+    }
+
+    #[test]
+    fn warns_when_semantic_guard_categories_lack_tier2_extractor() {
+        let tier1_only = mk_cfg(
+            vec![WaveConfig {
+                name: "wave1".into(),
+                blocks: vec![blk("pii", BlockKind::Extract, "builtin_tier1")],
+            }],
+            vec!["cpf", "person_name", "health_condition"],
+            vec![],
+        );
+        let d1 = tier1_only.privacy_diagnostics();
+        assert!(d1.errors.is_empty());
+        assert_eq!(d1.warnings.len(), 1);
+        assert!(d1.warnings[0].contains("person_name"));
+        assert!(d1.warnings[0].contains("health_condition"));
+
+        let with_tier2 = mk_cfg(
+            vec![WaveConfig {
+                name: "wave1".into(),
+                blocks: vec![
+                    blk("pii_t1", BlockKind::Extract, "builtin_tier1"),
+                    blk("pii_t2", BlockKind::Extract, "zelo_local"),
+                ],
+            }],
+            vec!["cpf", "person_name", "health_condition"],
+            vec![("zelo_local", ModelProvider::LocalCmd)],
+        );
+        let d2 = with_tier2.privacy_diagnostics();
+        assert!(d2.errors.is_empty());
+        assert!(d2.warnings.is_empty());
+    }
 }
