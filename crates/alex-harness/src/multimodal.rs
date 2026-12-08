@@ -96,12 +96,23 @@ pub fn load_local_media_part(path: &Path, detail: Option<String>) -> Result<Cont
 
     match kind {
         MediaKind::Image { is_png: true, .. } => {
+            let bytes = crate::image_ops::normalize_png_to_rgb8(&bytes).unwrap_or(bytes);
             let (width, height) = png_dimensions(&bytes).unwrap_or((1024, 1024));
             let sha256 = format!("{:x}", Sha256::digest(&bytes));
             let data_url = format!("data:image/png;base64,{}", B64.encode(&bytes));
             Ok(ContentPart::ImagePng { data_url, sha256, width, height })
         }
         MediaKind::Image { mime, is_png: false } => {
+            // Normalize 1-channel grayscale or 4-channel CMYK JPEGs to lossless 3-channel RGB8 PNG
+            // so vision preprocessors expecting [1, 3, H, W] never crash with HTTP 500 broadcast errors.
+            if mime == "image/jpeg"
+                && let Some(rgb_png) = crate::image_ops::normalize_jpeg_to_rgb8_png_if_non_rgb(&bytes)
+            {
+                let (width, height) = png_dimensions(&rgb_png).unwrap_or((1024, 1024));
+                let sha256 = format!("{:x}", Sha256::digest(&rgb_png));
+                let data_url = format!("data:image/png;base64,{}", B64.encode(&rgb_png));
+                return Ok(ContentPart::ImagePng { data_url, sha256, width, height });
+            }
             let url = format!("data:{mime};base64,{}", B64.encode(&bytes));
             Ok(ContentPart::ImageUrl { url, detail })
         }
