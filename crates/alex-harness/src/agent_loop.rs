@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 
 use crate::compaction::compact_messages_tiered_async;
+use crate::dataguard_bridge::DataGuardSession;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
 use crate::plugins::{
@@ -863,6 +864,135 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
     let mut verifier = VerifierState::new(opts.verifier.clone());
     let mut turn_guard = TurnGuardState::default();
+
+    // Optional RFC 0003 DataGuard + System-1 Lego Pipeline (0 B overhead when .alex/ config absent!).
+    let mut dataguard = DataGuardSession::maybe_start(&opts.workspace).await?;
+    let dg_session_id = opts.run_id.clone();
+    let mut turn_tool_payloads: Vec<Value> = Vec::new();
+
+    if let Some(dg) = dataguard.as_mut() {
+        // Apply Inbound System-1 waves strictly to the latest User message (NEVER mutates H_0!).
+        if let Some(ChatMessage::User { parts }) = messages.last_mut() {
+            let mut combined_user_text = String::new();
+            for p in parts.iter() {
+                if let ContentPart::Text(t) = p {
+                    if !combined_user_text.is_empty() {
+                        combined_user_text.push('\n');
+                    }
+                    combined_user_text.push_str(t);
+                }
+            }
+            if !combined_user_text.is_empty() {
+                let in_resp = dg.inbound(&dg_session_id, &combined_user_text, None).await;
+                match in_resp {
+                    Ok(alex_protocol::dataguard::DataGuardRpcResponse::InboundResult {
+                        action,
+                        scrubbed_text,
+                        safe_reply,
+                        violation_code,
+                        reason,
+                        unlocked_tools,
+                        disclosed_cards,
+                        smart_hint,
+                        tag_count,
+                        wave_metrics,
+                        ..
+                    }) => {
+                        log.write_record(&json!({
+                            "type": "dataguard_inbound",
+                            "ts_utc_ms": utc_ms(),
+                            "action": action,
+                            "violation_code": violation_code,
+                            "tag_count": tag_count,
+                            "unlocked_tools": unlocked_tools,
+                            "wave_metrics": wave_metrics,
+                        }));
+                        if action != alex_protocol::dataguard::InboundAction::Allow {
+                            let short_circuit = safe_reply.unwrap_or_else(|| {
+                                format!(
+                                    "Request stopped by DataGuard/System-1 ({}: {}).",
+                                    violation_code.as_deref().unwrap_or("POLICY"),
+                                    reason.as_deref().unwrap_or("blocked")
+                                )
+                            });
+                            dg.close_session(&dg_session_id).await;
+                            let status_str = match action {
+                                alex_protocol::dataguard::InboundAction::Block => "dataguard_blocked",
+                                alex_protocol::dataguard::InboundAction::Escalate => "dataguard_escalated",
+                                alex_protocol::dataguard::InboundAction::Allow => "completed",
+                            };
+                            economics.finalize(&task_bench);
+                            return Ok(LoopOutcome {
+                                status: status_str.to_string(),
+                                turns: 0,
+                                peak_context_tokens: 0,
+                                final_answer: short_circuit,
+                                final_reasoning: None,
+                                usage: total_usage,
+                                orch,
+                                edit_stats,
+                                time_breakdown,
+                                incident_stats,
+                                recovery_stats,
+                                tool_stats,
+                                task_bench,
+                                economics,
+                                kv_thrash_turns: 0,
+                                visual_qc_passed: false,
+                                gate_checked: false,
+                                gate_blocks: 0,
+                                transport_retries: 0,
+                                media_degraded: false,
+                                turn_retries: turn_guard.stats,
+                                verifier_calls: 0,
+                                verifier_rejects: 0,
+                                verifier_status: verifier.status,
+                                verifier_prefill_tokens: 0,
+                                pngs_inspected: 0,
+                                turn_latencies: Vec::new(),
+                            });
+                        }
+                        let mut final_user_text = scrubbed_text;
+                        if let Some(tail) = alex_protocol::dataguard::format_turn_tail_injection(
+                            &unlocked_tools,
+                            &disclosed_cards,
+                            smart_hint.as_deref(),
+                        ) {
+                            final_user_text = format!("{tail}\n\n{final_user_text}");
+                        }
+                        let mut replaced = false;
+                        parts.retain_mut(|p| match p {
+                            ContentPart::Text(t) => {
+                                if !replaced {
+                                    *t = final_user_text.clone();
+                                    replaced = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => true,
+                        });
+                    }
+                    Ok(alex_protocol::dataguard::DataGuardRpcResponse::Error { message, .. }) => {
+                        if dg.fail_closed {
+                            dg.close_session(&dg_session_id).await;
+                            return Err(anyhow::anyhow!(
+                                "DataGuard inbound error (fail_closed=true): {message}"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if dg.fail_closed {
+                            dg.close_session(&dg_session_id).await;
+                            return Err(err.context("DataGuard inbound failed (fail_closed=true)"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let mut last_seen_digest = gate.initial_digest.digest.clone();
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
@@ -1474,6 +1604,20 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         };
 
+        let mut tool_calls = tool_calls;
+        if let Some(dg) = dataguard.as_mut() {
+            for tc in &mut tool_calls {
+                match dg.before_tool_call(&dg_session_id, &tc.name, &tc.arguments).await {
+                    Ok(updated) => tc.arguments = updated,
+                    Err(err) if dg.fail_closed => {
+                        dg.close_session(&dg_session_id).await;
+                        return Err(err.context("DataGuard before_tool_call failed (fail_closed=true)"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
         let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
@@ -1669,6 +1813,19 @@ pub(crate) fn run_loop_on_messages<'a>(
                 pending_media.extend(out.attached_media);
             }
             let mut tool_content = out.output;
+            if let Some(dg) = dataguard.as_mut() {
+                if let Ok(parsed_val) = serde_json::from_str::<Value>(tool_content.trim()) {
+                    turn_tool_payloads.push(parsed_val);
+                }
+                match dg.after_tool_result(&dg_session_id, &tc.name, &tool_content).await {
+                    Ok(scrubbed) => tool_content = scrubbed,
+                    Err(err) if dg.fail_closed => {
+                        dg.close_session(&dg_session_id).await;
+                        return Err(err.context("DataGuard after_tool_result failed (fail_closed=true)"));
+                    }
+                    Err(_) => {}
+                }
+            }
             if out.ok {
                 last_fail_sig = None;
                 consecutive_fail_streak = 0;
@@ -1796,6 +1953,80 @@ pub(crate) fn run_loop_on_messages<'a>(
         if turn == opts.max_turns {
             status = "max_turns_reached".to_string();
         }
+    }
+
+    // Optional RFC 0003 Outbound Post-Flight Wave (deterministic oracles + System-1 rewrite + unscrub).
+    if let Some(dg) = dataguard.as_mut() {
+        if !final_answer.is_empty() {
+            match dg
+                .outbound(&dg_session_id, &final_answer, None, turn_tool_payloads, true)
+                .await
+            {
+                Ok(alex_protocol::dataguard::DataGuardRpcResponse::OutboundResult {
+                    action,
+                    final_text,
+                    violation_code,
+                    reason,
+                    oracle_failures,
+                    unscrubbed,
+                    orphan_tags,
+                    wave_metrics,
+                }) => {
+                    log.write_record(&json!({
+                        "type": "dataguard_outbound",
+                        "ts_utc_ms": utc_ms(),
+                        "action": action,
+                        "violation_code": violation_code,
+                        "oracle_failures": oracle_failures,
+                        "unscrubbed": unscrubbed,
+                        "orphan_tags": orphan_tags,
+                        "wave_metrics": wave_metrics,
+                    }));
+                    match action {
+                        alex_protocol::dataguard::OutboundAction::Allow
+                        | alex_protocol::dataguard::OutboundAction::Rewrite => {
+                            final_answer = final_text;
+                        }
+                        alex_protocol::dataguard::OutboundAction::Block => {
+                            status = "dataguard_outbound_blocked".to_string();
+                            final_answer = format!(
+                                "Response blocked by DataGuard/System-1 post-flight gate ({}: {}).",
+                                violation_code.as_deref().unwrap_or("COMPLIANCE"),
+                                reason.as_deref().unwrap_or("policy violation")
+                            );
+                        }
+                        alex_protocol::dataguard::OutboundAction::Escalate => {
+                            status = "dataguard_outbound_escalated".to_string();
+                            final_answer = if final_text.is_empty() {
+                                format!(
+                                    "Escalated to human operator ({}: {}).",
+                                    violation_code.as_deref().unwrap_or("ESCALATE"),
+                                    reason.as_deref().unwrap_or("compliance escalation")
+                                )
+                            } else {
+                                final_text
+                            };
+                        }
+                    }
+                }
+                Ok(alex_protocol::dataguard::DataGuardRpcResponse::Error { message, .. }) => {
+                    if dg.fail_closed {
+                        dg.close_session(&dg_session_id).await;
+                        return Err(anyhow::anyhow!(
+                            "DataGuard outbound error (fail_closed=true): {message}"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    if dg.fail_closed {
+                        dg.close_session(&dg_session_id).await;
+                        return Err(err.context("DataGuard outbound failed (fail_closed=true)"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        dg.close_session(&dg_session_id).await;
     }
 
     recovery_stats.spiral_recoveries = turn_guard.stats.spiral_recoveries;

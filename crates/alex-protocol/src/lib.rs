@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod dataguard;
 pub mod deploy;
 #[cfg(feature = "io")]
 pub mod io;

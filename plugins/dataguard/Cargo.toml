@@ -1,0 +1,24 @@
+[package]
+name = "alex-dataguard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional RFC 0003 Alex plugin: invisible PII/secret DataGuard + composable System-1 Lego wave pipeline (0 B Core bloat)"
+
+[[bin]]
+name = "alex-dataguard"
+path = "src/main.rs"
+
+[dependencies]
+alex-protocol.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "io-std"] }
+regex = "1.13"
+ring = "0.17"
+unicode-normalization = "0.1"
+toml = "0.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"

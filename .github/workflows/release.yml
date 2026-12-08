@@ -108,20 +108,20 @@ jobs:
       # can `alex update` seamlessly; switch archives to Core-only `alex` in Phase 2.
       - name: Build release binaries (native)
         if: ${{ !matrix.musl }}
-        run: cargo build --release -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-agentd --bin alex-agentd
+        run: cargo build --release -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-agentd --bin alex-agentd
 
       - name: Build static musl release binaries (universal Linux container portability)
         if: matrix.musl
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-agentd --bin alex-agentd
+        run: cargo build --release --target x86_64-unknown-linux-musl -p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-serve --bin alex-serve -p alex-bridges --bin alex-bridges -p alex-voice-plugin --bin alex-voice -p alex-bench --bin alex-bench -p alex-workflow --bin alex-workflow -p alex-dataguard --bin alex-dataguard -p alex-agentd --bin alex-agentd
 
       - name: Smoke test built binaries
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             BIN_DIR="target/x86_64-unknown-linux-musl/release"
-            for bin in alex alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow; do
+            for bin in alex alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow alex-dataguard; do
               file "$BIN_DIR/$bin"
               ! ldd "$BIN_DIR/$bin" 2>&1 | grep -q 'libc\.so'
             done
@@ -130,7 +130,7 @@ jobs:
           fi
           "$BIN_DIR/alex" --version
           "$BIN_DIR/alex" --help >/dev/null
-          for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow; do
+          for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow alex-dataguard; do
             "$BIN_DIR/$plug" --alex-manifest >/dev/null
           done
 
@@ -144,14 +144,14 @@ jobs:
           if [ "$IS_MUSL" = "true" ]; then
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
               -C target/x86_64-unknown-linux-musl/release alex alex-agentd
-            for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow; do
+            for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow alex-dataguard; do
               cp "target/x86_64-unknown-linux-musl/release/${plug}" "dist/${plug}-${TARGET}"
             done
           else
             # RFC 0001 §9: never ship alex-bench in end-user alex tarballs (standalone optional dev/eval plugin only).
             tar -czf "dist/alex-${TAG}-${TARGET}.tar.gz" \
               -C target/release alex alex-agentd
-            for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow; do
+            for plug in alex-mcp alex-sandbox alex-serve alex-bridges alex-voice alex-bench alex-workflow alex-dataguard; do
               cp "target/release/${plug}" "dist/${plug}-${TARGET}"
             done
           fi
@@ -180,7 +180,7 @@ jobs:
           SIGNING_KEY_PEM: ${{ secrets.ALEX_PLUGIN_SIGNING_KEY_PEM }}
         run: |
           cd dist
-          sha256sum alex-*.tar.gz alex-mcp-* alex-sandbox-* alex-serve-* alex-bridges-* alex-voice-* alex-bench-* alex-workflow-* | sort -k2 > SHA256SUMS.txt
+          sha256sum alex-*.tar.gz alex-mcp-* alex-sandbox-* alex-serve-* alex-bridges-* alex-voice-* alex-bench-* alex-workflow-* alex-dataguard-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           python3 - "$TAG" <<'PY'
           import json, pathlib, sys
@@ -191,7 +191,7 @@ jobs:
               if len(parts) >= 2:
                   sums[parts[1].lstrip("*")] = parts[0]
           plugins = []
-          for name in ("mcp", "sandbox", "serve", "bridges", "voice", "bench", "workflow"):
+          for name in ("mcp", "sandbox", "serve", "bridges", "voice", "bench", "workflow", "dataguard"):
               prefix = f"alex-{name}-"
               for asset, sha in sorted(sums.items()):
                   if asset.startswith(prefix):
