@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 use alex_protocol::dataguard::{
-    DataGuardRpcRequest, DataGuardRpcResponse, InboundAction, OutboundAction,
+    DataGuardRpcRequest, DataGuardRpcResponse, ImageAttachment, InboundAction, OutboundAction,
 };
 use serde_json::{Value, json};
 
@@ -139,6 +139,7 @@ fn serve_rpc_live_stdio_session_e2e() {
         session_id: "s-live".into(),
         text: "CPF 529.982.247-25 tel (11) 98765-4321".into(),
         context: None,
+        images: Vec::new(),
     }) {
         DataGuardRpcResponse::InboundResult {
             action,
@@ -175,6 +176,7 @@ fn serve_rpc_live_stdio_session_e2e() {
         context: None,
         tool_payloads: vec![json!({"valor": 512.0})],
         unscrub_for_user: true,
+        images: Vec::new(),
     }) {
         DataGuardRpcResponse::OutboundResult {
             action,
@@ -204,4 +206,273 @@ fn serve_rpc_live_stdio_session_e2e() {
     let st = child.wait().unwrap();
     assert!(st.success());
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn vision_unscanned_fails_closed_and_wave1_tier2_scrubs_after_tool_result_e2e() {
+    let tmp = std::env::temp_dir().join(format!("alex-dg-omni-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".alex")).unwrap();
+
+    // Local mock model speaking JSON-span + verdict + vision!
+    let mock_py = tmp.join("mock_omni_guard.py");
+    fs::write(
+        &mock_py,
+        r#"#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+txt = req["text"]
+imgs = req.get("images", [])
+spans = []
+if "José Ávila" in txt:
+    spans.append({"type": "PER", "text": "José Ávila"})
+if "diabetes" in txt:
+    spans.append({"type": "MED", "text": "diabetes"})
+verdict = "ESCALATE" if (imgs and "URGENT_ID" in txt) else ("MASK" if spans else "OK")
+print(json.dumps({
+    "verdict": verdict,
+    "violation_code": "DOC_URGENCY" if verdict == "ESCALATE" else None,
+    "reason": "vision escalation" if verdict == "ESCALATE" else None,
+    "spans": spans
+}))
+"#,
+    )
+    .unwrap();
+
+    // 1. First test WITHOUT supports_vision = true: sending an image MUST fail closed with VISION_UNSCANNED!
+    fs::write(
+        tmp.join(".alex/dataguard.toml"),
+        "enabled = true\nfail_closed = true\nguard = [\"person_name\", \"health_condition\", \"cpf\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join(".alex/models.toml"),
+        format!(
+            r#"
+[models.local_omni]
+provider = "local_cmd"
+command = "python3"
+args = ["{}"]
+timeout_ms = 3000
+supports_vision = false
+[models.local_omni.label_map]
+PER = "person_name"
+MED = "health_condition"
+"#,
+            mock_py.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tmp.join(".alex/pipeline.toml"),
+        r#"
+enabled = true
+fail_closed = true
+
+[[inbound.wave]]
+name = "wave1"
+[[inbound.wave.blocks]]
+id = "t1"
+kind = "extract"
+model = "tier1_rust"
+[[inbound.wave.blocks]]
+id = "t2"
+kind = "extract"
+model = "local_omni"
+"#,
+    )
+    .unwrap();
+
+    let spawn_rpc = |dir: &std::path::Path| {
+        let mut child = Command::new(bin())
+            .args(["serve-rpc", "--dir", dir.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        (child, stdin, reader)
+    };
+
+    let sample_img = ImageAttachment {
+        mime_type: "image/png".into(),
+        data_base64: "iVBORw0KGgo=".into(),
+    };
+
+    {
+        let (mut child, mut stdin, mut reader) = spawn_rpc(&tmp);
+        let line = serde_json::to_string(&DataGuardRpcRequest::Inbound {
+            session_id: "v1".into(),
+            text: "Segue foto do documento".into(),
+            context: None,
+            images: vec![sample_img.clone()],
+        })
+        .unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        match serde_json::from_str::<DataGuardRpcResponse>(resp.trim()).unwrap() {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Block);
+                assert_eq!(violation_code.as_deref(), Some("VISION_UNSCANNED"));
+            }
+            other => panic!("expected VISION_UNSCANNED block, got {other:?}"),
+        }
+
+        // AfterToolResult MUST invoke Wave-1 Tier-2 extractor (`local_omni`) to scrub semantic PII!
+        let line2 = serde_json::to_string(&DataGuardRpcRequest::AfterToolResult {
+            session_id: "v1".into(),
+            tool_name: "crm.lookup".into(),
+            result_text: "Paciente José Ávila diagnosticado com diabetes.".into(),
+        })
+        .unwrap();
+        writeln!(stdin, "{line2}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp2 = String::new();
+        reader.read_line(&mut resp2).unwrap();
+        match serde_json::from_str::<DataGuardRpcResponse>(resp2.trim()).unwrap() {
+            DataGuardRpcResponse::ToolResult {
+                text,
+                modified,
+                blocked,
+                tag_count,
+                ..
+            } => {
+                assert!(!blocked);
+                assert!(modified);
+                assert_eq!(tag_count, 2);
+                assert!(!text.contains("José Ávila"));
+                assert!(!text.contains("diabetes"));
+            }
+            other => panic!("expected scrubbed ToolResult, got {other:?}"),
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    // 2. Now enable `supports_vision = true` on Wave-1 extractor -> image passes vision guard & triggers omni-modal verdict + span scrub!
+    fs::write(
+        tmp.join(".alex/models.toml"),
+        format!(
+            r#"
+[models.local_omni]
+provider = "local_cmd"
+command = "python3"
+args = ["{}"]
+timeout_ms = 3000
+supports_vision = true
+[models.local_omni.label_map]
+PER = "person_name"
+MED = "health_condition"
+"#,
+            mock_py.display()
+        ),
+    )
+    .unwrap();
+
+    {
+        let (mut child, mut stdin, mut reader) = spawn_rpc(&tmp);
+        let line = serde_json::to_string(&DataGuardRpcRequest::Inbound {
+            session_id: "v2".into(),
+            text: "URGENT_ID paciente José Ávila".into(),
+            context: None,
+            images: vec![sample_img],
+        })
+        .unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        match serde_json::from_str::<DataGuardRpcResponse>(resp.trim()).unwrap() {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                scrubbed_text,
+                violation_code,
+                tag_count,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("DOC_URGENCY"));
+                assert_eq!(tag_count, 1);
+                assert!(!scrubbed_text.contains("José Ávila"));
+            }
+            other => panic!("expected Escalate + scrubbed span, got {other:?}"),
+        }
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn templates_init_inspect_and_validate_all_eight_packs_cli_e2e() {
+    let list_out = Command::new(bin())
+        .args(["templates", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let templates: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(templates.len(), 8, "expected 8 built-in templates");
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("alex-dg-tpl-cli-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base_tmp);
+
+    for tpl in &templates {
+        let id = tpl["id"].as_str().unwrap();
+
+        // inspect-template --json works cleanly
+        let insp = Command::new(bin())
+            .args(["inspect-template", id, "--json"])
+            .output()
+            .unwrap();
+        assert!(insp.status.success(), "inspect-template failed for {id}");
+
+        // init scaffolds complete .alex/ pack
+        let dir = base_tmp.join(id);
+        let init = Command::new(bin())
+            .args([
+                "init",
+                id,
+                "--dir",
+                dir.to_str().unwrap(),
+                "--base-url",
+                "https://llm.automagik.si/v1",
+                "--locality",
+                "sovereign",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "init failed for {id}: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        // validate --json MUST return valid=true, errors=[], warnings=[]!
+        let val = Command::new(bin())
+            .args(["validate", "--dir", dir.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            val.status.success(),
+            "validate failed for {id}: {}",
+            String::from_utf8_lossy(&val.stderr)
+        );
+        let val_json: Value = serde_json::from_slice(&val.stdout).unwrap();
+        assert_eq!(val_json["valid"], true, "template {id} not valid: {val_json}");
+        assert_eq!(val_json["errors"].as_array().unwrap().len(), 0, "template {id} errors: {val_json}");
+        assert_eq!(val_json["warnings"].as_array().unwrap().len(), 0, "template {id} warnings: {val_json}");
+    }
+
+    let _ = fs::remove_dir_all(&base_tmp);
 }

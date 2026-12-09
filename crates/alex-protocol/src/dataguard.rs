@@ -10,6 +10,22 @@ use serde_json::Value;
 /// Current wire schema version for `alex-dataguard serve-rpc`.
 pub const DATAGUARD_RPC_VERSION: u16 = 1;
 
+/// Maximum decoded bytes allowed per inline image attachment (8 MiB).
+pub const MAX_IMAGE_DECODED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum inline image attachments allowed on a single guarded turn.
+pub const MAX_IMAGES_PER_TURN: usize = 4;
+
+/// Strict MIME type allowlist for multimodal guard inspection (inline base64 only — zero remote URLs / SSRF).
+pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+
+/// Inline base64 image attachment for multimodal guard / PII inspection (no remote `http(s)://` URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 /// Action emitted by the inbound System-1 pipeline before the Main Brain is invoked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +90,9 @@ pub enum DataGuardRpcRequest {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
+        /// Optional inline base64 image attachments for multimodal vision guards.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     /// Evaluate all configured `[[outbound.wave]]` blocks (deterministic oracles + compliance/rewrite + unscrub).
     Outbound {
@@ -87,6 +106,9 @@ pub enum DataGuardRpcRequest {
         /// Whether to restore scrubbed session tokens before returning `final_text` to the user.
         #[serde(default = "default_true")]
         unscrub_for_user: bool,
+        /// Optional inline base64 image attachments on outbound delivery.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     /// Inspect/optionally unscrub tool arguments before invoking a tool.
     /// Restores real values ONLY when `tool_name` is explicitly in `allow_unscrub_tools`.
@@ -232,15 +254,34 @@ mod tests {
             session_id: "sess-1".into(),
             text: "Oi".into(),
             context: Some("canal=whatsapp".into()),
+            images: vec![ImageAttachment {
+                mime_type: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+            }],
         };
         let wire = serde_json::to_string(&req).unwrap();
         let parsed: DataGuardRpcRequest = serde_json::from_str(&wire).unwrap();
         match parsed {
-            DataGuardRpcRequest::Inbound { session_id, text, context } => {
+            DataGuardRpcRequest::Inbound {
+                session_id,
+                text,
+                context,
+                images,
+            } => {
                 assert_eq!(session_id, "sess-1");
                 assert_eq!(text, "Oi");
                 assert_eq!(context.as_deref(), Some("canal=whatsapp"));
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].mime_type, "image/png");
             }
+            _ => panic!("wrong variant"),
+        }
+
+        // Backwards compatibility: omitting `images` deserializes cleanly to empty vec.
+        let legacy: DataGuardRpcRequest =
+            serde_json::from_str(r#"{"method":"inbound","session_id":"s2","text":"hello"}"#).unwrap();
+        match legacy {
+            DataGuardRpcRequest::Inbound { images, .. } => assert!(images.is_empty()),
             _ => panic!("wrong variant"),
         }
 

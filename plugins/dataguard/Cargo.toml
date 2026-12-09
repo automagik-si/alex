@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["process", "io-std"] }
 regex = "1.13"
+base64 = "0.22"
 ring = "0.17"
 unicode-normalization = "0.1"
 toml = "0.8"
