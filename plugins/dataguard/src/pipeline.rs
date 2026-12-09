@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use alex_protocol::dataguard::{
-    DataGuardRpcRequest, DataGuardRpcResponse, DisclosedCard, InboundAction, OutboundAction,
-    RedactionSummary, WaveMetric,
+    DataGuardRpcRequest, DataGuardRpcResponse, DisclosedCard, ImageAttachment, InboundAction,
+    OutboundAction, RedactionSummary, WaveMetric,
 };
 use anyhow::{Result, anyhow};
 use reqwest::Client;
@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::belt::Detection;
-use crate::clients::{BlockOutcome, build_http_client, run_block};
+use crate::clients::{BlockOutcome, build_http_client, run_block, validate_images};
 use crate::combine::combine;
 use crate::config::{BlockKind, ResolvedConfig};
 use crate::oracles::check_outbound_oracles;
@@ -111,41 +111,28 @@ impl PipelineEngine {
             }
             DataGuardRpcRequest::AfterToolResult {
                 session_id,
-                tool_name: _,
+                tool_name,
                 result_text,
             } => {
-                // Scrub tool results through inbound extract blocks (Tier-1 + optional Tier-2) before Main Brain sees them!
-                let guard = self.cfg.dataguard.canonical_guard_set();
-                let belt_dets = crate::belt::detect_filtered(
-                    &result_text,
-                    &guard,
-                    &self.cfg.dataguard.custom,
-                    self.cfg.dataguard.heuristic_names,
-                );
-                let combined = combine(Vec::new(), belt_dets);
-                let (scrubbed, recs) = self
-                    .with_session_vault(&session_id, |v| v.scrub_detections(&result_text, &combined))
-                    .await;
-                let modified = scrubbed != result_text;
-                DataGuardRpcResponse::ToolResult {
-                    text: scrubbed,
-                    modified,
-                    blocked: false,
-                    reason: None,
-                    tag_count: recs.len(),
-                }
+                self.eval_after_tool_result(&session_id, &tool_name, &result_text)
+                    .await
             }
             DataGuardRpcRequest::Inbound {
                 session_id,
                 text,
                 context,
-            } => self.eval_inbound(&session_id, &text, context.as_deref()).await,
+                images,
+            } => {
+                self.eval_inbound(&session_id, &text, context.as_deref(), &images)
+                    .await
+            }
             DataGuardRpcRequest::Outbound {
                 session_id,
                 draft,
                 context,
                 tool_payloads,
                 unscrub_for_user,
+                images,
             } => {
                 self.eval_outbound(
                     &session_id,
@@ -153,9 +140,142 @@ impl PipelineEngine {
                     context.as_deref(),
                     &tool_payloads,
                     unscrub_for_user,
+                    &images,
                 )
                 .await
             }
+        }
+    }
+
+    /// Scrub a tool result through Tier-1 AND any configured Wave-1 Tier-2 `extract` models
+    /// before feeding it into the Main Brain's context.
+    async fn eval_after_tool_result(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        result_text: &str,
+    ) -> DataGuardRpcResponse {
+        let guard = self.cfg.dataguard.canonical_guard_set();
+        let mut belt_dets = crate::belt::detect_filtered(
+            result_text,
+            &guard,
+            &self.cfg.dataguard.custom,
+            self.cfg.dataguard.heuristic_names,
+        );
+        let mut model_dets: Vec<Detection> = Vec::new();
+
+        // Run any configured Wave-1 Tier-2 `extract` blocks in parallel!
+        if let Some(wave1) = self.cfg.pipeline.inbound.wave.first() {
+            let mut join_set = JoinSet::new();
+            for blk in &wave1.blocks {
+                if blk.kind != BlockKind::Extract {
+                    continue;
+                }
+                let alias = blk
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "tier1_rust".to_string());
+                let Some(spec) = self.cfg.models.models.get(&alias) else {
+                    continue;
+                };
+                if spec.provider == crate::config::ModelProvider::BuiltinTier1 {
+                    continue;
+                }
+                let blk_cloned = blk.clone();
+                let cfg_arc = Arc::clone(&self.cfg);
+                let http_arc = Arc::clone(&self.http);
+                let txt = result_text.to_string();
+                let ctx = format!("tool_result:{tool_name}");
+                join_set.spawn(async move {
+                    let spec = cfg_arc.models.models.get(&alias).expect("verified present");
+                    let prompt_override =
+                        cfg_arc.block_prompts.get(&blk_cloned.id).map(String::as_str);
+                    let res = run_block(
+                        http_arc,
+                        &blk_cloned,
+                        spec,
+                        &cfg_arc.dataguard,
+                        "tool_result",
+                        &txt,
+                        Some(&ctx),
+                        prompt_override,
+                        &[],
+                    )
+                    .await;
+                    (blk_cloned, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((blk, Ok(BlockOutcome::Extract {
+                        detections,
+                        action,
+                        violation_code,
+                        reason,
+                        ..
+                    }))) => {
+                        model_dets.extend(detections);
+                        if action != InboundAction::Allow {
+                            let fail_closed = blk.fail_closed.unwrap_or(self.cfg.fail_closed());
+                            if fail_closed {
+                                return DataGuardRpcResponse::ToolResult {
+                                    text: String::new(),
+                                    modified: true,
+                                    blocked: true,
+                                    reason: Some(format!(
+                                        "tool_result blocked by `{}` ({:?}: {})",
+                                        blk.id,
+                                        violation_code.unwrap_or_else(|| format!("{action:?}")),
+                                        reason.unwrap_or_default()
+                                    )),
+                                    tag_count: 0,
+                                };
+                            }
+                        }
+                    }
+                    Ok((blk, Err(err))) => {
+                        let fail_closed = blk.fail_closed.unwrap_or(self.cfg.fail_closed());
+                        if fail_closed {
+                            return DataGuardRpcResponse::ToolResult {
+                                text: String::new(),
+                                modified: true,
+                                blocked: true,
+                                reason: Some(format!(
+                                    "Wave-1 Tier-2 extractor `{}` failed on tool_result (fail_closed=true): {err}",
+                                    blk.id
+                                )),
+                                tag_count: 0,
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        if self.cfg.fail_closed() {
+                            return DataGuardRpcResponse::ToolResult {
+                                text: String::new(),
+                                modified: true,
+                                blocked: true,
+                                reason: Some(format!("tool_result extractor panicked: {e}")),
+                                tag_count: 0,
+                            };
+                        }
+                    }
+                    Ok((_, Ok(_))) => {}
+                }
+            }
+        }
+
+        let combined = combine(model_dets, std::mem::take(&mut belt_dets));
+        let (scrubbed, recs) = self
+            .with_session_vault(session_id, |v| v.scrub_detections(result_text, &combined))
+            .await;
+        let modified = scrubbed != result_text;
+        DataGuardRpcResponse::ToolResult {
+            text: scrubbed,
+            modified,
+            blocked: false,
+            reason: None,
+            tag_count: recs.len(),
         }
     }
 
@@ -164,6 +284,7 @@ impl PipelineEngine {
         session_id: &str,
         raw_text: &str,
         context: Option<&str>,
+        images: &[ImageAttachment],
     ) -> DataGuardRpcResponse {
         let mut current_text = raw_text.to_string();
         let mut all_redactions: Vec<RedactionSummary> = Vec::new();
@@ -171,6 +292,60 @@ impl PipelineEngine {
         let mut card_ids: Vec<String> = Vec::new();
         let mut hints: Vec<String> = Vec::new();
         let mut metrics: Vec<WaveMetric> = Vec::new();
+
+        // CRITICAL multimodal fail-closed checks:
+        // 1. Validate MIME allowlist, base64 integrity, decoded size <= 8 MiB, count <= 4 (zero SSRF).
+        // 2. If images are present and NO active Wave-1 extract/decide block has `supports_vision = true`,
+        //    fail closed (`VISION_UNSCANNED`) rather than letting unscanned document/ID images bypass DataGuard!
+        if !images.is_empty() {
+            if let Err(err) = validate_images(images) {
+                return DataGuardRpcResponse::InboundResult {
+                    action: InboundAction::Block,
+                    scrubbed_text: String::new(),
+                    safe_reply: None,
+                    violation_code: Some("INVALID_IMAGE_ATTACHMENT".into()),
+                    reason: Some(err.to_string()),
+                    unlocked_tools,
+                    disclosed_cards: Vec::new(),
+                    smart_hint: None,
+                    tag_count: 0,
+                    redactions: all_redactions,
+                    wave_metrics: metrics,
+                };
+            }
+            let wave1_supports_vision = self
+                .cfg
+                .pipeline
+                .inbound
+                .wave
+                .first()
+                .is_some_and(|w| {
+                    w.blocks.iter().any(|b| {
+                        matches!(b.kind, BlockKind::Extract | BlockKind::Decide)
+                            && b.model
+                                .as_deref()
+                                .and_then(|alias| self.cfg.models.models.get(alias))
+                                .is_some_and(|spec| spec.supports_vision)
+                    })
+                });
+            if !wave1_supports_vision && self.cfg.fail_closed() {
+                return DataGuardRpcResponse::InboundResult {
+                    action: InboundAction::Block,
+                    scrubbed_text: String::new(),
+                    safe_reply: None,
+                    violation_code: Some("VISION_UNSCANNED".into()),
+                    reason: Some(
+                        "inbound turn includes image attachment(s) but no active Wave-1 extract/decide model has supports_vision = true (fail_closed=true)".into(),
+                    ),
+                    unlocked_tools,
+                    disclosed_cards: Vec::new(),
+                    smart_hint: None,
+                    tag_count: 0,
+                    redactions: all_redactions,
+                    wave_metrics: metrics,
+                };
+            }
+        }
 
         for wave in &self.cfg.pipeline.inbound.wave {
             let mut join_set = JoinSet::new();
@@ -183,6 +358,7 @@ impl PipelineEngine {
                 let http_arc = Arc::clone(&self.http);
                 let txt = snapshot_text.clone();
                 let ctx = context.map(String::from);
+                let imgs = images.to_vec();
 
                 join_set.spawn(async move {
                     let t0 = Instant::now();
@@ -209,6 +385,7 @@ impl PipelineEngine {
                         &txt,
                         ctx.as_deref(),
                         prompt_override,
+                        &imgs,
                     )
                     .await;
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -272,7 +449,13 @@ impl PipelineEngine {
                             };
                         }
                     }
-                    Ok(BlockOutcome::Extract { detections }) => {
+                    Ok(BlockOutcome::Extract {
+                        detections,
+                        action,
+                        violation_code,
+                        reason,
+                        safe_reply,
+                    }) => {
                         let count = detections.len();
                         let is_tier1 = blk.model.as_deref() == Some("tier1_rust");
                         if is_tier1 {
@@ -280,12 +463,27 @@ impl PipelineEngine {
                         } else {
                             wave_model_dets.extend(detections);
                         }
+                        if let Some(sr) = safe_reply {
+                            wave_safe_reply = Some(sr);
+                        }
+                        if action == InboundAction::Block
+                            || (action == InboundAction::Escalate
+                                && wave_action == InboundAction::Allow)
+                        {
+                            wave_action = action;
+                            wave_code = violation_code;
+                            wave_reason = reason;
+                        }
                         metrics.push(WaveMetric {
                             wave: wave_name,
                             block_id: blk.id,
                             kind: "extract".into(),
                             elapsed_ms,
-                            outcome: format!("spans={count}"),
+                            outcome: if action != InboundAction::Allow {
+                                format!("spans={count}|{action:?}").to_ascii_lowercase()
+                            } else {
+                                format!("spans={count}")
+                            },
                         });
                     }
                     Ok(BlockOutcome::Decide {
@@ -410,6 +608,7 @@ impl PipelineEngine {
         context: Option<&str>,
         tool_payloads: &[Value],
         unscrub_for_user: bool,
+        images: &[ImageAttachment],
     ) -> DataGuardRpcResponse {
         let mut current_draft = draft.to_string();
         let mut final_action = OutboundAction::Allow;
@@ -417,6 +616,44 @@ impl PipelineEngine {
         let mut reason: Option<String> = None;
         let mut oracle_failures: Vec<String> = Vec::new();
         let mut metrics: Vec<WaveMetric> = Vec::new();
+
+        if !images.is_empty() {
+            if let Err(err) = validate_images(images) {
+                return DataGuardRpcResponse::OutboundResult {
+                    action: OutboundAction::Block,
+                    final_text: String::new(),
+                    violation_code: Some("INVALID_IMAGE_ATTACHMENT".into()),
+                    reason: Some(err.to_string()),
+                    oracle_failures,
+                    unscrubbed: false,
+                    orphan_tags: Vec::new(),
+                    wave_metrics: metrics,
+                };
+            }
+            let outbound_supports_vision = self.cfg.pipeline.outbound.wave.iter().any(|w| {
+                w.blocks.iter().any(|b| {
+                    b.kind != BlockKind::Oracle
+                        && b.model
+                            .as_deref()
+                            .and_then(|alias| self.cfg.models.models.get(alias))
+                            .is_some_and(|spec| spec.supports_vision)
+                })
+            });
+            if !outbound_supports_vision && self.cfg.fail_closed() {
+                return DataGuardRpcResponse::OutboundResult {
+                    action: OutboundAction::Block,
+                    final_text: String::new(),
+                    violation_code: Some("VISION_UNSCANNED".into()),
+                    reason: Some(
+                        "outbound delivery includes image attachment(s) but no outbound guard model has supports_vision = true (fail_closed=true)".into(),
+                    ),
+                    oracle_failures,
+                    unscrubbed: false,
+                    orphan_tags: Vec::new(),
+                    wave_metrics: metrics,
+                };
+            }
+        }
 
         for wave in &self.cfg.pipeline.outbound.wave {
             let mut join_set = JoinSet::new();
@@ -430,6 +667,7 @@ impl PipelineEngine {
                 let txt = snapshot_draft.clone();
                 let ctx = context.map(String::from);
                 let payloads = tool_payloads.to_vec();
+                let imgs = images.to_vec();
 
                 join_set.spawn(async move {
                     let t0 = Instant::now();
@@ -464,6 +702,7 @@ impl PipelineEngine {
                         &txt,
                         ctx.as_deref(),
                         prompt_override,
+                        &imgs,
                     )
                     .await
                     .map(Ok);
