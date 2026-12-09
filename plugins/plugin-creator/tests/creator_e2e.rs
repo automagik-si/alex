@@ -302,3 +302,73 @@ export default async function run(args, ctx) {
     let rep4 = verify_tool_source("tools/demo_get.js", &drafted, &VerifyOptions::default()).await.unwrap();
     assert!(rep4.passed, "draft_tool_source output must pass all 5 gates: {:?}", rep4.checks);
 }
+
+#[tokio::test]
+async fn load_preserves_sibling_top_level_scalars_and_plugin_tables_in_alex_lock() {
+    let dir = unique_tmp("creator-lock-preserve");
+    let alex_dir = dir.join(".alex");
+    let tools_dir = dir.join("tools");
+    fs::create_dir_all(&alex_dir).unwrap();
+    fs::create_dir_all(&tools_dir).unwrap();
+
+    // Seed an existing `.alex/alex.lock` with sibling specialist/plugin sections & scalars!
+    let existing_lock = r#"
+template = "specialist-template@v1"
+channel = "security"
+prompt_abi = 1
+generation = 4
+
+[core]
+version = "0.5.0"
+sha256 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[dataguard]
+binary = "alex-dataguard"
+sha256 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[simworld]
+holdout_sha256 = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+"#;
+    fs::write(alex_dir.join("alex.lock"), existing_lock).unwrap();
+
+    let proof_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools-js/examples/lookup_postal_code.js");
+    let dest = tools_dir.join("lookup_postal_code.js");
+    fs::copy(&proof_src, &dest).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-plugin-creator");
+    let out = Command::new(bin)
+        .args(["load", dest.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run load");
+    assert!(
+        out.status.success(),
+        "load failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let updated_raw = fs::read_to_string(alex_dir.join("alex.lock")).unwrap();
+    let updated: toml::Value = toml::from_str(&updated_raw).unwrap();
+    assert_eq!(updated["template"].as_str(), Some("specialist-template@v1"));
+    assert_eq!(updated["generation"].as_integer(), Some(5));
+    assert_eq!(updated["core"]["version"].as_str(), Some("0.5.0"));
+    assert_eq!(
+        updated["dataguard"]["sha256"].as_str(),
+        Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        updated["simworld"]["holdout_sha256"].as_str(),
+        Some("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert!(
+        is_valid_prefixed_sha256(
+            updated["tools"]["lookup_postal_code"]["sha256"].as_str().unwrap()
+        )
+    );
+
+    // Production runtime loads cleanly against the merged multi-section lockfile!
+    let reg = ToolRegistry::load(&dir, true).unwrap();
+    assert!(reg.get("lookup_postal_code").is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}

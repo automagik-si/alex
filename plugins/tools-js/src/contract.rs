@@ -462,23 +462,39 @@ pub struct LockedToolEntry {
 }
 
 /// `.alex/alex.lock` lockfile following the 5-entry Corpo Leve Specialist Template contract.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Preserves all sibling top-level keys and tables (`[dataguard]`, `[simworld]`, `[core]`,
+/// `template`, etc.) losslessly when updating `[tools]` / `generation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlexLockfile {
+    #[serde(default = "default_lock_channel")]
     pub channel: String,
+    #[serde(default = "default_lock_prompt_abi")]
     pub prompt_abi: u32,
     #[serde(default)]
     pub generation: u64,
     #[serde(default)]
     pub tools: BTreeMap<String, LockedToolEntry>,
+    /// Preserved sibling top-level keys and plugin tables (never clobbered by `tools-js` / `plugin-creator`).
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+fn default_lock_channel() -> String {
+    "security".into()
+}
+
+fn default_lock_prompt_abi() -> u32 {
+    PROMPT_ABI_V1
 }
 
 impl Default for AlexLockfile {
     fn default() -> Self {
         Self {
-            channel: "security".into(),
-            prompt_abi: PROMPT_ABI_V1,
+            channel: default_lock_channel(),
+            prompt_abi: default_lock_prompt_abi(),
             generation: 0,
             tools: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -516,14 +532,40 @@ impl AlexLockfile {
         Ok(())
     }
 
-    /// Write `.alex/alex.lock` atomically (temp file + rename).
+    /// Write `.alex/alex.lock` atomically (temp file + rename), ordering all scalar keys before
+    /// tables so TOML serialization never triggers `ValueAfterTable` while preserving all sibling
+    /// sections (`[dataguard]`, `[simworld]`, `[core]`, `template`, etc.) losslessly.
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).context("serializing alex.lock")?;
+        let mut root = toml::map::Map::new();
+        // 1. Top-level scalar fields first
+        root.insert("channel".into(), toml::Value::String(self.channel.clone()));
+        root.insert("prompt_abi".into(), toml::Value::Integer(self.prompt_abi as i64));
+        root.insert("generation".into(), toml::Value::Integer(self.generation as i64));
+        for (k, v) in &self.extra {
+            if !matches!(v, toml::Value::Table(_)) && !matches!(k.as_str(), "channel" | "prompt_abi" | "generation" | "tools") {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+        // 2. Preserved sibling tables
+        for (k, v) in &self.extra {
+            if matches!(v, toml::Value::Table(_)) && k != "tools" {
+                root.insert(k.clone(), v.clone());
+            }
+        }
+        // 3. Managed `[tools.*]` table
+        if !self.tools.is_empty() {
+            let tools_val = toml::Value::try_from(&self.tools)
+                .context("converting locked tools map to TOML")?;
+            root.insert("tools".into(), tools_val);
+        }
+
+        let body = toml::to_string_pretty(&toml::Value::Table(root))
+            .context("serializing alex.lock")?;
         let tmp = path.with_extension(format!("lock.tmp.{}", std::process::id()));
         {
             let mut f = OpenOptions::new()
