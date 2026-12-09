@@ -243,6 +243,7 @@ dependencies = [
  "alex-harness",
  "alex-protocol",
  "alex-tui",
+ "alex-voice",
  "anyhow",
  "base64 0.22.1",
  "futures-util",

@@ -17,6 +17,7 @@ path = "src/main.rs"
 alex-harness = { path = "../../crates/alex-harness" }
 alex-agentd = { path = "../../crates/alex-agentd" }
 alex-tui = { path = "../../crates/alex-tui" }
+alex-voice = { path = "../../crates/alex-voice" }
 alex-protocol.workspace = true
 anyhow.workspace = true
 serde.workspace = true
