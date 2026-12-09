@@ -667,7 +667,7 @@ async fn run(cfg: Config, mut cmd_rx: mpsc::Receiver<Command>, out: mpsc::Sender
     // Trust roots are needed only for TLS; a plain ws:// endpoint (the loopback mock in
     // tests) never reads the system store. wss:// keeps full certificate verification.
     let connector = if cfg.url.starts_with("wss://") {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::alex_llm::install_pq_provider();
         match tls_connector(cfg.ca_file.as_deref()) {
             Ok(c) => Some(c),
             Err(e) => {

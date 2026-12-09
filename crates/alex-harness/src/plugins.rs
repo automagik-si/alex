@@ -17,7 +17,7 @@ use std::time::Duration;
 use alex_agentd::alex_llm::build_alex_http_client;
 use alex_agentd::auth::{alex_home_dir, is_plugins_locked};
 use anyhow::{Context, Result, anyhow, bail};
-use ring::signature::{ED25519, UnparsedPublicKey};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -734,8 +734,8 @@ pub async fn run_plugin_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::rand::SystemRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

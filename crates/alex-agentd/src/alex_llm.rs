@@ -35,9 +35,42 @@ use crate::backend::{Cap, Capabilities, Command, Evidence, Flags, Output, Sessio
 use crate::context::Turn;
 use crate::media::StoredPng;
 
-/// Install the ring rustls CryptoProvider once (idempotent; safe for WS + HTTPS clients).
+/// Install the post-quantum `aws-lc-rs` rustls `CryptoProvider` once at process startup
+/// (idempotent; safe for WS + HTTPS clients) and assert that `X25519MLKEM768` (`0x11EC`)
+/// is the highest-priority key exchange group.
+pub fn install_pq_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let installed = rustls::crypto::CryptoProvider::get_default()
+        .expect("rustls default CryptoProvider must be installed");
+    assert_eq!(
+        installed.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "rustls default CryptoProvider must prioritize X25519MLKEM768 (0x11EC) over classical key exchange"
+    );
+}
+
+/// Alias for [`install_pq_provider`] preserved for internal callers.
 pub fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
+}
+
+/// Build a strict PQ-only `CryptoProvider` (`X25519MLKEM768` only, zero classical fallback)
+/// for internal `Alex <-> Arca` transport links (Lab Job 44 §2.5).
+pub fn pq_only_crypto_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+}
+
+/// Returns `true` when `group` provides post-quantum (ML-KEM or hybrid ML-KEM) key exchange.
+pub fn is_pq_kx_group(group: rustls::NamedGroup) -> bool {
+    matches!(
+        group,
+        rustls::NamedGroup::X25519MLKEM768
+            | rustls::NamedGroup::secp256r1MLKEM768
+            | rustls::NamedGroup::MLKEM768
+            | rustls::NamedGroup::MLKEM1024
+    )
 }
 
 /// Build a universal `rustls::RootCertStore` combining embedded Mozilla WebPKI roots (so slim
@@ -51,9 +84,10 @@ pub fn build_root_cert_store() -> rustls::RootCertStore {
     roots
 }
 
-/// Build an HTTPS-ready `reqwest::Client` backed by `ring` + bundled WebPKI & native roots.
+/// Build an HTTPS-ready `reqwest::Client` backed by `aws-lc-rs` PQ TLS 1.3 (`X25519MLKEM768`
+/// preferred) + bundled WebPKI & native roots.
 pub fn build_alex_http_client(connect_timeout: Duration, read_timeout: Duration) -> Result<reqwest::Client> {
-    ensure_rustls_provider();
+    install_pq_provider();
     let mut tls = rustls::ClientConfig::builder()
         .with_root_certificates(build_root_cert_store())
         .with_no_client_auth();
@@ -3275,5 +3309,22 @@ mod tests {
         assert_eq!(gh.x_alex_replica.as_deref(), Some("pro6000-br1"));
         assert_eq!(gh.x_alex_render.as_deref(), Some("messages-custom"));
         assert_eq!(gh.x_alex_effort_applied.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn pq_provider_prioritizes_x25519mlkem768_and_pq_only_forbids_classical_fallback() {
+        install_pq_provider();
+        let default = rustls::crypto::CryptoProvider::get_default().expect("default installed");
+        assert_eq!(
+            default.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(is_pq_kx_group(rustls::NamedGroup::X25519MLKEM768));
+        assert!(is_pq_kx_group(rustls::NamedGroup::MLKEM1024));
+        assert!(!is_pq_kx_group(rustls::NamedGroup::X25519));
+
+        let pq_only = pq_only_crypto_provider();
+        assert_eq!(pq_only.kx_groups.len(), 1);
+        assert_eq!(pq_only.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }

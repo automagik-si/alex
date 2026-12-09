@@ -1,6 +1,6 @@
 //! Deterministic HMAC-SHA256 tagging, readable token mode, and tolerant unscrubbing.
 //!
-//! Adapted under Apache-2.0 from `sigil-pii-core/src/tag.rs` using `ring::hmac::HMAC_SHA256`
+//! Adapted under Apache-2.0 from `sigil-pii-core/src/tag.rs` using `aws_lc_rs::hmac::HMAC_SHA256`
 //! (zero extra crypto crates, 100% static musl clean):
 //! - `TokenStyle::Hmac`: `[PII_<CAT>_<12hex>]` keyed by per-session CSPRNG pepper
 //! - `TokenStyle::Tokens`: `[<CAT>_1]`, `[<CAT>_2]` consistent within session
@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use regex::Regex;
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 

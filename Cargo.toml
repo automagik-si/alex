@@ -34,6 +34,6 @@ tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "net", "io-
 anyhow = "1"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"

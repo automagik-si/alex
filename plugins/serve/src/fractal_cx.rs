@@ -198,9 +198,21 @@ pub enum ArcaStreamEvent {
 
 impl ArcaMicroVmClient {
     pub fn new(endpoint: &str, token: String, timeout: Duration) -> Result<Self> {
+        Self::new_with_pq_only(endpoint, token, timeout, env_arca_pq_only())
+    }
+
+    /// Construct an Arca microVM client with an explicit post-quantum-only TLS policy.
+    /// When `pq_only` is `true`, HTTPS connections offer ONLY `X25519MLKEM768` (`0x11EC`)
+    /// with zero classical fallback (Lab Job 44 §2.5).
+    pub fn new_with_pq_only(
+        endpoint: &str,
+        token: String,
+        timeout: Duration,
+        pq_only: bool,
+    ) -> Result<Self> {
         let transport = ArcaTransport::parse(endpoint)?;
         let https_client = match &transport {
-            ArcaTransport::Https { .. } => Some(build_tls_client(timeout)?),
+            ArcaTransport::Https { .. } => Some(build_tls_client(timeout, pq_only)?),
             _ => None,
         };
         Ok(Self {
@@ -819,8 +831,24 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     out
 }
 
-fn build_tls_client(timeout: Duration) -> Result<reqwest::Client> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+fn env_arca_pq_only() -> bool {
+    matches!(
+        std::env::var("ALEX_ARCA_PQ_ONLY")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn build_tls_client(timeout: Duration, pq_only: bool) -> Result<reqwest::Client> {
+    alex_agentd::alex_llm::install_pq_provider();
+    let provider = if pq_only {
+        Arc::new(alex_agentd::alex_llm::pq_only_crypto_provider())
+    } else {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    };
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("configuring TLS protocol versions")?

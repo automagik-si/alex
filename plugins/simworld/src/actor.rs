@@ -297,8 +297,22 @@ fn resolve_actor_secret(actor: &ActorConfig) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Install the post-quantum `aws-lc-rs` rustls provider once and assert `X25519MLKEM768` (`0x11EC`)
+/// is preferred first.
+pub fn install_pq_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let installed = rustls::crypto::CryptoProvider::get_default()
+        .expect("rustls default CryptoProvider must be installed");
+    assert_eq!(
+        installed.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "alex-simworld rustls provider must prioritize X25519MLKEM768 (0x11EC)"
+    );
+}
+
 fn build_http_client(timeout_ms: u64) -> Result<reqwest::Client> {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    install_pq_provider();
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("failed configuring TLS protocol versions")?

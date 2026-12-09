@@ -29,6 +29,7 @@ use crate::search::{DEFAULT_SEARCH_LIMIT, ToolCatalogCache, parse_tool_ref, sear
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    alex_agentd::alex_llm::install_pq_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") | Some("help") => {
