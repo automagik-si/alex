@@ -1,0 +1,31 @@
+[package]
+name = "alex-expert"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional Alex Tier 0 NVFP4 MoE expert splice plugin: canonical dual-PQC signed releases, OCI directory layout, copy-on-write shard splicing, and fail-closed anti-rollback anchor (0 B Core bloat)"
+
+[lib]
+name = "alex_expert"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-expert"
+path = "src/main.rs"
+
+[dependencies]
+alex-vault = { path = "../vault" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+sha2 = "0.10"
+sha3 = "0.10"
+memmap2 = "0.9"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+proptest = "1"
