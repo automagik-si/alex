@@ -612,12 +612,9 @@ pub fn evolution_init_gen(args: InitGenArgs<'_>) -> Result<(std::path::PathBuf, 
         let bm_bytes = fs::read(bm_path).with_context(|| {
             format!("failed reading business metrics `{}`", bm_path.display())
         })?;
-        let mut bm: BusinessMetricsRatchet = serde_json::from_slice(&bm_bytes).with_context(|| {
+        let bm: BusinessMetricsRatchet = serde_json::from_slice(&bm_bytes).with_context(|| {
             format!("failed parsing business metrics `{}`", bm_path.display())
         })?;
-        if bm.bench_receipt_sha256.is_none() {
-            bm.bench_receipt_sha256 = Some(sha256_bytes_ref(&bm_bytes));
-        }
         if let Err(errs) = bm.validate() {
             bail!("invalid business metrics `{}`: {}", bm_path.display(), errs.join("; "));
         }
@@ -691,7 +688,16 @@ pub fn evolution_promote(
             gen_bundle.shadow_proof.compliance_regressions
         );
     }
-    let effective_bench_receipt = match &gen_bundle.shadow_proof.business_metrics {
+    let active_path = evo_dir.join("active.json");
+    let active_prev = if active_path.is_file() {
+        let raw = fs::read_to_string(&active_path)?;
+        let prev: EvolutionActive = serde_json::from_str(&raw)?;
+        Some(prev)
+    } else {
+        None
+    };
+
+    match &gen_bundle.shadow_proof.business_metrics {
         Some(bm) => {
             if let Err(reasons) = bm.check_non_regression() {
                 bail!(
@@ -699,24 +705,76 @@ pub fn evolution_promote(
                     reasons.join("; ")
                 );
             }
-            bench_receipt_sha256.or_else(|| bm.bench_receipt_sha256.clone())
+            if let (Some(explicit), Some(embedded)) =
+                (&bench_receipt_sha256, &bm.bench_receipt_sha256)
+                && explicit != embedded
+            {
+                bail!(
+                    "cannot promote `{to_gen}`: --bench-receipt `{explicit}` does not match business_metrics.bench_receipt_sha256 `{embedded}`"
+                );
+            }
+            // Bind the ratchet baseline to the generation actually being replaced so a stale
+            // sibling benchmarked against an older parent cannot overwrite a higher-converting winner.
+            if let Some(prev) = &active_prev
+                && prev.gen_id != to_gen
+            {
+                if gen_bundle.parent_gen_id.as_deref() != Some(prev.gen_id.as_str()) {
+                    bail!(
+                        "cannot promote `{to_gen}`: business-metrics ratchet requires parent_gen_id `{}` matching active generation `{}` (found `{:?}`)",
+                        prev.gen_id,
+                        prev.gen_id,
+                        gen_bundle.parent_gen_id
+                    );
+                }
+                let prev_gen_path = evo_dir.join(format!("{}.json", prev.gen_id));
+                if prev_gen_path.is_file() {
+                    let prev_bundle: EvolutionGeneration = serde_json::from_slice(
+                        &fs::read(&prev_gen_path).with_context(|| {
+                            format!(
+                                "failed reading active generation `{}`",
+                                prev_gen_path.display()
+                            )
+                        })?,
+                    )?;
+                    if let Some(prev_bm) = &prev_bundle.shadow_proof.business_metrics {
+                        for (metric_name, prev_m) in &prev_bm.funnel_metrics {
+                            let Some(cand_m) = bm.funnel_metrics.get(metric_name) else {
+                                bail!(
+                                    "cannot promote `{to_gen}`: missing active funnel metric `{metric_name}` required by `{}`",
+                                    prev.gen_id
+                                );
+                            };
+                            let chain_check = alex_protocol::evolution::FunnelMetricDelta {
+                                baseline: prev_m.candidate,
+                                candidate: cand_m.candidate,
+                                direction: prev_m.direction,
+                                max_regression: cand_m.max_regression,
+                            };
+                            if chain_check.regressed() {
+                                bail!(
+                                    "cannot promote `{to_gen}`: funnel metric `{metric_name}` regressed vs active `{}` ({} -> {}, max_regression={})",
+                                    prev.gen_id,
+                                    prev_m.candidate,
+                                    cand_m.candidate,
+                                    cand_m.max_regression
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
         None if require_business_ratchet => {
             bail!(
                 "cannot promote `{to_gen}`: --require-business-ratchet is set but shadow_proof.business_metrics is missing"
             );
         }
-        None => bench_receipt_sha256,
-    };
+        None => {}
+    }
 
-    let active_path = evo_dir.join("active.json");
-    let prev_gen = if active_path.is_file() {
-        let raw = fs::read_to_string(&active_path)?;
-        let prev: EvolutionActive = serde_json::from_str(&raw)?;
-        Some(prev.gen_id)
-    } else {
-        gen_bundle.parent_gen_id.clone()
-    };
+    let prev_gen = active_prev
+        .map(|p| p.gen_id)
+        .or_else(|| gen_bundle.parent_gen_id.clone());
     let from_gen = prev_gen.clone().unwrap_or_else(|| "gen-0000".into());
 
     let now = now_rfc3339();
@@ -734,7 +792,7 @@ pub fn evolution_promote(
         started_at: now.clone(),
         expires_at,
         promoted_by,
-        bench_receipt_sha256: effective_bench_receipt,
+        bench_receipt_sha256,
         failure_code: FailureTaxonomyCode::None,
     };
     if let Err(errs) = transition.validate() {

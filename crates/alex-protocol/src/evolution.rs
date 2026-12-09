@@ -300,9 +300,17 @@ impl FunnelMetricDelta {
         }
     }
 
-    /// True when the candidate regressed strictly beyond `max_regression`.
+    /// True when the candidate regressed strictly beyond `max_regression` (with IEEE-754
+    /// roundoff tolerance at exact decimal boundaries like `0.410 - 0.435` vs `0.025`).
     pub fn regressed(&self) -> bool {
-        self.improvement() < -self.max_regression
+        let scale = self
+            .baseline
+            .abs()
+            .max(self.candidate.abs())
+            .max(self.max_regression.abs())
+            .max(1.0);
+        let eps = 64.0 * f64::EPSILON * scale;
+        self.improvement() + self.max_regression < -eps
     }
 }
 
@@ -983,5 +991,24 @@ mod tests {
             .candidate = 1630.0;
         within_tol.validate().unwrap();
         within_tol.check_non_regression().unwrap();
+
+        // Exact decimal tolerance boundary (0.435 -> 0.410, max_regression=0.025) must not
+        // spuriously fail due to IEEE-754 roundoff (-0.025000000000000022).
+        let exact_boundary = BusinessMetricsRatchet {
+            conversion_delta_pp: 0.0,
+            no_sell_regression: true,
+            funnel_metrics: BTreeMap::from([(
+                "quote_rate".into(),
+                FunnelMetricDelta {
+                    baseline: 0.435,
+                    candidate: 0.410,
+                    direction: MetricDirection::HigherIsBetter,
+                    max_regression: 0.025,
+                },
+            )]),
+            bench_receipt_sha256: None,
+        };
+        exact_boundary.validate().unwrap();
+        exact_boundary.check_non_regression().unwrap();
     }
 }
