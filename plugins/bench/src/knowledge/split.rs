@@ -265,9 +265,15 @@ pub fn locomo_cluster_id(sample_id: &str) -> Result<String> {
     require_public_cluster(sample_id)
 }
 
-/// Compute the deterministic `cluster_map_sha256` over a sorted map of `item_id -> cluster_id`.
-pub fn compute_cluster_map_sha256(cluster_map: &BTreeMap<String, String>) -> Result<String> {
-    let json = serde_json::to_string(cluster_map)?;
+/// Compute the deterministic `cluster_map_sha256` matching `khal-os/brain`'s `selectPublicSplit`
+/// (`src/lib/bench/public-split.ts`): `sha256(JSON.stringify([[unit_id, cluster, split], ...]))`
+/// in unit order.
+pub fn compute_cluster_map_sha256(clusters: &[(&str, &str, KnowledgeSplit)]) -> Result<String> {
+    let rows: Vec<(&str, &str, &str)> = clusters
+        .iter()
+        .map(|(id, cluster, split)| (*id, *cluster, split.as_str()))
+        .collect();
+    let json = serde_json::to_string(&rows)?;
     Ok(sha256_hex(json.as_bytes()))
 }
 
@@ -435,7 +441,6 @@ pub fn build_longmemeval_splits(
 
     // Compute cluster_id = sha256(JSON(sorted question_ids in component)).
     let mut item_cluster = vec![String::new(); items.len()];
-    let mut cluster_map: BTreeMap<String, String> = BTreeMap::new();
     for members in components.values() {
         let mut qids: Vec<&str> = members
             .iter()
@@ -445,11 +450,8 @@ pub fn build_longmemeval_splits(
         let cluster_id = sha256_hex(serde_json::to_string(&qids)?.as_bytes());
         for &i in members {
             item_cluster[i] = cluster_id.clone();
-            cluster_map.insert(items[i].question_id.clone(), cluster_id.clone());
         }
     }
-
-    let cluster_map_sha256 = compute_cluster_map_sha256(&cluster_map)?;
 
     let mut entries = Vec::with_capacity(items.len());
     let mut dev_count = 0usize;
@@ -485,6 +487,12 @@ pub fn build_longmemeval_splits(
             split,
         });
     }
+
+    let cluster_tuples: Vec<(&str, &str, KnowledgeSplit)> = entries
+        .iter()
+        .map(|e| (e.question_id.as_str(), e.cluster_id.as_str(), e.split))
+        .collect();
+    let cluster_map_sha256 = compute_cluster_map_sha256(&cluster_tuples)?;
 
     let pin = dataset_pin(DatasetId::LongMemEvalS);
     let matches_expected_counts = pin
@@ -571,7 +579,7 @@ pub fn build_generic_dataset_splits(
         bail!("dataset `{}` split input is empty", dataset_id.as_str());
     }
 
-    let mut cluster_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut cluster_tuples: Vec<(String, String, KnowledgeSplit)> = Vec::with_capacity(items.len());
     let mut cluster_sides: HashMap<String, KnowledgeSplit> = HashMap::new();
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut dev_count = 0usize;
@@ -622,14 +630,18 @@ pub fn build_generic_dataset_splits(
             bail!("cluster `{cluster}` straddled Dev and Holdout");
         }
         cluster_sides.insert(cluster.clone(), split);
-        cluster_map.insert(item.id.clone(), cluster);
+        cluster_tuples.push((item.id.clone(), cluster, split));
         match split {
             KnowledgeSplit::Dev => dev_count += 1,
             KnowledgeSplit::Holdout => holdout_count += 1,
         }
     }
 
-    let cluster_map_sha256 = compute_cluster_map_sha256(&cluster_map)?;
+    let tuple_refs: Vec<(&str, &str, KnowledgeSplit)> = cluster_tuples
+        .iter()
+        .map(|(id, cl, sp)| (id.as_str(), cl.as_str(), *sp))
+        .collect();
+    let cluster_map_sha256 = compute_cluster_map_sha256(&tuple_refs)?;
     Ok(GenericSplitReport {
         dataset_id,
         seed,
