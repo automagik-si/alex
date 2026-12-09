@@ -6,12 +6,15 @@
 //!   `audio`, `stats`, `results`, `contained`) with non-compensable Critical Vetoes
 //! - Decoupled live-endpoint transport adapter (`runner`, `contract_run`, zero legacy VM coupling)
 //! - Canonical `bench_receipt_v1` v2.0 schema & fail-closed contamination/privacy gate (`receipt`)
+//! - Exp K0 Knowledge benchmarks (`knowledge`: pinned Brain datasets, exact `brain-autokb-grade`
+//!   split kernel, deterministic scorers, false-gap/write-seal contracts, Known-Bad Canaries)
 
 pub mod audio;
 pub mod contained;
 pub mod contract_run;
 pub mod eval;
 pub mod fixture;
+pub mod knowledge;
 pub mod receipt;
 pub mod registry;
 pub mod results;

@@ -12,6 +12,16 @@
 //!   alex bench seal <suite_id> [--bench-dir D]        evaluator authoring: fill empty hashes
 //!   alex bench score <run_dir> [--bench-dir D]        re-score saved timelines
 //!   alex bench verify-receipt <RECEIPT.json>          run fail-closed privacy/contamination gate
+//!   alex bench knowledge list [--json]                list pinned datasets, baselines & pure-Rust rlibs
+//!   alex bench knowledge verify-pin <DATASET> --dir D [--allow-quarantined-internal]
+//!   alex bench knowledge split-verify --dataset <DATASET> --input <FILE> [--seed N] [--epoch N]
+//!                   [--no-pin-check] [--allow-quarantined-internal] [--json]
+//!   alex bench knowledge canary [--out-dir DIR] [--json]
+//!   alex bench knowledge eval-offline --dataset <DATASET> --predictions <FILE.jsonl>
+//!                   [--split dev|holdout] [--arm-mode qa|retrieval] [--model M]
+//!                   [--judge-model M] [--judge-prompt-id P] [--judge-pin-actor board_official|human|agent|unpinned]
+//!                   [--judge-operator OP] [--judge-validation-sha256 HEX] [--self-judged]
+//!                   [--memory-dir DIR] [--allow-quarantined-internal] [--public-board] [--out-dir DIR]
 
 use std::path::PathBuf;
 
@@ -19,6 +29,13 @@ use alex_agentd::alex_llm::{DEFAULT_BASE_URL, DEFAULT_MODEL, ThinkingLevel, reso
 use alex_bench::contract_run::{ContractRunOptions, rescore, run_live_contract};
 use alex_bench::eval::{EvalOptions, EvalSuite, run_eval};
 use alex_bench::fixture::Split;
+use alex_bench::knowledge::{
+    self, ArmMode, BOOT_SEED, DATASET_PINS, DatasetId, GenericSplitInputItem, JudgePin,
+    JudgePinActor, KnowledgeSplit, LongMemEvalItem, OFFICIAL_LME_JUDGE_PROMPT_ID,
+    OfflineEvalOptions, build_generic_dataset_splits, build_longmemeval_splits, dataset_pin,
+    recorded_brain_baseline, registry_inventory_json, run_canary_suite, run_offline_eval,
+    verify_pin, write_receipt,
+};
 use alex_bench::receipt::{BENCH_RECEIPT_SCHEMA_VERSION, validate_public_receipt_json};
 use alex_bench::{default_bench_dir, registry};
 use anyhow::{Context, Result, bail};
@@ -46,11 +63,12 @@ async fn main() -> Result<()> {
                     "subcommands": ["bench"],
                     "description": "Unified Alex-Bench scientific evaluator (eval_http, voice_realtime, harbor_tb4)",
                     "receipt_schema_version": BENCH_RECEIPT_SCHEMA_VERSION,
-                    "test_types": ["eval_http", "harbor_tb4", "voice_realtime", "realism_mark", "unfold_skills"],
+                    "test_types": ["eval_http", "harbor_tb4", "voice_realtime", "realism_mark", "unfold_skills", "knowledge_qa"],
                     "scorers": [
                         "alex-bench.eval-http",
                         alex_bench::scorer::SCORER_ID,
-                        alex_bench::audio::SCORER_ID
+                        alex_bench::audio::SCORER_ID,
+                        alex_bench::knowledge::SCORER_ID
                     ]
                 }))?
             );
@@ -62,8 +80,9 @@ async fn main() -> Result<()> {
         Some("verify") => run_verify_suite(&raw_args[1..]),
         Some("seal") => run_seal_suite(&raw_args[1..]),
         Some("score") => run_score_cli(&raw_args[1..]),
+        Some("knowledge") => run_knowledge_cli(&raw_args[1..]),
         Some(other) => bail!(
-            "unknown `alex-bench` subcommand `{other}` (expected: eval | voice-contract | verify | seal | score | verify-receipt)"
+            "unknown `alex-bench` subcommand `{other}` (expected: eval | voice-contract | verify | seal | score | verify-receipt | knowledge)"
         ),
     }
 }
@@ -343,4 +362,408 @@ fn print_summary(card: &serde_json::Value) {
             v["detail"]
         );
     }
+}
+
+fn run_knowledge_cli(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") | Some("help") => {
+            print_help();
+            Ok(())
+        }
+        Some("list") => run_knowledge_list(&args[1..]),
+        Some("verify-pin") => run_knowledge_verify_pin(&args[1..]),
+        Some("split-verify") => run_knowledge_split_verify(&args[1..]),
+        Some("canary") => run_knowledge_canary(&args[1..]),
+        Some("eval-offline") => run_knowledge_eval_offline(&args[1..]),
+        Some(other) => bail!(
+            "unknown `alex-bench knowledge` subcommand `{other}` (expected: list | split-verify | canary | verify-pin | eval-offline)"
+        ),
+    }
+}
+
+fn run_knowledge_list(args: &[String]) -> Result<()> {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            other => bail!("unknown flag `{other}` for `knowledge list`"),
+        }
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&registry_inventory_json()?)?);
+        return Ok(());
+    }
+
+    println!(
+        "alex-bench knowledge ({}) · BOOT_SEED={} · HOLDOUT_SHARE={}",
+        knowledge::SCORER_ID,
+        BOOT_SEED,
+        knowledge::HOLDOUT_SHARE
+    );
+    for pin in DATASET_PINS {
+        let status = if pin.quarantined {
+            "QUARANTINED (#262)"
+        } else if pin.non_commercial {
+            "INTERNAL ONLY (NC)"
+        } else {
+            "PUBLIC OK"
+        };
+        let baseline = match recorded_brain_baseline(pin.id) {
+            Some(b) => format!(
+                "R1 {:.2}/{:.2}/{:.2} · R2 {:.2}/{:.2}/{:.2} · R3 {:.2}/{:.2}/{:.2} (beat >{:.2}% full & >{:.2}% holdout)",
+                b.repeats[0].dev.value_pct,
+                b.repeats[0].holdout.value_pct,
+                b.repeats[0].full.value_pct,
+                b.repeats[1].dev.value_pct,
+                b.repeats[1].holdout.value_pct,
+                b.repeats[1].full.value_pct,
+                b.repeats[2].dev.value_pct,
+                b.repeats[2].holdout.value_pct,
+                b.repeats[2].full.value_pct,
+                b.honest_beat_bar.full_gt_pct,
+                b.honest_beat_bar.holdout_gt_pct
+            ),
+            None => "none (unmeasured in Brain board)".to_string(),
+        };
+        println!(
+            "  {:<14} epoch={} {:<18} file={} ({} B, pin={}..)\n    license: {} | scorer: {}\n    brain baseline: {}",
+            pin.id.as_str(),
+            pin.epoch,
+            status,
+            pin.file,
+            pin.bytes,
+            &pin.dataset_pin_sha256()?[..12],
+            pin.license,
+            pin.scorer,
+            baseline
+        );
+    }
+    println!(
+        "pure-Rust zero-Postgres brain-* rlibs ({}): {}",
+        knowledge::PURE_RUST_BRAIN_RLIBS.len(),
+        knowledge::PURE_RUST_BRAIN_RLIBS
+            .iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
+}
+
+fn run_knowledge_verify_pin(args: &[String]) -> Result<()> {
+    let mut dataset: Option<DatasetId> = None;
+    let mut path: Option<PathBuf> = None;
+    let mut allow_quarantined_internal = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .with_context(|| format!("{a} requires a value"))
+        };
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--dataset" => dataset = Some(DatasetId::parse(&next(&mut i)?)?),
+            "--dir" | "--path" => path = Some(PathBuf::from(next(&mut i)?)),
+            "--allow-quarantined-internal" => allow_quarantined_internal = true,
+            _ if a.starts_with("--") => bail!("unknown flag `{a}` for `knowledge verify-pin`"),
+            _ => {
+                if dataset.is_none() {
+                    dataset = Some(DatasetId::parse(a)?);
+                } else if path.is_none() {
+                    path = Some(PathBuf::from(a));
+                } else {
+                    bail!("unexpected positional argument `{a}`");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let dataset = dataset.context(
+        "usage: alex-bench knowledge verify-pin <DATASET> --dir <DIR> [--allow-quarantined-internal]",
+    )?;
+    let path = path.context("missing --dir <DIR> (or --path <FILE_OR_DIR>)")?;
+    let report = verify_pin(dataset, &path, allow_quarantined_internal)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn run_knowledge_split_verify(args: &[String]) -> Result<()> {
+    let mut dataset: Option<DatasetId> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut seed: u64 = BOOT_SEED;
+    let mut epoch_override: Option<u64> = None;
+    let mut allow_quarantined_internal = false;
+    let mut no_pin_check = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .with_context(|| format!("{a} requires a value"))
+        };
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--dataset" => dataset = Some(DatasetId::parse(&next(&mut i)?)?),
+            "--input" => input = Some(PathBuf::from(next(&mut i)?)),
+            "--seed" => seed = next(&mut i)?.parse().context("--seed must be u64")?,
+            "--epoch" => epoch_override = Some(next(&mut i)?.parse().context("--epoch must be u64")?),
+            "--allow-quarantined-internal" => allow_quarantined_internal = true,
+            "--no-pin-check" => no_pin_check = true,
+            "--json" => as_json = true,
+            _ if a.starts_with("--") => bail!("unknown flag `{a}` for `knowledge split-verify`"),
+            _ => bail!("unexpected positional argument `{a}`"),
+        }
+        i += 1;
+    }
+
+    let dataset = dataset.context(
+        "usage: alex-bench knowledge split-verify --dataset <DATASET> --input <FILE> [--seed N] [--epoch N]",
+    )?;
+    let input = input.context("missing --input <FILE>")?;
+    let pin = dataset_pin(dataset);
+    pin.ensure_usable(allow_quarantined_internal)?;
+    let epoch = epoch_override.unwrap_or(pin.epoch);
+    let raw = std::fs::read_to_string(&input)
+        .with_context(|| format!("reading split input {}", input.display()))?;
+
+    if dataset == DatasetId::LongMemEvalS {
+        let items: Vec<LongMemEvalItem> = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing LongMemEval-S JSON array {}", input.display()))?;
+        let report = build_longmemeval_splits(&items, seed, epoch, !no_pin_check)?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "✓ split-verify {} (seed={}, epoch={}): dev={} holdout={} total={} components={} cluster_map_sha256={}",
+                dataset.as_str(),
+                report.seed,
+                report.epoch,
+                report.dev_count,
+                report.holdout_count,
+                report.total,
+                report.component_count,
+                report.cluster_map_sha256
+            );
+        }
+        return Ok(());
+    }
+
+    let items: Vec<GenericSplitInputItem> = if raw.trim_start().starts_with('[') {
+        serde_json::from_str(&raw)
+            .with_context(|| format!("parsing JSON array {}", input.display()))?
+    } else {
+        raw.lines()
+            .enumerate()
+            .filter_map(|(ln, line)| {
+                let t = line.trim();
+                (!t.is_empty()).then(|| {
+                    serde_json::from_str::<GenericSplitInputItem>(t)
+                        .with_context(|| format!("{}:{} invalid JSONL record", input.display(), ln + 1))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    let report =
+        build_generic_dataset_splits(dataset, &items, seed, epoch, allow_quarantined_internal)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "✓ split-verify {} (seed={}, epoch={}): dev={} holdout={} total={} clusters={} cluster_map_sha256={}",
+            dataset.as_str(),
+            report.seed,
+            report.epoch,
+            report.dev_count,
+            report.holdout_count,
+            report.total,
+            report.unique_clusters,
+            report.cluster_map_sha256
+        );
+    }
+    Ok(())
+}
+
+fn run_knowledge_canary(args: &[String]) -> Result<()> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(
+                    args.get(i).context("--out-dir requires a value")?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}` for `knowledge canary`"),
+        }
+        i += 1;
+    }
+
+    let report = run_canary_suite(out_dir.as_deref())?;
+    if let Some(dir) = &out_dir {
+        let path = write_receipt(dir, &report.canary_receipt)?;
+        if !as_json {
+            eprintln!("wrote validated canary receipt: {}", path.display());
+        }
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "✓ Exp K0 Known-Bad Canaries PASSED (all 4)\n  1) empty-memory:    qa_em={:.1}% (<5%) · false_gap_passed={} (scored_run_allowed={})\n  2) always-guess:    fake_404_passed={} (rate={:.1}%) · false_gap_passed={} (scored_run_allowed={})\n  3) grounded-oracle: qa_em={:.1}% · fake_404_passed={} · false_gap_passed={} · write_seal={}\n  4) receipt-gate:    clean={} · locomo_refused={} · scifact_refused={} · leaks_refused={}",
+            report.empty_memory.qa_em_pct,
+            report.empty_memory.false_gap.contract_passed,
+            report.empty_memory.false_gap.scored_run_allowed,
+            report.always_guess.fake_404.passed,
+            report.always_guess.fake_404.fake_404_rate * 100.0,
+            report.always_guess.false_gap.contract_passed,
+            report.always_guess.false_gap.scored_run_allowed,
+            report.grounded_oracle.qa_em_pct,
+            report.grounded_oracle.fake_404.passed,
+            report.grounded_oracle.false_gap.contract_passed,
+            report.write_seal_verified,
+            report.receipt_gate.clean_receipt_passed,
+            report.receipt_gate.locomo_public_board_refused,
+            report.receipt_gate.scifact_public_board_refused,
+            report.receipt_gate.holdout_leak_refused
+                && report.receipt_gate.canary_string_leak_refused
+                && report.receipt_gate.raw_prompt_leak_refused,
+        );
+    }
+    Ok(())
+}
+
+fn run_knowledge_eval_offline(args: &[String]) -> Result<()> {
+    let mut dataset: Option<DatasetId> = None;
+    let mut predictions_path: Option<PathBuf> = None;
+    let mut split_filter: Option<KnowledgeSplit> = None;
+    let mut arm_mode: Option<ArmMode> = None;
+    let mut candidate_model = DEFAULT_MODEL.to_string();
+    let mut judge_model: Option<String> = None;
+    let mut judge_prompt_id = OFFICIAL_LME_JUDGE_PROMPT_ID.to_string();
+    let mut judge_actor_kind = "unpinned".to_string();
+    let mut judge_operator = String::new();
+    let mut judge_validation_sha256 = String::new();
+    let mut self_judged = false;
+    let mut memory_dir: Option<PathBuf> = None;
+    let mut allow_quarantined_internal = false;
+    let mut request_public_board = false;
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .with_context(|| format!("{a} requires a value"))
+        };
+        match a {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--dataset" => dataset = Some(DatasetId::parse(&next(&mut i)?)?),
+            "--predictions" => predictions_path = Some(PathBuf::from(next(&mut i)?)),
+            "--split" => {
+                split_filter = match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "dev" => Some(KnowledgeSplit::Dev),
+                    "holdout" => Some(KnowledgeSplit::Holdout),
+                    "all" => None,
+                    other => bail!("unknown split `{other}` (expected: dev | holdout | all)"),
+                }
+            }
+            "--arm-mode" => {
+                arm_mode = Some(match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "qa" => ArmMode::Qa,
+                    "retrieval" => ArmMode::Retrieval,
+                    other => bail!("unknown --arm-mode `{other}` (expected: qa | retrieval)"),
+                })
+            }
+            "-m" | "--model" | "--candidate-model" => candidate_model = next(&mut i)?,
+            "--judge-model" => judge_model = Some(next(&mut i)?),
+            "--judge-prompt-id" => judge_prompt_id = next(&mut i)?,
+            "--judge-pin-actor" => judge_actor_kind = next(&mut i)?.to_ascii_lowercase(),
+            "--judge-operator" => judge_operator = next(&mut i)?,
+            "--judge-validation-sha256" => judge_validation_sha256 = next(&mut i)?,
+            "--self-judged" => self_judged = true,
+            "--memory-dir" => memory_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--allow-quarantined-internal" => allow_quarantined_internal = true,
+            "--public-board" => request_public_board = true,
+            "--out-dir" => out_dir = Some(PathBuf::from(next(&mut i)?)),
+            other => bail!("unknown flag `{other}` for `knowledge eval-offline`"),
+        }
+        i += 1;
+    }
+
+    let dataset = dataset.context(
+        "usage: alex-bench knowledge eval-offline --dataset <DATASET> --predictions <FILE.jsonl>",
+    )?;
+    let predictions_path = predictions_path.context("missing --predictions <FILE.jsonl>")?;
+    let arm_mode = arm_mode.unwrap_or(match dataset {
+        DatasetId::SciFact => ArmMode::Retrieval,
+        _ => ArmMode::Qa,
+    });
+
+    let judge_pin = judge_model.map(|model| {
+        let actor = match judge_actor_kind.as_str() {
+            "board_official" | "board-official" | "official" => JudgePinActor::BoardOfficial,
+            "human" => JudgePinActor::Human {
+                operator: judge_operator.clone(),
+                validation_receipt_sha256: judge_validation_sha256.clone(),
+            },
+            "agent" => JudgePinActor::Agent,
+            _ => JudgePinActor::Unpinned,
+        };
+        JudgePin {
+            model,
+            prompt_id: judge_prompt_id.clone(),
+            actor,
+            self_judged,
+        }
+    });
+
+    let receipt = run_offline_eval(&OfflineEvalOptions {
+        dataset_id: dataset,
+        predictions_path,
+        split_filter,
+        arm_mode,
+        candidate_model,
+        judge_pin,
+        memory_dir,
+        allow_quarantined_internal,
+        request_public_board,
+        out_dir,
+    })?;
+    println!("{}", serde_json::to_string_pretty(&receipt)?);
+    Ok(())
 }
