@@ -295,3 +295,63 @@ fn virtual_clock_simulation_is_bit_deterministic_for_same_seed() {
         b.first_response_latency.p99_ms.to_bits()
     );
 }
+
+#[test]
+fn inline_trace_validation_rejects_empty_and_negative_samples_and_sorts_valid() {
+    let mut bad_empty = Scenario {
+        latency: LatencyModel::TraceCdf {
+            name: "empty".to_string(),
+            sorted_ttft_ms: vec![],
+        },
+        ..Default::default()
+    };
+    assert!(bad_empty.validate_and_normalize().is_err());
+
+    let mut bad_neg = Scenario {
+        latency: LatencyModel::TraceCdf {
+            name: "neg".to_string(),
+            sorted_ttft_ms: vec![10.0, -25.0],
+        },
+        ..Default::default()
+    };
+    assert!(bad_neg.validate_and_normalize().is_err());
+
+    let mut unsorted = Scenario {
+        latency: LatencyModel::TraceCdf {
+            name: "valid".to_string(),
+            sorted_ttft_ms: vec![90.0, 20.0, 45.0],
+        },
+        ..Default::default()
+    };
+    unsorted
+        .validate_and_normalize()
+        .expect("valid inline trace should normalize cleanly");
+    if let LatencyModel::TraceCdf { sorted_ttft_ms, .. } = unsorted.latency {
+        assert_eq!(sorted_ttft_ms, vec![20.0, 45.0, 90.0]);
+    } else {
+        panic!("expected TraceCdf");
+    }
+}
+
+#[test]
+fn scenario_validation_rejects_conflicting_tick_zero_delay_and_extreme_l0_hz() {
+    let mut conflict = Scenario::nominal(
+        100,
+        150.0,
+        LatencyModel::uniform_default(),
+        L1WakeMode::Tick,
+    );
+    conflict.zero_ingress_submit_delay = true;
+    assert!(conflict.validate_and_normalize().is_err());
+
+    let mut extreme_hz = Scenario::l0_overrun();
+    extreme_hz.l0_hz = 1_000_000_001;
+    assert!(extreme_hz.validate_and_normalize().is_err());
+
+    // l0_hz == 0 falls back cleanly to 60 Hz without overflow in run_l0_overrun.
+    let mut zero_hz = Scenario::l0_overrun();
+    zero_hz.l0_hz = 0;
+    zero_hz.validate_and_normalize().unwrap();
+    let out = SimEngine::run(&zero_hz, 7);
+    assert!(out.all_passed());
+}

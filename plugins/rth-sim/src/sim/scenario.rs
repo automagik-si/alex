@@ -304,14 +304,35 @@ impl Scenario {
         ]
     }
 
+    /// Validates scenario fields (including inline `TraceCdf` samples, `l0_hz`, and
+    /// `zero_ingress_submit_delay` compatibility with `l1_wake`) before running.
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        self.latency.validate_and_normalize()?;
+        if self.l0_hz > 10_000 {
+            return Err(format!(
+                "invalid l0_hz {} (must be 0 for default 60 Hz or in 1..=10_000 Hz)",
+                self.l0_hz
+            ));
+        }
+        if self.zero_ingress_submit_delay && self.l1_wake == L1WakeMode::Tick {
+            return Err(
+                "zero_ingress_submit_delay=true conflicts with l1_wake=tick; use l1_wake=event"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Loads a scenario from a JSON file path or resolves a built-in scenario name.
     pub fn load_or_builtin(arg: &str) -> Result<Self, String> {
         let p = Path::new(arg);
         if p.exists() {
             let text = std::fs::read_to_string(p)
                 .map_err(|e| format!("failed to read scenario {}: {e}", p.display()))?;
-            return serde_json::from_str(&text)
-                .map_err(|e| format!("failed to parse scenario JSON {}: {e}", p.display()));
+            let mut scenario: Self = serde_json::from_str(&text)
+                .map_err(|e| format!("failed to parse scenario JSON {}: {e}", p.display()))?;
+            scenario.validate_and_normalize()?;
+            return Ok(scenario);
         }
         match arg {
             "nominal" | "default" => Ok(Self::default()),

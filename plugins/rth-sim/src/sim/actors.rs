@@ -353,9 +353,7 @@ fn run_nominal(scenario: &Scenario, seed: u64) -> SimOutcome {
                             kind: 1,
                             t_ns: now_ns,
                         });
-                        let t_submit = if scenario.zero_ingress_submit_delay
-                            || scenario.l1_wake == L1WakeMode::Event
-                        {
+                        let t_submit = if scenario.l1_wake == L1WakeMode::Event {
                             now_ns
                         } else {
                             next_aligned_tick(now_ns, l1_period)
@@ -1381,14 +1379,16 @@ fn run_flapping_gate(scenario: &Scenario, seed: u64) -> SimOutcome {
 fn run_l0_overrun(scenario: &Scenario, seed: u64) -> SimOutcome {
     let mut rng = Xoshiro256StarStar::seed_from_u64(seed);
     let mut policy = L0OverrunPolicy::new(scenario.l0_hz, 5);
-    let base_period = l0_period_ns(scenario.l0_hz);
+    let base_period = l0_period_ns(policy.base_hz).max(1);
     let ticks = scenario.num_goals.max(60);
     let mut min_hz = policy.effective_hz;
 
     for i in 0..ticks {
         // Inject heavy overruns on first 30 ticks, then healthy ticks to observe recovery.
         let actual_ns = if i < 30 {
-            base_period * 2 + (rng.next_u64() % base_period)
+            base_period
+                .saturating_mul(2)
+                .saturating_add(rng.next_u64() % base_period)
         } else {
             base_period / 4
         };
@@ -1410,7 +1410,7 @@ fn run_l0_overrun(scenario: &Scenario, seed: u64) -> SimOutcome {
     let passed = policy.overruns > 0
         && policy.ticks_skipped > 0
         && policy.rate_halvings > 0
-        && min_hz < scenario.l0_hz;
+        && min_hz < policy.base_hz;
 
     build_specialized_outcome(
         scenario,
@@ -1422,7 +1422,7 @@ fn run_l0_overrun(scenario: &Scenario, seed: u64) -> SimOutcome {
             harness: "sim".to_string(),
             detail: format!(
                 "overruns={}, ticks_skipped={}, halvings={}, min_hz={} (base {})",
-                policy.overruns, policy.ticks_skipped, policy.rate_halvings, min_hz, scenario.l0_hz
+                policy.overruns, policy.ticks_skipped, policy.rate_halvings, min_hz, policy.base_hz
             ),
         }],
     )

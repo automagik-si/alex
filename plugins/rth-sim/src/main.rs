@@ -187,6 +187,12 @@ fn cmd_sweep(args: &[String]) -> Result<bool, String> {
             ));
         }
     };
+    if zero_ingress_delay && wake_modes.contains(&L1WakeMode::Tick) {
+        return Err(
+            "--zero-ingress-delay cannot be combined with --l1-wake tick or --l1-wake both; use --l1-wake event"
+                .to_string(),
+        );
+    }
 
     let mut rows: Vec<SweepRow> = Vec::new();
     let mut all_ok = true;

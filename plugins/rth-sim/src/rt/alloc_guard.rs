@@ -19,6 +19,11 @@ static GUARDED_TIDS: [AtomicU64; MAX_GUARDED_THREADS] = {
     const ZERO: AtomicU64 = AtomicU64::new(0);
     [ZERO; MAX_GUARDED_THREADS]
 };
+static SLOT_VIOLATIONS: [AtomicU64; MAX_GUARDED_THREADS] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const ZERO: AtomicU64 = AtomicU64::new(0);
+    [ZERO; MAX_GUARDED_THREADS]
+};
 
 /// Global allocator wrapper that panics (or counts) on any allocation from a guarded thread.
 ///
@@ -75,23 +80,16 @@ fn raw_os_tid() -> u64 {
 
 #[inline]
 fn check_guarded_alloc() {
+    // IMPORTANT: Rust strictly forbids unwinding out of `GlobalAlloc::{alloc,alloc_zeroed,realloc}`.
+    // Record violations atomically here and panic safely in `AllocGuardScope::drop` (outside the allocator).
     if ACTIVE_GUARDS.load(Ordering::Acquire) == 0 {
         return;
     }
     let tid = raw_os_tid();
-    for slot in &GUARDED_TIDS {
+    for (i, slot) in GUARDED_TIDS.iter().enumerate() {
         if slot.load(Ordering::Acquire) == tid {
             VIOLATION_COUNT.fetch_add(1, Ordering::Relaxed);
-            if PANIC_ON_ALLOC.load(Ordering::Relaxed) {
-                // Disarm this slot before panicking so panic formatting/unwinding cannot recurse.
-                if slot
-                    .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    ACTIVE_GUARDS.fetch_sub(1, Ordering::Release);
-                }
-                panic!("I1 violation: heap allocation detected on RT-guarded thread (tid={tid})");
-            }
+            SLOT_VIOLATIONS[i].fetch_add(1, Ordering::Relaxed);
             return;
         }
     }
@@ -140,21 +138,35 @@ impl AllocGuardScope {
                 .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                SLOT_VIOLATIONS[i].store(0, Ordering::Release);
                 ACTIVE_GUARDS.fetch_add(1, Ordering::Release);
                 return Self { slot: i, tid };
             }
         }
         panic!("AllocGuardScope: exceeded MAX_GUARDED_THREADS ({MAX_GUARDED_THREADS})");
     }
+
+    /// Returns the number of heap allocations recorded on this thread since entering the scope.
+    #[inline]
+    pub fn violations(&self) -> u64 {
+        SLOT_VIOLATIONS[self.slot].load(Ordering::Acquire)
+    }
 }
 
 impl Drop for AllocGuardScope {
     fn drop(&mut self) {
+        let recorded = SLOT_VIOLATIONS[self.slot].swap(0, Ordering::AcqRel);
         if GUARDED_TIDS[self.slot]
             .compare_exchange(self.tid, 0, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             ACTIVE_GUARDS.fetch_sub(1, Ordering::Release);
+        }
+        if recorded > 0 && PANIC_ON_ALLOC.load(Ordering::Relaxed) && !std::thread::panicking() {
+            panic!(
+                "I1 violation: {recorded} heap allocation(s) detected on RT-guarded thread (tid={})",
+                self.tid
+            );
         }
     }
 }

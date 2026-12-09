@@ -312,6 +312,77 @@ impl LatencyModel {
         }
         Ok(out)
     }
+
+    /// Validates all parameters and enforces finite non-negative sorted samples on inline `TraceCdf`
+    /// models (identical to `from_trace_file`).
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        match self {
+            Self::Uniform { min_ms, max_ms } => {
+                if !min_ms.is_finite() || !max_ms.is_finite() || *min_ms < 0.0 || *max_ms <= *min_ms
+                {
+                    return Err(format!(
+                        "invalid uniform latency bounds: min_ms={min_ms}, max_ms={max_ms}"
+                    ));
+                }
+            }
+            Self::Lognormal { p50_ms, p90_ms } => {
+                if !p50_ms.is_finite() || !p90_ms.is_finite() || *p50_ms <= 0.0 || *p90_ms < *p50_ms
+                {
+                    return Err(format!(
+                        "invalid lognormal latency parameters: p50_ms={p50_ms}, p90_ms={p90_ms}"
+                    ));
+                }
+            }
+            Self::DecisionToken { p50_ms, p95_ms } => {
+                if !p50_ms.is_finite() || !p95_ms.is_finite() || *p50_ms <= 0.0 || *p95_ms < *p50_ms
+                {
+                    return Err(format!(
+                        "invalid decision_token latency parameters: p50_ms={p50_ms}, p95_ms={p95_ms}"
+                    ));
+                }
+            }
+            Self::SharedGpu {
+                base_p50_ms,
+                base_p95_ms,
+                rho,
+                prefill_min_ms,
+                prefill_max_ms,
+            } => {
+                if !base_p50_ms.is_finite()
+                    || !base_p95_ms.is_finite()
+                    || *base_p50_ms <= 0.0
+                    || *base_p95_ms < *base_p50_ms
+                    || !rho.is_finite()
+                    || !(0.0..=1.0).contains(rho)
+                    || !prefill_min_ms.is_finite()
+                    || !prefill_max_ms.is_finite()
+                    || *prefill_min_ms < 0.0
+                    || *prefill_max_ms < *prefill_min_ms
+                {
+                    return Err("invalid shared_gpu latency parameters".to_string());
+                }
+            }
+            Self::TraceCdf {
+                name,
+                sorted_ttft_ms,
+            } => {
+                if sorted_ttft_ms.is_empty() {
+                    return Err(format!(
+                        "inline trace '{name}' contains empty sorted_ttft_ms"
+                    ));
+                }
+                for &v in sorted_ttft_ms.iter() {
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(format!(
+                            "inline trace '{name}' contains invalid sample {v} (must be finite and >= 0)"
+                        ));
+                    }
+                }
+                sorted_ttft_ms.sort_by(|a, b| a.total_cmp(b));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[inline]
