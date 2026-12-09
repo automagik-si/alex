@@ -382,6 +382,15 @@ pub fn build_longmemeval_splits(
             bail!("duplicate LongMemEval-S question_id `{}`", item.question_id);
         }
 
+        if item.haystack_session_ids.len() != item.haystack_sessions.len() {
+            bail!(
+                "LongMemEval-S item `{}` has mismatched haystack_session_ids ({}) and haystack_sessions ({}) lengths",
+                item.question_id,
+                item.haystack_session_ids.len(),
+                item.haystack_sessions.len()
+            );
+        }
+
         // Index this item's haystack sessions by session id for answer-session lookup.
         let mut session_by_id: HashMap<&str, &Value> = HashMap::new();
         for (sid, sess) in item
@@ -396,19 +405,23 @@ pub fn build_longmemeval_splits(
             if ans_sid.is_empty() {
                 continue;
             }
+            let Some(sess_val) = session_by_id.get(ans_sid.as_str()) else {
+                bail!(
+                    "LongMemEval-S item `{}` references answer_session_id `{ans_sid}` missing from haystack_session_ids",
+                    item.question_id
+                );
+            };
             if let Some(&prev) = sid_owner.get(ans_sid) {
                 uf.union(idx, prev);
             } else {
                 sid_owner.insert(ans_sid.clone(), idx);
             }
-            if let Some(sess_val) = session_by_id.get(ans_sid.as_str()) {
-                let sess_json = serde_json::to_string(sess_val)?;
-                let sess_hash = sha256_hex(sess_json.as_bytes());
-                if let Some(&prev) = hash_owner.get(&sess_hash) {
-                    uf.union(idx, prev);
-                } else {
-                    hash_owner.insert(sess_hash, idx);
-                }
+            let sess_json = serde_json::to_string(sess_val)?;
+            let sess_hash = sha256_hex(sess_json.as_bytes());
+            if let Some(&prev) = hash_owner.get(&sess_hash) {
+                uf.union(idx, prev);
+            } else {
+                hash_owner.insert(sess_hash, idx);
             }
         }
     }
@@ -560,12 +573,20 @@ pub fn build_generic_dataset_splits(
 
     let mut cluster_map: BTreeMap<String, String> = BTreeMap::new();
     let mut cluster_sides: HashMap<String, KnowledgeSplit> = HashMap::new();
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut dev_count = 0usize;
     let mut holdout_count = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
         if item.id.trim().is_empty() {
             bail!("item at index {idx} has empty id");
+        }
+        if !seen_ids.insert(item.id.as_str()) {
+            bail!(
+                "duplicate {} split item id `{}`",
+                dataset_id.as_str(),
+                item.id
+            );
         }
         let cluster = if let Some(explicit) = &item.cluster {
             require_public_cluster(explicit)?

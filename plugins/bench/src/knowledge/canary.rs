@@ -14,6 +14,8 @@
 //!    board emission is attempted; raw prompt / canary / holdout-text leakage fails closed.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -376,16 +378,29 @@ pub fn run_canary_suite(scratch_parent: Option<&Path>) -> Result<CanarySuiteRepo
     Ok(report)
 }
 
+static CANARY_SEAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn make_canary_seal_dir(parent: Option<&Path>) -> Result<std::path::PathBuf> {
     let base = parent
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let unique = format!(
-        "alex-bench-k0-seal-{}-{}",
-        std::process::id(),
-        alex_protocol::utc_ms()
-    );
-    let dir = base.join(unique);
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    std::fs::create_dir_all(&base)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CANARY_SEAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("alex-bench-k0-seal-{pid}-{nanos}-{seq}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "failed to create exclusive canary scratch directory under {} after 64 attempts",
+        base.display()
+    )
 }

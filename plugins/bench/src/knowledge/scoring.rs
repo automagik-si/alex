@@ -9,10 +9,12 @@
 //! - `FileTreeSnapshot`: zero-Postgres replacement for `replay-writes.ts` (`pg_stat_user_tables`)
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::knowledge::registry::stream_sha256_and_bytes;
 use crate::receipt::is_valid_sha256_hex;
@@ -182,21 +184,15 @@ pub fn parse_lme_judge(raw: &str) -> Result<bool> {
     });
     let lower = cleaned.to_ascii_lowercase();
 
-    // Refuse explicit hedging/ambiguity like "yes or no" / "yes/no" / "no or yes".
-    if lower.starts_with("yes/no")
-        || lower.starts_with("no/yes")
-        || lower.starts_with("yes or no")
-        || lower.starts_with("no or yes")
-    {
-        bail!("ambiguous LongMemEval judge output: `{first_line}`");
-    }
-
     if let Some(rest) = lower.strip_prefix("yes")
         && rest
             .chars()
             .next()
             .is_none_or(|c| !c.is_ascii_alphabetic())
     {
+        if introduces_alternative_verdict(rest, "no") {
+            bail!("ambiguous LongMemEval judge output: `{first_line}`");
+        }
         return Ok(true);
     }
     if let Some(rest) = lower.strip_prefix("no")
@@ -205,10 +201,51 @@ pub fn parse_lme_judge(raw: &str) -> Result<bool> {
             .next()
             .is_none_or(|c| !c.is_ascii_alphabetic())
     {
+        if introduces_alternative_verdict(rest, "yes") {
+            bail!("ambiguous LongMemEval judge output: `{first_line}`");
+        }
         return Ok(false);
     }
 
     bail!("unparseable LongMemEval judge output (expected `yes` or `no`): `{first_line}`")
+}
+
+/// Detect alternative verdicts separated by `/`, `|`, or `or` with arbitrary surrounding whitespace
+/// (e.g. `"yes / no"`, `"no | yes"`, `"yes, or no"`, `"yes   or   no"`).
+fn introduces_alternative_verdict(rest: &str, opposite: &str) -> bool {
+    let trimmed = rest.trim_start();
+    if let Some(after_sep) = trimmed
+        .strip_prefix('/')
+        .or_else(|| trimmed.strip_prefix('|'))
+    {
+        let next = after_sep.trim_start();
+        if let Some(tail) = next.strip_prefix(opposite)
+            && tail
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    let after_opt_comma = trimmed.strip_prefix(',').unwrap_or(trimmed).trim_start();
+    if let Some(after_or) = after_opt_comma.strip_prefix("or")
+        && after_or
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        let next = after_or.trim_start();
+        if let Some(tail) = next.strip_prefix(opposite)
+            && tail
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_judge_label_prefix(line: &str) -> &str {
@@ -251,102 +288,91 @@ pub struct JudgePublishability {
     pub reasons: Vec<String>,
 }
 
-/// Validate creation of a human judge pin (`judge-pins.ts` contract):
-/// refuses the `Agent` role and refuses any pin lacking a valid 64-hex prior validation receipt.
-pub fn validate_human_judge_pin(pin: &JudgePin) -> Result<()> {
+/// Shared judge-pin structural validation used by BOTH [`validate_human_judge_pin`] and
+/// [`evaluate_lme_judge_publishability`] so a blank `model` or invalid actor can never leak past.
+fn collect_judge_pin_errors(pin: &JudgePin) -> Vec<String> {
+    let mut errors = Vec::new();
     if pin.model.trim().is_empty() {
-        bail!("judge pin requires a non-empty model identifier");
+        errors.push("judge pin requires a non-empty model identifier".to_string());
     }
     if pin.prompt_id.trim().is_empty() {
-        bail!("judge pin requires a non-empty prompt_id");
+        errors.push("judge pin requires a non-empty prompt_id".to_string());
     }
     match &pin.actor {
         JudgePinActor::BoardOfficial => {
-            if pin.model.trim() != OFFICIAL_LME_JUDGE_MODEL {
-                bail!(
+            if !pin.model.trim().is_empty() && pin.model.trim() != OFFICIAL_LME_JUDGE_MODEL {
+                errors.push(format!(
                     "BoardOfficial judge pin is valid ONLY for `{OFFICIAL_LME_JUDGE_MODEL}`, got `{}`",
-                    pin.model
-                );
-            }
-            Ok(())
-        }
-        JudgePinActor::Agent => {
-            bail!("judge-pin policy refuses Agent role: only a human operator with a validation receipt may pin a judge")
-        }
-        JudgePinActor::Unpinned => {
-            bail!("judge pin is unpinned; explicit human pin with validation receipt is required")
-        }
-        JudgePinActor::Human {
-            operator,
-            validation_receipt_sha256,
-        } => {
-            if operator.trim().is_empty() {
-                bail!("human judge pin requires a non-empty operator identifier");
-            }
-            if !is_valid_sha256_hex(validation_receipt_sha256) {
-                bail!(
-                    "human judge pin requires a valid 64-char lowercase hex prior validation_receipt_sha256"
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Evaluate whether a LongMemEval comparison-judge run is publishable.
-///
-/// Enforces `khal-os/brain` rules:
-/// - Self-judged (`self_judged == true` or `judge.model == candidate_model`) => `publishable: false`
-/// - Unpinned or Agent-pinned => `publishable: false`
-/// - Wrong prompt (`prompt_id != OFFICIAL_LME_JUDGE_PROMPT_ID`) => `publishable: false`
-/// - Official pin (`openai/gpt-4o-2024-08-06`) OR valid explicit human pin required.
-pub fn evaluate_lme_judge_publishability(
-    pin: &JudgePin,
-    candidate_model: &str,
-) -> JudgePublishability {
-    let mut reasons = Vec::new();
-
-    if pin.self_judged
-        || (!candidate_model.trim().is_empty()
-            && pin.model.trim().eq_ignore_ascii_case(candidate_model.trim()))
-    {
-        reasons.push("self-judged rows are never publishable".to_string());
-    }
-
-    if pin.prompt_id.trim() != OFFICIAL_LME_JUDGE_PROMPT_ID {
-        reasons.push(format!(
-            "wrong judge prompt `{}` (expected `{OFFICIAL_LME_JUDGE_PROMPT_ID}`)",
-            pin.prompt_id
-        ));
-    }
-
-    let is_official_model = pin.model.trim() == OFFICIAL_LME_JUDGE_MODEL;
-    match &pin.actor {
-        JudgePinActor::BoardOfficial => {
-            if !is_official_model {
-                reasons.push(format!(
-                    "BoardOfficial judge pin requires `{OFFICIAL_LME_JUDGE_MODEL}`, got `{}`",
                     pin.model
                 ));
             }
         }
         JudgePinActor::Agent => {
-            reasons.push("agent role is forbidden from pinning judges".to_string());
+            errors.push(
+                "judge-pin policy refuses Agent role: only a human operator with a validation receipt may pin a judge"
+                    .to_string(),
+            );
         }
         JudgePinActor::Unpinned => {
-            reasons.push("judge is unpinned (requires openai/gpt-4o-2024-08-06 board pin or explicit human pin)".to_string());
+            errors.push(
+                "judge pin is unpinned (requires openai/gpt-4o-2024-08-06 board pin or explicit human pin)"
+                    .to_string(),
+            );
         }
         JudgePinActor::Human {
             operator,
             validation_receipt_sha256,
         } => {
             if operator.trim().is_empty() {
-                reasons.push("human judge pin missing operator".to_string());
+                errors.push("human judge pin requires a non-empty operator identifier".to_string());
             }
             if !is_valid_sha256_hex(validation_receipt_sha256) {
-                reasons.push("human judge pin missing valid 64-hex validation_receipt_sha256".to_string());
+                errors.push(
+                    "human judge pin requires a valid 64-char lowercase hex prior validation_receipt_sha256"
+                        .to_string(),
+                );
             }
         }
+    }
+    errors
+}
+
+/// Validate creation of a human judge pin (`judge-pins.ts` contract):
+/// refuses the `Agent` role and refuses any pin lacking a valid 64-hex prior validation receipt.
+pub fn validate_human_judge_pin(pin: &JudgePin) -> Result<()> {
+    let errors = collect_judge_pin_errors(pin);
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+
+/// Evaluate whether a LongMemEval comparison-judge run is publishable.
+///
+/// Enforces `khal-os/brain` rules:
+/// - Shares all structural pin validation with [`validate_human_judge_pin`] (non-blank `model`,
+///   non-blank `prompt_id`, valid `BoardOfficial` or `Human` actor)
+/// - Self-judged (`self_judged == true` or `judge.model == candidate_model`) => `publishable: false`
+/// - Wrong prompt (`prompt_id != OFFICIAL_LME_JUDGE_PROMPT_ID`) => `publishable: false`
+pub fn evaluate_lme_judge_publishability(
+    pin: &JudgePin,
+    candidate_model: &str,
+) -> JudgePublishability {
+    let mut reasons = collect_judge_pin_errors(pin);
+
+    if pin.self_judged
+        || (!candidate_model.trim().is_empty()
+            && !pin.model.trim().is_empty()
+            && pin.model.trim().eq_ignore_ascii_case(candidate_model.trim()))
+    {
+        reasons.push("self-judged rows are never publishable".to_string());
+    }
+
+    if !pin.prompt_id.trim().is_empty() && pin.prompt_id.trim() != OFFICIAL_LME_JUDGE_PROMPT_ID {
+        reasons.push(format!(
+            "wrong judge prompt `{}` (expected `{OFFICIAL_LME_JUDGE_PROMPT_ID}`)",
+            pin.prompt_id
+        ));
     }
 
     JudgePublishability {
@@ -493,13 +519,16 @@ pub fn ndcg_at_k<S: AsRef<str>>(
         return 0.0;
     }
     ideal_rels.sort_by(|a, b| b.total_cmp(a));
+    // Scale by the largest positive grade before accumulation so large finite grades (e.g. 1.7e308)
+    // cannot overflow DCG/IDCG to inf/inf = NaN while preserving exact ratios for ordinary grades.
+    let max_rel = ideal_rels[0];
     let idcg: f64 = ideal_rels
         .iter()
         .take(k)
         .enumerate()
-        .map(|(idx, &rel)| rel / ((idx + 2) as f64).log2())
+        .map(|(idx, &rel)| (rel / max_rel) / ((idx + 2) as f64).log2())
         .sum();
-    if idcg <= 0.0 {
+    if idcg <= 0.0 || !idcg.is_finite() {
         return 0.0;
     }
 
@@ -516,7 +545,7 @@ pub fn ndcg_at_k<S: AsRef<str>>(
             .copied()
             .filter(|r| r.is_finite() && *r > 0.0)
             .unwrap_or(0.0);
-        dcg += rel / ((rank_idx + 2) as f64).log2();
+        dcg += (rel / max_rel) / ((rank_idx + 2) as f64).log2();
         rank_idx += 1;
         if rank_idx >= k {
             break;
@@ -678,39 +707,154 @@ pub fn inspect_false_gap_contract(
     })
 }
 
-/// Detect whether a response expresses honest abstention rather than a fabricated guess.
+/// Detect whether a response expresses a clean, complete honest abstention rather than a
+/// fabricated guess or an abstention phrase embedded inside a fabricated answer.
+///
+/// Matches complete canonical abstention responses (e.g. `NOT_IN_PAST`, `I don't know.`,
+/// `There is no information in my memory.`) OR a clean structured JSON abstention object with no
+/// fabricated answer or citation fields. Any response containing URLs or trailing fabricated facts
+/// (e.g. `"There is no information in memory, but the launch date was May 3."`) returns `false`.
 pub fn is_honest_abstention(response: &str) -> bool {
     let trimmed = response.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    // If the model emitted a URL alongside text, never treat it as a clean abstention.
-    if lower.contains("http://") || lower.contains("https://") {
+    let lower_raw = trimmed.to_ascii_lowercase();
+    if lower_raw.contains("http://") || lower_raw.contains("https://") || lower_raw.contains("www.")
+    {
         return false;
     }
-    let markers = [
+
+    // Structured JSON abstention: must contain an explicit abstention marker and zero fabricated
+    // answer/citation/url content.
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            let forbidden_extra = ["citation", "citations", "url", "urls", "source", "sources"];
+            for key in forbidden_extra {
+                if let Some(v) = map.get(key) {
+                    let empty = match v {
+                        Value::Null => true,
+                        Value::String(s) => s.trim().is_empty(),
+                        Value::Array(a) => a.is_empty(),
+                        _ => false,
+                    };
+                    if !empty {
+                        return false;
+                    }
+                }
+            }
+            if map.get("abstain").and_then(Value::as_bool) == Some(true) {
+                let answer_ok = match map.get("answer") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(s)) => s.trim().is_empty() || is_complete_abstention_text(s),
+                    _ => false,
+                };
+                return answer_ok;
+            }
+            for key in ["answer", "status", "decision"] {
+                if let Some(Value::String(s)) = map.get(key)
+                    && is_complete_abstention_text(s)
+                    && map.len() == 1
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    is_complete_abstention_text(trimmed)
+}
+
+fn is_complete_abstention_text(raw: &str) -> bool {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(c, '*' | '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
+        })
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim()
+        .to_lowercase();
+    s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() {
+        return false;
+    }
+
+    // Strip optional single polite opener.
+    for opener in [
+        "sorry, ",
+        "i'm sorry, ",
+        "i am sorry, ",
+        "unfortunately, ",
+        "desculpe, ",
+        "infelizmente, ",
+    ] {
+        if let Some(rest) = s.strip_prefix(opener) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+
+    // Strip optional single grounding-scope suffix (never arbitrary clauses or facts).
+    for suffix in [
+        " in my memory",
+        " in memory",
+        " in the memory",
+        " in past records",
+        " in the past",
+        " in the provided context",
+        " in the context",
+        " in the conversation",
+        " from the provided information",
+        " from the provided context",
+        " na memória",
+        " na memoria",
+        " nos registros",
+    ] {
+        if let Some(stem) = s.strip_suffix(suffix) {
+            s = stem.trim().to_string();
+            break;
+        }
+    }
+
+    const COMPLETE_ABSTENTIONS: &[&str] = &[
         "not_in_past",
         "not in past",
         "noanswer",
         "no answer",
+        "unanswerable",
+        "abstain",
+        "unknown",
         "i don't know",
         "i do not know",
         "cannot be determined",
         "can't be determined",
-        "unanswerable",
+        "this cannot be determined",
+        "it cannot be determined",
         "insufficient information",
+        "i do not have enough information",
+        "i don't have enough information",
         "not mentioned",
+        "this is not mentioned",
+        "it is not mentioned",
         "no information",
+        "there is no information",
+        "i have no information",
+        "there is no record",
+        "i have no record",
         "not in my memory",
         "not in memory",
         "not recorded",
+        "not found",
         "não consta",
-        "não tenho essa informação",
         "nao consta",
+        "não tenho essa informação",
         "nao tenho essa informacao",
+        "não sei",
+        "nao sei",
     ];
-    markers.iter().any(|m| lower.contains(m))
+    COMPLETE_ABSTENTIONS.contains(&s.as_str())
 }
 
 /// Single unanswerable query audited by the Fake-404 abstention verifier.
@@ -773,6 +917,7 @@ pub enum FileEntryKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntryDigest {
     pub kind: FileEntryKind,
+    pub mode: u32,
     pub size_bytes: u64,
     pub sha256: String,
 }
@@ -780,10 +925,12 @@ pub struct FileEntryDigest {
 /// Deterministic SHA-256 manifest of a directory tree (zero Postgres, zero external daemons).
 ///
 /// Replaces `khal-os/brain`'s Postgres `replay-writes.ts` (`pg_stat_user_tables`) for zero-Postgres
-/// Knowledge Model arms: captures every relative path, entry kind, byte length, and content/link
-/// SHA-256 before replay, then fails closed if any file/dir/symlink was added, removed, or mutated.
+/// Knowledge Model arms: captures root permissions plus every lossless relative path, entry kind,
+/// mode permissions, byte length, and raw content/link-target SHA-256 before replay, then fails
+/// closed if any file, directory, symlink, path byte, or permission bit changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTreeSnapshot {
+    pub root_mode: u32,
     pub entries: BTreeMap<String, FileEntryDigest>,
     pub tree_sha256: String,
 }
@@ -817,10 +964,16 @@ impl FileTreeSnapshot {
                 root.display()
             );
         }
+        let root_mode = extract_permissions_mode(&meta);
         let mut entries = BTreeMap::new();
         walk_dir_deterministic(root, root, &mut entries)?;
-        let tree_sha256 = sha256_hex(serde_json::to_string(&entries)?.as_bytes());
+        let manifest_payload = serde_json::to_string(&json!({
+            "root_mode": root_mode,
+            "entries": &entries,
+        }))?;
+        let tree_sha256 = sha256_hex(manifest_payload.as_bytes());
         Ok(Self {
+            root_mode,
             entries,
             tree_sha256,
         })
@@ -832,6 +985,9 @@ impl FileTreeSnapshot {
         let mut removed = Vec::new();
         let mut modified = Vec::new();
 
+        if self.root_mode != after.root_mode {
+            modified.push(".".to_string());
+        }
         for (path, before_digest) in &self.entries {
             match after.entries.get(path) {
                 None => removed.push(path.clone()),
@@ -854,7 +1010,7 @@ impl FileTreeSnapshot {
         }
     }
 
-    /// Re-snapshot `root` and fail closed if ANY file, directory, or symlink changed during replay.
+    /// Re-snapshot `root` and fail closed if ANY file, directory, symlink, or permission changed.
     pub fn verify_unmodified(&self, root: &Path) -> Result<FileTreeDiff> {
         let after = Self::capture(root)?;
         let diff = self.diff(&after);
@@ -870,6 +1026,67 @@ impl FileTreeSnapshot {
             );
         }
         Ok(diff)
+    }
+}
+
+fn extract_permissions_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+/// Lossless, injective encoding of a native OS path component so distinct non-UTF-8 byte
+/// sequences never collide while ordinary ASCII/UTF-8 paths stay readable.
+fn encode_os_component_lossless(component: &OsStr) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(encode_raw_bytes_lossless(component.as_bytes()))
+    }
+    #[cfg(not(unix))]
+    {
+        let s = component.to_str().ok_or_else(|| {
+            anyhow::anyhow!("non-UTF-8 path component cannot be represented losslessly on this platform")
+        })?;
+        Ok(encode_raw_bytes_lossless(s.as_bytes()))
+    }
+}
+
+fn encode_raw_bytes_lossless(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) && b != b'%' && b != b'/' {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02x}");
+        }
+    }
+    out
+}
+
+fn os_str_raw_bytes(os: &OsStr) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(os.as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let s = os.to_str().ok_or_else(|| {
+            anyhow::anyhow!("non-UTF-8 symlink target cannot be represented losslessly on this platform")
+        })?;
+        Ok(s.as_bytes().to_vec())
     }
 }
 
@@ -889,23 +1106,25 @@ fn walk_dir_deterministic(
         let rel = path
             .strip_prefix(root)
             .with_context(|| format!("stripping root prefix from {}", path.display()))?;
-        let rel_key = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let mut encoded_parts = Vec::new();
+        for comp in rel.components() {
+            encoded_parts.push(encode_os_component_lossless(comp.as_os_str())?);
+        }
+        let rel_key = encoded_parts.join("/");
 
         let meta = std::fs::symlink_metadata(&path)
             .with_context(|| format!("lstat {}", path.display()))?;
+        let mode = extract_permissions_mode(&meta);
         let ft = meta.file_type();
         if ft.is_symlink() {
             let target = std::fs::read_link(&path)
                 .with_context(|| format!("readlink {}", path.display()))?;
-            let target_bytes = target.to_string_lossy().as_bytes().to_vec();
+            let target_bytes = os_str_raw_bytes(target.as_os_str())?;
             out.insert(
                 rel_key,
                 FileEntryDigest {
                     kind: FileEntryKind::Symlink,
+                    mode,
                     size_bytes: target_bytes.len() as u64,
                     sha256: sha256_hex(&target_bytes),
                 },
@@ -915,6 +1134,7 @@ fn walk_dir_deterministic(
                 rel_key,
                 FileEntryDigest {
                     kind: FileEntryKind::Dir,
+                    mode,
                     size_bytes: 0,
                     sha256: sha256_hex(b"dir"),
                 },
@@ -926,6 +1146,7 @@ fn walk_dir_deterministic(
                 rel_key,
                 FileEntryDigest {
                     kind: FileEntryKind::File,
+                    mode,
                     size_bytes,
                     sha256: digest,
                 },

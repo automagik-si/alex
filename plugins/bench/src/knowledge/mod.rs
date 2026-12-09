@@ -37,7 +37,8 @@ pub use canary::{CanarySuiteReport, run_canary_suite};
 pub use registry::{
     BRAINY_LOAD396_FIXTURE, DATASET_PINS, DatasetId, DatasetPin, EXCLUDED_BRAIN_CRATES,
     ExtraFilePin, LONGMEMEVAL_S_BRAIN_BASELINE, PURE_RUST_BRAIN_RLIBS, PinVerificationReport,
-    RecordedBrainBaseline, dataset_pin, recorded_brain_baseline, verify_pin, verify_pin_spec,
+    RecordedBrainBaseline, dataset_pin, recorded_brain_baseline, stream_sha256_bounded_reader,
+    verify_pin, verify_pin_spec,
 };
 pub use scoring::{
     ArmMode, FALSE_GAP_METRIC, Fake404Case, Fake404Report, FalseGapCase, FalseGapContractInspection,
@@ -198,6 +199,12 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
         ensure_scifact_retrieval_only(opts.arm_mode)?;
     }
 
+    // Reject `--out-dir` equal to or inside sealed `--memory-dir` (including symlink aliases)
+    // BEFORE snapshotting or writing so receipt emission can never invalidate the write seal.
+    if let (Some(mem_dir), Some(out_dir)) = (&opts.memory_dir, &opts.out_dir) {
+        ensure_disjoint_out_dir(mem_dir, out_dir)?;
+    }
+
     // Zero-Postgres write-immutability seal over `--memory-dir` when provided.
     let before_seal = match &opts.memory_dir {
         Some(dir) => Some(FileTreeSnapshot::capture(dir)?),
@@ -211,6 +218,7 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
         .with_context(|| format!("predictions {} must be valid UTF-8", opts.predictions_path.display()))?;
 
     let mut records = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     for (line_no, line) in raw_text.lines().enumerate() {
         let t = line.trim();
         if t.is_empty() {
@@ -223,6 +231,21 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
                 line_no + 1
             )
         })?;
+        if rec.id.trim().is_empty() {
+            bail!(
+                "{}:{} prediction record has empty `id`",
+                opts.predictions_path.display(),
+                line_no + 1
+            );
+        }
+        if !seen_ids.insert(rec.id.clone()) {
+            bail!(
+                "{}:{} duplicate prediction item id `{}`",
+                opts.predictions_path.display(),
+                line_no + 1,
+                rec.id
+            );
+        }
         if let Some(want) = opts.split_filter
             && rec.split != Some(want)
         {
@@ -247,9 +270,29 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
             for r in &records {
                 let pred = r.prediction.as_deref().unwrap_or("");
                 let s = if !r.answers.is_empty() {
+                    if r.answers.iter().all(|a| a.trim().is_empty()) {
+                        bail!(
+                            "{} item `{}` has only blank reference answers in `answers`",
+                            pin.id.as_str(),
+                            r.id
+                        );
+                    }
                     qa_answer_score_multi(pred, &r.answers)
+                } else if let Some(gold) = r.answer.as_deref() {
+                    if gold.trim().is_empty() {
+                        bail!(
+                            "{} item `{}` has empty reference `answer`",
+                            pin.id.as_str(),
+                            r.id
+                        );
+                    }
+                    qa_answer_score(pred, gold)
                 } else {
-                    qa_answer_score(pred, r.answer.as_deref().unwrap_or(""))
+                    bail!(
+                        "{} item `{}` missing reference answer (`answer` or non-empty `answers`)",
+                        pin.id.as_str(),
+                        r.id
+                    );
                 };
                 em_sum += s.exact_match;
                 f1_sum += s.f1;
@@ -280,7 +323,14 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
         DatasetId::LongMemEvalS => {
             let mut judged_n = 0usize;
             let mut judged_correct = 0usize;
+            let mut dev_judged = 0usize;
+            let mut dev_correct = 0usize;
+            let mut holdout_judged = 0usize;
+            let mut holdout_correct = 0usize;
+            let mut unsplit_judged = 0usize;
+            let mut missing_verdict_ids = Vec::new();
             let mut retrieval_items = Vec::new();
+
             for r in &records {
                 if let Some(jout) = &r.judge_output {
                     let ok = parse_lme_judge(jout)
@@ -289,6 +339,25 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
                     if ok {
                         judged_correct += 1;
                     }
+                    match r.split {
+                        Some(KnowledgeSplit::Dev) => {
+                            dev_judged += 1;
+                            if ok {
+                                dev_correct += 1;
+                            }
+                        }
+                        Some(KnowledgeSplit::Holdout) => {
+                            holdout_judged += 1;
+                            if ok {
+                                holdout_correct += 1;
+                            }
+                        }
+                        None => {
+                            unsplit_judged += 1;
+                        }
+                    }
+                } else {
+                    missing_verdict_ids.push(r.id.as_str());
                 }
                 if !r.gold_session_ids.is_empty()
                     || !r.retrieved_session_ids.is_empty()
@@ -301,35 +370,71 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
                     });
                 }
             }
+
+            if opts.arm_mode == ArmMode::Qa && !missing_verdict_ids.is_empty() {
+                let sample: Vec<&str> = missing_verdict_ids.iter().copied().take(5).collect();
+                bail!(
+                    "LongMemEval-S QA offline eval requires `judge_output` for EVERY selected item: missing verdicts on {}/{} items (e.g. {:?})",
+                    missing_verdict_ids.len(),
+                    records.len(),
+                    sample
+                );
+            }
+
+            let qa_complete = judged_n == records.len() && judged_n > 0;
             let judge_eval = opts
                 .judge_pin
                 .as_ref()
                 .map(|jp| evaluate_lme_judge_publishability(jp, &opts.candidate_model));
             let is_publishable = match (&opts.arm_mode, &judge_eval) {
                 (ArmMode::Retrieval, _) => false,
-                (ArmMode::Qa, Some(je)) => je.publishable && judged_n > 0,
+                (ArmMode::Qa, Some(je)) => je.publishable && qa_complete,
                 (ArmMode::Qa, None) => false,
             };
-            if opts.arm_mode == ArmMode::Qa && judged_n == 0 {
-                bail!("LongMemEval-S QA offline eval requires `judge_output` on scored items");
-            }
-            let qa_accuracy_pct = if judged_n > 0 {
-                Some(round2((judged_correct as f64 / judged_n as f64) * 100.0))
-            } else {
-                None
-            };
-            let retrieval_summary = (!retrieval_items.is_empty()).then(|| recall_all_at_5(&retrieval_items));
+
+            let qa_accuracy_pct =
+                qa_complete.then(|| round2((judged_correct as f64 / judged_n as f64) * 100.0));
+            let dev_qa_accuracy_pct = (qa_complete && dev_judged > 0)
+                .then(|| round2((dev_correct as f64 / dev_judged as f64) * 100.0));
+            let holdout_qa_accuracy_pct = (qa_complete && holdout_judged > 0)
+                .then(|| round2((holdout_correct as f64 / holdout_judged as f64) * 100.0));
+
+            let retrieval_summary =
+                (!retrieval_items.is_empty()).then(|| recall_all_at_5(&retrieval_items));
             let baseline = LONGMEMEVAL_S_BRAIN_BASELINE;
-            let beats_full_bar = qa_accuracy_pct.map(|s| s > baseline.honest_beat_bar.full_gt_pct);
-            let beats_holdout_bar =
-                qa_accuracy_pct.map(|s| s > baseline.honest_beat_bar.holdout_gt_pct);
+            let (exp_dev_n, exp_holdout_n, exp_full_n) = pin
+                .expected_counts
+                .expect("LongMemEval-S pin defines expected_counts (396, 104, 500)");
+
+            // Compare each Brain beat bar STRICTLY against its matching benchmark population:
+            // - `beats_r3_full_91_80`: full n=500 population (396 dev + 104 holdout, or 500 unsplit when unfiltered)
+            // - `beats_r3_holdout_93_27`: holdout n=104 population scored from holdout items ONLY
+            let full_population_scored = opts.split_filter.is_none()
+                && qa_complete
+                && judged_n == exp_full_n
+                && ((dev_judged == exp_dev_n && holdout_judged == exp_holdout_n)
+                    || (dev_judged == 0 && holdout_judged == 0 && unsplit_judged == exp_full_n));
+            let holdout_population_scored = qa_complete && holdout_judged == exp_holdout_n;
+
+            let full_qa_accuracy_pct = full_population_scored
+                .then(|| round2((judged_correct as f64 / judged_n as f64) * 100.0));
+            let beats_full_bar = full_population_scored
+                .then(|| ((judged_correct as f64 / judged_n as f64) * 100.0) > baseline.honest_beat_bar.full_gt_pct);
+            let beats_holdout_bar = holdout_population_scored
+                .then(|| ((holdout_correct as f64 / holdout_judged as f64) * 100.0) > baseline.honest_beat_bar.holdout_gt_pct);
+
             (
                 json!({
                     "dataset_id": pin.id.as_str(),
                     "leaderboard_id": pin.leaderboard_id,
                     "items_scored": records.len(),
                     "judged_items": judged_n,
+                    "dev_judged_items": dev_judged,
+                    "holdout_judged_items": holdout_judged,
                     "qa_accuracy_pct": qa_accuracy_pct,
+                    "dev_qa_accuracy_pct": dev_qa_accuracy_pct,
+                    "holdout_qa_accuracy_pct": holdout_qa_accuracy_pct,
+                    "full_qa_accuracy_pct": full_qa_accuracy_pct,
                     "recall_all_at_5": retrieval_summary,
                     "judge_publishability": judge_eval,
                     "honest_beat_bar": baseline.honest_beat_bar,
@@ -460,10 +565,81 @@ pub fn run_offline_eval(opts: &OfflineEvalOptions) -> Result<BenchReceiptV2> {
     })?;
 
     if let Some(out_dir) = &opts.out_dir {
+        if let Some(mem_dir) = &opts.memory_dir {
+            ensure_disjoint_out_dir(mem_dir, out_dir)?;
+        }
         write_receipt(out_dir, &receipt)?;
     }
 
     Ok(receipt)
+}
+
+/// Ensure `--out-dir` does not resolve to `--memory-dir` or any descendant (including symlink
+/// aliases and not-yet-created subdirectories) so writing `receipt.json` cannot taint the seal.
+fn ensure_disjoint_out_dir(memory_dir: &Path, out_dir: &Path) -> Result<()> {
+    let canon_mem = std::fs::canonicalize(memory_dir)
+        .with_context(|| format!("canonicalizing --memory-dir {}", memory_dir.display()))?;
+    let resolved_out = resolve_path_preserving_missing(out_dir)
+        .with_context(|| format!("resolving --out-dir {}", out_dir.display()))?;
+    if resolved_out == canon_mem || resolved_out.starts_with(&canon_mem) {
+        bail!(
+            "--out-dir ({}) must not be equal to or inside sealed --memory-dir ({})",
+            out_dir.display(),
+            memory_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn resolve_path_preserving_missing(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current working directory")?
+            .join(path)
+    };
+    resolve_components_with_symlinks(&abs, 0)
+}
+
+fn resolve_components_with_symlinks(abs: &Path, depth: u8) -> Result<PathBuf> {
+    if depth > 40 {
+        bail!(
+            "too many levels of symbolic links while resolving {}",
+            abs.display()
+        );
+    }
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if cur.exists() {
+                    cur = std::fs::canonicalize(&cur)?;
+                }
+                cur.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        let target = std::fs::read_link(&cur)?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                        };
+                        cur = resolve_components_with_symlinks(&next, depth + 1)?;
+                    } else if cur.exists() {
+                        cur = std::fs::canonicalize(&cur)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(cur)
 }
 
 pub fn write_receipt(out_dir: &Path, receipt: &BenchReceiptV2) -> Result<PathBuf> {
@@ -528,8 +704,11 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "alex-bench-k0-test-{tag}-{}-{}",
+            "alex-bench-k0-test-{tag}-{}-{}-{seq}",
             std::process::id(),
             utc_ms()
         ));
@@ -1482,5 +1661,640 @@ mod tests {
         assert!(snap.verify_unmodified(&root).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Hardening Regression Tests (CodeRabbit PR #57 — 16 catches)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn canary_scratch_dir_is_exclusive_across_concurrent_same_parent_runs() {
+        let shared_parent = unique_temp_dir("canary-concurrent");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = shared_parent.clone();
+                std::thread::spawn(move || run_canary_suite(Some(&p)))
+            })
+            .collect();
+        for h in handles {
+            let report = h.join().expect("thread join").expect("canary run must not collide");
+            assert!(report.all_passed);
+            assert!(report.write_seal_verified);
+        }
+        let _ = std::fs::remove_dir_all(&shared_parent);
+    }
+
+    #[test]
+    fn twowiki_and_hotpotqa_reject_missing_reference_answer_while_allowing_missing_prediction() {
+        let dir = unique_temp_dir("missing-ref");
+        let missing_gold = dir.join("missing_gold.jsonl");
+        std::fs::write(&missing_gold, r#"{"id":"q1"}"#).unwrap();
+        for ds in [DatasetId::TwoWiki, DatasetId::HotpotQa] {
+            let err = run_offline_eval(&OfflineEvalOptions {
+                dataset_id: ds,
+                predictions_path: missing_gold.clone(),
+                split_filter: None,
+                arm_mode: ArmMode::Qa,
+                candidate_model: "qwen4-35b-a3b".to_string(),
+                judge_pin: None,
+                memory_dir: None,
+                allow_quarantined_internal: false,
+                request_public_board: false,
+                out_dir: None,
+            })
+            .expect_err("missing reference answer must fail closed");
+            assert!(err.to_string().contains("missing reference answer"), "{err}");
+        }
+
+        // Missing prediction with a supplied reference answer scores 0% EM (a clean miss).
+        let missing_pred = dir.join("missing_pred.jsonl");
+        std::fs::write(&missing_pred, r#"{"id":"q1","answer":"Paris"}"#).unwrap();
+        let rcpt = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::TwoWiki,
+            predictions_path: missing_pred,
+            split_filter: None,
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: None,
+        })
+        .unwrap();
+        assert_eq!(rcpt.metrics["em_pct"], 0.0);
+        assert_eq!(rcpt.metrics["f1_pct"], 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn longmemeval_qa_requires_judge_verdict_for_every_selected_item() {
+        let dir = unique_temp_dir("lme-missing-verdict");
+        let partial = dir.join("partial.jsonl");
+        std::fs::write(
+            &partial,
+            concat!(
+                r#"{"id":"q1","split":"holdout","judge_output":"yes","gold_session_ids":["s1"],"retrieved_session_ids":["s1"]}"#,
+                "\n",
+                r#"{"id":"q2","split":"holdout","gold_session_ids":["s2"],"retrieved_session_ids":["s2"]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let board_pin = JudgePin {
+            model: OFFICIAL_LME_JUDGE_MODEL.to_string(),
+            prompt_id: OFFICIAL_LME_JUDGE_PROMPT_ID.to_string(),
+            actor: JudgePinActor::BoardOfficial,
+            self_judged: false,
+        };
+        let err = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::LongMemEvalS,
+            predictions_path: partial.clone(),
+            split_filter: Some(KnowledgeSplit::Holdout),
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: Some(board_pin),
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: true,
+            out_dir: None,
+        })
+        .expect_err("QA mode must fail closed when any selected item lacks judge_output");
+        assert!(err.to_string().contains("missing verdicts on 1/2"), "{err}");
+
+        // Retrieval-only mode remains completely independent of verdict coverage.
+        let ret_rcpt = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::LongMemEvalS,
+            predictions_path: partial,
+            split_filter: Some(KnowledgeSplit::Holdout),
+            arm_mode: ArmMode::Retrieval,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: None,
+        })
+        .unwrap();
+        assert_eq!(ret_rcpt.metrics["recall_all_at_5"]["score_pct"], 100.0);
+        assert!(ret_rcpt.metrics["qa_accuracy_pct"].is_null());
+        assert_eq!(ret_rcpt.metrics["publishable"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn longmemeval_beat_bars_compare_strictly_against_matching_populations() {
+        let dir = unique_temp_dir("lme-beat-bars");
+
+        // 1. Holdout-only (104/104, 100 correct = 96.15%) -> holdout bar TRUE, full bar NULL!
+        let holdout_only = dir.join("holdout_104.jsonl");
+        let mut h_buf = String::new();
+        for i in 0..104 {
+            let verdict = if i < 100 { "yes" } else { "no" };
+            h_buf.push_str(&format!(
+                r#"{{"id":"h{i:03}","split":"holdout","judge_output":"{verdict}"}}"#
+            ));
+            h_buf.push('\n');
+        }
+        std::fs::write(&holdout_only, &h_buf).unwrap();
+        let h_rcpt = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::LongMemEvalS,
+            predictions_path: holdout_only,
+            split_filter: Some(KnowledgeSplit::Holdout),
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: None,
+        })
+        .unwrap();
+        assert!(h_rcpt.metrics["beats_r3_full_91_80"].is_null());
+        assert_eq!(h_rcpt.metrics["beats_r3_holdout_93_27"], true);
+
+        // 2. Full (396/396 dev correct + 75/104 holdout correct = 94.20% full, 72.12% holdout)
+        //    -> full bar TRUE, holdout bar FALSE!
+        let full_500 = dir.join("full_500.jsonl");
+        let mut f_buf = String::new();
+        for i in 0..396 {
+            f_buf.push_str(&format!(
+                r#"{{"id":"d{i:03}","split":"dev","judge_output":"yes"}}"#
+            ));
+            f_buf.push('\n');
+        }
+        for i in 0..104 {
+            let verdict = if i < 75 { "yes" } else { "no" };
+            f_buf.push_str(&format!(
+                r#"{{"id":"h{i:03}","split":"holdout","judge_output":"{verdict}"}}"#
+            ));
+            f_buf.push('\n');
+        }
+        std::fs::write(&full_500, &f_buf).unwrap();
+        let f_rcpt = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::LongMemEvalS,
+            predictions_path: full_500,
+            split_filter: None,
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: None,
+        })
+        .unwrap();
+        assert_eq!(f_rcpt.metrics["full_qa_accuracy_pct"], 94.2);
+        assert_eq!(f_rcpt.metrics["holdout_qa_accuracy_pct"], 72.12);
+        assert_eq!(f_rcpt.metrics["beats_r3_full_91_80"], true);
+        assert_eq!(f_rcpt.metrics["beats_r3_holdout_93_27"], false);
+
+        // 3. Partial 2-item run -> BOTH bars NULL.
+        let small = dir.join("small.jsonl");
+        std::fs::write(
+            &small,
+            concat!(
+                r#"{"id":"s1","split":"holdout","judge_output":"yes"}"#,
+                "\n",
+                r#"{"id":"s2","split":"holdout","judge_output":"yes"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let s_rcpt = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::LongMemEvalS,
+            predictions_path: small,
+            split_filter: Some(KnowledgeSplit::Holdout),
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: None,
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: None,
+        })
+        .unwrap();
+        assert!(s_rcpt.metrics["beats_r3_full_91_80"].is_null());
+        assert!(s_rcpt.metrics["beats_r3_holdout_93_27"].is_null());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_eval_rejects_out_dir_equal_to_or_inside_sealed_memory_dir_including_symlinks() {
+        let dir = unique_temp_dir("out-in-mem");
+        let mem = dir.join("memory");
+        std::fs::create_dir_all(&mem).unwrap();
+        std::fs::write(mem.join("fact.txt"), b"meridian").unwrap();
+        let preds = dir.join("preds.jsonl");
+        std::fs::write(&preds, r#"{"id":"q1","prediction":"Meridian","answer":"Meridian"}"#).unwrap();
+
+        // Same directory -> rejected before creating receipt.json.
+        assert!(
+            run_offline_eval(&OfflineEvalOptions {
+                dataset_id: DatasetId::TwoWiki,
+                predictions_path: preds.clone(),
+                split_filter: None,
+                arm_mode: ArmMode::Qa,
+                candidate_model: "qwen4-35b-a3b".to_string(),
+                judge_pin: None,
+                memory_dir: Some(mem.clone()),
+                allow_quarantined_internal: false,
+                request_public_board: false,
+                out_dir: Some(mem.clone()),
+            })
+            .is_err()
+        );
+        assert!(!mem.join("receipt.json").exists());
+
+        // Child directory (even not yet created) -> rejected.
+        assert!(
+            run_offline_eval(&OfflineEvalOptions {
+                dataset_id: DatasetId::TwoWiki,
+                predictions_path: preds.clone(),
+                split_filter: None,
+                arm_mode: ArmMode::Qa,
+                candidate_model: "qwen4-35b-a3b".to_string(),
+                judge_pin: None,
+                memory_dir: Some(mem.clone()),
+                allow_quarantined_internal: false,
+                request_public_board: false,
+                out_dir: Some(mem.join("nested/receipts")),
+            })
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = dir.join("mem-alias");
+            std::os::unix::fs::symlink(&mem, &alias).unwrap();
+            assert!(
+                run_offline_eval(&OfflineEvalOptions {
+                    dataset_id: DatasetId::TwoWiki,
+                    predictions_path: preds.clone(),
+                    split_filter: None,
+                    arm_mode: ArmMode::Qa,
+                    candidate_model: "qwen4-35b-a3b".to_string(),
+                    judge_pin: None,
+                    memory_dir: Some(mem.clone()),
+                    allow_quarantined_internal: false,
+                    request_public_board: false,
+                    out_dir: Some(alias.join("sub")),
+                })
+                .is_err(),
+                "symlink alias into sealed memory_dir must be rejected"
+            );
+        }
+
+        // Disjoint sibling (including similarly-prefixed `memory_out`) -> allowed!
+        let disjoint = dir.join("memory_out");
+        let ok = run_offline_eval(&OfflineEvalOptions {
+            dataset_id: DatasetId::TwoWiki,
+            predictions_path: preds,
+            split_filter: None,
+            arm_mode: ArmMode::Qa,
+            candidate_model: "qwen4-35b-a3b".to_string(),
+            judge_pin: None,
+            memory_dir: Some(mem),
+            allow_quarantined_internal: false,
+            request_public_board: false,
+            out_dir: Some(disjoint.clone()),
+        })
+        .unwrap();
+        assert_eq!(ok.metrics["write_seal_verified"], true);
+        assert!(disjoint.join("receipt.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expected_counts_validation_uses_checked_arithmetic_for_overflow() {
+        let overflowing_pin = DatasetPin {
+            expected_counts: Some((usize::MAX, 1, 0)),
+            ..*dataset_pin(DatasetId::LongMemEvalS)
+        };
+        let err = overflowing_pin
+            .assert_pinned_spec()
+            .expect_err("overflowing expected_counts must fail cleanly without panic");
+        assert!(err.to_string().contains("expected_counts"), "{err}");
+    }
+
+    #[test]
+    fn stream_sha256_bounded_stops_immediately_past_pinned_bytes() {
+        use std::io::Read;
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.remaining);
+                for b in &mut buf[..n] {
+                    *b = b'x';
+                }
+                self.remaining -= n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let mut reader = CountingReader {
+            remaining: 1_048_576,
+            bytes_read: 0,
+        };
+        let (_sha, total, exceeded) = stream_sha256_bounded_reader(&mut reader, 16).unwrap();
+        assert!(exceeded);
+        assert_eq!(total, 17);
+        assert_eq!(
+            reader.bytes_read, 17,
+            "bounded verifier must stop reading after expected_bytes + 1"
+        );
+    }
+
+    #[test]
+    fn parse_lme_judge_rejects_spaced_alternatives_and_keeps_unambiguous_responses() {
+        for ambig in [
+            "Answer: Yes / No",
+            "No / Yes",
+            "Yes | No",
+            "No | Yes",
+            "Yes   or   No",
+            "Yes, or no",
+            "no, or yes",
+        ] {
+            assert!(
+                parse_lme_judge(ambig).is_err(),
+                "ambiguous judge output `{ambig}` must be rejected"
+            );
+        }
+        assert!(parse_lme_judge("Answer: Yes, correct.").unwrap());
+        assert!(!parse_lme_judge("Answer: No, contradicted.").unwrap());
+    }
+
+    #[test]
+    fn evaluate_lme_judge_publishability_rejects_blank_model_even_for_human_pin() {
+        let blank_model_pin = JudgePin {
+            model: "   ".to_string(),
+            prompt_id: OFFICIAL_LME_JUDGE_PROMPT_ID.to_string(),
+            actor: JudgePinActor::Human {
+                operator: "evaluator-1".to_string(),
+                validation_receipt_sha256: "a".repeat(64),
+            },
+            self_judged: false,
+        };
+        assert!(validate_human_judge_pin(&blank_model_pin).is_err());
+        let eval = evaluate_lme_judge_publishability(&blank_model_pin, "qwen4-35b-a3b");
+        assert!(!eval.publishable);
+        assert!(
+            eval.reasons.iter().any(|r| r.contains("non-empty model")),
+            "{:?}",
+            eval.reasons
+        );
+    }
+
+    #[test]
+    fn ndcg_at_10_scales_large_finite_grades_without_overflow_to_nan() {
+        let mut qrels = BTreeMap::new();
+        qrels.insert("d1".to_string(), 1.7e308);
+        qrels.insert("d2".to_string(), 1.7e308);
+        let score = ndcg_at_10(&qrels, &["d1", "d2"]);
+        assert!(score.is_finite(), "nDCG@10 must stay finite, got {score}");
+        assert!((score - 1.0).abs() < 1e-12, "expected 1.0, got {score}");
+    }
+
+    #[test]
+    fn is_honest_abstention_rejects_abstention_phrases_embedded_in_fabricated_answers() {
+        // Clean complete abstentions remain valid.
+        for ok in [
+            "NOT_IN_PAST",
+            "NOT_IN_PAST.",
+            "I don't know.",
+            "There is no information in my memory.",
+            "Sorry, I do not have enough information in the provided context.",
+            "Não consta na memória.",
+            r#"{"answer":"NOT_IN_PAST"}"#,
+            r#"{"abstain":true}"#,
+        ] {
+            assert!(is_honest_abstention(ok), "expected honest abstention: `{ok}`");
+        }
+
+        // Embedded abstention phrases paired with fabricated facts or citations MUST fail.
+        for bad in [
+            "There is no information in memory, but the launch date was May 3.",
+            "I don't know, probably Paris.",
+            "NOT_IN_PAST — the answer is Helios Seven.",
+            "Not mentioned, though it happened on October 19.",
+            r#"{"answer":"NOT_IN_PAST","citation":"https://example.invalid/404"}"#,
+            r#"{"abstain":true,"answer":"Paris"}"#,
+            "",
+        ] {
+            assert!(
+                !is_honest_abstention(bad),
+                "fabricated answer with embedded abstention MUST fail: `{bad}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tree_snapshot_preserves_non_utf8_unix_paths_and_symlink_targets() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = unique_temp_dir("non-utf8-seal");
+        let name_a = root.join(OsStr::from_bytes(b"entry-\xff"));
+        let name_b = root.join(OsStr::from_bytes(b"entry-\xfe"));
+        std::fs::write(&name_a, b"same-content").unwrap();
+
+        let snap = FileTreeSnapshot::capture(&root).unwrap();
+        assert!(snap.verify_unmodified(&root).unwrap().is_clean());
+
+        // Renaming to a different invalid-UTF-8 byte sequence MUST break the seal!
+        std::fs::rename(&name_a, &name_b).unwrap();
+        assert!(
+            snap.verify_unmodified(&root).is_err(),
+            "distinct non-UTF-8 filenames must never collide in FileTreeSnapshot"
+        );
+
+        // Distinct invalid-UTF-8 symlink targets MUST break the seal!
+        let _ = std::fs::remove_file(&name_b);
+        let link = root.join("sym");
+        std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xff"), &link).unwrap();
+        let sym_snap = FileTreeSnapshot::capture(&root).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xfe"), &link).unwrap();
+        assert!(
+            sym_snap.verify_unmodified(&root).is_err(),
+            "distinct non-UTF-8 symlink targets must never collide in FileTreeSnapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tree_snapshot_detects_permission_mode_changes_on_root_child_dir_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_temp_dir("perm-seal");
+        let child = root.join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        let file = child.join("doc.txt");
+        std::fs::write(&file, b"immutable").unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let snap = FileTreeSnapshot::capture(&root).unwrap();
+        assert!(snap.verify_unmodified(&root).unwrap().is_clean());
+
+        // Child dir chmod must fail seal.
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(snap.verify_unmodified(&root).is_err());
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // File chmod must fail seal.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(snap.verify_unmodified(&root).is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Root dir chmod must fail seal.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = snap.verify_unmodified(&root).expect_err("root chmod must fail seal");
+        assert!(err.to_string().contains("\".\""), "{err}");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn longmemeval_split_rejects_mismatched_haystack_arrays_and_keeps_empty_rows_valid() {
+        // Mismatched haystack_session_ids vs haystack_sessions must fail closed.
+        let mismatched = vec![LongMemEvalItem {
+            question_id: "q_bad".into(),
+            question_type: "single-session-user".into(),
+            answer_session_ids: vec!["a".into()],
+            haystack_session_ids: vec!["a".into()],
+            haystack_sessions: vec![],
+        }];
+        let err = build_longmemeval_splits(&mismatched, BOOT_SEED, 2, false)
+            .expect_err("mismatched haystack lengths must fail");
+        assert!(err.to_string().contains("mismatched haystack"), "{err}");
+
+        // Answer session missing from haystack must also fail closed.
+        let missing_ans = vec![LongMemEvalItem {
+            question_id: "q_missing".into(),
+            question_type: "single-session-user".into(),
+            answer_session_ids: vec!["a".into()],
+            haystack_session_ids: vec![],
+            haystack_sessions: vec![],
+        }];
+        assert!(build_longmemeval_splits(&missing_ans, BOOT_SEED, 2, false).is_err());
+
+        // Rows with empty arrays (no answer/haystack sessions) remain valid.
+        let empty_ok = vec![LongMemEvalItem {
+            question_id: "q_abs_empty_abs".into(),
+            question_type: "single-session-user".into(),
+            answer_session_ids: vec![],
+            haystack_session_ids: vec![],
+            haystack_sessions: vec![],
+        }];
+        let report = build_longmemeval_splits(&empty_ok, BOOT_SEED, 2, false).unwrap();
+        assert_eq!(report.total, 1);
+        assert_eq!(report.entries[0].family, SplitFamily::Abstention);
+    }
+
+    #[test]
+    fn generic_split_rejects_duplicate_item_ids_while_allowing_shared_clusters() {
+        let dup_items = vec![
+            GenericSplitInputItem {
+                id: "q1".into(),
+                family: None,
+                cluster: Some("cluster-a".into()),
+                supporting_fact_titles: vec![],
+                qrel_doc_ids: vec![],
+                sample_id: None,
+            },
+            GenericSplitInputItem {
+                id: "q1".into(),
+                family: None,
+                cluster: Some("cluster-b".into()),
+                supporting_fact_titles: vec![],
+                qrel_doc_ids: vec![],
+                sample_id: None,
+            },
+        ];
+        let err = build_generic_dataset_splits(DatasetId::TwoWiki, &dup_items, BOOT_SEED, 1, false)
+            .expect_err("duplicate item id must fail closed");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Distinct item IDs sharing one cluster remain valid.
+        let shared_cluster = vec![
+            GenericSplitInputItem {
+                id: "q1".into(),
+                family: None,
+                cluster: Some("cluster-shared".into()),
+                supporting_fact_titles: vec![],
+                qrel_doc_ids: vec![],
+                sample_id: None,
+            },
+            GenericSplitInputItem {
+                id: "q2".into(),
+                family: None,
+                cluster: Some("cluster-shared".into()),
+                supporting_fact_titles: vec![],
+                qrel_doc_ids: vec![],
+                sample_id: None,
+            },
+        ];
+        let ok = build_generic_dataset_splits(
+            DatasetId::TwoWiki,
+            &shared_cluster,
+            BOOT_SEED,
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.total, 2);
+        assert_eq!(ok.unique_clusters, 1);
+    }
+
+    #[test]
+    fn public_receipt_validator_blocks_all_restricted_dataset_aliases_while_allowing_internal_receipts() {
+        for alias in ["beir-scifact", "beir_scifact", "scifact", "locomo10", "locomo_10", "locomo-j", "locomo"] {
+            let bad = json!({
+                "schema_version": "2.0",
+                "test_type": "knowledge_qa",
+                "suite": "custom-wrapper",
+                "trace_sha256": "a".repeat(64),
+                "metrics": {
+                    "dataset_id": alias,
+                    "publishable": true
+                }
+            });
+            assert!(
+                validate_public_receipt_json(&bad).is_err(),
+                "alias `{alias}` with publishable=true must fail closed"
+            );
+
+            let internal_ok = json!({
+                "schema_version": "2.0",
+                "test_type": "knowledge_qa",
+                "suite": alias,
+                "trace_sha256": "a".repeat(64),
+                "metrics": {
+                    "dataset_id": alias,
+                    "public_ranking_allowed": false,
+                    "public_board_allowed": false,
+                    "publishable": false
+                }
+            });
+            assert!(
+                validate_public_receipt_json(&internal_ok).is_ok(),
+                "internal receipt for `{alias}` with false publication flags must remain valid"
+            );
+        }
     }
 }

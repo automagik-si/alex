@@ -52,8 +52,8 @@ impl DatasetId {
             "longmemeval_s" | "longmemeval-s" | "lme-s" | "lme-s-qa" => Ok(Self::LongMemEvalS),
             "2wiki" | "2wikimultihopqa" | "twowiki" => Ok(Self::TwoWiki),
             "hotpotqa" | "hotpot" | "hotpot_qa" => Ok(Self::HotpotQa),
-            "locomo" | "locomo10" | "locomo-j" => Ok(Self::Locomo),
-            "scifact" | "beir-scifact" => Ok(Self::SciFact),
+            "locomo" | "locomo10" | "locomo_10" | "locomo-j" | "locomo_j" => Ok(Self::Locomo),
+            "scifact" | "beir-scifact" | "beir_scifact" => Ok(Self::SciFact),
             other => bail!(
                 "unknown knowledge dataset `{other}` (expected: longmemeval_s, 2wiki, hotpotqa, locomo, scifact)"
             ),
@@ -170,10 +170,10 @@ impl DatasetPin {
             bail!("dataset {}: quarantined dataset must record quarantine_reason", self.id.as_str());
         }
         if let Some((dev, holdout, total)) = self.expected_counts
-            && dev + holdout != total
+            && dev.checked_add(holdout) != Some(total)
         {
             bail!(
-                "dataset {}: expected_counts mismatch ({dev} + {holdout} != {total})",
+                "dataset {}: expected_counts mismatch or overflow ({dev} + {holdout} != {total})",
                 self.id.as_str()
             );
         }
@@ -449,6 +449,31 @@ pub fn verify_pin_spec(
     })
 }
 
+/// Hash a reader while capping reads at `expected_bytes.saturating_add(1)` bytes so an
+/// oversized stream is rejected immediately without reading multi-GB files in full.
+pub fn stream_sha256_bounded_reader<R: Read>(
+    reader: R,
+    expected_bytes: u64,
+) -> Result<(String, u64, bool)> {
+    let limit = expected_bytes.saturating_add(1);
+    let mut bounded = reader.take(limit);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total: u64 = 0;
+    loop {
+        let n = bounded.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+        if total > expected_bytes {
+            return Ok((String::new(), total, true));
+        }
+    }
+    Ok((format!("{:x}", hasher.finalize()), total, false))
+}
+
 fn verify_single_file(
     logical_name: &str,
     path: &Path,
@@ -464,11 +489,25 @@ fn verify_single_file(
             path.display()
         );
     }
-    let (actual_sha256, actual_bytes) = stream_sha256_and_bytes(path)?;
-    if actual_bytes != expected_bytes {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if meta.is_file() && meta.len() != expected_bytes {
         bail!(
-            "pinned byte size mismatch for `{logical_name}` at {}: expected {expected_bytes} bytes, got {actual_bytes} bytes",
-            path.display()
+            "pinned byte size mismatch for `{logical_name}` at {}: expected {expected_bytes} bytes, got {} bytes",
+            path.display(),
+            meta.len()
+        );
+    }
+    let (actual_sha256, actual_bytes, exceeded) = stream_sha256_bounded_reader(file, expected_bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if exceeded || actual_bytes != expected_bytes {
+        bail!(
+            "pinned byte size mismatch for `{logical_name}` at {}: expected {expected_bytes} bytes, got {}{} bytes",
+            path.display(),
+            if exceeded { ">" } else { "" },
+            if exceeded { expected_bytes } else { actual_bytes }
         );
     }
     if actual_sha256 != expected_sha256 {
