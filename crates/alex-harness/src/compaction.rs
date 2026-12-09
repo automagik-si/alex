@@ -31,6 +31,140 @@ const STAGE1_TOOL_TRIGGER_BYTES: usize = 1_200;
 const STAGE1_TOOL_HEAD_BYTES: usize = 500;
 const STAGE1_TOOL_TAIL_BYTES: usize = 400;
 
+/// Calibrated Radix-Native Compaction constants (grounded in live `pro6000-br1:8000` 262K
+/// FP4 KV calibration, `automagik-si/alexandria#46`):
+/// - Warm Radix prefix (`>=90%` hit) + low GPU KV pressure (`<0.50`): defer up to 90% of W
+///   (`~236K` @ 262K, where measured accuracy is 100%, warm hit 99.3%, TTFT 0.58s, cost flat).
+/// - Warm Radix prefix (`>=90%` hit) without gateway pressure header: defer conservatively to 85%.
+/// - Standard middle band / unknown hit: 78% of W (existing proactive baseline).
+/// - Already evicted / cold prefix (`<30%` hit) OR high GPU KV pressure (`>=0.70`): compact early
+///   at 60% of W (no warm prefix left to protect, or cooperatively releasing Radix blocks).
+/// - Pre-warm trigger: spawn async background warm-fork + `max_tokens=1` Radix pre-warm at 80%
+///   of the active threshold so post-compaction turn 1 lands warm with zero wall-clock stall.
+pub const RADIX_WARM_HIT_PCT: f64 = 90.0;
+pub const RADIX_COLD_EVICTED_HIT_PCT: f64 = 30.0;
+pub const RADIX_LOW_KV_PRESSURE: f64 = 0.50;
+pub const RADIX_HIGH_KV_PRESSURE: f64 = 0.70;
+pub const RADIX_DEFER_LOW_PRESSURE_PCT: u64 = 90;
+pub const RADIX_DEFER_NO_PRESSURE_PCT: u64 = 85;
+pub const RADIX_STANDARD_PCT: u64 = 78;
+pub const RADIX_EARLY_RELIEF_PCT: u64 = 60;
+pub const RADIX_PREWARM_RATIO_PCT: u64 = 80;
+const WARM_FORK_HEADROOM_TOKENS: u64 = 2_800;
+
+/// Operating zone chosen by [`decide_radix_compaction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadixCompactionZone {
+    WarmDeferred,
+    Standard,
+    ColdEvicted,
+    HighKvPressure,
+}
+
+impl RadixCompactionZone {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmDeferred => "warm_deferred",
+            Self::Standard => "standard",
+            Self::ColdEvicted => "cold_evicted",
+            Self::HighKvPressure => "high_kv_pressure",
+        }
+    }
+}
+
+/// Live telemetry input for Radix-native compaction decisions.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RadixCompactionInput {
+    pub est_tokens: u64,
+    pub context_window: u32,
+    pub message_count: usize,
+    /// Last turn's observed Radix KV cache hit percentage (`0.0..=100.0`), if measured.
+    pub last_kv_hit_pct: Option<f64>,
+    /// Last turn's gateway `x-alex-kv-pressure` (`0.0..=1.0`), if advertised.
+    pub last_kv_pressure: Option<f64>,
+}
+
+/// Actionable decision produced by [`decide_radix_compaction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadixCompactionDecision {
+    pub should_compact: bool,
+    pub should_prewarm: bool,
+    /// When `true`, summarize via warm-prefix fork (`tools` byte-identical, `tool_choice="auto"`)
+    /// so SGLang RadixAttention hits ~99% instead of paying cold prefill. When `false` (prefix
+    /// already evicted/cold), skip full-history prefill and use the compact isolated summarizer.
+    pub prefer_warm_fork: bool,
+    pub zone: RadixCompactionZone,
+    pub threshold_pct: u64,
+    pub threshold_tokens: u64,
+}
+
+impl RadixCompactionDecision {
+    pub fn reason_label(&self) -> &'static str {
+        match self.zone {
+            RadixCompactionZone::WarmDeferred => "radix warm-deferred ceiling",
+            RadixCompactionZone::Standard => "proactive 78% threshold",
+            RadixCompactionZone::ColdEvicted => "radix cold-evicted early compact",
+            RadixCompactionZone::HighKvPressure => "radix high-kv-pressure cooperative compact",
+        }
+    }
+}
+
+/// Pure, calibrated 3-zone Radix-native compaction trigger (`automagik-si/alexandria#46`).
+pub fn decide_radix_compaction(obs: &RadixCompactionInput) -> RadixCompactionDecision {
+    let w = obs.context_window as u64;
+    let high_pressure = obs.last_kv_pressure.is_some_and(|p| p >= RADIX_HIGH_KV_PRESSURE);
+    let cold_evicted = obs.last_kv_hit_pct.is_some_and(|h| h < RADIX_COLD_EVICTED_HIT_PCT);
+    let warm_hit = obs.last_kv_hit_pct.is_some_and(|h| h >= RADIX_WARM_HIT_PCT);
+    let low_pressure = obs.last_kv_pressure.is_some_and(|p| p < RADIX_LOW_KV_PRESSURE);
+
+    let (zone, threshold_pct, prefer_warm_fork) = if high_pressure {
+        (RadixCompactionZone::HighKvPressure, RADIX_EARLY_RELIEF_PCT, !cold_evicted)
+    } else if cold_evicted {
+        (RadixCompactionZone::ColdEvicted, RADIX_EARLY_RELIEF_PCT, false)
+    } else if warm_hit && low_pressure {
+        (RadixCompactionZone::WarmDeferred, RADIX_DEFER_LOW_PRESSURE_PCT, true)
+    } else if warm_hit && obs.last_kv_pressure.is_none() {
+        (RadixCompactionZone::WarmDeferred, RADIX_DEFER_NO_PRESSURE_PCT, true)
+    } else {
+        (RadixCompactionZone::Standard, RADIX_STANDARD_PCT, true)
+    };
+
+    let threshold_tokens = (w.saturating_mul(threshold_pct)) / 100;
+    let prewarm_tokens = (threshold_tokens.saturating_mul(RADIX_PREWARM_RATIO_PCT)) / 100;
+    let enough_msgs = obs.message_count > 6;
+    let should_compact = enough_msgs && obs.est_tokens >= threshold_tokens && threshold_tokens > 0;
+    let should_prewarm =
+        enough_msgs && !should_compact && obs.est_tokens >= prewarm_tokens && prewarm_tokens > 0;
+
+    RadixCompactionDecision {
+        should_compact,
+        should_prewarm,
+        prefer_warm_fork,
+        zone,
+        threshold_pct,
+        threshold_tokens,
+    }
+}
+
+/// Optional Radix-native hints passed into [`compact_messages_radix_async`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RadixCompactOpts<'a> {
+    /// Session identifier (`X-Alex-Session-ID`) pinning warm-fork summarization to the live replica.
+    pub session_id: Option<&'a str>,
+    /// Whether to try warm-prefix fork summarization before falling back to isolated summarization.
+    pub prefer_warm_fork: bool,
+}
+
+/// Pre-summarized and Radix-pre-warmed compaction snapshot ready to splice in `0 ms` wall time.
+#[derive(Debug, Clone)]
+pub struct PrewarmedCompaction {
+    pub prefix_len: usize,
+    pub tail_start: usize,
+    pub built_at_msg_len: usize,
+    pub summary_messages: Vec<ChatMessage>,
+    pub stage_label: &'static str,
+}
+
 /// Compute the verbatim recent-tail token budget retained across Stage-2 compaction (Lab Job 38):
 /// - Proactive compaction on >=100K windows keeps ~23% of W clamped to `[30_000, 60_000]`
 ///   (`~30K` at 131K -> R ≈ 0.56, `~45K` at 196K -> R ≈ 0.50, `60K` at 262K -> R ≈ 0.48),
@@ -497,14 +631,9 @@ fn strip_tag_block(raw: &str, open: &str, close: &str) -> String {
     out
 }
 
-/// Continuous-context tiered async compaction (Lab Job 37 P0-4/P0-5 + LangWatch 30K–60K tail):
-/// 1. **Stage 2 FIRST (`stage2_model_snapshot` / `stage2_fold_fallback`):** Fires immediately on
-///    the first trigger with a token-budgeted verbatim tail (`compute_verbatim_tail_budget`),
-///    folding the older middle into a dense 9-tag `<state_snapshot>` (thinking OFF, temp 0.0,
-///    no tools, `<analysis>` stripped) and enforcing the image working-set cap ONLY during the
-///    compaction event.
-/// 2. **Stage 1 Fallback ONLY (`stage1_prune_p_t4`):** Runs only if Stage 2 could not fold (too
-///    few messages) or if the post-snapshot context is still >=68% (e.g. giant single tail tool output).
+/// Continuous-context tiered async compaction (Lab Job 37 P0-4/P0-5 + LangWatch 30K–60K tail).
+/// Preserved for existing callers without session-level Radix hints; delegates to
+/// [`compact_messages_radix_async`] with isolated Stage-2 summarization.
 pub async fn compact_messages_tiered_async(
     client: &AlexLlmClient,
     messages: &mut Vec<ChatMessage>,
@@ -513,9 +642,46 @@ pub async fn compact_messages_tiered_async(
     force_fold: bool,
     session_log_path: &Path,
 ) -> &'static str {
+    compact_messages_radix_async(
+        client,
+        messages,
+        tools,
+        context_window,
+        force_fold,
+        session_log_path,
+        RadixCompactOpts::default(),
+    )
+    .await
+}
+
+/// Radix-native tiered async compaction:
+/// 1. **Stage 2 FIRST (`stage2_warm_fork_snapshot` / `stage2_model_snapshot` / `stage2_fold_fallback`):**
+///    When `radix_opts.prefer_warm_fork` is true and the live prefix has headroom, forks off the
+///    exact live warm Radix prefix (`tools` byte-identical, `tool_choice="auto"`, pinned
+///    `X-Alex-Session-ID`) for ~99% Radix hit and lossless history visibility, falling back
+///    cleanly to the isolated summarizer if `tool_calls` is emitted or headroom is tight.
+/// 2. **Stage 1 Fallback ONLY (`stage1_prune_p_t4`):** Runs only if Stage 2 could not fold (too
+///    few messages) or if the post-snapshot context is still >=68%.
+pub async fn compact_messages_radix_async(
+    client: &AlexLlmClient,
+    messages: &mut Vec<ChatMessage>,
+    tools: &[ToolDef],
+    context_window: u32,
+    force_fold: bool,
+    session_log_path: &Path,
+    radix_opts: RadixCompactOpts<'_>,
+) -> &'static str {
     let target_tokens = (context_window as u64 * 68) / 100;
-    if let Some(stage2_label) =
-        fold_middle_with_model_snapshot(client, messages, context_window, force_fold, session_log_path).await
+    if let Some(stage2_label) = fold_middle_with_model_snapshot(
+        client,
+        messages,
+        tools,
+        context_window,
+        force_fold,
+        session_log_path,
+        radix_opts,
+    )
+    .await
     {
         // Fold excess PNGs and collapse strictly superseded duplicate reads inside the retained
         // verbatim tail ONLY during this compaction event (zero mid-run prefix mutation).
@@ -536,12 +702,209 @@ pub async fn compact_messages_tiered_async(
     "stage1_prune_p_t4"
 }
 
+fn assemble_summary_messages(
+    snapshot_body: &str,
+    files_touched: &[String],
+    reattach_pngs: Vec<(String, ContentPart)>,
+    session_log_path: &Path,
+    tail_first_is_assistant: bool,
+) -> Vec<ChatMessage> {
+    let mut summary_text = format!(
+        "[Compacted session history — earlier turns summarized into a structured state snapshot]\n\
+         {snapshot_body}\n\n\
+         <post_compact_restore>\n\
+         session_jsonl: {}\n",
+        session_log_path.display()
+    );
+    if !files_touched.is_empty() {
+        summary_text.push_str(&format!("files_modified: {}\n", files_touched.join(", ")));
+    }
+    summary_text.push_str(
+        "Continue from the live workspace files on disk and the verbatim recent turns below.\n</post_compact_restore>",
+    );
+
+    let mut summary_parts = vec![ContentPart::Text(summary_text)];
+    if !reattach_pngs.is_empty() {
+        summary_parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
+        for (caption, png_part) in reattach_pngs {
+            summary_parts.push(ContentPart::Text(caption));
+            summary_parts.push(png_part);
+        }
+    }
+
+    if tail_first_is_assistant {
+        vec![
+            ChatMessage::Assistant {
+                content: Some("Checkpoint reached; summarizing earlier work before continuing.".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            ChatMessage::User { parts: summary_parts },
+        ]
+    } else if summary_parts.len() > 1 {
+        vec![
+            ChatMessage::Assistant {
+                content: Some("Checkpoint reached; restoring compacted state snapshot and recent PNGs.".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            ChatMessage::User { parts: summary_parts },
+        ]
+    } else {
+        let only_text = match summary_parts.into_iter().next() {
+            Some(ContentPart::Text(t)) => t,
+            _ => String::new(),
+        };
+        vec![ChatMessage::Assistant {
+            content: Some(only_text),
+            reasoning_content: None,
+            tool_calls: vec![],
+        }]
+    }
+}
+
+/// Build a Stage-2 compaction snapshot in the background and pre-warm SGLang RadixAttention
+/// (`max_tokens=1`, `x-alex-turn-kind: prewarm`, byte-identical `tools`, pinned `session_id`)
+/// so the subsequent compaction splice takes `0 ms` wall time and hits warm Radix on turn 1.
+pub async fn build_prewarmed_compaction(
+    client: AlexLlmClient,
+    snapshot_messages: Vec<ChatMessage>,
+    tools: Vec<ToolDef>,
+    context_window: u32,
+    session_log_path: PathBuf,
+    session_id: String,
+    prefer_warm_fork: bool,
+) -> Option<PrewarmedCompaction> {
+    let prefix_len = if snapshot_messages.first().is_some_and(|m| matches!(m, ChatMessage::System(_))) {
+        2.min(snapshot_messages.len())
+    } else {
+        1.min(snapshot_messages.len())
+    };
+    if snapshot_messages.len() <= prefix_len + 2 {
+        return None;
+    }
+    let tail_budget = compute_verbatim_tail_budget(context_window, false);
+    let tail_start = safe_tail_start_by_tokens(&snapshot_messages, prefix_len, tail_budget, false);
+    if tail_start <= prefix_len + 1 || tail_start >= snapshot_messages.len() {
+        return None;
+    }
+
+    let middle = &snapshot_messages[prefix_len..tail_start];
+    let (transcript, files_touched, fallback_digest, mut reattach_pngs) = summarize_middle_slice(middle);
+    let tail_has_png = snapshot_messages[tail_start..].iter().any(|m| match m {
+        ChatMessage::User { parts } => parts.iter().any(|p| matches!(p, ContentPart::ImagePng { .. })),
+        _ => false,
+    });
+    if tail_has_png {
+        reattach_pngs.clear();
+    } else if reattach_pngs.len() > 2 {
+        let keep_from = reattach_pngs.len() - 2;
+        reattach_pngs.drain(..keep_from);
+    }
+
+    let est_live = estimate_messages_tokens(&snapshot_messages, &tools);
+    let can_warm_fork = prefer_warm_fork
+        && est_live.saturating_add(WARM_FORK_HEADROOM_TOKENS) < context_window as u64;
+
+    let snapshot_body = if can_warm_fork {
+        match request_warm_fork_state_snapshot(&client, &snapshot_messages, &tools, Some(&session_id)).await {
+            Some(s) => s,
+            None => request_model_state_snapshot(&client, &transcript)
+                .await
+                .unwrap_or(fallback_digest),
+        }
+    } else {
+        request_model_state_snapshot(&client, &transcript)
+            .await
+            .unwrap_or(fallback_digest)
+    };
+
+    let tail_first_is_assistant = matches!(snapshot_messages[tail_start], ChatMessage::Assistant { .. });
+    let summary_messages = assemble_summary_messages(
+        &snapshot_body,
+        &files_touched,
+        reattach_pngs,
+        &session_log_path,
+        tail_first_is_assistant,
+    );
+
+    // Assemble the exact post-compaction prefix and pre-warm SGLang RadixAttention (`max_tokens=1`)
+    // keeping `tools` byte-identical (`disable_tools: false`) so Block 0 stays 100% shared.
+    let mut prewarm_prefix =
+        Vec::with_capacity(prefix_len + summary_messages.len() + (snapshot_messages.len() - tail_start));
+    prewarm_prefix.extend(snapshot_messages[..prefix_len].iter().cloned());
+    prewarm_prefix.extend(summary_messages.iter().cloned());
+    prewarm_prefix.extend(snapshot_messages[tail_start..].iter().cloned());
+    let _ = enforce_image_working_set(&mut prewarm_prefix, context_window);
+    let _ = deduplicate_superseded_reads(&mut prewarm_prefix);
+
+    let prewarm_opts = StreamTurnOpts {
+        overrides: RequestOverrides {
+            thinking_override: Some(ThinkingLevel::Off),
+            temperature_override: Some(0.0),
+            max_tokens_override: Some(1),
+            disable_tools: false,
+        },
+        session_id: Some(session_id),
+        alex_turn_kind: Some("prewarm"),
+        replay_after_deltas: false,
+        max_transient_attempts: 1,
+        ..StreamTurnOpts::default()
+    };
+    let _ = client
+        .stream_turn_with_opts(&prewarm_prefix, &tools, prewarm_opts, |_| {})
+        .await;
+
+    Some(PrewarmedCompaction {
+        prefix_len,
+        tail_start,
+        built_at_msg_len: snapshot_messages.len(),
+        summary_messages,
+        stage_label: "stage2_prewarm_radix",
+    })
+}
+
+/// Splice a completed [`PrewarmedCompaction`] into the live append-only `messages` vector in
+/// `0 ms` wall time while preserving every turn appended since the background pre-warm began.
+pub fn apply_prewarmed_compaction(
+    messages: &mut Vec<ChatMessage>,
+    tools: &[ToolDef],
+    context_window: u32,
+    prewarm: PrewarmedCompaction,
+) -> Option<&'static str> {
+    if prewarm.prefix_len == 0
+        || prewarm.tail_start <= prewarm.prefix_len + 1
+        || prewarm.tail_start >= messages.len()
+        || prewarm.built_at_msg_len > messages.len()
+    {
+        return None;
+    }
+
+    let mut next = Vec::with_capacity(
+        prewarm.prefix_len + prewarm.summary_messages.len() + (messages.len() - prewarm.tail_start),
+    );
+    next.extend(messages[..prewarm.prefix_len].iter().cloned());
+    next.extend(prewarm.summary_messages);
+    next.extend(messages[prewarm.tail_start..].iter().cloned());
+    *messages = next;
+
+    let _ = enforce_image_working_set(messages, context_window);
+    let _ = deduplicate_superseded_reads(messages);
+    let target_tokens = (context_window as u64 * 68) / 100;
+    if estimate_messages_tokens(messages, tools) >= target_tokens {
+        stage1_prune_and_trim_reasoning(messages, 4);
+    }
+    Some(prewarm.stage_label)
+}
+
 async fn fold_middle_with_model_snapshot(
     client: &AlexLlmClient,
     messages: &mut Vec<ChatMessage>,
+    tools: &[ToolDef],
     context_window: u32,
     force_fold: bool,
     session_log_path: &Path,
+    radix_opts: RadixCompactOpts<'_>,
 ) -> Option<&'static str> {
     let prefix_len = if messages.first().is_some_and(|m| matches!(m, ChatMessage::System(_))) {
         2.min(messages.len())
@@ -572,63 +935,92 @@ async fn fold_middle_with_model_snapshot(
         reattach_pngs.drain(..keep_from);
     }
 
-    let (snapshot_body, stage_label) = match request_model_state_snapshot(client, &transcript).await {
-        Some(snap) => (snap, "stage2_model_snapshot"),
-        None => (fallback_digest, "stage2_fold_fallback"),
+    let est_live = estimate_messages_tokens(messages, tools);
+    let can_warm_fork = !force_fold
+        && radix_opts.prefer_warm_fork
+        && radix_opts.session_id.is_some()
+        && est_live.saturating_add(WARM_FORK_HEADROOM_TOKENS) < context_window as u64;
+
+    let (snapshot_body, stage_label) = if can_warm_fork {
+        if let Some(snap) =
+            request_warm_fork_state_snapshot(client, messages, tools, radix_opts.session_id).await
+        {
+            (snap, "stage2_warm_fork_snapshot")
+        } else {
+            match request_model_state_snapshot(client, &transcript).await {
+                Some(snap) => (snap, "stage2_model_snapshot"),
+                None => (fallback_digest, "stage2_fold_fallback"),
+            }
+        }
+    } else {
+        match request_model_state_snapshot(client, &transcript).await {
+            Some(snap) => (snap, "stage2_model_snapshot"),
+            None => (fallback_digest, "stage2_fold_fallback"),
+        }
     };
 
-    let mut summary_text = format!(
-        "[Compacted session history — earlier turns summarized into a structured state snapshot]\n\
-         {snapshot_body}\n\n\
-         <post_compact_restore>\n\
-         session_jsonl: {}\n",
-        session_log_path.display()
+    let tail_first_is_assistant =
+        tail_start < messages.len() && matches!(messages[tail_start], ChatMessage::Assistant { .. });
+    let summary_messages = assemble_summary_messages(
+        &snapshot_body,
+        &files_touched,
+        reattach_pngs,
+        session_log_path,
+        tail_first_is_assistant,
     );
-    if !files_touched.is_empty() {
-        summary_text.push_str(&format!("files_modified: {}\n", files_touched.join(", ")));
-    }
-    summary_text.push_str("Continue from the live workspace files on disk and the verbatim recent turns below.\n</post_compact_restore>");
 
-    let mut summary_parts = vec![ContentPart::Text(summary_text)];
-    if !reattach_pngs.is_empty() {
-        summary_parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
-        for (caption, png_part) in reattach_pngs {
-            summary_parts.push(ContentPart::Text(caption));
-            summary_parts.push(png_part);
-        }
-    }
-
-    let mut next = Vec::with_capacity(prefix_len + 2 + (messages.len() - tail_start));
+    let mut next = Vec::with_capacity(prefix_len + summary_messages.len() + (messages.len() - tail_start));
     next.extend(messages[..prefix_len].iter().cloned());
-    if tail_start < messages.len() && matches!(messages[tail_start], ChatMessage::Assistant { .. }) {
-        next.push(ChatMessage::Assistant {
-            content: Some("Checkpoint reached; summarizing earlier work before continuing.".into()),
-            reasoning_content: None,
-            tool_calls: vec![],
-        });
-        next.push(ChatMessage::User { parts: summary_parts });
-    } else if summary_parts.len() > 1 {
-        // Need a user message to carry reattached PNGs cleanly without breaking role alternation.
-        next.push(ChatMessage::Assistant {
-            content: Some("Checkpoint reached; restoring compacted state snapshot and recent PNGs.".into()),
-            reasoning_content: None,
-            tool_calls: vec![],
-        });
-        next.push(ChatMessage::User { parts: summary_parts });
-    } else {
-        let only_text = match summary_parts.into_iter().next() {
-            Some(ContentPart::Text(t)) => t,
-            _ => String::new(),
-        };
-        next.push(ChatMessage::Assistant {
-            content: Some(only_text),
-            reasoning_content: None,
-            tool_calls: vec![],
-        });
-    }
+    next.extend(summary_messages);
     next.extend(messages[tail_start..].iter().cloned());
     *messages = next;
     Some(stage_label)
+}
+
+/// Warm-prefix fork summarizer: appends ONE compaction instruction onto the byte-identical live
+/// conversation + byte-identical `tools` (NEVER `tool_choice="none"` or `disable_tools=true`,
+/// which strips `<tools>` in SGLang and drops Radix hit to 0.00%). Falls back cleanly if the
+/// model emits any tool calls or fails `<state_snapshot>` parsing.
+async fn request_warm_fork_state_snapshot(
+    client: &AlexLlmClient,
+    live_messages: &[ChatMessage],
+    tools: &[ToolDef],
+    session_id: Option<&str>,
+) -> Option<String> {
+    let mut fork_msgs = Vec::with_capacity(live_messages.len() + 1);
+    fork_msgs.extend(live_messages.iter().cloned());
+    // Never fork off an unpaired trailing assistant(tool_calls) turn (invalid OpenAI role order).
+    while matches!(fork_msgs.last(), Some(ChatMessage::Assistant { tool_calls, .. }) if !tool_calls.is_empty()) {
+        fork_msgs.pop();
+    }
+    fork_msgs.push(ChatMessage::user_text(
+        "CHECKPOINT COMPACTION REQUEST — Do NOT invoke any tools.\n\
+         First write a brief <analysis> scratchpad (which will be stripped), then emit ONE dense, factual \
+         <state_snapshot> XML block containing exactly these 9 child tags:\n\
+         <overall_goal>, <scene_state>, <files_modified>, <visual_findings>, <checks_and_errors>, \
+         <active_constraints>, <current_plan>, <next_step>, <open_risks>.\n\
+         Summarize all earlier session work so the next turn can resume seamlessly alongside the recent verbatim turns. \
+         Preserve concrete file paths, line numbers, decisions, constraints, and check results (<1500 words). \
+         Do NOT call any tools; output only <analysis>...</analysis> followed by <state_snapshot>...</state_snapshot>.",
+    ));
+    let opts = StreamTurnOpts {
+        overrides: RequestOverrides {
+            thinking_override: Some(ThinkingLevel::Off),
+            temperature_override: Some(0.0),
+            max_tokens_override: Some(2_048),
+            disable_tools: false,
+        },
+        session_id: session_id.map(str::to_string),
+        alex_turn_kind: Some("snapshot"),
+        replay_after_deltas: false,
+        max_transient_attempts: 1,
+        ..StreamTurnOpts::default()
+    };
+    let turn = client.stream_turn_with_opts(&fork_msgs, tools, opts, |_| {}).await.ok()?;
+    if !turn.tool_calls.is_empty() {
+        return None;
+    }
+    extract_state_snapshot(&turn.content)
 }
 
 async fn request_model_state_snapshot(client: &AlexLlmClient, transcript: &str) -> Option<String> {
@@ -1286,5 +1678,329 @@ mod tests {
             }
             _ => panic!("expected tool"),
         }
+    }
+
+    #[test]
+    fn radix_3zone_policy_matches_langwatch_calibrated_thresholds() {
+        let w = 262_144;
+        // 1. Warm (>=90% hit) + low GPU KV pressure (<0.50): defer up to 90% (~235.9K), pre-warm at 80% of that (~188.7K)
+        let warm_hold = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 210_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: Some(98.8),
+            last_kv_pressure: Some(0.32),
+        });
+        assert_eq!(warm_hold.zone, RadixCompactionZone::WarmDeferred);
+        assert_eq!(warm_hold.threshold_pct, 90);
+        assert!(!warm_hold.should_compact, "must defer compaction at 210K when warm + low pressure");
+        assert!(warm_hold.should_prewarm, "must trigger background pre-warm above ~189K");
+        assert!(warm_hold.prefer_warm_fork);
+
+        let warm_ceiling = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 237_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: Some(99.3),
+            last_kv_pressure: Some(0.32),
+        });
+        assert!(warm_ceiling.should_compact);
+        assert!(!warm_ceiling.should_prewarm);
+        assert!(warm_ceiling.prefer_warm_fork);
+
+        // 2. Warm (>=90% hit) without gateway pressure header: conservative 85% deferral (~222.8K)
+        let warm_no_pressure = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 215_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: Some(96.0),
+            last_kv_pressure: None,
+        });
+        assert_eq!(warm_no_pressure.zone, RadixCompactionZone::WarmDeferred);
+        assert_eq!(warm_no_pressure.threshold_pct, 85);
+        assert!(!warm_no_pressure.should_compact);
+        assert!(warm_no_pressure.should_prewarm);
+
+        // 3. Cold / evicted (<30% hit) past 60% (~157K): compact IMMEDIATELY via isolated summarizer (prefer_warm_fork=false!)
+        let cold = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 162_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: Some(12.0),
+            last_kv_pressure: Some(0.25),
+        });
+        assert_eq!(cold.zone, RadixCompactionZone::ColdEvicted);
+        assert_eq!(cold.threshold_pct, 60);
+        assert!(cold.should_compact);
+        assert!(!cold.prefer_warm_fork, "evicted cold prefix must NOT pay cold full-history fork prefill");
+
+        // 4. High GPU KV pressure (>=0.70) past 60%: cooperative early compact (keeps warm fork when prefix is warm!)
+        let pressured = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 162_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: Some(95.0),
+            last_kv_pressure: Some(0.76),
+        });
+        assert_eq!(pressured.zone, RadixCompactionZone::HighKvPressure);
+        assert_eq!(pressured.threshold_pct, 60);
+        assert!(pressured.should_compact);
+        assert!(pressured.prefer_warm_fork);
+
+        // 5. Standard fallback when telemetry is unknown: exact 78% baseline
+        let std_hold = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: 190_000,
+            context_window: w,
+            message_count: 20,
+            last_kv_hit_pct: None,
+            last_kv_pressure: None,
+        });
+        assert_eq!(std_hold.zone, RadixCompactionZone::Standard);
+        assert_eq!(std_hold.threshold_pct, 78);
+        assert!(!std_hold.should_compact);
+        assert!(std_hold.should_prewarm);
+    }
+
+    #[tokio::test]
+    async fn warm_fork_preserves_tools_and_session_and_falls_back_when_tool_calls_emitted() {
+        let sample_tools = vec![ToolDef {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+
+        // Case A: Warm-fork succeeds — server asserts byte-identical `tools`, NO `tool_choice:"none"`,
+        // pinned `x-alex-session-id`, and full live history preserved.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&raw);
+            let req_low = req.to_ascii_lowercase();
+            assert!(req_low.contains("x-alex-session-id: radix-sess-1"), "{req}");
+            assert!(req_low.contains("x-alex-turn-kind: snapshot"), "{req}");
+            assert!(req.contains("\"tools\":[{"), "warm fork MUST keep byte-identical tools: {req}");
+            assert!(!req.contains("\"tool_choice\":\"none\""), "MUST NEVER send tool_choice=none (0% Radix hit!): {req}");
+            assert!(req.contains("LIVE_HISTORY_MARKER_0"), "warm fork must carry live prefix: {req}");
+            assert!(req.contains("\"enable_thinking\":false"), "{req}");
+
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"<analysis>ok</analysis><state_snapshot><overall_goal>Radix warm fork</overall_goal></state_snapshot>\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        cfg.api_key = Some("test".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let mut msgs = vec![ChatMessage::System("sys".into()), ChatMessage::user_text("task")];
+        for i in 0..8 {
+            msgs.push(ChatMessage::Assistant {
+                content: Some(format!("LIVE_HISTORY_MARKER_{i} {}", "x".repeat(400))),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+            msgs.push(ChatMessage::user_text(format!("u{i} {}", "y".repeat(400))));
+        }
+
+        let stage = compact_messages_radix_async(
+            &client,
+            &mut msgs,
+            &sample_tools,
+            262_144,
+            false,
+            Path::new("/tmp/s.jsonl"),
+            RadixCompactOpts {
+                session_id: Some("radix-sess-1"),
+                prefer_warm_fork: true,
+            },
+        )
+        .await;
+        srv_a.await.unwrap();
+        assert_eq!(stage, "stage2_warm_fork_snapshot");
+
+        // Case B: Warm-fork emits unwanted `tool_calls` -> cleanly falls back to isolated summarizer!
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            for req_idx in 0..2 {
+                let (mut s, _) = listener_b.accept().await.unwrap();
+                let mut buf = vec![0u8; 32768];
+                let _ = s.read(&mut buf).await.unwrap();
+                let body = if req_idx == 0 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"<state_snapshot><overall_goal>Fallback isolated snapshot</overall_goal></state_snapshot>\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let mut cfg_b = AlexLlmConfig::new(format!("http://{addr_b}/v1"), "alex", ThinkingLevel::High);
+        cfg_b.api_key = Some("test".into());
+        let client_b = AlexLlmClient::new(cfg_b).unwrap();
+        let mut msgs_b = vec![ChatMessage::System("sys".into()), ChatMessage::user_text("task")];
+        for i in 0..8 {
+            msgs_b.push(ChatMessage::Assistant {
+                content: Some(format!("turn {i} {}", "x".repeat(400))),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+            msgs_b.push(ChatMessage::user_text(format!("u{i} {}", "y".repeat(400))));
+        }
+        let stage_b = compact_messages_radix_async(
+            &client_b,
+            &mut msgs_b,
+            &sample_tools,
+            262_144,
+            false,
+            Path::new("/tmp/s.jsonl"),
+            RadixCompactOpts {
+                session_id: Some("radix-sess-2"),
+                prefer_warm_fork: true,
+            },
+        )
+        .await;
+        srv_b.await.unwrap();
+        assert_eq!(stage_b, "stage2_model_snapshot");
+    }
+
+    #[tokio::test]
+    async fn async_prewarm_compaction_sends_max_tokens_1_prewarm_and_preserves_appended_turns() {
+        let sample_tools = vec![ToolDef {
+            name: "bash".into(),
+            description: "Run shell".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+        }];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                        let cl: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let req_low = req.to_ascii_lowercase();
+                if idx == 0 {
+                    assert!(req_low.contains("x-alex-turn-kind: snapshot"), "{req}");
+                    assert!(req.contains("\"tools\":[{"), "{req}");
+                } else {
+                    assert!(req_low.contains("x-alex-turn-kind: prewarm"), "{req}");
+                    assert!(req_low.contains("x-alex-session-id: prewarm-sess"), "{req}");
+                    assert!(req.contains("\"max_tokens\":1"), "prewarm must request 1 token: {req}");
+                    assert!(req.contains("\"tools\":[{"), "prewarm must keep byte-identical tools: {req}");
+                    assert!(req.contains("<state_snapshot>"), "prewarm must warm compacted digest prefix: {req}");
+                }
+                let body = if idx == 0 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"<state_snapshot><overall_goal>Prewarmed goal</overall_goal></state_snapshot>\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+        cfg.api_key = Some("test".into());
+        let client = AlexLlmClient::new(cfg).unwrap();
+
+        let mut msgs = vec![ChatMessage::System("sys".into()), ChatMessage::user_text("task")];
+        for i in 0..10 {
+            msgs.push(ChatMessage::Assistant {
+                content: Some(format!("OLD_TURN_{i} {}", "a".repeat(600))),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+            msgs.push(ChatMessage::user_text(format!("u{i} {}", "b".repeat(600))));
+        }
+
+        let prewarm = build_prewarmed_compaction(
+            client,
+            msgs.clone(),
+            sample_tools.clone(),
+            12_000,
+            PathBuf::from("/tmp/s.jsonl"),
+            "prewarm-sess".into(),
+            true,
+        )
+        .await
+        .expect("prewarm must succeed");
+        server.await.unwrap();
+
+        // Simulate new turns appended while background pre-warm ran!
+        msgs.push(ChatMessage::Assistant {
+            content: Some("NEW_TURN_APPENDED_DURING_PREWARM".into()),
+            reasoning_content: None,
+            tool_calls: vec![],
+        });
+        msgs.push(ChatMessage::user_text("LATEST_USER_TURN_AFTER_PREWARM"));
+
+        let stage = apply_prewarmed_compaction(&mut msgs, &sample_tools, 12_000, prewarm)
+            .expect("splice must succeed");
+        assert_eq!(stage, "stage2_prewarm_radix");
+        let serialized = serde_json::to_string(&msgs.iter().map(ChatMessage::to_wire_json).collect::<Vec<_>>()).unwrap();
+        assert!(serialized.contains("Prewarmed goal"), "{serialized}");
+        assert!(serialized.contains("NEW_TURN_APPENDED_DURING_PREWARM"), "{serialized}");
+        assert!(serialized.contains("LATEST_USER_TURN_AFTER_PREWARM"), "{serialized}");
+        assert!(!serialized.contains("OLD_TURN_0"), "older middle must be folded: {serialized}");
     }
 }

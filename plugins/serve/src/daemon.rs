@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, CanonicalModelSpec, ChatMessage, DEFAULT_BASE_URL, DEFAULT_MODEL,
-    LlmError, StreamEvent, ThinkingLevel, TokenUsage, canonical_model_catalog, compute_tok_s,
+    LlmError, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, canonical_model_catalog, compute_tok_s,
     default_context_window_for_model, default_max_tokens_for_model, estimate_messages_tokens,
     fetch_enriched_model_catalog, resolve_api_key_with_source,
 };
@@ -59,7 +59,10 @@ use crate::anthropic_bridge::{
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
-use alex_harness::compaction::compact_messages_tiered_async;
+use alex_harness::compaction::{
+    RadixCompactOpts, RadixCompactionInput, compact_messages_radix_async,
+    compact_messages_tiered_async, decide_radix_compaction,
+};
 use alex_harness::runtime_token::load_or_create_token;
 use alex_harness::multimodal::parse_openai_content_parts;
 use alex_harness::tools::{ToolContext, tool_definitions};
@@ -67,7 +70,6 @@ use alex_harness::tools::{ToolContext, tool_definitions};
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBMIT_CHARS: usize = 32_768;
-const PROACTIVE_COMPACT_PCT: u64 = 78;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -811,6 +813,8 @@ impl Daemon {
         let mut error_detail: Option<String> = None;
         let mut final_content = String::new();
         let mut final_reasoning = String::new();
+        let mut last_kv_hit_pct: Option<f64> = None;
+        let mut last_kv_pressure: Option<f64> = None;
 
         'turns: for step in 1..=self.cfg.max_turns.max(1) {
             if *cancel_rx.borrow() {
@@ -819,24 +823,38 @@ impl Daemon {
             }
 
             let est_before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
-            let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
-            if est_before >= proactive_threshold && messages.len() > 6 {
-                let stage = compact_messages_tiered_async(
+            let radix_dec = decide_radix_compaction(&RadixCompactionInput {
+                est_tokens: est_before,
+                context_window: effective_ctx_window,
+                message_count: messages.len(),
+                last_kv_hit_pct,
+                last_kv_pressure,
+            });
+            if radix_dec.should_compact {
+                let stage = compact_messages_radix_async(
                     &client,
                     &mut messages,
                     &tools,
                     effective_ctx_window,
                     false,
                     &self.cfg.data_dir.join("journal.jsonl"),
+                    RadixCompactOpts {
+                        session_id: Some(response_id.as_str()),
+                        prefer_warm_fork: radix_dec.prefer_warm_fork,
+                    },
                 )
                 .await;
                 let est_after = estimate_messages_tokens(&messages, &tools);
                 known_input_tokens = est_after;
+                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
                 self.stamp_and_publish(
                     Event::Log {
                         level: "info".into(),
-                        msg: format!("alex compacted context ({stage}) · ~{est_before} -> ~{est_after} tokens"),
+                        msg: format!(
+                            "alex compacted context ({stage}, {}) · ~{est_before} -> ~{est_after} tokens",
+                            radix_dec.zone.as_str()
+                        ),
                     },
                     Some(decision_env_id.clone()),
                 );
@@ -853,11 +871,19 @@ impl Daemon {
                 let mut first_token_ms: Option<u64> = None;
                 let rid = response_id.as_str();
                 let dec = decision_env_id.as_str();
-                let stream_fut = client.stream_turn_with_budget(
+                let stream_opts = StreamTurnOpts {
+                    known_input_tokens: Some(cur_known),
+                    context_window_override: Some(effective_ctx_window),
+                    session_id: Some(response_id.clone()),
+                    alex_lane: Some(if self.cfg.enable_tools { "coding" } else { "reasoning" }),
+                    alex_turn: Some(step),
+                    alex_turn_kind: Some("main"),
+                    ..StreamTurnOpts::default()
+                };
+                let stream_fut = client.stream_turn_with_opts(
                     &messages,
                     &tools,
-                    Some(cur_known),
-                    Some(effective_ctx_window),
+                    stream_opts,
                     |ev| {
                         if first_token_ms.is_none() && !matches!(ev, StreamEvent::RetryIncident(_)) {
                             first_token_ms = Some(step_started.elapsed().as_millis() as u64);
@@ -946,7 +972,18 @@ impl Daemon {
             };
 
             let wall_ms = step_started.elapsed().as_millis() as u64;
+            if let Some(gw_ctx) = turn_res.timing.gateway_headers.x_alex_context_window
+                && gw_ctx >= 4_096
+            {
+                effective_ctx_window = gw_ctx;
+            }
+            if let Some(kv_p) = turn_res.timing.gateway_headers.x_alex_kv_pressure {
+                last_kv_pressure = Some(kv_p);
+            }
             let u = &turn_res.usage;
+            if u.prompt_tokens > 0 {
+                last_kv_hit_pct = Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0));
+            }
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);

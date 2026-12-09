@@ -31,11 +31,13 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 
 use alex_harness::prompt::{PromptProfile, resolve_system_prompt};
-use alex_harness::compaction::compact_messages_tiered_async;
+use alex_harness::compaction::{
+    RadixCompactOpts, RadixCompactionInput, compact_messages_radix_async,
+    compact_messages_tiered_async, decide_radix_compaction,
+};
 use alex_harness::multimodal::{load_local_media_part, parse_codex_user_inputs};
 use alex_harness::tools::{ToolContext, tool_definitions};
 
-const PROACTIVE_COMPACT_PCT: u64 = 78;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 
 /// Runtime configuration shared by the Codex JSON-RPC server.
@@ -1408,6 +1410,8 @@ impl CodexRpcServer {
         let mut turn_diffs: Vec<String> = Vec::new();
         let mut final_status = "completed";
         let mut error_msg: Option<String> = None;
+        let mut last_kv_hit_pct: Option<f64> = None;
+        let mut last_kv_pressure: Option<f64> = None;
 
         'steps: for _step in 1..=cfg.max_turns {
             if *cancel_rx.borrow() {
@@ -1416,7 +1420,14 @@ impl CodexRpcServer {
             }
 
             let est = known_input_tokens.max(estimate_messages_tokens(&messages, &tools));
-            if est.saturating_mul(100) >= (effective_ctx_window as u64).saturating_mul(PROACTIVE_COMPACT_PCT) {
+            let radix_dec = decide_radix_compaction(&RadixCompactionInput {
+                est_tokens: est,
+                context_window: effective_ctx_window,
+                message_count: messages.len(),
+                last_kv_hit_pct,
+                last_kv_pressure,
+            });
+            if radix_dec.should_compact {
                 let compact_id = self.next_item_id();
                 self.emit(
                     "item/started",
@@ -1424,19 +1435,23 @@ impl CodexRpcServer {
                         "threadId": tid,
                         "turnId": turn_id,
                         "startedAtMs": utc_ms() as i64,
-                        "item": { "type": "contextCompaction", "id": compact_id },
+                        "item": { "type": "contextCompaction", "id": compact_id, "zone": radix_dec.zone.as_str() },
                     }),
                 );
-                let _ = compact_messages_tiered_async(
+                let _ = compact_messages_radix_async(
                     &client,
                     &mut messages,
                     &tools,
                     effective_ctx_window,
                     false,
                     &cfg.data_dir.join("compact.jsonl"),
+                    RadixCompactOpts {
+                        session_id: Some(tid.as_str()),
+                        prefer_warm_fork: radix_dec.prefer_warm_fork,
+                    },
                 )
                 .await;
-                let item = json!({ "type": "contextCompaction", "id": compact_id });
+                let item = json!({ "type": "contextCompaction", "id": compact_id, "zone": radix_dec.zone.as_str() });
                 self.emit(
                     "item/completed",
                     json!({
@@ -1448,6 +1463,7 @@ impl CodexRpcServer {
                 );
                 turn_items.push(item);
                 known_input_tokens = estimate_messages_tokens(&messages, &tools);
+                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
             }
 
@@ -1462,6 +1478,7 @@ impl CodexRpcServer {
                 let mut opts = StreamTurnOpts::default();
                 opts.known_input_tokens = Some(known_input_tokens);
                 opts.context_window_override = Some(effective_ctx_window);
+                opts.session_id = Some(tid.clone());
 
                 let stream_res = {
                     let srv_stream = Arc::clone(&self);
@@ -1657,7 +1674,18 @@ impl CodexRpcServer {
                 }
             };
 
+            if let Some(gw_ctx) = turn_res.timing.gateway_headers.x_alex_context_window
+                && gw_ctx >= 4_096
+            {
+                effective_ctx_window = gw_ctx;
+            }
+            if let Some(kv_p) = turn_res.timing.gateway_headers.x_alex_kv_pressure {
+                last_kv_pressure = Some(kv_p);
+            }
             let u = &turn_res.usage;
+            if u.prompt_tokens > 0 {
+                last_kv_hit_pct = Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0));
+            }
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
