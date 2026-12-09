@@ -2777,9 +2777,34 @@ mod tests {
         format!("http://{addr}/v1")
     }
 
+    /// Build a short unique temp dir so `<dir>/<subdir>/control.sock` stays well
+    /// below macOS `SUN_LEN` (104 bytes including NUL) even with 5-digit PIDs.
+    fn short_test_tmp(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = {
+            let td = std::env::temp_dir();
+            #[cfg(unix)]
+            {
+                if td.as_os_str().len() > 60 {
+                    PathBuf::from("/tmp")
+                } else {
+                    td
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                td
+            }
+        };
+        let dir = base.join(format!("as-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     #[tokio::test]
     async fn daemon_uds_control_and_protocol_v2_observer_round_trip() {
-        let tmp = std::env::temp_dir().join(format!("alex-daemon-test-{}", utc_ms()));
+        let tmp = short_test_tmp("uds");
         let ws = tmp.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -2903,7 +2928,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_executes_workspace_tool_and_supports_live_cancel() {
-        let tmp = std::env::temp_dir().join(format!("alex-daemon-tool-{}", utc_ms()));
+        let tmp = short_test_tmp("tool");
         let ws = tmp.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -3006,7 +3031,7 @@ mod tests {
 
     #[tokio::test]
     async fn app_server_native_openai_models_chat_completions_and_responses() {
-        let tmp = std::env::temp_dir().join(format!("alex-app-server-openai-{}", utc_ms()));
+        let tmp = short_test_tmp("oai");
         let ws = tmp.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -3125,11 +3150,7 @@ mod tests {
 
     #[tokio::test]
     async fn arca_non_loopback_gate_unauthenticated_healthz_v1_and_authenticated_doctor_bundle() {
-        let tmp = std::env::temp_dir().join(format!(
-            "alex-serve-arca-{}-{}",
-            std::process::id(),
-            utc_ms()
-        ));
+        let tmp = short_test_tmp("arca");
         let daemon_dir = tmp.join("daemon");
         let evo_dir = tmp.join("evolution");
         std::fs::create_dir_all(&evo_dir).unwrap();
@@ -3256,7 +3277,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_stateless_chat_completions_do_not_cancel_each_other() {
-        let tmp = std::env::temp_dir().join(format!("alex-daemon-concurrent-{}", utc_ms()));
+        let tmp = short_test_tmp("conc");
         let ws = tmp.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
@@ -3339,8 +3360,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_journal_and_stateless_turns_write_zero_chat_bytes_to_disk() {
-        // Keep UDS paths short for macOS SUN_LEN (104-byte) limit.
-        let tmp = std::env::temp_dir().join(format!("anj-{}", utc_ms() % 1_000_000));
+        let tmp = short_test_tmp("nj");
         let ws = tmp.join("w");
         let rt_ephemeral = tmp.join("r1");
         let rt_journaled = tmp.join("r2");
