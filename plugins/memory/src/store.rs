@@ -1,16 +1,17 @@
 //! Crash-safe file-backed [`MemoryStore`] with type-level read-only seal (`ReadOnly` vs `ReadWrite`),
 //! atomic temp+fsync+rename writes, 2-step crash-safe supersession, and `fsck [--repair]`.
 
-use crate::card::{Card, CardId, CardStatus, validate_card_id};
+use crate::card::{Card, CardId, CardStatus};
 use crate::dag::{DagIndex, DagIssue, build_and_audit};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Marker type for a strictly read-only [`MemoryStore`].
 ///
@@ -169,11 +170,15 @@ impl MemoryStore<ReadOnly> {
 
 impl MemoryStore<ReadWrite> {
     /// Open or initialize a memory directory for read-write operations (ingest, supersession, repair).
+    ///
+    /// Preserves an existing flat layout (when `root` already contains `*.md` cards and has no
+    /// `cards/` subdirectory) so `open_rw` / `fsck --repair` always operates on the same layout
+    /// audited by `open_read_only` / `fsck_dir`. Creates `root/cards/` only when initializing a
+    /// brand-new or empty store.
     pub fn open_rw(dir: impl AsRef<Path>) -> Result<Self> {
         let root = dir.as_ref().to_path_buf();
-        let cards_dir = root.join("cards");
-        fs::create_dir_all(&cards_dir)
-            .with_context(|| format!("creating cards directory {}", cards_dir.display()))?;
+        let cards_dir = resolve_cards_dir_rw(&root)?;
+        let _guard = acquire_write_lock(&root)?;
 
         let (cards, parse_errors) = load_cards_from_dir(&cards_dir)?;
         if !parse_errors.is_empty() {
@@ -204,9 +209,38 @@ impl MemoryStore<ReadWrite> {
         })
     }
 
-    /// Insert or update a card with full pre-write DAG validation and atomic disk write.
+    fn reload_under_lock(&mut self) -> Result<()> {
+        let (cards, parse_errors) = load_cards_from_dir(&self.cards_dir)?;
+        if !parse_errors.is_empty() {
+            let first = &parse_errors[0];
+            bail!(
+                "failed to parse {} card file(s) while reloading store, first error in {}: {}",
+                parse_errors.len(),
+                first.path,
+                first.error
+            );
+        }
+        let (dag, effective_status, issues) = build_and_audit(&cards);
+        let fatal: Vec<&DagIssue> = issues.iter().filter(|i| i.is_fatal_structural()).collect();
+        if !fatal.is_empty() {
+            bail!(
+                "memory store DAG validation failed while reloading ({} structural error(s)): {}",
+                fatal.len(),
+                fatal[0]
+            );
+        }
+        self.cards = cards;
+        self.dag = dag;
+        self.effective_status = effective_status;
+        Ok(())
+    }
+
+    /// Insert or update a card with full pre-write card + DAG validation, cross-handle locking,
+    /// and atomic disk write.
     pub fn put_card(&mut self, card: Card) -> Result<()> {
-        validate_card_id(&card.id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let rendered = render_and_validate_card(&card)?;
+        let _guard = acquire_write_lock(&self.root)?;
+        self.reload_under_lock()?;
 
         let mut candidate = self.cards.clone();
         candidate.insert(card.id.clone(), card.clone());
@@ -221,7 +255,7 @@ impl MemoryStore<ReadWrite> {
         }
 
         let path = self.card_path(&card.id);
-        atomic_write(&path, card.to_markdown().as_bytes())?;
+        atomic_write(&path, rendered.as_bytes())?;
 
         self.cards = candidate;
         self.dag = dag;
@@ -237,13 +271,21 @@ impl MemoryStore<ReadWrite> {
     }
 
     /// 2-step supersession with an optional fault injection point between Step 1 and Step 2.
+    ///
+    /// Serialized across handles and processes via the store write lock, reloading disk state
+    /// before validation so stale or concurrent handles cannot fork a supersession chain.
+    /// After Step 1 commits on disk, the handle's in-memory view is immediately updated to
+    /// reflect disk (new card present, old card's materialized `status` still untouched) so a
+    /// failure before Step 2 never leaves the writer believing `old_id` is still active.
     pub fn supersede_with_fault(
         &mut self,
         old_id: &str,
         mut new_card: Card,
         fault: SupersedeFault,
     ) -> Result<()> {
-        validate_card_id(&new_card.id).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let _guard = acquire_write_lock(&self.root)?;
+        self.reload_under_lock()?;
+
         if new_card.id == old_id {
             bail!("card `{old_id}` cannot supersede itself");
         }
@@ -272,6 +314,9 @@ impl MemoryStore<ReadWrite> {
         let mut updated_old = existing_old.clone();
         updated_old.status = CardStatus::SupersededBy(new_card.id.clone());
 
+        let new_rendered = render_and_validate_card(&new_card)?;
+        let old_rendered = render_and_validate_card(&updated_old)?;
+
         // Validate candidate DAG before touching disk.
         let mut candidate = self.cards.clone();
         candidate.insert(new_card.id.clone(), new_card.clone());
@@ -288,11 +333,17 @@ impl MemoryStore<ReadWrite> {
 
         // Step 1: atomically persist new card (`supersedes` is source of truth).
         let new_path = self.card_path(&new_card.id);
-        atomic_write(&new_path, new_card.to_markdown().as_bytes())?;
+        atomic_write(&new_path, new_rendered.as_bytes())?;
+
+        // Immediately publish the disk-accurate post-Step-1 graph into this handle (keeping
+        // `old_id`'s materialized `status` field unchanged) so a fault or error in Step 2
+        // cannot leave this handle thinking `old_id` is still active and permitting a fork.
+        self.cards.insert(new_card.id.clone(), new_card.clone());
+        let (step1_dag, step1_effective, _) = build_and_audit(&self.cards);
+        self.dag = step1_dag;
+        self.effective_status = step1_effective;
 
         if fault == SupersedeFault::AfterStep1 {
-            // Update in-memory view to mirror disk after crash? Caller normally reloads fresh,
-            // so keep disk-accurate state on disk and return injected failure immediately.
             bail!(
                 "injected fault after supersession step 1 (wrote `{}`, skipped status update on `{old_id}`)",
                 new_card.id
@@ -301,7 +352,7 @@ impl MemoryStore<ReadWrite> {
 
         // Step 2: atomically update old card's materialized status.
         let old_path = self.card_path(old_id);
-        atomic_write(&old_path, updated_old.to_markdown().as_bytes())?;
+        atomic_write(&old_path, old_rendered.as_bytes())?;
 
         self.cards = candidate;
         self.dag = dag;
@@ -311,8 +362,19 @@ impl MemoryStore<ReadWrite> {
 
     /// Repair materialized `status` mismatches derived from `supersedes` (finishing interrupted
     /// Step 2 writes). Refuses to repair if any unrepairable structural or parse error exists.
+    ///
+    /// Executes under the store write lock and repairs directly from the freshly audited disk
+    /// card map so concurrent edits to card bodies are never overwritten with stale cache state.
     pub fn repair(&mut self) -> Result<FsckReport> {
-        let initial = fsck_dir(&self.root)?;
+        let _guard = acquire_write_lock(&self.root)?;
+        let (mut disk_cards, parse_errors) = load_cards_from_dir(&self.cards_dir)?;
+        let (_, _, dag_issues) = build_and_audit(&disk_cards);
+        let initial = FsckReport {
+            cards_scanned: disk_cards.len() + parse_errors.len(),
+            parse_errors,
+            dag_issues,
+            repaired_cards: Vec::new(),
+        };
         if initial.has_unrepairable() {
             bail!(
                 "cannot repair memory store with unrepairable error(s): parse_errors={}, dag_issues={}",
@@ -328,16 +390,18 @@ impl MemoryStore<ReadWrite> {
                 expected_status,
                 ..
             } = issue
-                && let Some(card) = self.cards.get_mut(card_id)
+                && let Some(card) = disk_cards.get_mut(card_id)
             {
                 card.status = expected_status.clone();
+                let rendered = render_and_validate_card(card)?;
                 let path = self.cards_dir.join(format!("{card_id}.md"));
-                atomic_write(&path, card.to_markdown().as_bytes())?;
+                atomic_write(&path, rendered.as_bytes())?;
                 repaired.push(card_id.clone());
             }
         }
 
-        let (dag, effective_status, remaining) = build_and_audit(&self.cards);
+        let (dag, effective_status, remaining) = build_and_audit(&disk_cards);
+        self.cards = disk_cards;
         self.dag = dag;
         self.effective_status = effective_status;
 
@@ -381,6 +445,92 @@ fn resolve_cards_dir_readonly(root: &Path) -> PathBuf {
     } else {
         root.to_path_buf()
     }
+}
+
+fn dir_has_card_files(dir: &Path) -> Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && !name.starts_with('.')
+            && name.ends_with(".md")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_cards_dir_rw(root: &Path) -> Result<PathBuf> {
+    let nested = root.join("cards");
+    if nested.is_dir() {
+        return Ok(nested);
+    }
+    if dir_has_card_files(root)? {
+        return Ok(root.to_path_buf());
+    }
+    fs::create_dir_all(&nested)
+        .with_context(|| format!("creating cards directory {}", nested.display()))?;
+    Ok(nested)
+}
+
+fn render_and_validate_card(card: &Card) -> Result<String> {
+    card.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rendered = card.to_markdown();
+    Card::parse_markdown(&rendered).map_err(|e| {
+        anyhow::anyhow!(
+            "refusing card `{}`: serialized markdown failed loader roundtrip validation: {e}",
+            card.id
+        )
+    })?;
+    Ok(rendered)
+}
+
+/// Exclusive in-process + cross-process store write lock guard.
+///
+/// Field order ensures `_os_lock` drops (releasing OS `flock`) before `_in_proc_guard` drops.
+struct StoreWriteGuard {
+    _os_lock: File,
+    _in_proc_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn in_proc_lock_for(root: &Path) -> &'static Mutex<()> {
+    static LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+fn acquire_write_lock(root: &Path) -> Result<StoreWriteGuard> {
+    fs::create_dir_all(root)
+        .with_context(|| format!("ensuring store root exists: {}", root.display()))?;
+    let in_proc = in_proc_lock_for(root);
+    let in_proc_guard = in_proc.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = root.join(".alex-memory.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening store lockfile {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("acquiring exclusive lock on {}", lock_path.display()))?;
+    Ok(StoreWriteGuard {
+        _os_lock: lock_file,
+        _in_proc_guard: in_proc_guard,
+    })
 }
 
 fn load_cards_from_dir(dir: &Path) -> Result<(BTreeMap<CardId, Card>, Vec<FileParseError>)> {

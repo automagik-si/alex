@@ -297,7 +297,16 @@ fn axmk_v1_brute_f16_mmap_and_ieee754_roundtrip() {
     assert_eq!(idx.card_id(2), Some("c-gamma"));
     assert_eq!(idx.card_id(3), None);
 
-    // Query aligned with v0: row 0 (~1.0), then row 2 (~0.8), then row 1 (~0.0).
+    // Zero-copy mmap constructor agrees with safe owned snapshot.
+    // SAFETY: `path` is immutable for the lifetime of `idx_mmap`.
+    let idx_mmap = unsafe { BruteF16::open_mmap(&path).unwrap() };
+    assert_eq!(idx_mmap.card_id(0), Some("c-alpha"));
+    assert_eq!(idx_mmap.search(&v0, 3), idx.search(&v0, 3));
+    drop(idx_mmap);
+
+    // Owned `BruteF16::open` snapshot stays valid even if the file on disk is overwritten.
+    fs::write(&path, b"corrupted-after-open").unwrap();
+    assert_eq!(idx.card_id(1), Some("c-beta"));
     let hits = idx.search(&v0, 3);
     assert_eq!(hits.len(), 3);
     assert_eq!(hits[0].0, 0);
@@ -592,10 +601,14 @@ fn cli_end_to_end_subcommands_work_and_respect_read_only_seal() {
         Some("sess_cello")
     );
 
-    // 4. index build --dir ... --embeddings ... --model-digest ... --dim 8
+    // 4. index build --dir ... --embeddings ... --card-ids ... --model-digest ... --dim 8
+    //    Pass card IDs in REVERSED order (`[B, A]`) to prove rows stay bound to their declared
+    //    card ID rather than silently zipping against sorted store order.
     let store = MemoryStore::open_read_only(&mem_dir).unwrap();
-    let count = store.card_count();
-    assert_eq!(count, 2);
+    let mut sorted_ids: Vec<String> = store.active_cards().map(|c| c.id.clone()).collect();
+    assert_eq!(sorted_ids.len(), 2);
+    sorted_ids.reverse();
+    let count = sorted_ids.len();
     let dim: usize = 8;
     let mut emb_bytes = Vec::with_capacity(count * dim * 2);
     for row in 0..count {
@@ -605,9 +618,34 @@ fn cli_end_to_end_subcommands_work_and_respect_read_only_seal() {
         }
     }
     let emb_path = dir.join("emb.f16.bin");
+    let ids_path = dir.join("card_ids.txt");
     let axmk_path = dir.join("out.axmk");
     fs::write(&emb_path, &emb_bytes).unwrap();
+    fs::write(&ids_path, sorted_ids.join("\n")).unwrap();
     let digest_hex = "a".repeat(64);
+
+    // Raw binary embeddings WITHOUT --card-ids must fail closed.
+    let missing_ids = Command::new(bin)
+        .args([
+            "index",
+            "build",
+            "--dir",
+            mem_dir.to_str().unwrap(),
+            "--embeddings",
+            emb_path.to_str().unwrap(),
+            "--model-digest",
+            &digest_hex,
+            "--dim",
+            "8",
+            "--out",
+            axmk_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run index build without card-ids");
+    assert!(
+        !missing_ids.status.success(),
+        "raw binary index build without --card-ids must fail closed"
+    );
 
     let out = Command::new(bin)
         .args([
@@ -617,6 +655,8 @@ fn cli_end_to_end_subcommands_work_and_respect_read_only_seal() {
             mem_dir.to_str().unwrap(),
             "--embeddings",
             emb_path.to_str().unwrap(),
+            "--card-ids",
+            ids_path.to_str().unwrap(),
             "--model-digest",
             &digest_hex,
             "--dim",
@@ -634,9 +674,138 @@ fn cli_end_to_end_subcommands_work_and_respect_read_only_seal() {
     let idx = BruteF16::open(&axmk_path).unwrap();
     assert_eq!(idx.dim(), 8);
     assert_eq!(idx.count(), count as u32);
-    let q = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let top = idx.search(&q, 1);
-    assert_eq!(top[0].0, 1);
+    let q0 = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let top0 = idx.search(&q0, 1);
+    assert_eq!(top0[0].0, 0);
+    assert_eq!(idx.card_id(top0[0].0), Some(sorted_ids[0].as_str()));
+    let q1 = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let top1 = idx.search(&q1, 1);
+    assert_eq!(top1[0].0, 1);
+    assert_eq!(idx.card_id(top1[0].0), Some(sorted_ids[1].as_str()));
+
+    // Self-describing JSONL embeddings also preserve exact card_id binding.
+    let jsonl_path = dir.join("emb.jsonl");
+    let axmk_jsonl = dir.join("out-jsonl.axmk");
+    let jsonl_body = format!(
+        "{}\n{}\n",
+        serde_json::json!({"card_id": sorted_ids[0], "vector": q0}),
+        serde_json::json!({"card_id": sorted_ids[1], "vector": q1}),
+    );
+    fs::write(&jsonl_path, jsonl_body).unwrap();
+    let out_jsonl = Command::new(bin)
+        .args([
+            "index",
+            "build",
+            "--dir",
+            mem_dir.to_str().unwrap(),
+            "--embeddings",
+            jsonl_path.to_str().unwrap(),
+            "--model-digest",
+            &digest_hex,
+            "--dim",
+            "8",
+            "--out",
+            axmk_jsonl.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run jsonl index build");
+    assert!(
+        out_jsonl.status.success(),
+        "jsonl index build failed: {}",
+        String::from_utf8_lossy(&out_jsonl.stderr)
+    );
+    let idx_j = BruteF16::open(&axmk_jsonl).unwrap();
+    assert_eq!(idx_j.card_id(0), Some(sorted_ids[0].as_str()));
+    assert_eq!(idx_j.card_id(1), Some(sorted_ids[1].as_str()));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chronological_order_applies_before_top_k_and_dedupe_checks_all_keys_atomically() {
+    let dir = temp_dir("query-order-dedupe");
+    let mut rw = MemoryStore::open_rw(&dir).unwrap();
+
+    // 1. Chronological order before k=1 cutoff:
+    //    Older session repeats "orchard" heavily (higher lexical BM25 rank), newer session mentions
+    //    "orchard" once. Query "most recent orchard" with k=1 MUST return the newer session.
+    let mk_sess = |id: &str, sid: &str, day: u32, body: &str| Card {
+        id: id.to_string(),
+        kind: CardKind::Session,
+        status: CardStatus::Active,
+        supersedes: vec![],
+        session_id: Some(sid.to_string()),
+        observed_at: Instant::from_ymd(2023, 5, day).unwrap(),
+        valid_from: Instant::from_ymd(2023, 5, day).unwrap(),
+        valid_to: None,
+        entities: vec!["orchard".to_string()],
+        about: vec![],
+        follows: vec![],
+        derived_from: vec![],
+        polarity: None,
+        title: Some("Orchard visit".to_string()),
+        body: body.to_string(),
+    };
+
+    rw.put_card(mk_sess(
+        "c-orchard-old",
+        "sess_old",
+        5,
+        "Visited the apple orchard orchard orchard orchard and picked orchard baskets.\n",
+    ))
+    .unwrap();
+    rw.put_card(mk_sess(
+        "c-orchard-new",
+        "sess_new",
+        25,
+        "Stopped by the orchard briefly.\n",
+    ))
+    .unwrap();
+    drop(rw);
+
+    let ro = MemoryStore::open_read_only(&dir).unwrap();
+    let qdate = Instant::from_ymd(2023, 5, 30).unwrap();
+    let res = retrieve(&ro, "most recent orchard", qdate, 1);
+    assert_eq!(res.card_ids, vec!["c-orchard-new".to_string()]);
+    assert_eq!(res.session_ids, vec!["sess_new".to_string()]);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Deduplication must NOT record body_hash for a card rejected by the per-session check:
+    //    Rank order: sess_a chunk 1 (body X) > sess_a chunk 2 (body Y, skipped because sess_a
+    //    already taken) > sess_b (body Y, MUST still be selected!).
+    let dir2 = temp_dir("query-dedupe-atomic");
+    let mut rw2 = MemoryStore::open_rw(&dir2).unwrap();
+    rw2.put_card(mk_sess(
+        "c-a1",
+        "sess_a",
+        10,
+        "cobalt cobalt cobalt cobalt telescope primary observation.\n",
+    ))
+    .unwrap();
+    rw2.put_card(mk_sess(
+        "c-a2",
+        "sess_a",
+        11,
+        "cobalt telescope secondary shared note.\n",
+    ))
+    .unwrap();
+    rw2.put_card(mk_sess(
+        "c-b1",
+        "sess_b",
+        12,
+        "cobalt telescope secondary shared note.\n",
+    ))
+    .unwrap();
+    drop(rw2);
+
+    let ro2 = MemoryStore::open_read_only(&dir2).unwrap();
+    let res2 = retrieve(&ro2, "cobalt telescope", qdate, 2);
+    assert_eq!(res2.card_ids.len(), 2);
+    assert!(res2.card_ids.contains(&"c-a1".to_string()));
+    assert!(
+        res2.card_ids.contains(&"c-b1".to_string()),
+        "sess_b card with body Y must not be poisoned by rejected sess_a chunk 2; got {:?}",
+        res2.card_ids
+    );
+    let _ = fs::remove_dir_all(&dir2);
 }

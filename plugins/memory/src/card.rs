@@ -146,10 +146,10 @@ impl fmt::Display for CardParseError {
 
 impl std::error::Error for CardParseError {}
 
-/// Validate filesystem-safe card identifiers (no empty string, path separators, `..`, or control chars).
+/// Validate filesystem-safe card identifiers (no empty string, leading dot, path separators, `..`, or control chars).
 pub fn validate_card_id(id: &str) -> Result<(), CardParseError> {
     if id.is_empty()
-        || id == "."
+        || id.starts_with('.')
         || id == ".."
         || id.contains('/')
         || id.contains('\\')
@@ -484,16 +484,55 @@ impl Card {
             body: body.to_string(),
         };
 
-        if let Some(vt) = card.valid_to
-            && vt < card.valid_from
-        {
-            return Err(CardParseError::InvalidValue {
-                key: "valid_to".to_string(),
-                detail: "valid_to precedes valid_from".to_string(),
-            });
-        }
+        card.validate()?;
 
         Ok(card)
+    }
+
+    /// Enforce every loader constraint before writing a card to disk so `MemoryStore` never
+    /// persists a card that `Card::parse_markdown` / `open_read_only` would reject.
+    pub fn validate(&self) -> Result<(), CardParseError> {
+        validate_card_id(&self.id)?;
+        if let CardStatus::SupersededBy(ref target) = self.status {
+            validate_card_id(target)?;
+        }
+        for item in &self.supersedes {
+            validate_card_id(item)?;
+        }
+        for item in &self.follows {
+            validate_card_id(item)?;
+        }
+        for item in &self.derived_from {
+            validate_card_id(item)?;
+        }
+        for (key, ts) in [
+            ("observed_at", self.observed_at),
+            ("valid_from", self.valid_from),
+        ] {
+            let (y, _, _, _, _, _) = ts.to_ymd_hms();
+            if !(1..=9999).contains(&y) {
+                return Err(CardParseError::InvalidValue {
+                    key: key.to_string(),
+                    detail: format!("year {y} out of supported 4-digit range (0001..=9999)"),
+                });
+            }
+        }
+        if let Some(vt) = self.valid_to {
+            let (y, _, _, _, _, _) = vt.to_ymd_hms();
+            if !(1..=9999).contains(&y) {
+                return Err(CardParseError::InvalidValue {
+                    key: "valid_to".to_string(),
+                    detail: format!("year {y} out of supported 4-digit range (0001..=9999)"),
+                });
+            }
+            if vt < self.valid_from {
+                return Err(CardParseError::InvalidValue {
+                    key: "valid_to".to_string(),
+                    detail: "valid_to precedes valid_from".to_string(),
+                });
+            }
+        }
+        Ok(())
     }
 }
 

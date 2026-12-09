@@ -256,3 +256,143 @@ fn structural_corruption_and_unknown_keys_fail_closed() {
     assert!(MemoryStore::open_read_only(&dir3).is_err());
     let _ = fs::remove_dir_all(&dir3);
 }
+
+#[test]
+fn card_validation_blocks_dot_ids_and_invalid_intervals_before_disk_write() {
+    let dir = temp_dir("card-prewrite-guards");
+    let mut rw = MemoryStore::open_rw(&dir).unwrap();
+    rw.put_card(pref_card("c-v1", "Original.\n", 10, vec![]))
+        .unwrap();
+
+    // 1. Leading-dot card IDs would be ignored by the loader on reopen and must be rejected.
+    let dot_put = pref_card(".hidden", "Hidden.\n", 11, vec![]);
+    assert!(rw.put_card(dot_put).is_err());
+    assert!(!dir.join("cards/.hidden.md").exists());
+
+    let dot_sup = pref_card(".v2", "Hidden superseder.\n", 12, vec!["c-v1"]);
+    assert!(rw.supersede("c-v1", dot_sup).is_err());
+    assert!(rw.is_active("c-v1"));
+    assert!(fsck_dir(&dir).unwrap().is_clean());
+
+    // 2. Inverted validity interval (`valid_to < valid_from`) must be rejected pre-write in
+    //    both `put_card` and `supersede` so the store never writes an unreloadable card.
+    let mut bad_put = pref_card("c-bad-interval", "Bad interval.\n", 15, vec![]);
+    bad_put.valid_to = Some(Instant::from_ymd(2023, 5, 10).unwrap());
+    assert!(rw.put_card(bad_put).is_err());
+    assert!(!dir.join("cards/c-bad-interval.md").exists());
+
+    let mut bad_sup = pref_card("c-bad-sup", "Bad sup interval.\n", 15, vec!["c-v1"]);
+    bad_sup.valid_to = Some(Instant::from_ymd(2023, 5, 14).unwrap());
+    assert!(rw.supersede("c-v1", bad_sup).is_err());
+    assert!(rw.is_active("c-v1"));
+    assert!(MemoryStore::open_read_only(&dir).is_ok());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writer_consistency_after_step1_fault_and_stale_concurrent_handle_fork_prevention() {
+    // 1. Same writer after Step-1 fault must refuse a second supersession of `c-v1`.
+    let dir1 = temp_dir("step1-same-handle");
+    let mut rw = MemoryStore::open_rw(&dir1).unwrap();
+    rw.put_card(pref_card("c-v1", "Initial.\n", 10, vec![]))
+        .unwrap();
+
+    let v2 = pref_card("c-v2", "First update.\n", 15, vec!["c-v1"]);
+    assert!(
+        rw.supersede_with_fault("c-v1", v2, SupersedeFault::AfterStep1)
+            .is_err()
+    );
+    // Materialized status on c-v1 remains Active (Step 2 did not run), yet effective status
+    // already reflects c-v2 so a follow-up supersession on this handle cannot fork.
+    assert_eq!(rw.get("c-v1").unwrap().status, CardStatus::Active);
+    assert_eq!(
+        rw.effective_status("c-v1"),
+        Some(&CardStatus::SupersededBy("c-v2".to_string()))
+    );
+    let v3 = pref_card("c-v3", "Competing branch.\n", 16, vec!["c-v1"]);
+    assert!(rw.supersede("c-v1", v3).is_err());
+    assert!(!dir1.join("cards/c-v3.md").exists());
+    assert!(MemoryStore::open_read_only(&dir1).is_ok());
+    let _ = fs::remove_dir_all(&dir1);
+
+    // 2. Two open read-write handles: handle 2 supersedes c-v1; stale handle 1 must reload
+    //    under lock and refuse to fork c-v1 with c-v3.
+    let dir2 = temp_dir("stale-handle-fork");
+    let mut rw1 = MemoryStore::open_rw(&dir2).unwrap();
+    rw1.put_card(pref_card("c-v1", "Base.\n", 10, vec![]))
+        .unwrap();
+    let mut rw2 = MemoryStore::open_rw(&dir2).unwrap();
+
+    rw2.supersede("c-v1", pref_card("c-v2", "Winner.\n", 12, vec!["c-v1"]))
+        .unwrap();
+    let err = rw1
+        .supersede("c-v1", pref_card("c-v3", "Stale fork.\n", 13, vec!["c-v1"]))
+        .expect_err("stale handle must not fork supersession chain");
+    assert!(err.to_string().contains("already superseded"));
+    assert!(!dir2.join("cards/c-v3.md").exists());
+    assert!(fsck_dir(&dir2).unwrap().is_clean());
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn flat_store_repair_preserves_layout_and_disk_edits() {
+    // 1. Flat directory layout (cards directly in root, no `cards/` subdir) with a repairable
+    //    status mismatch must be repaired in place without creating an empty `cards/` subdir.
+    let dir_flat = temp_dir("flat-repair");
+    let v1 = pref_card("c-flat-1", "Original flat body.\n", 10, vec![]);
+    let v2 = pref_card("c-flat-2", "Updated flat body.\n", 15, vec!["c-flat-1"]);
+    fs::write(dir_flat.join("c-flat-1.md"), v1.to_markdown()).unwrap();
+    fs::write(dir_flat.join("c-flat-2.md"), v2.to_markdown()).unwrap();
+
+    let pre = fsck_dir(&dir_flat).unwrap();
+    assert!(!pre.is_clean());
+    assert!(!pre.has_unrepairable());
+
+    let mut rw_flat = MemoryStore::open_rw(&dir_flat).unwrap();
+    assert!(!dir_flat.join("cards").exists());
+    let rep = rw_flat.repair().unwrap();
+    assert!(rep.is_clean());
+    assert_eq!(rep.repaired_cards, vec!["c-flat-1".to_string()]);
+    assert!(!dir_flat.join("cards").exists());
+
+    let ro_flat = MemoryStore::open_read_only(&dir_flat).unwrap();
+    assert_eq!(ro_flat.card_count(), 2);
+    assert!(fsck_dir(&dir_flat).unwrap().is_clean());
+    let _ = fs::remove_dir_all(&dir_flat);
+
+    // 2. Repair must operate on the freshly audited disk card version rather than overwriting
+    //    concurrent body edits with a handle's stale cached card.
+    let dir_edit = temp_dir("repair-fresh-disk");
+    let mut stale_rw = MemoryStore::open_rw(&dir_edit).unwrap();
+    stale_rw
+        .put_card(pref_card("c-doc-1", "Stale cached body.\n", 10, vec![]))
+        .unwrap();
+
+    // Another handle updates c-doc-1's body and leaves a Step-1 supersession mismatch on disk.
+    let mut fresh_rw = MemoryStore::open_rw(&dir_edit).unwrap();
+    fresh_rw
+        .put_card(pref_card("c-doc-1", "Freshly edited body.\n", 10, vec![]))
+        .unwrap();
+    let _ = fresh_rw.supersede_with_fault(
+        "c-doc-1",
+        pref_card("c-doc-2", "New head.\n", 20, vec!["c-doc-1"]),
+        SupersedeFault::AfterStep1,
+    );
+
+    let rep = stale_rw.repair().unwrap();
+    assert!(rep.is_clean());
+    assert_eq!(rep.repaired_cards, vec!["c-doc-1".to_string()]);
+
+    let on_disk = fs::read_to_string(dir_edit.join("cards/c-doc-1.md")).unwrap();
+    assert!(
+        on_disk.contains("Freshly edited body."),
+        "repair must preserve freshly edited body on disk, got:\n{on_disk}"
+    );
+    assert!(on_disk.contains("status: superseded_by:c-doc-2"));
+    assert_eq!(
+        stale_rw.get("c-doc-1").unwrap().body,
+        "Freshly edited body.\n"
+    );
+    let _ = fs::remove_dir_all(&dir_edit);
+}

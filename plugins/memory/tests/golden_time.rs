@@ -185,3 +185,35 @@ fn extract_time_query_handles_prepositions_and_ordering() {
         None
     );
 }
+
+#[test]
+fn parse_timestamp_rejects_malformed_unicode_and_year_overflow_without_panicking() {
+    // Non-ASCII byte sequences inside fixed-width date or timezone positions must return Err,
+    // never panic on UTF-8 slice boundaries.
+    for bad in [
+        "2023-05-2é",
+        "2023/05/2é",
+        "2023-05-2é (Sat) 02:21",
+        "2023-0é-20",
+        "2023-05-20T12:00:00+0é:00",
+        "2023-05-20T12:00:00-01:0é",
+    ] {
+        assert!(
+            parse_timestamp(bad).is_err(),
+            "expected parse error for malformed Unicode timestamp `{bad}`"
+        );
+    }
+    let anchor = parse_timestamp("2023-05-30T00:00:00Z").unwrap();
+    assert_eq!(resolve_relative("2023-é", anchor), None);
+
+    // Offset adjustments that push UTC year outside 0001..=9999 must be rejected so written
+    // cards never become unreloadable five-digit years.
+    assert!(parse_timestamp("9999-12-31T23:30:00-01:00").is_err());
+    assert!(parse_timestamp("0001-01-01T00:30:00+02:00").is_err());
+
+    // Ordinary offsets crossing midnight or year boundaries inside 0001..=9999 still succeed.
+    let crossed = parse_timestamp("2023-12-31T23:30:00-02:00").unwrap();
+    assert_eq!(crossed.format_iso_utc(), "2024-01-01T01:30:00Z");
+    let exact_max = parse_timestamp("9999-12-31T23:59:59Z").unwrap();
+    assert_eq!(exact_max.format_iso_utc(), "9999-12-31T23:59:59Z");
+}

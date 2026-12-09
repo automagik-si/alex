@@ -66,10 +66,29 @@ impl VectorIndex for NullIndex {
     }
 }
 
-/// Read-only memory-mapped brute-force IEEE-754 `f16` (`dtype = 0`) reference index.
+#[derive(Debug)]
+enum Backing {
+    Owned(Box<[u8]>),
+    Mapped(Mmap),
+}
+
+impl AsRef<[u8]> for Backing {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Owned(buf) => buf,
+            Self::Mapped(mmap) => mmap,
+        }
+    }
+}
+
+/// Read-only brute-force IEEE-754 `f16` (`dtype = 0`) reference index.
+///
+/// [`BruteF16::open`] safely reads an owned immutable snapshot (zero `unsafe`, immune to
+/// concurrent file modification). Callers that strictly guarantee the mapped file will never
+/// be modified or truncated in place may use [`BruteF16::open_mmap`] for zero-copy `memmap2`.
 #[derive(Debug)]
 pub struct BruteF16 {
-    mmap: Mmap,
+    backing: Backing,
     dim: usize,
     count: u32,
     row_stride: usize,
@@ -78,22 +97,34 @@ pub struct BruteF16 {
 }
 
 impl BruteF16 {
-    /// Open an `AXMK` v1 `f16` index strictly read-only via `memmap2`.
+    /// Safely open an `AXMK` v1 `f16` index into an owned immutable snapshot.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading AXMK index: {}", path.display()))?;
+        Self::from_backing(Backing::Owned(bytes.into_boxed_slice()))
+    }
+
+    /// Open an `AXMK` v1 `f16` index zero-copy via `memmap2::Mmap`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that the underlying file is not modified or truncated
+    /// in place by any handle or external process for the entire lifetime of the returned
+    /// [`BruteF16`] (atomic replace-by-rename to a new inode is safe; in-place writes are UB).
+    pub unsafe fn open_mmap(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let file = File::open(path)
             .with_context(|| format!("opening AXMK index read-only: {}", path.display()))?;
-        // SAFETY: AXMK files are written atomically (temp + fsync + rename) and treated as
-        // immutable snapshots once opened read-only.
+        // SAFETY: Caller upholds the immutability invariant documented on `open_mmap`.
         let mmap = unsafe {
             Mmap::map(&file)
                 .with_context(|| format!("memory-mapping AXMK index {}", path.display()))?
         };
-        Self::from_mmap(mmap)
+        Self::from_backing(Backing::Mapped(mmap))
     }
 
-    fn from_mmap(mmap: Mmap) -> Result<Self> {
-        let buf: &[u8] = &mmap;
+    fn from_backing(backing: Backing) -> Result<Self> {
+        let buf: &[u8] = backing.as_ref();
         if buf.len() < AXMK_HEADER_BYTES {
             bail!(
                 "AXMK file too small: {} bytes (minimum header is {AXMK_HEADER_BYTES})",
@@ -170,7 +201,7 @@ impl BruteF16 {
         }
 
         Ok(Self {
-            mmap,
+            backing,
             dim,
             count,
             row_stride,
@@ -196,7 +227,7 @@ impl BruteF16 {
         if row >= self.count {
             return None;
         }
-        let buf: &[u8] = &self.mmap;
+        let buf: &[u8] = self.backing.as_ref();
         let idx = row as usize;
         let p0 = self.id_table_offset + idx * 4;
         let p1 = p0 + 4;
@@ -221,7 +252,7 @@ impl VectorIndex for BruteF16 {
             return Vec::new();
         }
         let q_norm = q_norm_sq.sqrt();
-        let buf: &[u8] = &self.mmap;
+        let buf: &[u8] = self.backing.as_ref();
 
         let mut scored: Vec<(u32, f32)> = Vec::with_capacity(self.count as usize);
         for row in 0..self.count {

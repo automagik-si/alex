@@ -286,33 +286,55 @@ fn retrieve_inner<M>(
 
         match tq.order {
             Order::Relevance => {}
-            Order::Chronological => {
-                let top_n = ranked_candidates.len().min(k);
-                ranked_candidates[..top_n].sort_by(|a, b| {
-                    let ta = store
-                        .get(&a.0)
-                        .map(|c| c.observed_at.unix_secs())
-                        .unwrap_or(0);
-                    let tb = store
-                        .get(&b.0)
-                        .map(|c| c.observed_at.unix_secs())
-                        .unwrap_or(0);
-                    ta.cmp(&tb).then_with(|| a.0.cmp(&b.0))
-                });
-            }
-            Order::ReverseChronological => {
-                let top_n = ranked_candidates.len().min(k);
-                ranked_candidates[..top_n].sort_by(|a, b| {
-                    let ta = store
-                        .get(&a.0)
-                        .map(|c| c.observed_at.unix_secs())
-                        .unwrap_or(0);
-                    let tb = store
-                        .get(&b.0)
-                        .map(|c| c.observed_at.unix_secs())
-                        .unwrap_or(0);
-                    tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
-                });
+            Order::Chronological | Order::ReverseChronological => {
+                // Sort the eligible matching candidates chronologically BEFORE choosing the
+                // top-`k` cutoff (so e.g. `k = 1` for "most recent orchard" can promote a newer
+                // matching session ranked behind an older higher-TF match), while keeping a
+                // relevance floor so weak single-token haystack distractors cannot drown out
+                // genuinely relevant matches.
+                let eligible_len = if ranked_candidates.is_empty() {
+                    0
+                } else {
+                    let top_score = ranked_candidates[0].1;
+                    let ratio = if strict_time_filter { 0.50 } else { 0.70 };
+                    let cap = if strict_time_filter {
+                        ranked_candidates.len()
+                    } else {
+                        (k * 2).max(4).min(ranked_candidates.len())
+                    };
+                    let mut n = if top_score <= 0.002 {
+                        cap
+                    } else {
+                        ranked_candidates
+                            .iter()
+                            .take(cap)
+                            .take_while(|(_, s)| *s >= top_score * ratio)
+                            .count()
+                    };
+                    if n < 2 && ranked_candidates.len() >= 2 && top_score > 0.0 {
+                        // Ensure a second close lexical match (e.g. two matching sessions with
+                        // k = 1) is still eligible when its score is within 50% of top_score.
+                        if ranked_candidates[1].1 >= top_score * 0.50 {
+                            n = 2;
+                        }
+                    }
+                    n
+                };
+                if eligible_len > 1 {
+                    let rev = tq.order == Order::ReverseChronological;
+                    ranked_candidates[..eligible_len].sort_by(|a, b| {
+                        let ta = store
+                            .get(&a.0)
+                            .map(|c| c.observed_at.unix_secs())
+                            .unwrap_or(0);
+                        let tb = store
+                            .get(&b.0)
+                            .map(|c| c.observed_at.unix_secs())
+                            .unwrap_or(0);
+                        let cmp = if rev { tb.cmp(&ta) } else { ta.cmp(&tb) };
+                        cmp.then_with(|| a.0.cmp(&b.0))
+                    });
+                }
             }
         }
     }
@@ -376,20 +398,15 @@ fn retrieve_inner<M>(
         if !store.is_active(cid) {
             continue;
         }
-        let norm_id = normalize_docid_str(&card.id);
-        let body_hash = content_hash_str(&card.body);
-        if !seen_norm_ids.insert(norm_id) || !seen_body_hashes.insert(body_hash) {
-            continue;
+        if try_select_card(
+            card,
+            &mut seen_norm_ids,
+            &mut seen_body_hashes,
+            &mut seen_session_cards,
+            true,
+        ) {
+            selected_ids.push(cid.clone());
         }
-        // Keep the single best-matching card per `session_id` for raw `Session` / chunk cards so
-        // multiple chunks from one session do not crowd out other sessions in `recall_all_at_5`.
-        if card.kind == CardKind::Session
-            && let Some(sid) = &card.session_id
-            && !seen_session_cards.insert(sid.clone())
-        {
-            continue;
-        }
-        selected_ids.push(cid.clone());
     }
 
     for pid in pref_to_inject {
@@ -399,9 +416,13 @@ fn retrieve_inner<M>(
         let Some(card) = store.get(&pid) else {
             continue;
         };
-        let norm_id = normalize_docid_str(&card.id);
-        let body_hash = content_hash_str(&card.body);
-        if seen_norm_ids.insert(norm_id) && seen_body_hashes.insert(body_hash) {
+        if try_select_card(
+            card,
+            &mut seen_norm_ids,
+            &mut seen_body_hashes,
+            &mut seen_session_cards,
+            false,
+        ) {
             selected_ids.push(pid);
         }
     }
@@ -418,18 +439,15 @@ fn retrieve_inner<M>(
             if !store.is_active(cid) {
                 continue;
             }
-            let norm_id = normalize_docid_str(&card.id);
-            let body_hash = content_hash_str(&card.body);
-            if !seen_norm_ids.insert(norm_id) || !seen_body_hashes.insert(body_hash) {
-                continue;
+            if try_select_card(
+                card,
+                &mut seen_norm_ids,
+                &mut seen_body_hashes,
+                &mut seen_session_cards,
+                true,
+            ) {
+                selected_ids.push(cid.clone());
             }
-            if card.kind == CardKind::Session
-                && let Some(sid) = &card.session_id
-                && !seen_session_cards.insert(sid.clone())
-            {
-                continue;
-            }
-            selected_ids.push(cid.clone());
         }
     }
 
@@ -476,6 +494,36 @@ fn retrieve_inner<M>(
         session_ids,
         context_md,
     }
+}
+
+/// Atomically test all three deduplication keys (`normalize_docid`, `content_hash`, and optional
+/// per-session diversity for `CardKind::Session`) before mutating any seen set.
+fn try_select_card(
+    card: &Card,
+    seen_norm_ids: &mut BTreeSet<String>,
+    seen_body_hashes: &mut BTreeSet<String>,
+    seen_session_cards: &mut BTreeSet<String>,
+    enforce_session_dedupe: bool,
+) -> bool {
+    let norm_id = normalize_docid_str(&card.id);
+    let body_hash = content_hash_str(&card.body);
+    let session_key = if enforce_session_dedupe && card.kind == CardKind::Session {
+        card.session_id.as_deref()
+    } else {
+        None
+    };
+    if seen_norm_ids.contains(&norm_id)
+        || seen_body_hashes.contains(&body_hash)
+        || session_key.is_some_and(|sid| seen_session_cards.contains(sid))
+    {
+        return false;
+    }
+    seen_norm_ids.insert(norm_id);
+    seen_body_hashes.insert(body_hash);
+    if let Some(sid) = session_key {
+        seen_session_cards.insert(sid.to_string());
+    }
+    true
 }
 
 /// Rank active cards by title / heading / entity / session-stem match using `brain-title-boost`.

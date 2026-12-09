@@ -233,12 +233,20 @@ pub fn parse_timestamp(raw: &str) -> Result<Instant> {
     }
 
     // LongMemEval format: "2023/05/20 (Sat) 02:21" or "2023/05/20"
-    if s.len() >= 10 && s.as_bytes()[4] == b'/' && s.as_bytes()[7] == b'/' {
+    if s.len() >= 10
+        && s.as_bytes()[..10].is_ascii()
+        && s.as_bytes()[4] == b'/'
+        && s.as_bytes()[7] == b'/'
+    {
         return parse_slash_timestamp(s);
     }
 
     // ISO-8601 format: "YYYY-MM-DD..."
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+    if s.len() >= 10
+        && s.as_bytes()[..10].is_ascii()
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+    {
         return parse_iso_timestamp(s);
     }
 
@@ -307,7 +315,12 @@ fn parse_iso_timestamp(s: &str) -> Result<Instant> {
     };
     let (hh, mm, ss) = parse_hms(time_no_frac)?;
     let local = Instant::from_ymd_hms(year, month, day, hh, mm, ss)?;
-    Ok(Instant(local.0 - tz_offset_secs))
+    let utc = Instant(local.0 - tz_offset_secs);
+    let (utc_y, _, _, _, _, _) = utc.to_ymd_hms();
+    if !(1..=9999).contains(&utc_y) {
+        bail!("UTC-adjusted year {utc_y} out of supported 4-digit range (0001..=9999) in `{s}`");
+    }
+    Ok(utc)
 }
 
 fn split_tz_offset(s: &str) -> Result<(&str, i64)> {
@@ -317,16 +330,18 @@ fn split_tz_offset(s: &str) -> Result<(&str, i64)> {
     // Check for trailing +HH:MM or -HH:MM (len >= 6 after time).
     if s.len() >= 11 {
         let sign_pos = s.len() - 6;
-        let sign_b = s.as_bytes()[sign_pos];
-        if (sign_b == b'+' || sign_b == b'-') && s.as_bytes()[sign_pos + 3] == b':' {
-            let tz_h = parse_u32_exact(&s[sign_pos + 1..sign_pos + 3], 2, "tz hour")?;
-            let tz_m = parse_u32_exact(&s[sign_pos + 4..sign_pos + 6], 2, "tz minute")?;
-            if tz_h > 23 || tz_m > 59 {
-                bail!("invalid timezone offset in `{s}`");
+        if s.as_bytes()[sign_pos..].is_ascii() {
+            let sign_b = s.as_bytes()[sign_pos];
+            if (sign_b == b'+' || sign_b == b'-') && s.as_bytes()[sign_pos + 3] == b':' {
+                let tz_h = parse_u32_exact(&s[sign_pos + 1..sign_pos + 3], 2, "tz hour")?;
+                let tz_m = parse_u32_exact(&s[sign_pos + 4..sign_pos + 6], 2, "tz minute")?;
+                if tz_h > 23 || tz_m > 59 {
+                    bail!("invalid timezone offset in `{s}`");
+                }
+                let mag = i64::from(tz_h) * 3600 + i64::from(tz_m) * 60;
+                let signed = if sign_b == b'+' { mag } else { -mag };
+                return Ok((&s[..sign_pos], signed));
             }
-            let mag = i64::from(tz_h) * 3600 + i64::from(tz_m) * 60;
-            let signed = if sign_b == b'+' { mag } else { -mag };
-            return Ok((&s[..sign_pos], signed));
         }
     }
     Ok((s, 0))
@@ -564,6 +579,7 @@ pub fn resolve_relative(expr: &str, question_date: Instant) -> Option<Interval> 
     }
     // ISO year-month: YYYY-MM
     if raw.len() == 7
+        && raw.is_ascii()
         && raw.as_bytes()[4] == b'-'
         && let (Ok(y), Ok(m)) = (
             parse_u32_exact(&raw[0..4], 4, "year"),
