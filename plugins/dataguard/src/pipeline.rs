@@ -405,19 +405,11 @@ impl PipelineEngine {
                     Ok(v) => v,
                     Err(e) => {
                         if self.cfg.fail_closed() {
-                            return DataGuardRpcResponse::InboundResult {
-                                action: InboundAction::Block,
-                                scrubbed_text: current_text,
-                                safe_reply: None,
-                                violation_code: Some("FAIL_CLOSED_PANIC".into()),
-                                reason: Some(format!("System-1 worker panicked: {e}")),
-                                unlocked_tools,
-                                disclosed_cards: Vec::new(),
-                                smart_hint: None,
-                                tag_count: all_redactions.len(),
-                                redactions: all_redactions,
-                                wave_metrics: metrics,
-                            };
+                            return fail_closed_inbound_block(
+                                "FAIL_CLOSED_PANIC",
+                                format!("System-1 worker panicked: {e}"),
+                                metrics,
+                            );
                         }
                         continue;
                     }
@@ -434,19 +426,11 @@ impl PipelineEngine {
                             outcome: format!("error: {err}"),
                         });
                         if fail_closed {
-                            return DataGuardRpcResponse::InboundResult {
-                                action: InboundAction::Block,
-                                scrubbed_text: current_text,
-                                safe_reply: None,
-                                violation_code: Some("FAIL_CLOSED_DETECTOR_ERROR".into()),
-                                reason: Some(format!("block `{}` failed (fail_closed=true): {err}", blk.id)),
-                                unlocked_tools,
-                                disclosed_cards: Vec::new(),
-                                smart_hint: None,
-                                tag_count: all_redactions.len(),
-                                redactions: all_redactions,
-                                wave_metrics: metrics,
-                            };
+                            return fail_closed_inbound_block(
+                                "FAIL_CLOSED_DETECTOR_ERROR",
+                                format!("block `{}` failed (fail_closed=true): {err}", blk.id),
+                                metrics,
+                            );
                         }
                     }
                     Ok(BlockOutcome::Extract {
@@ -569,15 +553,29 @@ impl PipelineEngine {
             }
 
             // Short-circuit immediately on BLOCK or hard ESCALATE — next waves & Main Brain never run!
+            // On BLOCK, withhold `scrubbed_text` completely so unprocessed PII never leaks in responses/telemetry.
             if wave_action != InboundAction::Allow {
+                let safe_scrubbed = if wave_action == InboundAction::Block {
+                    String::new()
+                } else {
+                    current_text
+                };
                 return DataGuardRpcResponse::InboundResult {
                     action: wave_action,
-                    scrubbed_text: current_text,
+                    scrubbed_text: safe_scrubbed,
                     safe_reply: wave_safe_reply,
                     violation_code: wave_code,
                     reason: wave_reason,
-                    unlocked_tools,
-                    disclosed_cards: self.resolve_cards(&card_ids),
+                    unlocked_tools: if wave_action == InboundAction::Block {
+                        Vec::new()
+                    } else {
+                        unlocked_tools
+                    },
+                    disclosed_cards: if wave_action == InboundAction::Block {
+                        Vec::new()
+                    } else {
+                        self.resolve_cards(&card_ids)
+                    },
                     smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
                     tag_count: all_redactions.len(),
                     redactions: all_redactions,
@@ -920,5 +918,205 @@ impl PipelineEngine {
                 })
             })
             .collect()
+    }
+}
+
+/// Fail-closed inbound block response that ALWAYS withholds raw/unprocessed text (`scrubbed_text == ""`),
+/// never leaks raw PII into callers or telemetry sinks on timeout, error, or panic!
+fn fail_closed_inbound_block(
+    violation_code: &str,
+    reason: String,
+    wave_metrics: Vec<WaveMetric>,
+) -> DataGuardRpcResponse {
+    DataGuardRpcResponse::InboundResult {
+        action: InboundAction::Block,
+        scrubbed_text: String::new(),
+        safe_reply: None,
+        violation_code: Some(violation_code.to_string()),
+        reason: Some(reason),
+        unlocked_tools: Vec::new(),
+        disclosed_cards: Vec::new(),
+        smart_hint: None,
+        tag_count: 0,
+        redactions: Vec::new(),
+        wave_metrics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        BlockConfig, DataGuardConfig, DirectionWaves, ModelLocality, ModelProvider, ModelSpec,
+        ModelsConfig, PipelineConfig, UserEnvelope, WaveConfig,
+    };
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn fail_closed_http_timeout_withholds_raw_input_from_scrubbed_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        });
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "tier1_rust".into(),
+            ModelSpec {
+                provider: ModelProvider::BuiltinTier1,
+                base_url: None,
+                model: Some("tier1_rust".into()),
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 500,
+                max_tokens: None,
+                temperature: None,
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
+            },
+        );
+        models.insert(
+            "slow_extract".into(),
+            ModelSpec {
+                provider: ModelProvider::OpenaiCompat,
+                base_url: Some(format!("http://{addr}/v1")),
+                model: Some("guard-slow".into()),
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 80,
+                max_tokens: Some(64),
+                temperature: Some(0.0),
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
+            },
+        );
+
+        let cfg = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![WaveConfig {
+                        name: "wave1".into(),
+                        blocks: vec![
+                            BlockConfig {
+                                id: "t1".into(),
+                                kind: BlockKind::Extract,
+                                model: Some("tier1_rust".into()),
+                                prompt_file: None,
+                                rules: vec![],
+                                fail_closed: Some(true),
+                                threshold: None,
+                                locale: None,
+                                user_envelope: None,
+                                user_template: None,
+                                questions: vec![],
+                            },
+                            BlockConfig {
+                                id: "t2-slow".into(),
+                                kind: BlockKind::Extract,
+                                model: Some("slow_extract".into()),
+                                prompt_file: None,
+                                rules: vec![],
+                                fail_closed: Some(true),
+                                threshold: None,
+                                locale: None,
+                                user_envelope: None,
+                                user_template: None,
+                                questions: vec![],
+                            },
+                        ],
+                    }],
+                },
+                outbound: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+        };
+
+        let engine = PipelineEngine::new(cfg).unwrap();
+        let raw_pii = "Sou Marina Costa, CPF 529.982.247-25, email marina@exemplo.br";
+        let resp = engine.eval_inbound("timeout-s1", raw_pii, None, &[]).await;
+        stall.abort();
+
+        match resp {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                scrubbed_text,
+                violation_code,
+                unlocked_tools,
+                tag_count,
+                redactions,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Block);
+                assert_eq!(violation_code.as_deref(), Some("FAIL_CLOSED_DETECTOR_ERROR"));
+                assert_eq!(
+                    scrubbed_text, "",
+                    "raw PII MUST NEVER echo in scrubbed_text on fail-closed timeout!"
+                );
+                assert!(!scrubbed_text.contains("Marina Costa"));
+                assert!(!scrubbed_text.contains("529.982.247-25"));
+                assert!(unlocked_tools.is_empty());
+                assert_eq!(tag_count, 0);
+                assert!(redactions.is_empty());
+            }
+            other => panic!("expected fail-closed InboundResult::Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fail_closed_panic_withholds_raw_input_and_resets_disclosures() {
+        let resp = fail_closed_inbound_block(
+            "FAIL_CLOSED_PANIC",
+            "System-1 worker panicked: simulated".into(),
+            Vec::new(),
+        );
+        match resp {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                scrubbed_text,
+                violation_code,
+                unlocked_tools,
+                disclosed_cards,
+                tag_count,
+                redactions,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Block);
+                assert_eq!(violation_code.as_deref(), Some("FAIL_CLOSED_PANIC"));
+                assert_eq!(scrubbed_text, "");
+                assert!(unlocked_tools.is_empty());
+                assert!(disclosed_cards.is_empty());
+                assert_eq!(tag_count, 0);
+                assert!(redactions.is_empty());
+            }
+            other => panic!("expected InboundResult::Block, got {other:?}"),
+        }
     }
 }
