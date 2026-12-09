@@ -24,7 +24,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 
-use crate::compaction::compact_messages_tiered_async;
+use crate::compaction::{
+    PrewarmedCompaction, RadixCompactOpts, RadixCompactionInput, apply_prewarmed_compaction,
+    build_prewarmed_compaction, compact_messages_radix_async, compact_messages_tiered_async,
+    decide_radix_compaction,
+};
 use crate::dataguard_bridge::DataGuardSession;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
@@ -61,9 +65,6 @@ pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
 /// Silicon-derived optimal default concurrency `X` on standard `alex` / `alex-eco` pools.
 pub const DEFAULT_MAX_PARALLEL: usize = 4;
 const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
-/// Trigger proactive context compaction when estimated/measured input reaches 78% of context window
-/// (staying strictly append-only below 78% so RadixAttention keeps 99-100% KV cache hit).
-const PROACTIVE_COMPACT_PCT: u64 = 78;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 
 #[derive(Debug, Clone)]
@@ -1014,11 +1015,17 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
     let mut worker_soft_notice_sent = false;
+    // Radix-Native Compaction state: live KV hit/pressure telemetry + background zero-stall pre-warm.
+    let mut last_kv_hit_pct: Option<f64> = None;
+    let mut last_kv_pressure: Option<f64> = None;
+    let mut pending_prewarm: Option<tokio::task::JoinHandle<Option<PrewarmedCompaction>>> = None;
 
     for turn in 1..=opts.max_turns {
         turns = turn;
         let mut compacted_before_turn = false;
         let mut turn_compaction: Option<(u64, String)> = None;
+        let mut should_prewarm_this_turn = false;
+        let mut prewarm_prefer_warm_fork = true;
 
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         if let Some((soft_tokens, hard_window)) = opts.single_window_budget {
@@ -1047,22 +1054,59 @@ pub(crate) fn run_loop_on_messages<'a>(
                 messages.push(notice);
             }
         } else {
-            // Strictly append-only below 78% of context window (Lab Job 37 P0-4/P0-5):
-            // NEVER fold images in-place between compactions; let Stage-2 compaction with a
-            // 30K-60K verbatim token tail handle both history & excess image folding in one clean event.
-            let proactive_threshold = (effective_ctx_window as u64 * PROACTIVE_COMPACT_PCT) / 100;
-            if est_before >= proactive_threshold && messages.len() > 6 {
+            // Radix-Native 3-Zone Compaction (grounded in pro6000-br1:8000 262K FP4 KV calibration):
+            // - Warm (>=90% hit) + low KV pressure (<0.50): defer up to 90% (85% w/o pressure header).
+            // - Cold/evicted (<30% hit) or high KV pressure (>=0.70): compact early at 60%.
+            // - Standard baseline: 78%.
+            // - When a background pre-warm finished, splice in `0 ms` wall time!
+            let decision = decide_radix_compaction(&RadixCompactionInput {
+                est_tokens: est_before,
+                context_window: effective_ctx_window,
+                message_count: messages.len(),
+                last_kv_hit_pct,
+                last_kv_pressure,
+            });
+            should_prewarm_this_turn = decision.should_prewarm;
+            prewarm_prefer_warm_fork = decision.prefer_warm_fork;
+
+            if decision.should_compact {
                 let before_msgs = messages.len();
                 let comp_started = Instant::now();
-                let stage = compact_messages_tiered_async(
-                    client,
-                    messages,
-                    &tools,
-                    effective_ctx_window,
-                    false,
-                    log.path(),
-                )
-                .await;
+                let mut stage_opt: Option<&'static str> = None;
+
+                if let Some(handle) = pending_prewarm.take() {
+                    if handle.is_finished() {
+                        if let Ok(Some(prewarm)) = handle.await {
+                            stage_opt = apply_prewarmed_compaction(
+                                messages,
+                                &tools,
+                                effective_ctx_window,
+                                prewarm,
+                            );
+                        }
+                    } else {
+                        handle.abort();
+                    }
+                }
+
+                let stage = match stage_opt {
+                    Some(st) => st,
+                    None => {
+                        compact_messages_radix_async(
+                            client,
+                            messages,
+                            &tools,
+                            effective_ctx_window,
+                            false,
+                            log.path(),
+                            RadixCompactOpts {
+                                session_id: Some(opts.session_id.as_str()),
+                                prefer_warm_fork: decision.prefer_warm_fork,
+                            },
+                        )
+                        .await
+                    }
+                };
                 let comp_wall_ms = comp_started.elapsed().as_millis() as u64;
                 let est_after = estimate_messages_tokens(messages, &tools);
                 if est_after < est_before || messages.len() < before_msgs {
@@ -1070,12 +1114,29 @@ pub(crate) fn run_loop_on_messages<'a>(
                     compacted_before_turn = true;
                     turn_compaction = Some((comp_wall_ms, stage.to_string()));
                     prev_prefix_tokens = None;
+                    last_kv_hit_pct = None;
                     live_png_turns.clear();
                     time_breakdown.compaction_wall_ms = time_breakdown.compaction_wall_ms.saturating_add(comp_wall_ms);
                     recovery_stats.compactions += 1;
                     record_compaction_in_economics(&mut economics, &mut active_op_tokens, comp_wall_ms, est_before, est_after);
-                    opts.view.on_compaction(&opts.agent_label, turn, stage, est_before, est_after, "proactive 78% threshold");
-                    log.record_compaction(turn, "proactive", stage, est_before, est_after, before_msgs, messages.len(), comp_wall_ms);
+                    opts.view.on_compaction(
+                        &opts.agent_label,
+                        turn,
+                        stage,
+                        est_before,
+                        est_after,
+                        decision.reason_label(),
+                    );
+                    log.record_compaction(
+                        turn,
+                        decision.zone.as_str(),
+                        stage,
+                        est_before,
+                        est_after,
+                        before_msgs,
+                        messages.len(),
+                        comp_wall_ms,
+                    );
                 }
             }
         }
@@ -1160,6 +1221,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                         && messages.len() > 3
                     {
                         emergency_attempts += 1;
+                        if let Some(h) = pending_prewarm.take() {
+                            h.abort();
+                        }
                         if let Some(mc) = ov.max_context
                             && mc >= 4_096
                             && (mc as u32) < effective_ctx_window
@@ -1252,6 +1316,15 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
         time_breakdown.llm_wall_ms = time_breakdown.llm_wall_ms.saturating_add(result.timing.wall_ms);
         time_breakdown.retry_outage_ms = time_breakdown.retry_outage_ms.saturating_add(result.timing.retry_outage_ms);
+        if opts.single_window_budget.is_none()
+            && let Some(gw_ctx) = result.timing.gateway_headers.x_alex_context_window
+            && gw_ctx >= 4_096
+        {
+            effective_ctx_window = gw_ctx;
+        }
+        if let Some(kv_p) = result.timing.gateway_headers.x_alex_kv_pressure {
+            last_kv_pressure = Some(kv_p);
+        }
         if let Some(rec_w) = result.timing.gateway_headers.x_alex_recommended_workers
             && rec_w >= 1
         {
@@ -1301,6 +1374,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         prev_prefix_fp = Some(cur_fp);
         if kv_metrics.kv_thrash {
             kv_thrash_turns += 1;
+        }
+        if kv_metrics.prompt_tokens > 0 {
+            last_kv_hit_pct = kv_metrics.kv_hit_pct;
         }
         if result.usage.prompt_tokens > 0 {
             // Exclude internal `reasoning_tokens` from next-turn prompt size estimates: chat templates
@@ -1615,6 +1691,35 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     Err(_) => {}
                 }
+            }
+        }
+
+        // Spawn zero-stall background Radix pre-warm concurrently with tool execution.
+        // Slice off the just-pushed unpaired `assistant(tool_calls)` message so the snapshot
+        // prefix is 100% tool-paired AND byte-identical to what SGLang Radix just cached!
+        if opts.single_window_budget.is_none()
+            && should_prewarm_this_turn
+            && pending_prewarm.is_none()
+        {
+            let mut paired_len = messages.len();
+            while paired_len > 0
+                && matches!(
+                    &messages[paired_len - 1],
+                    ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty()
+                )
+            {
+                paired_len -= 1;
+            }
+            if paired_len > 6 {
+                pending_prewarm = Some(tokio::spawn(build_prewarmed_compaction(
+                    client.clone(),
+                    messages[..paired_len].to_vec(),
+                    tools.clone(),
+                    effective_ctx_window,
+                    log.path().to_path_buf(),
+                    opts.session_id.clone(),
+                    prewarm_prefer_warm_fork,
+                )));
             }
         }
 
@@ -1953,6 +2058,10 @@ pub(crate) fn run_loop_on_messages<'a>(
         if turn == opts.max_turns {
             status = "max_turns_reached".to_string();
         }
+    }
+
+    if let Some(h) = pending_prewarm.take() {
+        h.abort();
     }
 
     // Optional RFC 0003 Outbound Post-Flight Wave (deterministic oracles + System-1 rewrite + unscrub).
