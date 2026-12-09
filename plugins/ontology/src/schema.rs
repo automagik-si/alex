@@ -423,6 +423,65 @@ pub enum GuardRuleSource {
     CsvBatch,
 }
 
+/// Turn-role scope for a [`GuardRuleSpec`].
+///
+/// Ensures assistant-only preservation rules (e.g. preserving an agent's own persona name)
+/// NEVER suppress PII redaction when a user/customer shares that same name on a user turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleScope {
+    #[default]
+    Any,
+    AssistantOnly,
+    UserOnly,
+}
+
+impl RoleScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::AssistantOnly => "assistant_only",
+            Self::UserOnly => "user_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "any" | "all" | "todos" | "ambos" => Some(Self::Any),
+            "assistant_only" | "assistant" | "agent_only" | "agent" | "assistente" => {
+                Some(Self::AssistantOnly)
+            }
+            "user_only" | "user" | "customer_only" | "customer" | "cliente" => {
+                Some(Self::UserOnly)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when two scopes cover at least one common turn role.
+    pub const fn overlaps(self, other: Self) -> bool {
+        matches!((self, other), (Self::Any, _) | (_, Self::Any)) || matches!(
+            (self, other),
+            (Self::AssistantOnly, Self::AssistantOnly) | (Self::UserOnly, Self::UserOnly)
+        )
+    }
+
+    /// Machine-enforced role match predicate for turn filtering.
+    pub fn matches_role(self, role: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::AssistantOnly => matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "assistant" | "agent" | "model" | "bot"
+            ),
+            Self::UserOnly => matches!(
+                role.trim().to_ascii_lowercase().as_str(),
+                "user" | "customer" | "human" | "client" | "cliente"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GuardRuleSpec {
     pub id: String,
@@ -432,6 +491,8 @@ pub struct GuardRuleSpec {
     #[serde(default)]
     pub description: String,
     pub source: GuardRuleSource,
+    #[serde(default)]
+    pub role_scope: RoleScope,
     #[serde(default)]
     pub since: Option<String>,
 }
@@ -680,10 +741,10 @@ impl OntologySchema {
             }
         }
 
-        // Validate guard_rules: Zero-Wildcard 3-Class Field Policy + `allow ∩ deny == ∅`.
+        // Validate guard_rules: Zero-Wildcard 3-Class Field Policy + role-scoped `allow ∩ deny == ∅`.
         let mut seen_guard_ids = BTreeSet::new();
-        let mut allow_terms: BTreeMap<String, String> = BTreeMap::new();
-        let mut deny_terms: BTreeMap<String, (GuardRuleKind, String)> = BTreeMap::new();
+        let mut allow_terms: BTreeMap<String, Vec<(String, RoleScope)>> = BTreeMap::new();
+        let mut deny_terms: BTreeMap<String, Vec<(GuardRuleKind, String, RoleScope)>> = BTreeMap::new();
 
         for rule in &self.guard_rules {
             if rule.id.trim().is_empty() || !RE_GUARD_ID.is_match(rule.id.trim()) {
@@ -745,20 +806,34 @@ impl OntologySchema {
             }
             match rule.kind {
                 GuardRuleKind::Preserve => {
-                    allow_terms.insert(norm, rule.id.clone());
+                    allow_terms
+                        .entry(norm)
+                        .or_default()
+                        .push((rule.id.clone(), rule.role_scope));
                 }
                 GuardRuleKind::Redact | GuardRuleKind::GroundFromTool | GuardRuleKind::PolicyChecks => {
-                    deny_terms.insert(norm, (rule.kind, rule.id.clone()));
+                    deny_terms
+                        .entry(norm)
+                        .or_default()
+                        .push((rule.kind, rule.id.clone(), rule.role_scope));
                 }
             }
         }
 
-        for (norm_term, allow_id) in &allow_terms {
-            if let Some((deny_kind, deny_id)) = deny_terms.get(norm_term) {
-                return Err(OntologyError::Validation(format!(
-                    "allowlist/denylist conflict (`allow ∩ deny != ∅`): term `{norm_term}` in preserve rule `{allow_id}` overlaps {} rule `{deny_id}`",
-                    deny_kind.as_str()
-                )));
+        for (norm_term, allow_entries) in &allow_terms {
+            if let Some(deny_entries) = deny_terms.get(norm_term) {
+                for (allow_id, allow_scope) in allow_entries {
+                    for (deny_kind, deny_id, deny_scope) in deny_entries {
+                        if allow_scope.overlaps(*deny_scope) {
+                            return Err(OntologyError::Validation(format!(
+                                "allowlist/denylist conflict (`allow ∩ deny != ∅`): term `{norm_term}` in preserve rule `{allow_id}` (role_scope={}) overlaps {} rule `{deny_id}` (role_scope={})",
+                                allow_scope.as_str(),
+                                deny_kind.as_str(),
+                                deny_scope.as_str(),
+                            )));
+                        }
+                    }
+                }
             }
         }
 
@@ -1056,6 +1131,37 @@ pub fn parse_ptbr_guard_rule_prompt(prompt: &str) -> GuardRuleSpec {
     let id = format!("guard_{}_{}", kind.as_str(), slugify_guard_term(&safe_term));
     let human_label = format!("{}: {}", kind.human_category(), title_case_phrase(&safe_term));
 
+    let role_scope = if [
+        "somente assistente",
+        "apenas assistente",
+        "só assistente",
+        "so assistente",
+        "falas do assistente",
+        "falas do agente",
+        "assistant_only",
+        "assistant only",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        RoleScope::AssistantOnly
+    } else if [
+        "somente cliente",
+        "apenas cliente",
+        "só cliente",
+        "so cliente",
+        "falas do cliente",
+        "user_only",
+        "user only",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        RoleScope::UserOnly
+    } else {
+        RoleScope::Any
+    };
+
     GuardRuleSpec {
         id,
         kind,
@@ -1063,6 +1169,7 @@ pub fn parse_ptbr_guard_rule_prompt(prompt: &str) -> GuardRuleSpec {
         human_label,
         description: trimmed.to_string(),
         source: GuardRuleSource::NaturalLanguagePtBr,
+        role_scope,
         since: None,
     }
 }
@@ -1122,7 +1229,7 @@ pub fn parse_guard_rules_csv(
             }
         }
 
-        let (kind, term, label, description) = match cols.as_slice() {
+        let (kind, term, label, description, role_scope) = match cols.as_slice() {
             [term] => (
                 default_kind,
                 term.clone(),
@@ -1132,6 +1239,7 @@ pub fn parse_guard_rules_csv(
                     title_case_phrase(term)
                 ),
                 String::new(),
+                RoleScope::Any,
             ),
             [c0, c1] => {
                 if let Some(parsed_kind) = GuardRuleKind::parse(c0) {
@@ -1144,6 +1252,7 @@ pub fn parse_guard_rules_csv(
                             title_case_phrase(c1)
                         ),
                         String::new(),
+                        RoleScope::Any,
                     )
                 } else {
                     (
@@ -1155,6 +1264,7 @@ pub fn parse_guard_rules_csv(
                             c1.clone()
                         },
                         String::new(),
+                        RoleScope::Any,
                     )
                 }
             }
@@ -1165,15 +1275,33 @@ pub fn parse_guard_rules_csv(
                     } else {
                         c2.clone()
                     };
-                    let desc = rest.first().cloned().unwrap_or_default();
-                    (parsed_kind, c1.clone(), lbl, desc)
+                    let mut desc = String::new();
+                    let mut scope = RoleScope::Any;
+                    for extra in rest {
+                        if let Some(parsed_scope) = RoleScope::parse(extra) {
+                            scope = parsed_scope;
+                        } else if desc.is_empty() {
+                            desc = extra.clone();
+                        }
+                    }
+                    (parsed_kind, c1.clone(), lbl, desc, scope)
                 } else {
                     let lbl = if c1.is_empty() {
                         title_case_phrase(c0)
                     } else {
                         c1.clone()
                     };
-                    (default_kind, c0.clone(), lbl, c2.clone())
+                    let (desc, scope) = if let Some(parsed_scope) = RoleScope::parse(c2) {
+                        (rest.first().cloned().unwrap_or_default(), parsed_scope)
+                    } else {
+                        (
+                            c2.clone(),
+                            rest.first()
+                                .and_then(|s| RoleScope::parse(s))
+                                .unwrap_or(RoleScope::Any),
+                        )
+                    };
+                    (default_kind, c0.clone(), lbl, desc, scope)
                 }
             }
             [] => continue,
@@ -1198,6 +1326,7 @@ pub fn parse_guard_rules_csv(
             human_label: label,
             description,
             source: GuardRuleSource::CsvBatch,
+            role_scope,
             since: None,
         });
     }
@@ -1390,6 +1519,7 @@ mod tests {
             human_label: "Bad".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         });
         assert!(matches!(
@@ -1403,6 +1533,12 @@ mod tests {
         let negated = parse_ptbr_guard_rule_prompt("não mascarar 'COPAY'");
         assert_eq!(negated.kind, GuardRuleKind::Preserve);
         assert_eq!(negated.term, "COPAY");
+        assert_eq!(negated.role_scope, RoleScope::Any);
+
+        let scoped_ptbr =
+            parse_ptbr_guard_rule_prompt("Preservar 'Clara' somente assistente");
+        assert_eq!(scoped_ptbr.kind, GuardRuleKind::Preserve);
+        assert_eq!(scoped_ptbr.role_scope, RoleScope::AssistantOnly);
 
         let src_alias: GuardRuleSource = serde_json::from_str("\"natural_language\"").unwrap();
         assert_eq!(src_alias, GuardRuleSource::NaturalLanguagePtBr);
@@ -1416,6 +1552,7 @@ mod tests {
             human_label: "Glob".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         });
         assert!(matches!(
@@ -1423,7 +1560,7 @@ mod tests {
             Err(OntologyError::Validation(_))
         ));
 
-        // Preserve vs Redact collision rejected (allow ∩ deny != ∅).
+        // Preserve vs Redact collision rejected on overlapping role_scope (allow ∩ deny != ∅).
         let mut overlap = OntologySchema::canonical_minimal("support", None);
         overlap.guard_rules.push(GuardRuleSpec {
             id: "guard_allow_copay".to_string(),
@@ -1432,6 +1569,7 @@ mod tests {
             human_label: "Copay".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         });
         overlap.guard_rules.push(GuardRuleSpec {
@@ -1441,11 +1579,52 @@ mod tests {
             human_label: "Redact Copay".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::UserOnly,
             since: None,
         });
         assert!(matches!(
             overlap.validate(),
             Err(OntologyError::Validation(_))
         ));
+
+        // Disjoint role scopes (`assistant_only` preserve vs `user_only` redact on the same
+        // persona first name) MUST validate cleanly and preserve backwards-compatible TOML default!
+        let mut disjoint = OntologySchema::canonical_minimal("support", None);
+        disjoint.guard_rules.push(GuardRuleSpec {
+            id: "guard_allow_agent_name".to_string(),
+            kind: GuardRuleKind::Preserve,
+            term: "Clara".to_string(),
+            human_label: "Agent Persona Name".to_string(),
+            description: String::new(),
+            source: GuardRuleSource::Manual,
+            role_scope: RoleScope::AssistantOnly,
+            since: Some("1.0.0".to_string()),
+        });
+        disjoint.guard_rules.push(GuardRuleSpec {
+            id: "guard_redact_customer_name".to_string(),
+            kind: GuardRuleKind::Redact,
+            term: "Clara".to_string(),
+            human_label: "Customer Name Redaction".to_string(),
+            description: String::new(),
+            source: GuardRuleSource::Manual,
+            role_scope: RoleScope::UserOnly,
+            since: Some("1.0.0".to_string()),
+        });
+        assert!(disjoint.validate().is_ok());
+
+        // Backwards compatibility: TOML without `role_scope` defaults cleanly to `RoleScope::Any`.
+        let legacy_toml = r#"
+id = "guard_legacy"
+kind = "preserve"
+term = "Copay"
+human_label = "Copay"
+source = "manual"
+"#;
+        let parsed_legacy: GuardRuleSpec = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed_legacy.role_scope, RoleScope::Any);
+        assert!(RoleScope::AssistantOnly.matches_role("assistant"));
+        assert!(!RoleScope::AssistantOnly.matches_role("user"));
+        assert!(RoleScope::UserOnly.matches_role("user"));
+        assert!(!RoleScope::UserOnly.matches_role("assistant"));
     }
 }
