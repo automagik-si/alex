@@ -727,38 +727,58 @@ pub fn evolution_promote(
                     );
                 }
                 let prev_gen_path = evo_dir.join(format!("{}.json", prev.gen_id));
-                if prev_gen_path.is_file() {
-                    let prev_bundle: EvolutionGeneration = serde_json::from_slice(
-                        &fs::read(&prev_gen_path).with_context(|| {
-                            format!(
-                                "failed reading active generation `{}`",
-                                prev_gen_path.display()
-                            )
-                        })?,
-                    )?;
-                    if let Some(prev_bm) = &prev_bundle.shadow_proof.business_metrics {
-                        for (metric_name, prev_m) in &prev_bm.funnel_metrics {
-                            let Some(cand_m) = bm.funnel_metrics.get(metric_name) else {
-                                bail!(
-                                    "cannot promote `{to_gen}`: missing active funnel metric `{metric_name}` required by `{}`",
-                                    prev.gen_id
-                                );
-                            };
-                            let chain_check = alex_protocol::evolution::FunnelMetricDelta {
-                                baseline: prev_m.candidate,
-                                candidate: cand_m.candidate,
-                                direction: prev_m.direction,
-                                max_regression: cand_m.max_regression,
-                            };
-                            if chain_check.regressed() {
-                                bail!(
-                                    "cannot promote `{to_gen}`: funnel metric `{metric_name}` regressed vs active `{}` ({} -> {}, max_regression={})",
-                                    prev.gen_id,
-                                    prev_m.candidate,
-                                    cand_m.candidate,
-                                    cand_m.max_regression
-                                );
-                            }
+                let prev_raw = fs::read(&prev_gen_path).with_context(|| {
+                    format!(
+                        "cannot promote `{to_gen}`: active generation manifest `{}` is missing or unreadable",
+                        prev_gen_path.display()
+                    )
+                })?;
+                let actual_prev_sha = sha256_bytes_ref(&prev_raw);
+                if actual_prev_sha != prev.gen_sha256 {
+                    bail!(
+                        "cannot promote `{to_gen}`: active generation `{}` digest mismatch (active.json={}, on-disk={})",
+                        prev.gen_id,
+                        prev.gen_sha256,
+                        actual_prev_sha
+                    );
+                }
+                let prev_bundle: EvolutionGeneration = serde_json::from_slice(&prev_raw)
+                    .with_context(|| {
+                        format!(
+                            "failed parsing active generation `{}`",
+                            prev_gen_path.display()
+                        )
+                    })?;
+                if let Some(prev_bm) = &prev_bundle.shadow_proof.business_metrics {
+                    for (metric_name, prev_m) in &prev_bm.funnel_metrics {
+                        let Some(cand_m) = bm.funnel_metrics.get(metric_name) else {
+                            bail!(
+                                "cannot promote `{to_gen}`: missing active funnel metric `{metric_name}` required by `{}`",
+                                prev.gen_id
+                            );
+                        };
+                        if cand_m.direction != prev_m.direction {
+                            bail!(
+                                "cannot promote `{to_gen}`: funnel metric `{metric_name}` changed direction from {:?} to {:?} relative to active `{}`",
+                                prev_m.direction,
+                                cand_m.direction,
+                                prev.gen_id
+                            );
+                        }
+                        let chain_check = alex_protocol::evolution::FunnelMetricDelta {
+                            baseline: prev_m.candidate,
+                            candidate: cand_m.candidate,
+                            direction: prev_m.direction,
+                            max_regression: cand_m.max_regression,
+                        };
+                        if chain_check.regressed() {
+                            bail!(
+                                "cannot promote `{to_gen}`: funnel metric `{metric_name}` regressed vs active `{}` ({} -> {}, max_regression={})",
+                                prev.gen_id,
+                                prev_m.candidate,
+                                cand_m.candidate,
+                                cand_m.max_regression
+                            );
                         }
                     }
                 }

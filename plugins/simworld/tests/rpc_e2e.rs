@@ -1035,5 +1035,165 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
         String::from_utf8_lossy(&promote_stale.stderr)
     );
 
+    // 6. Child flipping metric direction (`higher_is_better` -> `lower_is_better`) at equal value
+    //    MUST be rejected before future generations can treat drops as improvements!
+    let flipped_bm_path = root.join("flipped_dir_bm.json");
+    fs::write(
+        &flipped_bm_path,
+        serde_json::to_string_pretty(&json!({
+            "conversion_delta_pp": 0.0,
+            "no_sell_regression": true,
+            "funnel_metrics": {
+                "conversion_rate": { "baseline": 0.166, "candidate": 0.166, "direction": "higher_is_better", "max_regression": 0.0 },
+                "quote_rate":      { "baseline": 0.435, "candidate": 0.435, "direction": "lower_is_better", "max_regression": 0.0 },
+                "p95_latency_ms":  { "baseline": 1370.0, "candidate": 1370.0, "direction": "lower_is_better", "max_regression": 50.0 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let init_flipped = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0006",
+            "--parent-gen",
+            "gen-0004",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+            "--business-metrics",
+            flipped_bm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init_flipped.status.success());
+
+    let promote_flipped = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0006",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !promote_flipped.status.success(),
+        "flipping metric direction on an active metric must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&promote_flipped.stderr).contains("changed direction"),
+        "expected direction mismatch error, got: {}",
+        String::from_utf8_lossy(&promote_flipped.stderr)
+    );
+
+    // 7. Missing or tampered active manifest (`gen-0004.json`) MUST fail closed against active.json digest!
+    let good_child_bm_path = root.join("good_child_bm.json");
+    fs::write(
+        &good_child_bm_path,
+        serde_json::to_string_pretty(&json!({
+            "conversion_delta_pp": 0.5,
+            "no_sell_regression": true,
+            "funnel_metrics": {
+                "conversion_rate": { "baseline": 0.166, "candidate": 0.171, "direction": "higher_is_better", "max_regression": 0.0 },
+                "quote_rate":      { "baseline": 0.435, "candidate": 0.440, "direction": "higher_is_better", "max_regression": 0.0 },
+                "p95_latency_ms":  { "baseline": 1370.0, "candidate": 1350.0, "direction": "lower_is_better", "max_regression": 50.0 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let init_child = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0007",
+            "--parent-gen",
+            "gen-0004",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+            "--business-metrics",
+            good_child_bm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init_child.status.success());
+
+    let gen4_path = state_dir.join("evolution").join("gen-0004.json");
+    let orig_gen4 = fs::read(&gen4_path).unwrap();
+    fs::write(&gen4_path, b"{\"tampered\":true}").unwrap();
+    let promote_tampered = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0007",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !promote_tampered.status.success(),
+        "tampered active manifest must fail closed on digest verification"
+    );
+    assert!(
+        String::from_utf8_lossy(&promote_tampered.stderr).contains("digest mismatch"),
+        "expected digest mismatch error, got: {}",
+        String::from_utf8_lossy(&promote_tampered.stderr)
+    );
+
+    fs::remove_file(&gen4_path).unwrap();
+    let promote_missing = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0007",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !promote_missing.status.success(),
+        "missing active manifest must fail closed"
+    );
+
+    // Restoring exact verified gen-0004.json lets gen-0007 promote cleanly.
+    fs::write(&gen4_path, &orig_gen4).unwrap();
+    let promote_restored = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0007",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        promote_restored.status.success(),
+        "valid child promote failed after restoring active manifest: {}",
+        String::from_utf8_lossy(&promote_restored.stderr)
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

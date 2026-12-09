@@ -300,15 +300,18 @@ impl FunnelMetricDelta {
         }
     }
 
-    /// True when the candidate regressed strictly beyond `max_regression` (with IEEE-754
-    /// roundoff tolerance at exact decimal boundaries like `0.410 - 0.435` vs `0.025`).
+    /// True when the candidate regressed strictly beyond `max_regression` (with operand-scaled
+    /// IEEE-754 roundoff tolerance for positive tolerances at exact decimal boundaries like
+    /// `0.410 - 0.435` vs `0.025`).
     pub fn regressed(&self) -> bool {
+        if self.max_regression == 0.0 {
+            return self.improvement() < 0.0;
+        }
         let scale = self
             .baseline
             .abs()
             .max(self.candidate.abs())
-            .max(self.max_regression.abs())
-            .max(1.0);
+            .max(self.max_regression.abs());
         let eps = 64.0 * f64::EPSILON * scale;
         self.improvement() + self.max_regression < -eps
     }
@@ -1010,5 +1013,27 @@ mod tests {
         };
         exact_boundary.validate().unwrap();
         exact_boundary.check_non_regression().unwrap();
+
+        // Tiny operand scale (1e-15 -> 0 with tolerance 1e-17): decline is 100x tolerance and
+        // MUST still be rejected (no `.max(1.0)` floor masking small-scale regressions!).
+        let mut tiny_regressed = BusinessMetricsRatchet {
+            conversion_delta_pp: 0.0,
+            no_sell_regression: true,
+            funnel_metrics: BTreeMap::from([(
+                "tiny_rate".into(),
+                FunnelMetricDelta {
+                    baseline: 1e-15,
+                    candidate: 0.0,
+                    direction: MetricDirection::HigherIsBetter,
+                    max_regression: 1e-17,
+                },
+            )]),
+            bench_receipt_sha256: None,
+        };
+        assert!(tiny_regressed.validate().is_err());
+        assert!(tiny_regressed.check_non_regression().is_err());
+        tiny_regressed.no_sell_regression = false;
+        tiny_regressed.validate().unwrap();
+        assert!(tiny_regressed.check_non_regression().is_err());
     }
 }
