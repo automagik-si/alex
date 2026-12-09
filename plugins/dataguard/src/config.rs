@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::belt::canonical_category;
 use crate::tag::TokenStyle;
@@ -120,6 +122,24 @@ pub enum ModelProvider {
     LocalCmd,
 }
 
+/// Core OpenAI request fields that `ModelSpec::extra_body` is NEVER allowed to overwrite.
+pub const RESERVED_EXTRA_BODY_KEYS: &[&str] = &["model", "messages", "stream"];
+
+/// Infrastructure locality classification for a System-1 model endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLocality {
+    /// Infer locality from provider & `base_url` (loopback, RFC 1918, Tailscale CGNAT, `*.arca.internal`).
+    #[default]
+    Auto,
+    /// Explicitly co-located / loopback local model.
+    Local,
+    /// Explicitly operator-owned sovereign infrastructure (e.g. private vLLM/Alexandria deployment).
+    Sovereign,
+    /// Public third-party endpoint (never eligible to clear sovereign Wave-1 semantic-PII advisories).
+    Public,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub provider: ModelProvider,
@@ -142,6 +162,84 @@ pub struct ModelSpec {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Arbitrary top-level JSON parameters merged into `/v1/chat/completions` (e.g.
+    /// `chat_template_kwargs = { enable_thinking = false }`). Cannot override `model`, `messages`, or `stream`.
+    #[serde(default)]
+    pub extra_body: BTreeMap<String, JsonValue>,
+    /// Model-native entity label -> canonical DataGuard category mapping (e.g. `PER = "person_name"`).
+    #[serde(default)]
+    pub label_map: BTreeMap<String, String>,
+    /// Whether this model accepts multimodal `ImageAttachment` inputs on `extract`/`decide`/`rewrite`.
+    #[serde(default)]
+    pub supports_vision: bool,
+    /// Infrastructure locality for Wave-1 raw-PII boundary checks (`auto` | `local` | `sovereign` | `public`).
+    #[serde(default)]
+    pub locality: ModelLocality,
+    /// Optional language/locale hint (e.g. `"pt-BR"`, `"en-US"`) passed in config-driven guard envelopes.
+    #[serde(default)]
+    pub locale: Option<String>,
+}
+
+impl ModelSpec {
+    /// Returns true if this model runs locally or on private/sovereign infrastructure eligible for
+    /// Wave-1 raw-PII semantic extraction.
+    pub fn is_sovereign_or_local(&self) -> bool {
+        match self.provider {
+            ModelProvider::BuiltinTier1 | ModelProvider::LocalCmd => true,
+            ModelProvider::OpenaiCompat | ModelProvider::D3System1 => match self.locality {
+                ModelLocality::Local | ModelLocality::Sovereign => true,
+                ModelLocality::Public => false,
+                ModelLocality::Auto => self
+                    .base_url
+                    .as_deref()
+                    .is_some_and(base_url_is_private_or_sovereign),
+            },
+        }
+    }
+}
+
+/// Detect loopback, RFC 1918 private, RFC 6598/Tailscale CGNAT (`100.64.0.0/10`), and sovereign
+/// internal hostnames (`*.arca.internal`, `*.internal`, `*.local`).
+pub fn base_url_is_private_or_sovereign(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".arca.internal")
+        || host.ends_with(".internal")
+        || host.ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (a == 100 && (64..=127).contains(&b))
+            }
+            IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    false
 }
 
 /// `.alex/models.toml` — zero-rebuild custom model registry.
@@ -186,6 +284,9 @@ pub struct BlockConfig {
     /// For `d3_system1` decide blocks: minimum probability threshold to act (`0.0..=1.0`).
     #[serde(default)]
     pub threshold: Option<f64>,
+    /// Optional per-block locale/profile override (e.g. `"pt-BR"`, `"en-US"`).
+    #[serde(default)]
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,11 +358,23 @@ impl ResolvedConfig {
         self.dataguard.fail_closed || self.pipeline.fail_closed
     }
 
-    /// Audit inbound waves for privacy-boundary violations and Tier-1/Tier-2 semantic coverage gaps.
+    /// Audit models and inbound waves for privacy-boundary, reserved-key, and Tier-1/Tier-2 locality gaps.
     pub fn privacy_diagnostics(&self) -> PrivacyDiagnostics {
         let mut diag = PrivacyDiagnostics::default();
         if !self.is_active() {
             return diag;
+        }
+
+        // 1. Validate `extra_body` cannot overwrite reserved OpenAI request keys (`model`, `messages`, `stream`).
+        for (alias, spec) in &self.models.models {
+            for reserved in RESERVED_EXTRA_BODY_KEYS {
+                if spec.extra_body.contains_key(*reserved) {
+                    diag.errors.push(format!(
+                        "model `{alias}` sets reserved key `{reserved}` inside `extra_body` (cannot override core request fields: {})",
+                        RESERVED_EXTRA_BODY_KEYS.join(", ")
+                    ));
+                }
+            }
         }
 
         let is_remote_http = |b: &BlockConfig| -> bool {
@@ -301,7 +414,28 @@ impl ResolvedConfig {
             }
         }
 
+        // Warn if a Wave-1 Tier-2 `extract` block sends raw unscrubbed text to a non-sovereign public endpoint.
+        if let Some(wave1) = self.pipeline.inbound.wave.first() {
+            for block in &wave1.blocks {
+                if block.kind != BlockKind::Extract {
+                    continue;
+                }
+                let Some(alias) = block.model.as_deref() else {
+                    continue;
+                };
+                if let Some(spec) = self.models.models.get(alias)
+                    && !spec.is_sovereign_or_local()
+                {
+                    diag.warnings.push(format!(
+                        "wave-1 `extract` block `{}` uses model `{alias}` pointing to a non-sovereign public endpoint (raw unscrubbed PII would leave sovereign infrastructure); point it to loopback/private/`*.arca.internal` or mark `locality = \"sovereign\"` if operator-owned",
+                        block.id
+                    ));
+                }
+            }
+        }
+
         // Check whether semantic unstructured categories are guarded with only Tier-1 regex/check-digits.
+        // Only a SOVEREIGN or LOCAL Wave-1 Tier-2 `extract` model clears this advisory!
         const SEMANTIC_CATEGORIES: &[&str] = &[
             "person_name",
             "name",
@@ -324,27 +458,32 @@ impl ResolvedConfig {
             .collect();
 
         if self.dataguard.enabled && !semantic_guarded.is_empty() {
-            let has_tier2_extractor = self.pipeline.inbound.wave.iter().any(|w| {
-                w.blocks.iter().any(|b| {
-                    if b.kind != BlockKind::Extract {
-                        return false;
-                    }
-                    let Some(alias) = b.model.as_deref() else {
-                        return false;
-                    };
-                    matches!(
-                        self.models.models.get(alias).map(|m| m.provider),
-                        Some(
-                            ModelProvider::LocalCmd
-                                | ModelProvider::OpenaiCompat
-                                | ModelProvider::D3System1
-                        )
-                    )
-                })
-            });
-            if !has_tier2_extractor {
+            let has_sovereign_tier2_wave1_extractor = self
+                .pipeline
+                .inbound
+                .wave
+                .first()
+                .is_some_and(|w| {
+                    w.blocks.iter().any(|b| {
+                        if b.kind != BlockKind::Extract {
+                            return false;
+                        }
+                        let Some(alias) = b.model.as_deref() else {
+                            return false;
+                        };
+                        self.models.models.get(alias).is_some_and(|spec| {
+                            matches!(
+                                spec.provider,
+                                ModelProvider::LocalCmd
+                                    | ModelProvider::OpenaiCompat
+                                    | ModelProvider::D3System1
+                            ) && spec.is_sovereign_or_local()
+                        })
+                    })
+                });
+            if !has_sovereign_tier2_wave1_extractor {
                 diag.warnings.push(format!(
-                    "dataguard.guard includes semantic categories [{}] but inbound waves only run `builtin_tier1` (deterministic regex/check-digits); free-text names/addresses/health conditions will pass unchanged until a local Tier-2 `kind = \"extract\"` model is added to Wave 1",
+                    "dataguard.guard includes semantic categories [{}] but Wave 1 has no local/sovereign Tier-2 `kind = \"extract\"` model; free-text names/addresses/health conditions will pass unchanged until a local or sovereign Tier-2 extractor is added to Wave 1",
                     semantic_guarded.join(", ")
                 ));
             }
@@ -400,6 +539,11 @@ impl ResolvedConfig {
             timeout_ms: 500,
             max_tokens: None,
             temperature: None,
+            extra_body: BTreeMap::new(),
+            label_map: BTreeMap::new(),
+            supports_vision: false,
+            locality: ModelLocality::Local,
+            locale: None,
         });
 
         // If user dropped ONLY `.alex/dataguard.toml` with `enabled = true`, synthesize the clean default pipeline!
@@ -418,6 +562,7 @@ impl ResolvedConfig {
                             rules: Vec::new(),
                             fail_closed: Some(dataguard.fail_closed),
                             threshold: None,
+                            locale: None,
                         }],
                     }],
                 },
@@ -432,6 +577,7 @@ impl ResolvedConfig {
                             rules: Vec::new(),
                             fail_closed: Some(dataguard.fail_closed),
                             threshold: None,
+                            locale: None,
                         }],
                     }],
                 },
@@ -568,6 +714,11 @@ mod tests {
                 timeout_ms: 1000,
                 max_tokens: None,
                 temperature: None,
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
             },
         );
         for (alias, provider) in extra_models {
@@ -584,6 +735,11 @@ mod tests {
                     timeout_ms: 1000,
                     max_tokens: None,
                     temperature: None,
+                    extra_body: BTreeMap::new(),
+                    label_map: BTreeMap::new(),
+                    supports_vision: false,
+                    locality: ModelLocality::Auto,
+                    locale: None,
                 },
             );
         }
@@ -615,6 +771,7 @@ mod tests {
             rules: vec![],
             fail_closed: None,
             threshold: None,
+            locale: None,
         }
     }
 
@@ -686,5 +843,49 @@ mod tests {
         let d2 = with_tier2.privacy_diagnostics();
         assert!(d2.errors.is_empty());
         assert!(d2.warnings.is_empty());
+    }
+
+    #[test]
+    fn rejects_reserved_extra_body_keys_and_enforces_wave1_locality() {
+        let mut cfg = mk_cfg(
+            vec![WaveConfig {
+                name: "wave1".into(),
+                blocks: vec![
+                    blk("pii_t1", BlockKind::Extract, "builtin_tier1"),
+                    blk("pii_pub", BlockKind::Extract, "public_guard"),
+                ],
+            }],
+            vec!["cpf", "person_name"],
+            vec![("public_guard", ModelProvider::OpenaiCompat)],
+        );
+        // 1. Public third-party endpoint MUST NOT clear semantic-PII advisory AND warns about public PII egress!
+        let d_pub = cfg.privacy_diagnostics();
+        assert!(d_pub.errors.is_empty());
+        assert_eq!(d_pub.warnings.len(), 2);
+
+        // 2. Pointing to loopback / *.arca.internal OR marking locality="sovereign" clears BOTH warnings!
+        cfg.models.models.get_mut("public_guard").unwrap().base_url =
+            Some("http://127.0.0.1:8002/v1".into());
+        let d_loop = cfg.privacy_diagnostics();
+        assert!(d_loop.errors.is_empty());
+        assert!(d_loop.warnings.is_empty());
+
+        cfg.models.models.get_mut("public_guard").unwrap().base_url =
+            Some("https://llm.automagik.si/v1".into());
+        cfg.models.models.get_mut("public_guard").unwrap().locality = ModelLocality::Sovereign;
+        let d_sov = cfg.privacy_diagnostics();
+        assert!(d_sov.errors.is_empty());
+        assert!(d_sov.warnings.is_empty());
+
+        // 3. Reserved key inside extra_body MUST produce a hard validation error!
+        cfg.models
+            .models
+            .get_mut("public_guard")
+            .unwrap()
+            .extra_body
+            .insert("messages".into(), serde_json::json!([]));
+        let d_res = cfg.privacy_diagnostics();
+        assert_eq!(d_res.errors.len(), 1);
+        assert!(d_res.errors[0].contains("messages"));
     }
 }

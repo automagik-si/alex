@@ -346,7 +346,9 @@ async fn run_eval_inbound(args: &[String]) -> Result<()> {
 
     let text = text.ok_or_else(|| anyhow!("--text is required"))?;
     let engine = PipelineEngine::new(load_cfg(dir.as_deref())?)?;
-    let resp = engine.eval_inbound(&session, &text, context.as_deref()).await;
+    let resp = engine
+        .eval_inbound(&session, &text, context.as_deref(), &[])
+        .await;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
@@ -396,7 +398,7 @@ async fn run_eval_outbound(args: &[String]) -> Result<()> {
     let draft = draft.ok_or_else(|| anyhow!("--draft is required"))?;
     let engine = PipelineEngine::new(load_cfg(dir.as_deref())?)?;
     let resp = engine
-        .eval_outbound(&session, &draft, context.as_deref(), &payloads, true)
+        .eval_outbound(&session, &draft, context.as_deref(), &payloads, true, &[])
         .await;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -480,6 +482,7 @@ allow_unscrub_tools = ["crm.register"]
                 session_id: "s1".into(),
                 text: "Meu CPF 529.982.247-25, email ana@teste.com.br, Project Phoenix, key sk-ant-api03-aaaaaaaaaaaaaaaaaaaa".into(),
                 context: None,
+                images: Vec::new(),
             })
             .await;
         let scrubbed = match in_resp {
@@ -541,6 +544,7 @@ allow_unscrub_tools = ["crm.register"]
                 context: None,
                 tool_payloads: vec![json!({"valor": 483.17})],
                 unscrub_for_user: true,
+                images: Vec::new(),
             })
             .await;
         match bad_out {
@@ -559,6 +563,7 @@ allow_unscrub_tools = ["crm.register"]
                 context: None,
                 tool_payloads: vec![json!({"valor": 483.17})],
                 unscrub_for_user: true,
+                images: Vec::new(),
             })
             .await;
         match ok_out {
@@ -679,7 +684,7 @@ model = "mock_s1"
 
         // Inbound: Wave 1 scrubs CPF -> Wave 2 asserts zero raw CPF -> returns unlocked tools + card + hint!
         let in_r = engine
-            .eval_inbound("s2", "Oi, meu CPF é 529.982.247-25, quero cotar.", None)
+            .eval_inbound("s2", "Oi, meu CPF é 529.982.247-25, quero cotar.", None, &[])
             .await;
         match in_r {
             DataGuardRpcResponse::InboundResult {
@@ -711,6 +716,7 @@ model = "mock_s1"
                 None,
                 &[json!({"valor": 483.17})],
                 true,
+                &[],
             )
             .await;
         match out_r {

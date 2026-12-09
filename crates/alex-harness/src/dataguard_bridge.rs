@@ -200,6 +200,7 @@ impl DataGuardSession {
             session_id: session_id.to_string(),
             text: text.to_string(),
             context,
+            images: Vec::new(),
         })
         .await
     }
@@ -218,6 +219,7 @@ impl DataGuardSession {
             context,
             tool_payloads,
             unscrub_for_user,
+            images: Vec::new(),
         })
         .await
     }
