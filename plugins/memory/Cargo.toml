@@ -1,0 +1,29 @@
+[package]
+name = "alex-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-Postgres local knowledge and episodic memory plugin with typed DAG, temporal reasoning, crash-safe supersession, and read-only AXMK mmap vector seam (0 B Core bloat)"
+
+[lib]
+name = "alex_memory"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-memory"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+memmap2 = "0.9"
+sha2 = "0.10"
+brain-chunking = { path = "vendor/brain-chunking" }
+brain-docid = { path = "vendor/brain-docid" }
+brain-ranking = { path = "vendor/brain-ranking" }
+brain-title-boost = { path = "vendor/brain-title-boost" }
+brain-previews = { path = "vendor/brain-previews" }
+
+[dev-dependencies]
+proptest = "1"

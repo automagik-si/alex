@@ -173,6 +173,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-memory"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "brain-chunking",
+ "brain-docid",
+ "brain-previews",
+ "brain-ranking",
+ "brain-title-boost",
+ "memmap2",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "alex-plugin-creator"
 version = "0.5.0"
 dependencies = [
@@ -600,6 +617,36 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "brain-chunking"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "brain-docid"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "brain-previews"
+version = "0.1.0"
+
+[[package]]
+name = "brain-ranking"
+version = "0.1.0"
+
+[[package]]
+name = "brain-title-boost"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
