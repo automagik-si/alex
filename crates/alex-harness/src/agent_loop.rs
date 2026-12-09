@@ -974,6 +974,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                         smart_hint,
                         tag_count,
                         wave_metrics,
+                        enforcement_mode,
+                        flagged,
+                        would_action,
+                        alarm_triggered,
+                        alarm_channel,
                         ..
                     }) => {
                         log.write_record(&json!({
@@ -984,6 +989,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "tag_count": tag_count,
                             "unlocked_tools": unlocked_tools,
                             "wave_metrics": wave_metrics,
+                            "enforcement_mode": enforcement_mode,
+                            "flagged": flagged,
+                            "would_action": would_action,
+                            "alarm_triggered": alarm_triggered,
+                            "alarm_channel": alarm_channel,
                         }));
                         if action != alex_protocol::dataguard::InboundAction::Allow {
                             let short_circuit = safe_reply.unwrap_or_else(|| {
@@ -1775,10 +1785,34 @@ pub(crate) fn run_loop_on_messages<'a>(
         };
 
         let mut tool_calls = tool_calls;
+        let mut denied_before_tool: Vec<Option<String>> = vec![None; tool_calls.len()];
         if let Some(dg) = dataguard.as_mut() {
-            for tc in &mut tool_calls {
+            for (idx, tc) in tool_calls.iter_mut().enumerate() {
                 match dg.before_tool_call(&dg_session_id, &tc.name, &tc.arguments).await {
-                    Ok(updated) => tc.arguments = updated,
+                    Ok(crate::dataguard_bridge::ToolCallDisposition::Allow(updated)) => {
+                        tc.arguments = updated;
+                    }
+                    Ok(crate::dataguard_bridge::ToolCallDisposition::Denied {
+                        violation_code,
+                        reason,
+                        escalated,
+                    }) => {
+                        let code = violation_code.as_deref().unwrap_or("TOOL_GUARD");
+                        log.write_record(&json!({
+                            "type": "dataguard_tool_denied",
+                            "ts_utc_ms": utc_ms(),
+                            "turn": turn,
+                            "tool": tc.name,
+                            "tool_call_id": tc.id,
+                            "violation_code": code,
+                            "escalated": escalated,
+                        }));
+                        let tag = if escalated { "escalated" } else { "denied" };
+                        denied_before_tool[idx] = Some(format!(
+                            "tool call `{}` {tag} by DataGuard/tool-guard ({code}: {reason})",
+                            tc.name
+                        ));
+                    }
                     Err(err) if dg.fail_closed => {
                         dg.close_session(&dg_session_id).await;
                         return Err(err.context("DataGuard before_tool_call failed (fail_closed=true)"));
@@ -1820,7 +1854,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         let record_live_tools = dataguard.is_none();
         let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
-            for tc in tool_calls {
+            for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 let ctx = tool_ctx.clone();
                 let client_c = client.clone();
                 let log_c = log.clone();
@@ -1838,7 +1872,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
                     let t0 = Instant::now();
-                    let (out, bench_rows) = if is_task_tool(&tc.name) && allow_sub {
+                    let (out, bench_rows) = if let Some(msg) = denied_msg {
+                        (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
+                    } else if is_task_tool(&tc.name) && allow_sub {
                         execute_task_tool_with_caps(
                             &client_c,
                             ctx,
@@ -1884,15 +1920,17 @@ pub(crate) fn run_loop_on_messages<'a>(
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
-            for tc in tool_calls {
+            for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
-                let diff_before = if opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
+                let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
                 } else {
                     None
                 };
                 let t0 = Instant::now();
-                let (out, bench_rows) = if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
+                let (out, bench_rows) = if let Some(msg) = denied_msg {
+                    (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
+                } else if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
                     turn_guard.stats.truncated_mutating_refusals += 1;
                     (
                         ToolOutcome::err_with_class(
@@ -2034,17 +2072,44 @@ pub(crate) fn run_loop_on_messages<'a>(
                 pending_media.extend(out.attached_media);
             }
             let mut tool_content = out.output;
-            if let Some(dg) = dataguard.as_mut() {
-                if let Ok(parsed_val) = serde_json::from_str::<Value>(tool_content.trim()) {
-                    turn_tool_payloads.push(parsed_val);
-                }
+            if let Some(dg) = dataguard.as_mut()
+                && out.error_class != Some("dataguard_denied")
+            {
+                let raw_json_val = serde_json::from_str::<Value>(tool_content.trim()).ok();
                 match dg.after_tool_result(&dg_session_id, &tc.name, &tool_content).await {
-                    Ok(scrubbed) => tool_content = scrubbed,
+                    Ok(crate::dataguard_bridge::ToolResultDisposition::Allow(scrubbed)) => {
+                        if let Some(parsed_val) = raw_json_val {
+                            turn_tool_payloads.push(parsed_val);
+                        }
+                        tool_content = scrubbed;
+                    }
+                    Ok(crate::dataguard_bridge::ToolResultDisposition::Withheld {
+                        violation_code,
+                        reason,
+                        diagnostic,
+                    }) => {
+                        log.write_record(&json!({
+                            "type": "dataguard_tool_result_withheld",
+                            "ts_utc_ms": utc_ms(),
+                            "turn": turn,
+                            "tool": tc.name,
+                            "tool_call_id": tc.id,
+                            "violation_code": violation_code,
+                            "reason": reason,
+                        }));
+                        // NEVER retain or fall back to raw tool output on explicit policy withholding!
+                        tool_content = diagnostic;
+                    }
                     Err(err) if dg.fail_closed => {
                         dg.close_session(&dg_session_id).await;
                         return Err(err.context("DataGuard after_tool_result failed (fail_closed=true)"));
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        // Fail-open strictly for RPC transport errors (not policy denials).
+                        if let Some(parsed_val) = raw_json_val {
+                            turn_tool_payloads.push(parsed_val);
+                        }
+                    }
                 }
             }
             if out.ok {
@@ -2201,6 +2266,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                     unscrubbed,
                     orphan_tags,
                     wave_metrics,
+                    enforcement_mode,
+                    flagged,
+                    would_action,
+                    alarm_triggered,
+                    alarm_channel,
                 }) => {
                     log.write_record(&json!({
                         "type": "dataguard_outbound",
@@ -2211,6 +2281,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "unscrubbed": unscrubbed,
                         "orphan_tags": orphan_tags,
                         "wave_metrics": wave_metrics,
+                        "enforcement_mode": enforcement_mode,
+                        "flagged": flagged,
+                        "would_action": would_action,
+                        "alarm_triggered": alarm_triggered,
+                        "alarm_channel": alarm_channel,
                     }));
                     match action {
                         alex_protocol::dataguard::OutboundAction::Allow

@@ -33,6 +33,33 @@ pub struct ActivationProbe {
     pub fail_closed: bool,
 }
 
+/// Policy disposition returned by `DataGuardSession::before_tool_call` (distinct from RPC transport errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCallDisposition {
+    /// Tool call is permitted (carrying updated/unscrubbed/masked arguments JSON).
+    Allow(String),
+    /// Tool call was explicitly denied by DataGuard / `tool-guard` policy (MUST skip execution!).
+    Denied {
+        violation_code: Option<String>,
+        reason: String,
+        escalated: bool,
+    },
+}
+
+/// Policy disposition returned by `DataGuardSession::after_tool_result` (distinct from RPC transport errors).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolResultDisposition {
+    /// Tool result is permitted to enter model context (carrying scrubbed output).
+    Allow(String),
+    /// Tool result was explicitly withheld by DataGuard (MUST NEVER fall back to raw output!).
+    Withheld {
+        violation_code: Option<String>,
+        reason: String,
+        /// Safe, privacy-preserving diagnostic message to substitute for the withheld tool output.
+        diagnostic: String,
+    },
+}
+
 /// Fast zero-dependency line scan of `.alex/{dataguard,pipeline}.toml` (+ `~/.alex/` fallback).
 /// Full TOML validation & execution happens inside standalone `alex-dataguard`.
 pub fn probe_activation(workspace: &Path) -> ActivationProbe {
@@ -229,7 +256,7 @@ impl DataGuardSession {
         session_id: &str,
         tool_name: &str,
         args_json: &str,
-    ) -> Result<String> {
+    ) -> Result<ToolCallDisposition> {
         match self
             .call(DataGuardRpcRequest::BeforeToolCall {
                 session_id: session_id.to_string(),
@@ -238,10 +265,42 @@ impl DataGuardSession {
             })
             .await?
         {
-            DataGuardRpcResponse::ToolResult { text, .. } => Ok(text),
+            DataGuardRpcResponse::ToolResult {
+                text,
+                blocked,
+                violation_code,
+                reason,
+                escalated,
+                ..
+            } => {
+                if blocked {
+                    return Ok(ToolCallDisposition::Denied {
+                        violation_code,
+                        reason: reason.unwrap_or_else(|| "blocked".to_string()),
+                        escalated,
+                    });
+                }
+                Ok(ToolCallDisposition::Allow(text))
+            }
             DataGuardRpcResponse::Error { message, .. } => bail!("{message}"),
             other => bail!("unexpected BeforeToolCall response: {other:?}"),
         }
+    }
+
+    pub async fn tool_guard(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        args_json: &str,
+        context: Option<String>,
+    ) -> Result<DataGuardRpcResponse> {
+        self.call(DataGuardRpcRequest::ToolGuard {
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            args_json: args_json.to_string(),
+            context,
+        })
+        .await
     }
 
     pub async fn after_tool_result(
@@ -249,7 +308,7 @@ impl DataGuardSession {
         session_id: &str,
         tool_name: &str,
         result_text: &str,
-    ) -> Result<String> {
+    ) -> Result<ToolResultDisposition> {
         match self
             .call(DataGuardRpcRequest::AfterToolResult {
                 session_id: session_id.to_string(),
@@ -258,7 +317,29 @@ impl DataGuardSession {
             })
             .await?
         {
-            DataGuardRpcResponse::ToolResult { text, .. } => Ok(text),
+            DataGuardRpcResponse::ToolResult {
+                text,
+                blocked,
+                violation_code,
+                reason,
+                ..
+            } => {
+                if blocked {
+                    let code = violation_code
+                        .as_deref()
+                        .unwrap_or("TOOL_RESULT_BLOCKED");
+                    let rsn = reason.unwrap_or_else(|| "blocked".to_string());
+                    let diagnostic = format!(
+                        "[tool result for `{tool_name}` withheld by DataGuard ({code}: {rsn})]"
+                    );
+                    return Ok(ToolResultDisposition::Withheld {
+                        violation_code,
+                        reason: rsn,
+                        diagnostic,
+                    });
+                }
+                Ok(ToolResultDisposition::Allow(text))
+            }
             DataGuardRpcResponse::Error { message, .. } => bail!("{message}"),
             other => bail!("unexpected AfterToolResult response: {other:?}"),
         }
@@ -391,6 +472,135 @@ mod tests {
         }
 
         dg.close_session("sess-e2e").await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn before_tool_call_and_after_tool_result_return_policy_dispositions_not_transport_errors() {
+        let bin_name = format!("alex-dataguard{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().unwrap();
+        let ws_target_bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(&bin_name);
+        let sibling_bin = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join(&bin_name))
+            .unwrap_or_default();
+        let bin = if ws_target_bin.is_file() {
+            ws_target_bin
+        } else if sibling_bin.is_file() {
+            sibling_bin
+        } else {
+            if std::env::var("ALEX_REQUIRE_DATAGUARD_E2E").as_deref() == Ok("1") {
+                panic!(
+                    "expected compiled alex-dataguard binary at {} or {}",
+                    ws_target_bin.display(),
+                    sibling_bin.display()
+                );
+            }
+            return;
+        };
+
+        let tmp = std::env::temp_dir().join(format!("alex-dg-disp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".alex")).unwrap();
+
+        let mock_extract = tmp.join("mock_block_extract.py");
+        fs::write(
+            &mock_extract,
+            r#"#!/usr/bin/env python3
+import json, sys
+req = json.load(sys.stdin)
+txt = req["text"]
+if "SENSITIVE_DENY_ME" in txt:
+    print(json.dumps({"verdict": "BLOCK", "violation_code": "TOOL_OUTPUT_POLICY", "reason": "restricted payload", "spans": []}))
+else:
+    print(json.dumps({"verdict": "OK", "spans": []}))
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            tmp.join(".alex/dataguard.toml"),
+            "enabled = true\nfail_closed = false\nenforcement = \"block\"\nguard = [\"cpf\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".alex/models.toml"),
+            format!(
+                "[models.mock_blk]\nprovider = \"local_cmd\"\ncommand = \"python3\"\nargs = [\"{}\"]\ntimeout_ms = 3000\n",
+                mock_extract.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".alex/pipeline.toml"),
+            r#"
+enabled = true
+fail_closed = false
+
+[[inbound.wave]]
+name = "wave1"
+[[inbound.wave.blocks]]
+id = "blk-ext"
+kind = "extract"
+model = "mock_blk"
+fail_closed = true
+"#,
+        )
+        .unwrap();
+
+        // Spawn in fail-open harness mode (`fail_closed = false`): policy denials MUST STILL be Ok(Denied/Withheld), NEVER Err!
+        let mut dg = DataGuardSession::spawn_with_binary(&bin, &tmp, false)
+            .await
+            .unwrap();
+
+        let deny = dg
+            .before_tool_call("s-disp", "bash", r#"{"command":"rm -rf /"}"#)
+            .await
+            .expect("policy denial must return Ok(Denied), not transport Err");
+        match deny {
+            ToolCallDisposition::Denied {
+                violation_code,
+                escalated,
+                ..
+            } => {
+                assert_eq!(violation_code.as_deref(), Some("TOOL_DESTRUCTIVE_SHELL"));
+                assert!(!escalated);
+            }
+            other => panic!("expected ToolCallDisposition::Denied, got {other:?}"),
+        }
+
+        // Clean tool call still succeeds on the exact same session (daemon did not crash/restart!).
+        let ok_call = dg
+            .before_tool_call("s-disp", "bash", r#"{"command":"git status"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_call,
+            ToolCallDisposition::Allow(r#"{"command":"git status"}"#.to_string())
+        );
+
+        // Explicitly withheld AfterToolResult returns Ok(Withheld) with safe diagnostic (never raw secret!).
+        let withheld = dg
+            .after_tool_result("s-disp", "db.dump", "SENSITIVE_DENY_ME raw_customer_secret_42")
+            .await
+            .expect("explicit withholding must return Ok(Withheld), not transport Err");
+        match withheld {
+            ToolResultDisposition::Withheld {
+                violation_code,
+                diagnostic,
+                ..
+            } => {
+                assert_eq!(violation_code.as_deref(), Some("TOOL_OUTPUT_POLICY"));
+                assert!(!diagnostic.contains("SENSITIVE_DENY_ME"));
+                assert!(!diagnostic.contains("raw_customer_secret_42"));
+            }
+            other => panic!("expected ToolResultDisposition::Withheld, got {other:?}"),
+        }
+
+        dg.close_session("s-disp").await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }

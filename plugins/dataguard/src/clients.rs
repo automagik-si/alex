@@ -1611,6 +1611,7 @@ mod tests {
             user_envelope: None,
             user_template: None,
             questions: Vec::new(),
+            enforcement: None,
         };
         let img = ImageAttachment {
             mime_type: "image/png".into(),
@@ -1816,6 +1817,7 @@ mod tests {
             user_envelope: None,
             user_template: None,
             questions: Vec::new(),
+            enforcement: None,
         };
         let http = Arc::new(build_http_client().unwrap());
         let img = ImageAttachment {
@@ -1972,6 +1974,7 @@ mod tests {
                 temperature_scale: Some(1.0),
                 abstain_threshold: Some(0.90),
             }],
+            enforcement: None,
         };
         let http = Arc::new(build_http_client().unwrap());
 
