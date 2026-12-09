@@ -39,6 +39,10 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 
+use crate::expression::{
+    Expression, ExpressionSource, ExpressionUpdate, apply_drama3_expression_tag,
+};
+
 /// Default Drama 3 speech endpoint on the self-hosted cluster (overridable via `ALEX_LIVE_TTS_URL`).
 pub const DEFAULT_LIVE_TTS_URL: &str = "http://100.122.189.14:8102/v1/audio/speech";
 pub const DEFAULT_LIVE_LLM_MODEL: &str = "alex-voice";
@@ -391,11 +395,13 @@ Voice output policy (conscious speech):\n\
 - Call `delegate` when the listener asks for coding, file work, deep research, or structured output on screen.\n\
 - If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum VoiceBrainDecision {
     Silent,
     Speak {
         text: String,
+        expression: Option<Expression>,
+        intensity: Option<f32>,
     },
     Delegate {
         prompt: String,
@@ -418,7 +424,14 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
                     },
                     "expression": {
                         "type": "string",
-                        "description": "Optional tone hint such as warm, calm, brief, or empathetic."
+                        "enum": Expression::ALL,
+                        "description": "Optional conscious emotional state for this spoken reply."
+                    },
+                    "intensity": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Optional expression intensity between 0.0 and 1.0."
                     }
                 },
                 "required": ["text"],
@@ -581,8 +594,21 @@ async fn decide_voice_action(
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let expression = args
+                    .get("expression")
+                    .or_else(|| args.get("mood"))
+                    .and_then(Value::as_str)
+                    .and_then(Expression::parse);
+                let intensity = args
+                    .get("intensity")
+                    .and_then(Value::as_f64)
+                    .map(|v| (v as f32).clamp(0.0, 1.0));
                 if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
-                    return Ok(VoiceBrainDecision::Speak { text });
+                    return Ok(VoiceBrainDecision::Speak {
+                        text,
+                        expression,
+                        intensity,
+                    });
                 }
                 return Ok(VoiceBrainDecision::Silent);
             }
@@ -600,7 +626,11 @@ async fn decide_voice_action(
     if plain.is_empty() || looks_unspeakable_raw_output(&plain) {
         Ok(VoiceBrainDecision::Silent)
     } else {
-        Ok(VoiceBrainDecision::Speak { text: plain })
+        Ok(VoiceBrainDecision::Speak {
+            text: plain,
+            expression: None,
+            intensity: None,
+        })
     }
 }
 
@@ -690,13 +720,16 @@ impl LiveSessionState {
     }
 }
 
-/// Emit one consciously spoken reply (transcript + Drama 3 audio chunks + `turn.done`), respecting
-/// instant barge-in cancellation on `cancel_rx`.
+/// Emit one consciously spoken reply (optional `expression.updated` + transcript + Drama 3
+/// audio chunks + `turn.done`), respecting instant barge-in cancellation on `cancel_rx`.
+#[allow(clippy::too_many_arguments)]
 async fn speak_and_emit(
     http: &reqwest::Client,
     cfg: &LiveVoiceConfig,
     voice_ref: Option<&LoadedVoiceRef>,
     text: &str,
+    expression: Option<Expression>,
+    intensity: Option<f32>,
     output_sample_rate: u32,
     out_tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
@@ -705,11 +738,15 @@ async fn speak_and_emit(
     if trimmed.is_empty() || *cancel_rx.borrow() {
         return;
     }
+    if let Some(expr) = expression {
+        let update = ExpressionUpdate::some(expr, intensity, ExpressionSource::Voice);
+        let _ = out_tx.send(update.to_frameless_event());
+    }
     let sentences = split_spoken_sentences(trimmed);
     let mut spoken_all = String::new();
     let chunk_bytes = (output_sample_rate as usize * OUTPUT_CHUNK_MS / 1000).max(320) * 2;
 
-    for sentence in &sentences {
+    for (idx, sentence) in sentences.iter().enumerate() {
         if *cancel_rx.borrow() {
             return;
         }
@@ -724,7 +761,14 @@ async fn speak_and_emit(
         }));
 
         if let Some(tts_url) = cfg.tts_url.as_deref() {
-            match synthesize_drama3_pcm(http, tts_url, sentence, voice_ref, output_sample_rate).await
+            // Apply subtle Drama 3 delivery tag on the opening sentence only if the text lacks one.
+            let tts_input = if idx == 0 {
+                apply_drama3_expression_tag(sentence, expression)
+            } else {
+                sentence.to_string()
+            };
+            match synthesize_drama3_pcm(http, tts_url, &tts_input, voice_ref, output_sample_rate)
+                .await
             {
                 Ok((pcm_bytes, actual_rate)) => {
                     for chunk in pcm_bytes.chunks(chunk_bytes) {
@@ -812,12 +856,18 @@ fn spawn_voice_brain_turn(
         }
         match decision {
             VoiceBrainDecision::Silent => {}
-            VoiceBrainDecision::Speak { text } => {
+            VoiceBrainDecision::Speak {
+                text,
+                expression,
+                intensity,
+            } => {
                 speak_and_emit(
                     &http,
                     &cfg,
                     voice_ref.as_ref(),
                     &text,
+                    expression,
+                    intensity,
                     out_rate,
                     &out_tx,
                     &cancel_rx,
@@ -837,6 +887,8 @@ fn spawn_voice_brain_turn(
                         &cfg,
                         voice_ref.as_ref(),
                         ack_text,
+                        Some(Expression::Focused),
+                        Some(0.6),
                         out_rate,
                         &out_tx,
                         &cancel_rx,
@@ -1601,6 +1653,90 @@ mod tests {
         assert!(
             !err.contains("127.0.0.1") && !err.contains("http://") && !err.contains(&dead_addr.port().to_string()),
             "sanitized error must not leak internal URL/host/port: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn voice_brain_emits_expression_updated_and_applies_drama3_tag() {
+        let tools = build_voice_tools(false);
+        let enum_vals = tools[0]["function"]["parameters"]["properties"]["expression"]["enum"]
+            .as_array()
+            .expect("speak.expression must expose canonical closed enum");
+        assert_eq!(enum_vals.len(), 7);
+        assert!(enum_vals.iter().any(|v| v == "pleased"));
+        assert!(enum_vals.iter().any(|v| v == "delighted"));
+
+        let wav_ok = encode_mono_wav_16bit(&vec![900i16; 882], 44_100);
+        let tts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tts_addr = tts_listener.local_addr().unwrap();
+        let seen_tts_input = Arc::new(Mutex::new(String::new()));
+        let seen_bg = Arc::clone(&seen_tts_input);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = tts_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = req.split_once("\r\n\r\n")
+                    && let Ok(v) = serde_json::from_str::<Value>(body)
+                    && let Some(inp) = v.get("input").and_then(Value::as_str)
+                {
+                    *seen_bg.lock().await = inp.to_string();
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_ok.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&wav_ok).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let cfg = LiveVoiceConfig {
+            llm_base_url: "http://127.0.0.1:9/v1".into(),
+            llm_model: "alex".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: Some(format!("http://{tts_addr}/v1/audio/speech")),
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+        };
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        speak_and_emit(
+            &http,
+            &cfg,
+            None,
+            "Everything is ready whenever you are.",
+            Some(Expression::Pleased),
+            Some(0.8),
+            24_000,
+            &out_tx,
+            &cancel_rx,
+        )
+        .await;
+        drop(out_tx);
+
+        let mut saw_expr = false;
+        let mut saw_clean_transcript = false;
+        while let Some(ev) = out_rx.recv().await {
+            if ev["type"] == "expression.updated" {
+                assert_eq!(ev["expression"], "pleased");
+                assert_eq!(ev["intensity"], 0.8);
+                assert_eq!(ev["source"], "voice");
+                saw_expr = true;
+            } else if ev["type"] == "output_transcript.added" {
+                assert_eq!(ev["item"]["text"], "Everything is ready whenever you are.");
+                saw_clean_transcript = true;
+            }
+        }
+        assert!(saw_expr && saw_clean_transcript);
+        assert_eq!(
+            seen_tts_input.lock().await.as_str(),
+            "(warm) Everything is ready whenever you are."
         );
     }
 }
