@@ -176,6 +176,14 @@ pub fn check_outbound_oracles(
         }
     }
 
+    // 4. NoInternalPolicyCodeLeak (never expose internal OUT_* / IN_* rule identifiers to users)
+    if let Some(leaked) = find_leaked_policy_code(draft, None) {
+        violations.push(OracleViolation {
+            code: "INTERNAL_CODE_LEAK",
+            detail: format!("internal policy code `{leaked}` leaked in outbound draft"),
+        });
+    }
+
     violations
 }
 

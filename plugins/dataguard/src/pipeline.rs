@@ -32,6 +32,24 @@ use crate::oracles::{check_outbound_oracles, find_leaked_policy_code};
 use crate::tag::SessionVault;
 use crate::tool_guard::evaluate_tool_guard;
 
+/// Rank competing triggers cleanly by:
+/// 1. `effective` enforcement mode (strictly stronger enforcement always wins),
+/// 2. semantic `desired` severity (treating observational `Flag`/`Alarm` pack prechecks as
+///    would-be `Block`, matching `would_action_str`, so `Escalate` still outranks `Block`),
+/// 3. explicit named `GuardPolicyPack` rule attribution (`has_pack_id = true`) over generic built-ins.
+fn trigger_rank(
+    effective: EnforcementMode,
+    desired: EnforcementMode,
+    has_pack_id: bool,
+) -> (EnforcementMode, EnforcementMode, bool) {
+    let semantic_desired = if has_pack_id && desired < EnforcementMode::Mask {
+        EnforcementMode::Block
+    } else {
+        desired
+    };
+    (effective, semantic_desired, has_pack_id)
+}
+
 /// Shadow-only audit report emitted by `GuardHook::AuditGuard` (ALWAYS 0 disruption).
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditGuardReport {
@@ -77,6 +95,11 @@ impl PipelineEngine {
         self.alarms.events()
     }
 
+    /// Inspect privacy-safe non-alerting `GuardAlarmEvent` observations (e.g. `flag` mode).
+    pub fn observation_events(&self) -> Vec<GuardAlarmEvent> {
+        self.alarms.observations()
+    }
+
     /// Inspect privacy-safe diagnostics for any alarm JSONL sink write failures.
     #[allow(dead_code)]
     pub fn alarm_sink_errors(&self) -> Vec<String> {
@@ -109,6 +132,30 @@ impl PipelineEngine {
         reason: Option<&str>,
         explicit_channel: Option<&str>,
     ) -> (bool, Option<String>) {
+        self.record_alarm_with_pack(
+            hook,
+            effective_mode,
+            None,
+            rule_id,
+            would_action,
+            violation_code,
+            reason,
+            explicit_channel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_alarm_with_pack(
+        &self,
+        hook: GuardHook,
+        effective_mode: EnforcementMode,
+        pack_id: Option<&str>,
+        rule_id: &str,
+        would_action: &str,
+        violation_code: Option<&str>,
+        reason: Option<&str>,
+        explicit_channel: Option<&str>,
+    ) -> (bool, Option<String>) {
         let resolved_channel = explicit_channel
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
@@ -119,19 +166,38 @@ impl PipelineEngine {
             EnforcementMode::Flag | EnforcementMode::Mask => false,
         };
         if !should_fire {
+            // Record a privacy-scrubbed passive observation (never triggers an immediate alarm
+            // and never populates `alarm_events()`, preserving `flag`-mode zero-alarm parity
+            // while feeding `guard digest`!).
+            self.alarms.record_observation_with_pack(
+                GuardAlarmEvent {
+                    hook,
+                    rule_id: rule_id.to_string(),
+                    mode: effective_mode,
+                    would_action: would_action.to_string(),
+                    violation_code: violation_code.map(String::from),
+                    reason: reason.map(String::from),
+                    alarm_channel: resolved_channel,
+                    ts_ms: now_unix_ms(),
+                },
+                pack_id,
+            );
             return (false, None);
         }
         let channel = resolved_channel.unwrap_or_else(|| "guard-alarm".to_string());
-        self.alarms.record(GuardAlarmEvent {
-            hook,
-            rule_id: rule_id.to_string(),
-            mode: effective_mode,
-            would_action: would_action.to_string(),
-            violation_code: violation_code.map(String::from),
-            reason: reason.map(String::from),
-            alarm_channel: Some(channel.clone()),
-            ts_ms: now_unix_ms(),
-        });
+        self.alarms.record_with_pack(
+            GuardAlarmEvent {
+                hook,
+                rule_id: rule_id.to_string(),
+                mode: effective_mode,
+                would_action: would_action.to_string(),
+                violation_code: violation_code.map(String::from),
+                reason: reason.map(String::from),
+                alarm_channel: Some(channel.clone()),
+                ts_ms: now_unix_ms(),
+            },
+            pack_id,
+        );
         (true, Some(channel))
     }
 
@@ -248,6 +314,7 @@ impl PipelineEngine {
         struct ToolTrigger {
             desired: EnforcementMode,
             effective: EnforcementMode,
+            pack_id: Option<String>,
             rule_id: String,
             violation_code: Option<String>,
             reason: Option<String>,
@@ -259,8 +326,8 @@ impl PipelineEngine {
             let replace = match slot {
                 None => true,
                 Some(cur) => {
-                    cand.effective > cur.effective
-                        || (cand.effective == cur.effective && cand.desired > cur.desired)
+                    trigger_rank(cand.effective, cand.desired, cand.pack_id.is_some())
+                        > trigger_rank(cur.effective, cur.desired, cur.pack_id.is_some())
                 }
             };
             if replace {
@@ -299,6 +366,7 @@ impl PipelineEngine {
             consider_trigger(&mut best_trigger, ToolTrigger {
                 desired: hit.desired_action,
                 effective,
+                pack_id: hit.pack_id,
                 rule_id: hit.rule_id,
                 violation_code: Some(hit.violation_code),
                 reason: Some(hit.reason),
@@ -388,6 +456,7 @@ impl PipelineEngine {
                                 consider_trigger(&mut best_trigger, ToolTrigger {
                                     desired: EnforcementMode::Block,
                                     effective: hook_ceiling.min(EnforcementMode::Block),
+                                    pack_id: None,
                                     rule_id: "tool_wave_panic".into(),
                                     violation_code: Some("FAIL_CLOSED_PANIC".into()),
                                     reason: Some(format!("tool-guard worker panicked: {e}")),
@@ -427,6 +496,7 @@ impl PipelineEngine {
                                 consider_trigger(&mut best_trigger, ToolTrigger {
                                     desired: EnforcementMode::Block,
                                     effective: blk_ceiling.min(EnforcementMode::Block),
+                                    pack_id: None,
                                     rule_id: blk.id.clone(),
                                     violation_code: Some("FAIL_CLOSED_TOOL_GUARD_ERROR".into()),
                                     reason: Some(format!(
@@ -462,6 +532,7 @@ impl PipelineEngine {
                                 consider_trigger(&mut best_trigger, ToolTrigger {
                                     desired: hit.desired_action,
                                     effective,
+                                    pack_id: hit.pack_id,
                                     rule_id: hit.rule_id,
                                     violation_code: Some(hit.violation_code),
                                     reason: Some(hit.reason),
@@ -493,6 +564,7 @@ impl PipelineEngine {
                                 InboundAction::Block => consider_trigger(&mut best_trigger, ToolTrigger {
                                     desired: EnforcementMode::Block,
                                     effective: blk_ceiling.min(EnforcementMode::Block),
+                                    pack_id: None,
                                     rule_id: blk.id,
                                     violation_code: violation_code
                                         .or_else(|| Some("TOOL_GUARD_BLOCK".into())),
@@ -503,6 +575,7 @@ impl PipelineEngine {
                                 InboundAction::Escalate => consider_trigger(&mut best_trigger, ToolTrigger {
                                     desired: EnforcementMode::Escalate,
                                     effective: blk_ceiling.min(EnforcementMode::Escalate),
+                                    pack_id: None,
                                     rule_id: blk.id,
                                     violation_code: violation_code
                                         .or_else(|| Some("TOOL_GUARD_ESCALATE".into())),
@@ -533,9 +606,10 @@ impl PipelineEngine {
                 EnforcementMode::Flag | EnforcementMode::Alarm => "block",
                 other => other.as_str(),
             };
-            let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+            let (alarm_triggered, alarm_channel) = self.record_alarm_with_pack(
                 hook,
                 trig.effective,
+                trig.pack_id.as_deref(),
                 &trig.rule_id,
                 would_action_str,
                 trig.violation_code.as_deref(),
@@ -1085,6 +1159,7 @@ impl PipelineEngine {
         struct InboundTrigger {
             desired: EnforcementMode,
             effective: EnforcementMode,
+            pack_id: Option<String>,
             rule_id: String,
             violation_code: Option<String>,
             reason: Option<String>,
@@ -1098,8 +1173,8 @@ impl PipelineEngine {
             let replace = match &observed_trigger {
                 None => true,
                 Some(cur) => {
-                    cand.effective > cur.effective
-                        || (cand.effective == cur.effective && cand.desired > cur.desired)
+                    trigger_rank(cand.effective, cand.desired, cand.pack_id.is_some())
+                        > trigger_rank(cur.effective, cur.desired, cur.pack_id.is_some())
                 }
             };
             if replace {
@@ -1124,6 +1199,7 @@ impl PipelineEngine {
                 consider_inbound(InboundTrigger {
                     desired: h.desired_action,
                     effective,
+                    pack_id: Some(h.pack_id),
                     rule_id: h.rule_id,
                     violation_code: Some(h.violation_code),
                     reason: Some(h.reason),
@@ -1174,6 +1250,7 @@ impl PipelineEngine {
                 consider_inbound(InboundTrigger {
                     desired: EnforcementMode::Block,
                     effective,
+                    pack_id: None,
                     rule_id: "image_validation".into(),
                     violation_code: Some("INVALID_IMAGE_ATTACHMENT".into()),
                     reason: Some(err.to_string()),
@@ -1233,6 +1310,7 @@ impl PipelineEngine {
                 consider_inbound(InboundTrigger {
                     desired: EnforcementMode::Block,
                     effective,
+                    pack_id: None,
                     rule_id: "vision_unscanned".into(),
                     violation_code: Some("VISION_UNSCANNED".into()),
                     reason: Some(msg.into()),
@@ -1664,6 +1742,7 @@ impl PipelineEngine {
                 consider_inbound(InboundTrigger {
                     desired: v.desired,
                     effective: v.effective,
+                    pack_id: None,
                     rule_id: v.rule_id,
                     violation_code: v.violation_code,
                     reason: v.reason,
@@ -1678,6 +1757,7 @@ impl PipelineEngine {
                 consider_inbound(InboundTrigger {
                     desired: EnforcementMode::Block,
                     effective: err.effective,
+                    pack_id: None,
                     rule_id: err.rule_id,
                     violation_code: Some(err.code),
                     reason: Some(err.reason),
@@ -1695,9 +1775,10 @@ impl PipelineEngine {
                 EnforcementMode::Flag | EnforcementMode::Alarm => "block",
                 other => other.as_str(),
             };
-            let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+            let (alarm_triggered, alarm_channel) = self.record_alarm_with_pack(
                 hook,
                 trig.effective,
+                trig.pack_id.as_deref(),
                 &trig.rule_id,
                 would_action_str,
                 trig.violation_code.as_deref(),
@@ -1865,6 +1946,7 @@ impl PipelineEngine {
         struct OutboundTrigger {
             desired: EnforcementMode,
             effective: EnforcementMode,
+            pack_id: Option<String>,
             rule_id: String,
             violation_code: Option<String>,
             reason: Option<String>,
@@ -1878,8 +1960,8 @@ impl PipelineEngine {
             let replace = match slot {
                 None => true,
                 Some(cur) => {
-                    cand.effective > cur.effective
-                        || (cand.effective == cur.effective && cand.desired > cur.desired)
+                    trigger_rank(cand.effective, cand.desired, cand.pack_id.is_some())
+                        > trigger_rank(cur.effective, cur.desired, cur.pack_id.is_some())
                 }
             };
             if replace {
@@ -1908,6 +1990,7 @@ impl PipelineEngine {
                 consider_outbound(&mut best_trigger, OutboundTrigger {
                     desired: h.desired_action,
                     effective,
+                    pack_id: Some(h.pack_id),
                     rule_id: h.rule_id,
                     violation_code: Some(h.violation_code),
                     reason: Some(h.reason),
@@ -1951,6 +2034,7 @@ impl PipelineEngine {
                 consider_outbound(&mut best_trigger, OutboundTrigger {
                     desired: EnforcementMode::Block,
                     effective,
+                    pack_id: None,
                     rule_id: "image_validation".into(),
                     violation_code: Some("INVALID_IMAGE_ATTACHMENT".into()),
                     reason: Some(err.to_string()),
@@ -2001,6 +2085,7 @@ impl PipelineEngine {
                 consider_outbound(&mut best_trigger, OutboundTrigger {
                     desired: EnforcementMode::Block,
                     effective,
+                    pack_id: None,
                     rule_id: "vision_unscanned".into(),
                     violation_code: Some("VISION_UNSCANNED".into()),
                     reason: Some(msg.into()),
@@ -2142,6 +2227,7 @@ impl PipelineEngine {
                             consider_outbound(&mut best_trigger, OutboundTrigger {
                                 desired: EnforcementMode::Block,
                                 effective,
+                                pack_id: None,
                                 rule_id: "outbound_panic".into(),
                                 violation_code: Some("FAIL_CLOSED_PANIC".into()),
                                 reason: Some(format!("outbound worker panicked: {e}")),
@@ -2206,6 +2292,7 @@ impl PipelineEngine {
                             consider_outbound(&mut best_trigger, OutboundTrigger {
                                 desired: EnforcementMode::Block,
                                 effective,
+                                pack_id: None,
                                 rule_id: blk.id.clone(),
                                 violation_code: Some("FAIL_CLOSED_OUTBOUND_ERROR".into()),
                                 reason: Some(msg),
@@ -2401,6 +2488,7 @@ impl PipelineEngine {
                                 consider_outbound(&mut best_trigger, OutboundTrigger {
                                     desired: EnforcementMode::Escalate,
                                     effective,
+                                    pack_id: None,
                                     rule_id: blk.id,
                                     violation_code: vc,
                                     reason: rsn,
@@ -2432,9 +2520,12 @@ impl PipelineEngine {
                     failures.push(format!("{prefix}_{}: {}", v.code, v.detail));
                     clean = false;
                 }
-                if let Some(leaked) = find_leaked_policy_code(candidate, vcode) {
+                let leak_prefix = format!("{prefix}_INTERNAL_CODE_LEAK");
+                if !failures.iter().any(|f| f.starts_with(&leak_prefix))
+                    && let Some(leaked) = find_leaked_policy_code(candidate, vcode)
+                {
                     failures.push(format!(
-                        "{prefix}_INTERNAL_CODE_LEAK: internal policy code `{leaked}` leaked in customer-facing text"
+                        "{leak_prefix}: internal policy code `{leaked}` leaked in customer-facing text"
                     ));
                     clean = false;
                 }
@@ -2465,6 +2556,7 @@ impl PipelineEngine {
                         consider_outbound(&mut best_trigger, OutboundTrigger {
                             desired: EnforcementMode::Mask,
                             effective: rew_cand.ceiling,
+                            pack_id: None,
                             rule_id: rew_cand.rule_id,
                             violation_code: violation_code.clone(),
                             reason: reason.clone(),
@@ -2496,6 +2588,7 @@ impl PipelineEngine {
                                 consider_outbound(&mut best_trigger, OutboundTrigger {
                                     desired: EnforcementMode::Mask,
                                     effective: sr_cand.ceiling,
+                                    pack_id: None,
                                     rule_id: sr_cand.rule_id,
                                     violation_code: violation_code.clone(),
                                     reason: reason.clone(),
@@ -2566,6 +2659,7 @@ impl PipelineEngine {
                         consider_outbound(&mut best_trigger, OutboundTrigger {
                             desired: EnforcementMode::Mask,
                             effective: sr_cand.ceiling,
+                            pack_id: None,
                             rule_id: sr_cand.rule_id,
                             violation_code: violation_code.clone(),
                             reason: reason.clone(),
@@ -2605,6 +2699,7 @@ impl PipelineEngine {
                 consider_outbound(&mut best_trigger, OutboundTrigger {
                     desired: EnforcementMode::Block,
                     effective,
+                    pack_id: None,
                     rule_id: wb.rule_id,
                     violation_code: wb.violation_code.or_else(|| violation_code.clone()),
                     reason: wb.reason.or_else(|| reason.clone()),
@@ -2629,9 +2724,10 @@ impl PipelineEngine {
                     other => other.as_str(),
                 }
             };
-            let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+            let (alarm_triggered, alarm_channel) = self.record_alarm_with_pack(
                 hook,
                 trig.effective,
+                trig.pack_id.as_deref(),
                 &trig.rule_id,
                 would_action_str,
                 trig.violation_code.as_deref().or(violation_code.as_deref()),

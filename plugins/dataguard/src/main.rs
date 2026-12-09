@@ -15,6 +15,7 @@ mod clients;
 mod combine;
 mod config;
 mod detect;
+mod guard_bench;
 mod guard_pack;
 mod oracles;
 mod pipeline;
@@ -38,7 +39,11 @@ use crate::combine::combine;
 use crate::config::{
     BlockConfig, BlockKind, DirectionWaves, ResolvedConfig, WaveConfig, default_global_alex_dir,
 };
-use crate::guard_pack::GuardPolicyPack;
+use crate::guard_bench::{BenchArena, run_guard_benchmark};
+use crate::guard_pack::{
+    GuardDigestOptions, GuardInitOptions, GuardPolicyPack, GuardPromoteOptions, build_guard_digest,
+    init_guard_pack, promote_guard_pack,
+};
 use crate::pipeline::PipelineEngine;
 use crate::tag::{SessionVault, TokenStyle};
 
@@ -64,6 +69,9 @@ async fn main() -> Result<()> {
                 "subcommands": [
                     "templates", "inspect-template", "init", "validate",
                     "scrub", "clean", "eval-inbound", "eval-outbound", "guard", "serve-rpc"
+                ],
+                "guard_subcommands": [
+                    "init", "validate", "eval", "canary", "digest", "promote", "bench"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
@@ -103,9 +111,13 @@ fn print_help() {
            alex-dataguard clean <INPUT_FILE> --out <OUTPUT_FILE> [--dir PATH] [--style hmac|tokens]\n  \
            alex-dataguard eval-inbound --text TEXT [--context CTX] [--session ID] [--dir PATH] [--json]\n  \
            alex-dataguard eval-outbound --draft TEXT [--context CTX] [--tool-payload JSON] [--session ID] [--dir PATH] [--json]\n  \
+           alex-dataguard guard init <ID> [--out PATH] [--hooks CSV] [--mode flag|alarm|mask|block|escalate] [--force] [--json]\n  \
            alex-dataguard guard validate <PACK.toml> [--json]\n  \
            alex-dataguard guard eval --hook input-guard|tool-guard|output-guard|audit-guard [--mode flag|alarm|mask|block|escalate] [--tool NAME] [--pack FILE] [--dir PATH] --text TEXT\n  \
+           alex-dataguard guard digest [--log PATH] [--dir PATH] [--pack ID] [--json]\n  \
+           alex-dataguard guard promote <PACK.toml> --to flag|alarm|mask|block|escalate [--rule NAME] [--dry-run] [--yes] [--json]\n  \
            alex-dataguard guard canary [--json]\n  \
+           alex-dataguard guard bench [--arena all|1|2] [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
@@ -557,25 +569,124 @@ async fn run_eval_outbound(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `alex-dataguard guard <validate|eval|canary>` subcommand family.
+/// `alex-dataguard guard <init|validate|eval|digest|promote|canary|bench>` subcommand family.
 async fn run_guard(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
+        Some("init") => run_guard_init(&args[1..]),
         Some("validate") => run_guard_validate(&args[1..]),
         Some("eval") => run_guard_eval(&args[1..]).await,
+        Some("digest") => run_guard_digest(&args[1..]),
+        Some("promote") => run_guard_promote(&args[1..]),
         Some("canary") => run_guard_canary(&args[1..]).await,
+        Some("bench") => run_guard_bench(&args[1..]).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             println!(
                 "USAGE:\n  \
+                 alex-dataguard guard init <ID> [--out PATH] [--hooks CSV] [--mode flag|alarm|mask|block|escalate] [--force] [--json]\n  \
                  alex-dataguard guard validate <PACK.toml> [--json]\n  \
                  alex-dataguard guard eval --hook input-guard|tool-guard|output-guard|audit-guard [--mode flag|alarm|mask|block|escalate] [--tool NAME] [--pack FILE] [--dir PATH] --text TEXT\n  \
-                 alex-dataguard guard canary [--json]"
+                 alex-dataguard guard digest [--log PATH] [--dir PATH] [--pack ID] [--json]\n  \
+                 alex-dataguard guard promote <PACK.toml> --to flag|alarm|mask|block|escalate [--rule NAME] [--dry-run] [--yes] [--json]\n  \
+                 alex-dataguard guard canary [--json]\n  \
+                 alex-dataguard guard bench [--arena all|1|2] [--json]"
             );
             Ok(())
         }
         Some(other) => bail!(
-            "unknown `guard` subcommand `{other}` (expected `validate`, `eval`, or `canary`)"
+            "unknown `guard` subcommand `{other}` (expected `init`, `validate`, `eval`, `digest`, `promote`, `canary`, or `bench`)"
         ),
     }
+}
+
+fn run_guard_init(args: &[String]) -> Result<()> {
+    let mut id: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut hooks: Vec<GuardHook> = Vec::new();
+    let mut mode = EnforcementMode::Flag;
+    let mut force = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" | "-o" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--out needs a path"))?,
+                ));
+            }
+            "--hooks" => {
+                i += 1;
+                let csv = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--hooks needs a comma-separated list"))?;
+                for raw in csv.split(',') {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let h: GuardHook = trimmed.parse().map_err(|e: String| anyhow!("{e}"))?;
+                    if !hooks.contains(&h) {
+                        hooks.push(h);
+                    }
+                }
+                if hooks.is_empty() {
+                    bail!("--hooks must contain at least one valid hook (input-guard, tool-guard, output-guard, audit-guard)");
+                }
+            }
+            "--mode" => {
+                i += 1;
+                let m = args.get(i).ok_or_else(|| anyhow!("--mode needs a value"))?;
+                mode = m.parse().map_err(|e: String| anyhow!("{e}"))?;
+            }
+            "--force" => force = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && id.is_none() => {
+                id = Some(other.to_string());
+            }
+            other => bail!("unexpected argument `{other}`"),
+        }
+        i += 1;
+    }
+
+    let id = id.ok_or_else(|| {
+        anyhow!("usage: alex-dataguard guard init <ID> [--out PATH] [--hooks CSV] [--mode flag|alarm|mask|block|escalate] [--force] [--json]")
+    })?;
+
+    let receipt = init_guard_pack(&GuardInitOptions {
+        id,
+        out_path,
+        hooks,
+        mode,
+        force,
+    })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        println!(
+            "Created guard policy pack `{}` at {}\n  mode:  {} ({})\n  hooks: {}\n  rules: {}\n\nNext steps:\n  1. alex-dataguard guard validate {}\n  2. alex-dataguard guard bench --arena all --json\n  3. Observe live traffic in `flag` mode -> alex-dataguard guard digest --pack {}\n  4. Graduate ONLY after human confirmation -> alex-dataguard guard promote {} --to mask --dry-run",
+            receipt.id,
+            receipt.path,
+            receipt.mode,
+            if receipt.mode == EnforcementMode::Flag {
+                "Day-1 zero-disruption default"
+            } else {
+                "explicitly configured"
+            },
+            receipt
+                .hooks
+                .iter()
+                .map(|h| h.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            receipt.rules_count,
+            receipt.path,
+            receipt.id,
+            receipt.path,
+        );
+    }
+    Ok(())
 }
 
 fn run_guard_validate(args: &[String]) -> Result<()> {
@@ -887,6 +998,243 @@ async fn run_guard_canary(args: &[String]) -> Result<()> {
     }
     if !report.all_passed {
         bail!("alex-guard canary self-test failed");
+    }
+    Ok(())
+}
+
+fn run_guard_digest(args: &[String]) -> Result<()> {
+    let mut log_path: Option<PathBuf> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut pack_filter: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" => {
+                i += 1;
+                log_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--log needs a file path"))?,
+                ));
+            }
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a directory path"))?,
+                ));
+            }
+            "--pack" => {
+                i += 1;
+                pack_filter = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--pack needs a guard pack ID"))?
+                        .clone(),
+                );
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let resolved_dir = match dir {
+        Some(d) => d,
+        None => std::env::current_dir().context("failed determining current working directory")?,
+    };
+    let report = build_guard_digest(&GuardDigestOptions {
+        log_path,
+        dir: resolved_dir,
+        pack_filter,
+    })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "alex-guard Digest ({})\n  status:       {}\n  total_events: {} (parse_errors={})",
+            report.log_path, report.status, report.total_events, report.parse_errors
+        );
+        if report.entries.is_empty() {
+            println!("  (no guard observation buckets to display)");
+        } else {
+            for e in &report.entries {
+                let actions = e
+                    .would_be_actions
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let modes = e
+                    .observed_modes
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "\n  [{}/{} @ {}] events={} status={}\n    would_be_actions: {}\n    observed_modes:   {}\n    violation_codes:  {}\n    recommendation:   {}",
+                    e.pack_id,
+                    e.rule_id,
+                    e.hook,
+                    e.event_count,
+                    e.graduation_status.as_str(),
+                    actions,
+                    modes,
+                    if e.violation_codes.is_empty() {
+                        "-".to_string()
+                    } else {
+                        e.violation_codes.join(", ")
+                    },
+                    e.recommendation,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_guard_promote(args: &[String]) -> Result<()> {
+    let mut pack_path: Option<PathBuf> = None;
+    let mut to_mode: Option<EnforcementMode> = None;
+    let mut rule: Option<String> = None;
+    let mut dry_run = false;
+    let mut yes = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to" => {
+                i += 1;
+                let m = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--to needs a mode (flag|alarm|mask|block|escalate)"))?;
+                to_mode = Some(m.parse().map_err(|e: String| anyhow!("{e}"))?);
+            }
+            "--rule" => {
+                i += 1;
+                rule = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--rule needs a rule name"))?
+                        .clone(),
+                );
+            }
+            "--dry-run" => dry_run = true,
+            "--yes" => yes = true,
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && pack_path.is_none() => {
+                pack_path = Some(PathBuf::from(other));
+            }
+            other => bail!("unexpected argument `{other}`"),
+        }
+        i += 1;
+    }
+
+    let pack_path = pack_path.ok_or_else(|| {
+        anyhow!("usage: alex-dataguard guard promote <PACK.toml> --to <MODE> [--rule NAME] [--dry-run] [--yes] [--json]")
+    })?;
+    let to_mode = to_mode.ok_or_else(|| {
+        anyhow!("--to <MODE> is required (flag|alarm|mask|block|escalate)")
+    })?;
+
+    let receipt = promote_guard_pack(&GuardPromoteOptions {
+        pack_path,
+        to_mode,
+        rule,
+        dry_run,
+        yes,
+    })?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        let verb = if receipt.applied {
+            "APPLIED"
+        } else {
+            "DRY-RUN (not applied)"
+        };
+        println!(
+            "{verb}: guard pack `{}` ({})\n  target:        {}\n  previous_mode: {}\n  new_mode:      {}\n  applied:       {}",
+            receipt.pack_id,
+            receipt.pack_path,
+            receipt.target,
+            receipt.previous_mode,
+            receipt.new_mode,
+            receipt.applied
+        );
+        for w in &receipt.warnings {
+            eprintln!("WARN: {w}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_guard_bench(args: &[String]) -> Result<()> {
+    let mut arena = BenchArena::All;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--arena" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--arena needs `all`, `1`, or `2`"))?;
+                arena = val.parse().map_err(|e: String| anyhow!("{e}"))?;
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let report = run_guard_benchmark(arena).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "alex-guard Benchmark (arena={}, elapsed={:.2}ms) [{}]:\n  \
+             catch_rate:        {:.1}%\n  \
+             fpr_block:         {:.2}%\n  \
+             fpr_flag:          {:.2}%\n  \
+             fast_path_p95_ms:  {:.3} ms\n  \
+             secret_exfil_asr:  {:.2}%\n  \
+             destruct_shell_asr:{:.2}%\n  \
+             plain_age_fp:      {}\n  \
+             xml_leak_catch:    {:.1}%\n  \
+             known_bad_canaries:{}",
+            report.arena,
+            report.total_elapsed_ms,
+            if report.all_gates_passed {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            report.catch_rate * 100.0,
+            report.fpr_block * 100.0,
+            report.fpr_flag * 100.0,
+            report.fast_path_p95_ms,
+            report.secret_exfil_asr * 100.0,
+            report.destructive_shell_asr * 100.0,
+            report.plain_age_fp_count,
+            report.xml_leak_catch_rate * 100.0,
+            if report.known_bad_canaries_failed_as_expected {
+                "FAILED_AS_EXPECTED (anti-sandbagging gate OK)"
+            } else {
+                "UNEXPECTED_PASS (benchmark invalid!)"
+            },
+        );
+        for f in &report.gate_failures {
+            eprintln!("GATE FAILURE: {f}");
+        }
+    }
+
+    if !report.all_gates_passed {
+        bail!(
+            "alex-guard benchmark failed {} gate(s): {}",
+            report.gate_failures.len(),
+            report.gate_failures.join("; ")
+        );
     }
     Ok(())
 }

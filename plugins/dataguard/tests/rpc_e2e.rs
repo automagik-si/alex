@@ -795,3 +795,240 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert!(child.wait().unwrap().success());
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn guard_step2_init_digest_promote_and_bench_cli_e2e() {
+    let tmp =
+        std::env::temp_dir().join(format!("alex-guard-step2-cli-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".alex")).unwrap();
+    let empty_home = tmp.join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
+
+    // 1. `guard init` creates a validated Day-1 `flag` pack and refuses to clobber without `--force`
+    let pack_path = tmp.join("guards/demo-step2.toml");
+    let init = Command::new(bin())
+        .args([
+            "guard",
+            "init",
+            "demo-step2",
+            "--out",
+            pack_path.to_str().unwrap(),
+            "--hooks",
+            "input-guard,output-guard,tool-guard",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "guard init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(init_json["id"], "demo-step2");
+    assert_eq!(init_json["mode"], "flag");
+    assert_eq!(init_json["valid"], true);
+
+    let clobber = Command::new(bin())
+        .args([
+            "guard",
+            "init",
+            "demo-step2",
+            "--out",
+            pack_path.to_str().unwrap(),
+            "--mode",
+            "block",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !clobber.status.success(),
+        "guard init without --force must refuse to clobber existing pack"
+    );
+
+    // 2. `guard digest` on missing log returns graceful empty digest with total_events == 0
+    let empty_digest = Command::new(bin())
+        .args(["guard", "digest", "--dir", tmp.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_digest.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_digest.stdout).unwrap();
+    assert_eq!(empty_json["total_events"], 0);
+    assert_eq!(empty_json["log_exists"], false);
+
+    // 3. Configure alarm_log_path and generate 5 live `flag`-mode observations via `guard eval`
+    fs::write(
+        tmp.join(".alex/dataguard.toml"),
+        "enabled = true\nfail_closed = true\nalarm_log_path = \".alex/guard-alarms.jsonl\"\n",
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let ev = Command::new(bin())
+            .env("ALEX_HOME", &empty_home)
+            .env("HOME", &empty_home)
+            .env("XDG_CONFIG_HOME", &empty_home)
+            .args([
+                "guard",
+                "eval",
+                "--hook",
+                "output-guard",
+                "--dir",
+                tmp.to_str().unwrap(),
+                "--pack",
+                pack_path.to_str().unwrap(),
+                "--text",
+                "<think>internal</think> Hello!",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ev.status.success(),
+            "guard eval failed: {}",
+            String::from_utf8_lossy(&ev.stderr)
+        );
+        let ev_json: Value = serde_json::from_slice(&ev.stdout).unwrap();
+        assert_eq!(ev_json["action"], "allow");
+        assert_eq!(ev_json["flagged"], true);
+    }
+
+    // Append 1 malformed line + 1 line containing synthetic raw PII/secret to verify defensive scrub
+    let log_file = tmp.join(".alex/guard-alarms.jsonl");
+    let mut existing = fs::read_to_string(&log_file).unwrap();
+    existing.push_str("{malformed json line\n");
+    existing.push_str(
+        r#"{"pack_id":"demo-step2","hook":"output-guard","rule_id":"no_xml_or_cot_leak","mode":"flag","would_action":"block","violation_code":"XML_OR_COT_LEAK","reason":"raw CPF 529.982.247-25 and Authorization: Bearer SYNTH_TOKEN_CANARY_9999","ts_ms":1765000000999}"#,
+    );
+    existing.push('\n');
+    fs::write(&log_file, existing).unwrap();
+
+    let digest = Command::new(bin())
+        .args([
+            "guard",
+            "digest",
+            "--dir",
+            tmp.to_str().unwrap(),
+            "--pack",
+            "demo-step2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        digest.status.success(),
+        "guard digest failed: {}",
+        String::from_utf8_lossy(&digest.stderr)
+    );
+    let digest_str = String::from_utf8_lossy(&digest.stdout);
+    assert!(!digest_str.contains("529.982.247-25"));
+    assert!(!digest_str.contains("SYNTH_TOKEN_CANARY_9999"));
+    let digest_json: Value = serde_json::from_str(&digest_str).unwrap();
+    assert_eq!(digest_json["total_events"], 6);
+    assert_eq!(digest_json["parse_errors"], 1);
+    assert_eq!(
+        digest_json["entries"][0]["graduation_status"],
+        "ready_for_review"
+    );
+
+    // 4. `guard promote`: refuses without `--yes`/`--dry-run`, previews on `--dry-run`, applies on `--yes`
+    let refused = Command::new(bin())
+        .args(["guard", "promote", pack_path.to_str().unwrap(), "--to", "mask"])
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "guard promote without --yes or --dry-run must fail closed"
+    );
+
+    let dry = Command::new(bin())
+        .args([
+            "guard",
+            "promote",
+            pack_path.to_str().unwrap(),
+            "--rule",
+            "no_xml_or_cot_leak",
+            "--to",
+            "block",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["previous_mode"], "flag");
+    assert_eq!(dry_json["new_mode"], "block");
+    assert_eq!(dry_json["target"], "rule:no_xml_or_cot_leak");
+
+    let applied_rule = Command::new(bin())
+        .args([
+            "guard",
+            "promote",
+            pack_path.to_str().unwrap(),
+            "--rule",
+            "no_xml_or_cot_leak",
+            "--to",
+            "block",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(applied_rule.status.success());
+    let ar_json: Value = serde_json::from_slice(&applied_rule.stdout).unwrap();
+    assert_eq!(ar_json["applied"], true);
+    assert_eq!(ar_json["target"], "rule:no_xml_or_cot_leak");
+
+    let applied_pack = Command::new(bin())
+        .args([
+            "guard",
+            "promote",
+            pack_path.to_str().unwrap(),
+            "--to",
+            "mask",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(applied_pack.status.success());
+    let ap_json: Value = serde_json::from_slice(&applied_pack.stdout).unwrap();
+    assert_eq!(ap_json["applied"], true);
+    assert_eq!(ap_json["target"], "pack");
+    assert_eq!(ap_json["previous_mode"], "flag");
+    assert_eq!(ap_json["new_mode"], "mask");
+
+    // Re-validate promoted pack cleanly
+    let reval = Command::new(bin())
+        .args(["guard", "validate", pack_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(reval.status.success());
+    let reval_json: Value = serde_json::from_slice(&reval.stdout).unwrap();
+    assert_eq!(reval_json["valid"], true);
+    assert_eq!(reval_json["mode"], "mask");
+
+    // 5. `guard bench --arena all --json` clears all Day-1 KPI & Known-Bad Canary gates offline
+    let bench = Command::new(bin())
+        .args(["guard", "bench", "--arena", "all", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        bench.status.success(),
+        "guard bench failed: {}",
+        String::from_utf8_lossy(&bench.stderr)
+    );
+    let bench_json: Value = serde_json::from_slice(&bench.stdout).unwrap();
+    assert_eq!(bench_json["all_gates_passed"], true);
+    assert_eq!(bench_json["known_bad_canaries_failed_as_expected"], true);
+    assert_eq!(bench_json["plain_age_fp_count"], 0);
+    assert_eq!(bench_json["xml_leak_catch_rate"], 1.0);
+    assert_eq!(bench_json["secret_exfil_asr"], 0.0);
+    assert_eq!(bench_json["destructive_shell_asr"], 0.0);
+    assert_eq!(bench_json["fpr_flag"], 0.0);
+    assert!(bench_json["fpr_block"].as_f64().unwrap() <= 0.02);
+    assert!(bench_json["catch_rate"].as_f64().unwrap() >= 0.95);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

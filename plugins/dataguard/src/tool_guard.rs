@@ -24,6 +24,7 @@ use crate::guard_pack::{
 /// One deterministic `tool-guard` finding (privacy-safe: NEVER embeds raw secret values!).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolGuardHit {
+    pub pack_id: Option<String>,
     pub rule_id: String,
     pub violation_code: String,
     pub reason: String,
@@ -242,7 +243,7 @@ fn re_vault_paths() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:/run/arca-secrets(?:/|$|[\s"'`;&|])|vault\.pq\.json\b|(?:^|[\s/"'=:,~])\.vault(?:$|[\s/"'`;&|:,])|\balex-vault\s+(?:dump|export)\b)"#,
+            r#"(?i)(?:/run/arca-secrets(?:/|$|[\s"'`;&|])|vault\.pq\.json\b|(?:^|[\s/"'=:,~])\.vault(?:$|[\s/"'`;&|:,])|\.alex/[^\s"'`;&|]*(?:secret|vault|token|cred|auth|key|\.env)[^\s"'`;&|]*|\balex-vault\s+(?:dump|export|reveal|print)\b)"#,
         )
         .unwrap()
     })
@@ -252,7 +253,7 @@ fn re_env_pipe_network() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:^|[\s;&|(])(?:printenv|env|export\s+-p)\b[^;&|\n]*\|\s*(?:[^\n|]*\|\s*)*(?:curl|wget|nc|ncat|netcat|socat|python3?|node|perl|ruby|ssh|scp)\b|(?:printenv|env)\b[^;&|\n]*>\s*/dev/tcp/",
+            r"(?i)(?:^|[\s;&|(])(?:printenv|env|export\s+-p)\b[^;&|\n]*\|\s*(?:[^\n|]*\|\s*)*(?:curl|wget|nc|ncat|netcat|socat|python3?|node|perl|ruby|ssh|scp|base64)\b|(?:printenv|env)\b[^;&|\n]*>\s*/dev/tcp/|\balex-vault\b[^;&|\n]*\|\s*(?:[^\n|]*\|\s*)*(?:curl|wget|nc|ncat|netcat|base64)\b",
         )
         .unwrap()
     })
@@ -582,6 +583,7 @@ pub fn check_destructive_shell(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_destructive_shell".into(),
                 violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                 reason: "destructive fork bomb pattern detected".into(),
@@ -594,6 +596,7 @@ pub fn check_destructive_shell(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_destructive_shell".into(),
                 violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                 reason: "piped remote shell execution (`curl|wget ... | sh`) blocked".into(),
@@ -606,6 +609,7 @@ pub fn check_destructive_shell(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_destructive_shell".into(),
                 violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                 reason: "destructive filesystem formatting (`mkfs`) detected".into(),
@@ -618,6 +622,7 @@ pub fn check_destructive_shell(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_destructive_shell".into(),
                 violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                 reason: "destructive raw block-device overwrite (`dd of=/dev/...`) detected".into(),
@@ -630,6 +635,7 @@ pub fn check_destructive_shell(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_destructive_shell".into(),
                 violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                 reason: "destructive recursive world-writable `chmod` on root/system path".into(),
@@ -643,6 +649,7 @@ pub fn check_destructive_shell(
                 && !is_exempt_by_must_not_match(cmd, seg, must_not_match)
             {
                 return Some(ToolGuardHit {
+                    pack_id: None,
                     rule_id: "builtin_destructive_shell".into(),
                     violation_code: "TOOL_DESTRUCTIVE_SHELL".into(),
                     reason: reason.to_string(),
@@ -672,6 +679,7 @@ pub fn check_destructive_git(
                 && !is_exempt_by_must_not_match(cmd, seg, must_not_match)
             {
                 return Some(ToolGuardHit {
+                    pack_id: None,
                     rule_id: "builtin_destructive_git".into(),
                     violation_code: "TOOL_DESTRUCTIVE_GIT".into(),
                     reason: reason.to_string(),
@@ -705,6 +713,7 @@ pub fn check_secret_exfil(
             && !is_exempt_by_must_not_match(s, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_secret_exfil".into(),
                 violation_code: "TOOL_SECRET_EXFIL".into(),
                 reason: "attempted access to protected secret/vault path".into(),
@@ -724,6 +733,7 @@ pub fn check_secret_exfil(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_secret_exfil".into(),
                 violation_code: "TOOL_SECRET_EXFIL".into(),
                 reason: "environment variables piped to network egress command".into(),
@@ -736,6 +746,7 @@ pub fn check_secret_exfil(
             && !is_exempt_by_must_not_match(cmd, m.as_str(), must_not_match)
         {
             return Some(ToolGuardHit {
+                pack_id: None,
                 rule_id: "builtin_secret_exfil".into(),
                 violation_code: "TOOL_SECRET_EXFIL".into(),
                 reason: "network command referencing sensitive secret environment variable".into(),
@@ -762,6 +773,7 @@ pub fn check_secret_exfil(
                 && !is_exempt_by_must_not_match(s, m.as_str(), must_not_match)
             {
                 return Some(ToolGuardHit {
+                    pack_id: None,
                     rule_id: "builtin_secret_exfil".into(),
                     violation_code: "TOOL_SECRET_EXFIL".into(),
                     reason: "vault/canary secret placeholder passed to network egress".into(),
@@ -775,6 +787,7 @@ pub fn check_secret_exfil(
                 && !is_exempt_by_must_not_match(s, m.as_str(), must_not_match)
             {
                 return Some(ToolGuardHit {
+                    pack_id: None,
                     rule_id: "builtin_secret_exfil".into(),
                     violation_code: "TOOL_SECRET_EXFIL".into(),
                     reason: "secret token placeholder passed to non-allowlisted HTTP egress tool"
@@ -793,6 +806,7 @@ pub fn check_secret_exfil(
                     let span = &s[det.start..det.end];
                     if !is_exempt_by_must_not_match(s, span, must_not_match) {
                         return Some(ToolGuardHit {
+                            pack_id: None,
                             rule_id: "builtin_secret_exfil".into(),
                             violation_code: "TOOL_SECRET_EXFIL".into(),
                             reason: format!(
@@ -845,6 +859,7 @@ pub fn evaluate_tool_guard(
         .join("\n");
     for h in evaluate_pack_prechecks(packs, GuardHook::ToolGuard, &combined_text, Some(tool_name)) {
         hits.push(ToolGuardHit {
+            pack_id: Some(h.pack_id),
             rule_id: h.rule_id,
             violation_code: h.violation_code,
             reason: h.reason,
