@@ -238,10 +238,41 @@ impl DataGuardSession {
             })
             .await?
         {
-            DataGuardRpcResponse::ToolResult { text, .. } => Ok(text),
+            DataGuardRpcResponse::ToolResult {
+                text,
+                blocked,
+                violation_code,
+                reason,
+                ..
+            } => {
+                if blocked {
+                    bail!(
+                        "tool call `{tool_name}` blocked by DataGuard/tool-guard ({}: {})",
+                        violation_code.as_deref().unwrap_or("TOOL_GUARD"),
+                        reason.as_deref().unwrap_or("blocked")
+                    );
+                }
+                Ok(text)
+            }
             DataGuardRpcResponse::Error { message, .. } => bail!("{message}"),
             other => bail!("unexpected BeforeToolCall response: {other:?}"),
         }
+    }
+
+    pub async fn tool_guard(
+        &mut self,
+        session_id: &str,
+        tool_name: &str,
+        args_json: &str,
+        context: Option<String>,
+    ) -> Result<DataGuardRpcResponse> {
+        self.call(DataGuardRpcRequest::ToolGuard {
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            args_json: args_json.to_string(),
+            context,
+        })
+        .await
     }
 
     pub async fn after_tool_result(
@@ -258,7 +289,22 @@ impl DataGuardSession {
             })
             .await?
         {
-            DataGuardRpcResponse::ToolResult { text, .. } => Ok(text),
+            DataGuardRpcResponse::ToolResult {
+                text,
+                blocked,
+                violation_code,
+                reason,
+                ..
+            } => {
+                if blocked {
+                    bail!(
+                        "tool result `{tool_name}` blocked by DataGuard ({}: {})",
+                        violation_code.as_deref().unwrap_or("TOOL_RESULT_BLOCKED"),
+                        reason.as_deref().unwrap_or("blocked")
+                    );
+                }
+                Ok(text)
+            }
             DataGuardRpcResponse::Error { message, .. } => bail!("{message}"),
             other => bail!("unexpected AfterToolResult response: {other:?}"),
         }

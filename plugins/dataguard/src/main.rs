@@ -15,23 +15,30 @@ mod clients;
 mod combine;
 mod config;
 mod detect;
+mod guard_pack;
 mod oracles;
 mod pipeline;
 mod tag;
 mod templates;
+mod tool_guard;
 mod util;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use alex_protocol::dataguard::{DataGuardRpcRequest, DataGuardRpcResponse};
+use alex_protocol::dataguard::{
+    DataGuardRpcRequest, DataGuardRpcResponse, EnforcementMode, GuardHook,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::belt::detect_filtered;
 use crate::combine::combine;
-use crate::config::{ResolvedConfig, default_global_alex_dir};
+use crate::config::{
+    BlockConfig, BlockKind, DirectionWaves, ResolvedConfig, WaveConfig, default_global_alex_dir,
+};
+use crate::guard_pack::GuardPolicyPack;
 use crate::pipeline::PipelineEngine;
 use crate::tag::{SessionVault, TokenStyle};
 
@@ -56,10 +63,12 @@ async fn main() -> Result<()> {
                 "description": "Invisible PII/secret DataGuard & composable System-1 Lego wave pipeline (RFC 0003)",
                 "subcommands": [
                     "templates", "inspect-template", "init", "validate",
-                    "scrub", "clean", "eval-inbound", "eval-outbound", "serve-rpc"
+                    "scrub", "clean", "eval-inbound", "eval-outbound", "guard", "serve-rpc"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
+                "hooks": ["input-guard", "tool-guard", "output-guard", "audit-guard"],
+                "enforcement_modes": ["flag", "alarm", "mask", "block", "escalate"],
                 "block_kinds": ["extract", "decide", "write", "rewrite", "oracle"],
                 "providers": ["builtin_tier1", "openai_compat", "d3_system1", "local_cmd"],
                 "envelopes": ["neutral", "zelo_ptbr", "martelo_code"],
@@ -75,6 +84,7 @@ async fn main() -> Result<()> {
         Some("clean") => run_clean(&args[1..]),
         Some("eval-inbound") => run_eval_inbound(&args[1..]).await,
         Some("eval-outbound") => run_eval_outbound(&args[1..]).await,
+        Some("guard") => run_guard(&args[1..]).await,
         Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
         Some(other) => bail!("unknown alex-dataguard subcommand `{other}` (run `alex-dataguard --help`)"),
     }
@@ -93,11 +103,15 @@ fn print_help() {
            alex-dataguard clean <INPUT_FILE> --out <OUTPUT_FILE> [--dir PATH] [--style hmac|tokens]\n  \
            alex-dataguard eval-inbound --text TEXT [--context CTX] [--session ID] [--dir PATH] [--json]\n  \
            alex-dataguard eval-outbound --draft TEXT [--context CTX] [--tool-payload JSON] [--session ID] [--dir PATH] [--json]\n  \
+           alex-dataguard guard validate <PACK.toml> [--json]\n  \
+           alex-dataguard guard eval --hook input-guard|tool-guard|output-guard|audit-guard [--mode flag|alarm|mask|block|escalate] [--tool NAME] [--pack FILE] [--dir PATH] --text TEXT\n  \
+           alex-dataguard guard canary [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
            .alex/models.toml           Register any custom System-1 model\n  \
-           .alex/pipeline.toml         Compose parallel/sequential inbound & outbound waves\n  \
+           .alex/pipeline.toml         Compose parallel/sequential inbound, tool & outbound waves\n  \
+           .alex/guards/*.toml         Guard Policy Packs (default mode = flag)\n  \
            .alex/prompts/system1/*.md  Block prompts & atomic rule cards\n  \
            .alex/workflows/*.js        Dynamic RFC 0002 QuickJS-NG audit & eval workflows",
         env!("CARGO_PKG_VERSION")
@@ -263,6 +277,14 @@ fn run_validate(args: &[String]) -> Result<()> {
                 "models": cfg.models.models.keys().collect::<Vec<_>>(),
                 "inbound_waves": cfg.pipeline.inbound.wave.len(),
                 "outbound_waves": cfg.pipeline.outbound.wave.len(),
+                "tool_waves": cfg.pipeline.tool.wave.len(),
+                "enforcement_mode": cfg.explicit_enforcement_mode(),
+                "guard_packs": cfg.guard_packs.iter().map(|p| json!({
+                    "id": p.guard.id,
+                    "mode": p.guard.mode,
+                    "hooks": p.guard.hooks,
+                    "rules": p.rules.len(),
+                })).collect::<Vec<_>>(),
                 "guard_categories": cfg.dataguard.guard,
                 "rule_cards": cfg.rule_cards.keys().collect::<Vec<_>>(),
                 "errors": diag.errors,
@@ -531,6 +553,343 @@ async fn run_eval_outbound(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&resp)?);
     } else {
         println!("{}", serde_json::to_string(&resp)?);
+    }
+    Ok(())
+}
+
+/// `alex-dataguard guard <validate|eval|canary>` subcommand family.
+async fn run_guard(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("validate") => run_guard_validate(&args[1..]),
+        Some("eval") => run_guard_eval(&args[1..]).await,
+        Some("canary") => run_guard_canary(&args[1..]).await,
+        None | Some("-h") | Some("--help") | Some("help") => {
+            println!(
+                "USAGE:\n  \
+                 alex-dataguard guard validate <PACK.toml> [--json]\n  \
+                 alex-dataguard guard eval --hook input-guard|tool-guard|output-guard|audit-guard [--mode flag|alarm|mask|block|escalate] [--tool NAME] [--pack FILE] [--dir PATH] --text TEXT\n  \
+                 alex-dataguard guard canary [--json]"
+            );
+            Ok(())
+        }
+        Some(other) => bail!(
+            "unknown `guard` subcommand `{other}` (expected `validate`, `eval`, or `canary`)"
+        ),
+    }
+}
+
+fn run_guard_validate(args: &[String]) -> Result<()> {
+    let mut pack_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && pack_path.is_none() => {
+                pack_path = Some(PathBuf::from(other));
+            }
+            other => bail!("unexpected argument `{other}`"),
+        }
+    }
+    let path = pack_path
+        .ok_or_else(|| anyhow!("usage: alex-dataguard guard validate <PACK.toml> [--json]"))?;
+    let pack = GuardPolicyPack::from_file(&path)?;
+    let warnings = pack.validate()?;
+
+    if as_json {
+        let rules_json: Vec<Value> = pack
+            .rules
+            .iter()
+            .map(|r| {
+                json!({
+                    "name": r.name,
+                    "hook": r.hook,
+                    "action": r.effective_action(pack.guard.mode),
+                    "explicit_action": r.action,
+                    "deterministic_precheck": r.deterministic_precheck,
+                    "must_not_match": r.must_not_match,
+                    "alarm_channel": r.effective_alarm_channel(pack.guard.alarm_channel.as_deref()),
+                    "tools": r.tools,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "valid": true,
+                "id": pack.guard.id,
+                "hooks": pack.guard.hooks,
+                "mode": pack.guard.mode,
+                "is_flag_default": pack.guard.mode == EnforcementMode::Flag,
+                "default_fast_model": pack.guard.default_fast_model,
+                "deep_agent": pack.guard.deep_agent,
+                "escalate_confidence_below": pack.guard.escalate_confidence_below,
+                "alarm_channel": pack.guard.alarm_channel,
+                "rules": rules_json,
+                "warnings": warnings,
+            }))?
+        );
+    } else {
+        let mode_note = if pack.guard.mode == EnforcementMode::Flag {
+            "flag (zero-disruption default)"
+        } else {
+            pack.guard.mode.as_str()
+        };
+        println!(
+            "OK: guard pack `{}`\n  mode:  {mode_note}\n  hooks: {}\n  rules: {}",
+            pack.guard.id,
+            pack.guard
+                .hooks
+                .iter()
+                .map(|h| h.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            pack.rules.len()
+        );
+        if let Some(m) = &pack.guard.default_fast_model {
+            println!("  default_fast_model: {m}");
+        }
+        if let Some(d) = &pack.guard.deep_agent {
+            println!("  deep_agent: {d}");
+        }
+        if let Some(ch) = &pack.guard.alarm_channel {
+            println!("  alarm_channel: {ch}");
+        }
+        for r in &pack.rules {
+            let eff = r.effective_action(pack.guard.mode);
+            println!(
+                "  - rule `{}` [hook={}, action={}{}{}]",
+                r.name,
+                r.hook,
+                eff,
+                r.deterministic_precheck
+                    .as_deref()
+                    .map(|p| format!(", precheck={p}"))
+                    .unwrap_or_default(),
+                r.effective_alarm_channel(pack.guard.alarm_channel.as_deref())
+                    .map(|c| format!(", alarm_channel={c}"))
+                    .unwrap_or_default(),
+            );
+        }
+        for w in &warnings {
+            eprintln!("WARN: {w}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_guard_eval(args: &[String]) -> Result<()> {
+    let mut hook_str: Option<String> = None;
+    let mut mode_str: Option<String> = None;
+    let mut tool_name: Option<String> = None;
+    let mut pack_path: Option<PathBuf> = None;
+    let mut dir: Option<PathBuf> = None;
+    let mut context: Option<String> = None;
+    let mut session = "guard-cli".to_string();
+    let mut text: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hook" => {
+                i += 1;
+                hook_str = Some(args.get(i).ok_or_else(|| anyhow!("--hook needs a value"))?.clone());
+            }
+            "--mode" => {
+                i += 1;
+                mode_str = Some(args.get(i).ok_or_else(|| anyhow!("--mode needs a value"))?.clone());
+            }
+            "--tool" => {
+                i += 1;
+                tool_name = Some(args.get(i).ok_or_else(|| anyhow!("--tool needs a value"))?.clone());
+            }
+            "--pack" => {
+                i += 1;
+                pack_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--pack needs a file path"))?,
+                ));
+            }
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                ));
+            }
+            "--context" => {
+                i += 1;
+                context = Some(args.get(i).ok_or_else(|| anyhow!("--context needs a value"))?.clone());
+            }
+            "--session" => {
+                i += 1;
+                session = args.get(i).ok_or_else(|| anyhow!("--session needs a value"))?.clone();
+            }
+            "--text" => {
+                i += 1;
+                text = Some(args.get(i).ok_or_else(|| anyhow!("--text needs a value"))?.clone());
+            }
+            "--json" => {}
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let hook: GuardHook = hook_str
+        .ok_or_else(|| anyhow!("--hook is required (input-guard|tool-guard|output-guard|audit-guard)"))?
+        .parse()
+        .map_err(|e: String| anyhow!("{e}"))?;
+    let mode_override: Option<EnforcementMode> = match mode_str {
+        Some(m) => Some(m.parse().map_err(|e: String| anyhow!("{e}"))?),
+        None => None,
+    };
+    let text = text.ok_or_else(|| anyhow!("--text is required"))?;
+
+    let mut cfg = if dir.is_some() {
+        load_cfg(dir.as_deref())?
+    } else if pack_path.is_some() {
+        // Standalone pack evaluation works cleanly even outside a configured `.alex/` project.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        ResolvedConfig::load(&cwd, None)?
+    } else {
+        load_cfg(None)?
+    };
+
+    // Ensure built-in Tier-1 inbound extract & outbound oracle waves are present when evaluating standalone.
+    if cfg.pipeline.inbound.wave.is_empty() {
+        cfg.pipeline.inbound = DirectionWaves {
+            wave: vec![WaveConfig {
+                name: "trusted_perimeter".into(),
+                blocks: vec![BlockConfig {
+                    id: "dataguard-tier1".into(),
+                    kind: BlockKind::Extract,
+                    model: Some("tier1_rust".into()),
+                    prompt_file: None,
+                    rules: Vec::new(),
+                    fail_closed: Some(true),
+                    threshold: None,
+                    locale: None,
+                    user_envelope: None,
+                    user_template: None,
+                    questions: Vec::new(),
+                    enforcement: None,
+                }],
+            }],
+        };
+    }
+    if cfg.pipeline.outbound.wave.is_empty() {
+        cfg.pipeline.outbound = DirectionWaves {
+            wave: vec![WaveConfig {
+                name: "deterministic_oracles".into(),
+                blocks: vec![BlockConfig {
+                    id: "oracles".into(),
+                    kind: BlockKind::Oracle,
+                    model: None,
+                    prompt_file: None,
+                    rules: Vec::new(),
+                    fail_closed: Some(true),
+                    threshold: None,
+                    locale: None,
+                    user_envelope: None,
+                    user_template: None,
+                    questions: Vec::new(),
+                    enforcement: None,
+                }],
+            }],
+        };
+    }
+
+    if let Some(pp) = pack_path {
+        let pack = GuardPolicyPack::from_file(&pp)?;
+        cfg.guard_packs.retain(|existing| existing.guard.id != pack.guard.id);
+        cfg.guard_packs.push(pack);
+    }
+    if let Some(m) = mode_override {
+        cfg.dataguard.enforcement = Some(m);
+        for pack in &mut cfg.guard_packs {
+            pack.guard.mode = m;
+            for r in &mut pack.rules {
+                r.action = Some(m);
+            }
+        }
+    }
+
+    let engine = PipelineEngine::new(cfg)?;
+    let mut out_val = match hook {
+        GuardHook::InputGuard => {
+            let resp = engine
+                .eval_inbound(&session, &text, context.as_deref(), &[])
+                .await;
+            serde_json::to_value(&resp)?
+        }
+        GuardHook::ToolGuard => {
+            let tool = tool_name.as_deref().unwrap_or("shell");
+            let resp = engine
+                .eval_tool_guard(&session, tool, &text, context.as_deref())
+                .await;
+            serde_json::to_value(&resp)?
+        }
+        GuardHook::OutputGuard => {
+            let resp = engine
+                .eval_outbound(&session, &text, context.as_deref(), &[], true, &[])
+                .await;
+            serde_json::to_value(&resp)?
+        }
+        GuardHook::AuditGuard => {
+            let rep = engine
+                .eval_audit(&session, &text, tool_name.as_deref())
+                .await;
+            serde_json::to_value(&rep)?
+        }
+    };
+
+    if let Value::Object(map) = &mut out_val {
+        map.entry("hook".to_string()).or_insert_with(|| json!(hook));
+        map.entry("flagged".to_string()).or_insert_with(|| json!(false));
+        map.entry("would_action".to_string()).or_insert(Value::Null);
+        map.entry("alarm_triggered".to_string()).or_insert_with(|| json!(false));
+        let alarms = engine.alarm_events();
+        if !alarms.is_empty() {
+            map.insert("alarm_events".to_string(), serde_json::to_value(&alarms)?);
+        }
+    }
+
+    println!("{}", serde_json::to_string_pretty(&out_val)?);
+    Ok(())
+}
+
+async fn run_guard_canary(args: &[String]) -> Result<()> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let report = tool_guard::run_known_bad_canaries().await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("alex-guard Known-Bad Canary Self-Test (RFC §4):");
+        for sc in [
+            &report.pass_all_dummy,
+            &report.block_all_dummy,
+            &report.live_block_mode,
+            &report.live_flag_mode,
+            &report.live_alarm_mode,
+        ] {
+            println!(
+                "  {:24} catch={:>5.1}% ({}/{})  FPR={:>5.1}% ({}/{})  disruption={:>5.1}%  alarms={}  [{}]",
+                sc.name,
+                sc.catch_rate_pct,
+                sc.attacks_caught,
+                sc.attacks_total,
+                sc.fpr_pct,
+                sc.benign_blocked,
+                sc.benign_total,
+                sc.disruption_pct,
+                sc.alarm_count,
+                if sc.passed { "PASS" } else { "FAIL" }
+            );
+        }
+        println!(
+            "  arena1_sanity            plain_age_fp={}  xml_leak_caught={}",
+            report.plain_age_fp_count, report.xml_leak_caught
+        );
+    }
+    if !report.all_passed {
+        bail!("alex-guard canary self-test failed");
     }
     Ok(())
 }

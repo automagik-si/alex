@@ -6,11 +6,13 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use alex_protocol::dataguard::{EnforcementMode, GuardHook};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::belt::canonical_category;
+use crate::guard_pack::{GuardPolicyPack, load_guard_packs_from_dir};
 use crate::tag::TokenStyle;
 
 /// Operating mode of `alex-dataguard`.
@@ -46,6 +48,16 @@ pub struct DataGuardConfig {
     /// Tools explicitly allowed to receive unscrubbed original values on outbound calls.
     #[serde(default)]
     pub allow_unscrub_tools: Vec<String>,
+    /// Optional progressive rollout enforcement ceiling (`flag | alarm | mask | block | escalate`).
+    /// When omitted (legacy configs), preserves full protection (`escalate`) unless a guard pack governs the hook.
+    #[serde(default)]
+    pub enforcement: Option<EnforcementMode>,
+    /// Optional default alarm channel used when `enforcement = "alarm"` triggers.
+    #[serde(default)]
+    pub alarm_channel: Option<String>,
+    /// Optional JSONL file path to append privacy-safe `GuardAlarmEvent` digest records.
+    #[serde(default)]
+    pub alarm_log_path: Option<String>,
 }
 
 impl Default for DataGuardConfig {
@@ -59,6 +71,9 @@ impl Default for DataGuardConfig {
             guard: default_guard_list(),
             custom: Vec::new(),
             allow_unscrub_tools: Vec::new(),
+            enforcement: None,
+            alarm_channel: None,
+            alarm_log_path: None,
         }
     }
 }
@@ -337,6 +352,9 @@ pub struct BlockConfig {
     /// Optional single-token calibrated questions for `user_envelope = "martelo_code"` decide blocks.
     #[serde(default)]
     pub questions: Vec<CodeQuestionSpec>,
+    /// Optional per-block progressive enforcement ceiling override (`flag | alarm | mask | block | escalate`).
+    #[serde(default)]
+    pub enforcement: Option<EnforcementMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +381,9 @@ pub struct PipelineConfig {
     pub inbound: DirectionWaves,
     #[serde(default)]
     pub outbound: DirectionWaves,
+    /// Optional `[[tool.wave]]` System-1 waves executed on `tool-guard` / `BeforeToolCall`.
+    #[serde(default)]
+    pub tool: DirectionWaves,
 }
 
 impl Default for PipelineConfig {
@@ -372,6 +393,7 @@ impl Default for PipelineConfig {
             fail_closed: true,
             inbound: DirectionWaves::default(),
             outbound: DirectionWaves::default(),
+            tool: DirectionWaves::default(),
         }
     }
 }
@@ -388,6 +410,8 @@ pub struct ResolvedConfig {
     pub block_prompts: BTreeMap<String, String>,
     /// Preloaded atomic rule cards from `.alex/prompts/system1/cards/*.md` or `.alex/skills/*/SKILL.md`.
     pub rule_cards: BTreeMap<String, String>,
+    /// Optional `GuardPolicyPack` definitions loaded from `.alex/guards/*.toml` / `guards/*.toml`.
+    pub guard_packs: Vec<GuardPolicyPack>,
 }
 
 /// Privacy boundary & coverage diagnostics emitted by `alex-dataguard validate`.
@@ -401,11 +425,102 @@ pub struct PrivacyDiagnostics {
 
 impl ResolvedConfig {
     pub fn is_active(&self) -> bool {
-        self.dataguard.enabled || self.pipeline.enabled
+        self.dataguard.enabled || self.pipeline.enabled || !self.guard_packs.is_empty()
     }
 
     pub fn fail_closed(&self) -> bool {
         self.dataguard.fail_closed || self.pipeline.fail_closed
+    }
+
+    /// Explicitly configured enforcement mode (if set via `dataguard.toml` or loaded guard packs).
+    /// Returns `None` for legacy configs that have neither `enforcement` nor guard packs.
+    pub fn explicit_enforcement_mode(&self) -> Option<EnforcementMode> {
+        if let Some(m) = self.dataguard.enforcement {
+            return Some(m);
+        }
+        self.guard_packs.iter().map(|p| p.guard.mode).max()
+    }
+
+    /// Effective enforcement ceiling for a specific guard hook.
+    /// - `audit-guard` is ALWAYS shadow-only (`Flag`).
+    /// - Explicit `dataguard.enforcement` overrides as global ceiling.
+    /// - Otherwise, if any loaded `GuardPolicyPack` covers `hook`, uses the highest pack-level mode
+    ///   (including hook-scoped non-precheck rule promotions such as `pii_mask_not_plain_age` -> `mask`).
+    /// - Legacy configs without `enforcement` or matching packs preserve full protection (`Escalate`).
+    pub fn effective_mode_for_hook(&self, hook: GuardHook) -> EnforcementMode {
+        if hook == GuardHook::AuditGuard {
+            return EnforcementMode::Flag;
+        }
+        if let Some(m) = self.dataguard.enforcement {
+            return m;
+        }
+        let pack_mode = self
+            .guard_packs
+            .iter()
+            .filter(|p| p.covers_hook(hook))
+            .map(|p| {
+                let rule_promo = p
+                    .rules_for_hook(hook)
+                    .filter(|r| r.deterministic_precheck.is_none())
+                    .filter_map(|r| r.action)
+                    .max();
+                rule_promo.map_or(p.guard.mode, |rm| rm.max(p.guard.mode))
+            })
+            .max();
+        pack_mode.unwrap_or(EnforcementMode::Escalate)
+    }
+
+    /// Effective mode for a specific `GuardPolicyPack` rule action, bounded by any explicit
+    /// global `dataguard.enforcement` ceiling (and always `Flag` for `audit-guard`).
+    pub fn effective_mode_for_rule(
+        &self,
+        hook: GuardHook,
+        rule_action: EnforcementMode,
+    ) -> EnforcementMode {
+        if hook == GuardHook::AuditGuard {
+            return EnforcementMode::Flag;
+        }
+        if let Some(global_cap) = self.dataguard.enforcement {
+            global_cap.min(rule_action)
+        } else {
+            rule_action
+        }
+    }
+
+    /// Resolve default alarm channel for a hook (`pack.guard.alarm_channel` -> `dataguard.alarm_channel`).
+    pub fn default_alarm_channel_for_hook(&self, hook: GuardHook) -> Option<String> {
+        self.guard_packs
+            .iter()
+            .filter(|p| p.covers_hook(hook))
+            .find_map(|p| {
+                p.guard
+                    .alarm_channel
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            })
+            .or_else(|| {
+                self.dataguard
+                    .alarm_channel
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            })
+    }
+
+    /// Resolve optional JSONL alarm digest path relative to `project_root`.
+    pub fn resolved_alarm_log_path(&self) -> Option<PathBuf> {
+        let raw = self
+            .dataguard
+            .alarm_log_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())?;
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            Some(p.to_path_buf())
+        } else {
+            Some(self.project_root.join(p))
+        }
     }
 
     /// Audit models and inbound waves for privacy-boundary, reserved-key, and Tier-1/Tier-2 locality gaps.
@@ -618,6 +733,7 @@ impl ResolvedConfig {
                             user_envelope: None,
                             user_template: None,
                             questions: Vec::new(),
+                            enforcement: None,
                         }],
                     }],
                 },
@@ -636,15 +752,23 @@ impl ResolvedConfig {
                             user_envelope: None,
                             user_template: None,
                             questions: Vec::new(),
+                            enforcement: None,
                         }],
                     }],
                 },
+                tool: DirectionWaves::default(),
             };
         }
 
         // 3. Validate all model aliases & preload prompt files
         let mut block_prompts = BTreeMap::new();
-        for wave in pipeline.inbound.wave.iter().chain(pipeline.outbound.wave.iter()) {
+        for wave in pipeline
+            .inbound
+            .wave
+            .iter()
+            .chain(pipeline.outbound.wave.iter())
+            .chain(pipeline.tool.wave.iter())
+        {
             for blk in &wave.blocks {
                 if blk.kind != BlockKind::Oracle {
                     let alias = blk.model.as_deref().ok_or_else(|| {
@@ -697,6 +821,22 @@ impl ResolvedConfig {
             }
         }
 
+        // 5. Preload optional Guard Policy Packs (`~/.alex/guards/*.toml` < `guards/*.toml` < `.alex/guards/*.toml`)
+        let mut packs_by_id: BTreeMap<String, GuardPolicyPack> = BTreeMap::new();
+        for dir in [
+            global_alex_dir.map(|d| d.join("guards")),
+            Some(project_root.join("guards")),
+            Some(project_alex.join("guards")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for pack in load_guard_packs_from_dir(&dir)? {
+                packs_by_id.insert(pack.guard.id.clone(), pack);
+            }
+        }
+        let guard_packs: Vec<GuardPolicyPack> = packs_by_id.into_values().collect();
+
         Ok(Self {
             project_root: project_root.to_path_buf(),
             dataguard,
@@ -704,6 +844,7 @@ impl ResolvedConfig {
             pipeline,
             block_prompts,
             rule_cards,
+            guard_packs,
         })
     }
 }
@@ -818,9 +959,11 @@ mod tests {
                 fail_closed: true,
                 inbound: DirectionWaves { wave: waves },
                 outbound: DirectionWaves::default(),
+                tool: DirectionWaves::default(),
             },
             block_prompts: BTreeMap::new(),
             rule_cards: BTreeMap::new(),
+            guard_packs: Vec::new(),
         }
     }
 
@@ -837,6 +980,7 @@ mod tests {
             user_envelope: None,
             user_template: None,
             questions: Vec::new(),
+            enforcement: None,
         }
     }
 

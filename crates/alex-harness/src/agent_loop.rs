@@ -974,6 +974,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                         smart_hint,
                         tag_count,
                         wave_metrics,
+                        enforcement_mode,
+                        flagged,
+                        would_action,
+                        alarm_triggered,
+                        alarm_channel,
                         ..
                     }) => {
                         log.write_record(&json!({
@@ -984,6 +989,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "tag_count": tag_count,
                             "unlocked_tools": unlocked_tools,
                             "wave_metrics": wave_metrics,
+                            "enforcement_mode": enforcement_mode,
+                            "flagged": flagged,
+                            "would_action": would_action,
+                            "alarm_triggered": alarm_triggered,
+                            "alarm_channel": alarm_channel,
                         }));
                         if action != alex_protocol::dataguard::InboundAction::Allow {
                             let short_circuit = safe_reply.unwrap_or_else(|| {
@@ -2201,6 +2211,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                     unscrubbed,
                     orphan_tags,
                     wave_metrics,
+                    enforcement_mode,
+                    flagged,
+                    would_action,
+                    alarm_triggered,
+                    alarm_channel,
                 }) => {
                     log.write_record(&json!({
                         "type": "dataguard_outbound",
@@ -2211,6 +2226,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "unscrubbed": unscrubbed,
                         "orphan_tags": orphan_tags,
                         "wave_metrics": wave_metrics,
+                        "enforcement_mode": enforcement_mode,
+                        "flagged": flagged,
+                        "would_action": would_action,
+                        "alarm_triggered": alarm_triggered,
+                        "alarm_channel": alarm_channel,
                     }));
                     match action {
                         alex_protocol::dataguard::OutboundAction::Allow
