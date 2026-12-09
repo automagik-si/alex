@@ -412,26 +412,35 @@ pub struct RequestOverrides {
     pub disable_tools: bool,
 }
 
-/// Resolve the 4-bucket `x-alex-lane` traffic tag (`coding` | `voice` | `reasoning` | `anchor`)
-/// for SGLang `ExpertDistributionRecorder` telemetry (Lab Job 42).
-/// Precedence: allowlisted `ALEX_LANE` env override -> explicit caller hint -> model heuristic.
+/// Resolve the `x-alex-lane` traffic tag (`coding` | `talk` | `speak` | `reasoning` | `anchor`)
+/// for SGLang `ExpertDistributionRecorder` telemetry (Lab Job 42 / 47; `"voice"` aliases `"speak"`).
+/// Precedence: allowlisted `ALEX_LANE` env override -> model heuristic -> explicit caller hint.
 pub fn resolve_alex_lane(model: &str, explicit: Option<&'static str>) -> &'static str {
     if let Ok(raw) = std::env::var("ALEX_LANE") {
         match raw.trim().to_ascii_lowercase().as_str() {
             "coding" => return "coding",
-            "voice" => return "voice",
+            "talk" => return "talk",
+            "speak" | "voice" => return "speak",
             "reasoning" => return "reasoning",
             "anchor" => return "anchor",
             _ => {}
         }
     }
     let m = model.trim().to_ascii_lowercase();
-    if m == "alex-voice" || m.ends_with("/alex-voice") {
-        return "voice";
+    if m == "alex-voice"
+        || m.ends_with("/alex-voice")
+        || m == "alex-speak"
+        || m.ends_with("/alex-speak")
+    {
+        return "speak";
+    }
+    if m == "alex-talk" || m.ends_with("/alex-talk") {
+        return "talk";
     }
     if let Some(lane) = explicit {
         match lane {
-            "coding" | "voice" | "reasoning" | "anchor" => return lane,
+            "coding" | "talk" | "speak" | "reasoning" | "anchor" => return lane,
+            "voice" => return "speak",
             _ => {}
         }
     }
@@ -452,7 +461,7 @@ pub struct StreamTurnOpts {
     pub alex_role: Option<&'static str>,
     /// Speed tier mode (`X-Alex-Speed`: `"fast"` or `"standard"`).
     pub alex_speed: Option<&'static str>,
-    /// Traffic lane tag (`x-alex-lane`: `"coding"` | `"voice"` | `"reasoning"` | `"anchor"`).
+    /// Traffic lane tag (`x-alex-lane`: `"coding"` | `"talk"` | `"speak"` | `"reasoning"` | `"anchor"`; `"voice"` aliases `"speak"`).
     pub alex_lane: Option<&'static str>,
     /// 1-indexed turn counter within the active session (`x-alex-turn`).
     pub alex_turn: Option<u64>,
@@ -3240,7 +3249,12 @@ mod tests {
     #[tokio::test]
     async fn stream_turn_emits_lane_and_turn_headers_and_parses_checkpoint_and_kv_contract() {
         assert_eq!(resolve_alex_lane("alex", Some("coding")), "coding");
-        assert_eq!(resolve_alex_lane("alex-voice", Some("coding")), "voice");
+        assert_eq!(resolve_alex_lane("alex-voice", Some("coding")), "speak");
+        assert_eq!(resolve_alex_lane("alex-speak", Some("coding")), "speak");
+        assert_eq!(resolve_alex_lane("alex-talk", Some("coding")), "talk");
+        assert_eq!(resolve_alex_lane("alex", Some("voice")), "speak");
+        assert_eq!(resolve_alex_lane("alex", Some("speak")), "speak");
+        assert_eq!(resolve_alex_lane("alex", Some("talk")), "talk");
         assert_eq!(resolve_alex_lane("alex", Some("reasoning")), "reasoning");
         assert_eq!(resolve_alex_lane("alex", None), "coding");
 
