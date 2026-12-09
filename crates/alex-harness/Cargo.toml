@@ -20,7 +20,7 @@ anyhow.workspace = true
 base64 = "0.22"
 png = "0.17"
 zune-jpeg = "0.5.15"
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 sha2 = "=0.10.9"
 ratatui = "=0.30.2"
 

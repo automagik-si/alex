@@ -30,6 +30,7 @@ use anyhow::{Context, Result, bail};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    alex_agentd::alex_llm::install_pq_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-V") | Some("--version") => {

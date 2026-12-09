@@ -31,7 +31,7 @@ use crate::config::{
     RESERVED_EXTRA_BODY_KEYS, UserEnvelope,
 };
 use crate::util::find_verbatim_char_spans;
-use ring::digest::{SHA256, digest as sha256_digest};
+use aws_lc_rs::digest::{SHA256, digest as sha256_digest};
 use tokio::task::JoinSet;
 
 /// Normalized outcome of executing one System-1 block.
@@ -66,9 +66,22 @@ pub enum BlockOutcome {
     },
 }
 
-/// Build an HTTP client using `rustls` with `ring` crypto + OS root certs (100% static musl safe).
+/// Install the post-quantum `aws-lc-rs` rustls provider once and assert `X25519MLKEM768` (`0x11EC`)
+/// is preferred first.
+pub fn install_pq_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let installed = rustls::crypto::CryptoProvider::get_default()
+        .expect("rustls default CryptoProvider must be installed");
+    assert_eq!(
+        installed.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "alex-dataguard rustls provider must prioritize X25519MLKEM768 (0x11EC)"
+    );
+}
+
+/// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
 pub fn build_http_client() -> Result<Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_pq_provider();
     let tls = rustls::ClientConfig::builder()
         .with_platform_verifier()
         .context("failed initializing rustls platform verifier")?

@@ -13,6 +13,7 @@ use serde_json::json;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    alex_agentd::alex_llm::install_pq_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") | Some("help") => {
@@ -38,7 +39,14 @@ async fn main() -> Result<()> {
         }
         Some("app-server") => run_server_cmd(ServerMode::AppServer, &args[1..]).await,
         Some("daemon") => run_server_cmd(ServerMode::Daemon, &args[1..]).await,
-        Some(other) => bail!("unknown `alex-serve` subcommand `{other}` (expected: app-server | daemon)"),
+        Some("doctor") => match args.get(1).map(String::as_str) {
+            Some("tls") => alex_serve::tls_doctor::run_doctor_tls_cmd(&args[2..]).await,
+            other => bail!(
+                "unknown `alex-serve doctor` subcommand `{}` (expected: tls)",
+                other.unwrap_or("<missing>")
+            ),
+        },
+        Some(other) => bail!("unknown `alex-serve` subcommand `{other}` (expected: app-server | daemon | doctor)"),
     }
 }
 
@@ -46,9 +54,10 @@ fn print_root_help() {
     println!(
         "alex-serve {} — Alex daemon & app-server plugin\n\n\
          USAGE:\n  \
-           alex app-server [OPTIONS]   serverless-first JSON-RPC 2.0 / HTTP / UDS server\n  \
-           alex daemon [OPTIONS]       persistent background server\n\n\
-         Run `alex app-server --help` or `alex daemon --help` for full listener flags.",
+           alex app-server [OPTIONS]          serverless-first JSON-RPC 2.0 / HTTP / UDS server\n  \
+           alex daemon [OPTIONS]              persistent background server\n  \
+           alex-serve doctor tls [OPTIONS]    verify observed PQ TLS 1.3 key exchange (0x11EC)\n\n\
+         Run `alex app-server --help`, `alex daemon --help`, or `alex-serve doctor tls --help` for flags.",
         env!("CARGO_PKG_VERSION")
     );
 }

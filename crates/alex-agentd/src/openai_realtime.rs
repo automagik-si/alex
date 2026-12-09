@@ -1348,7 +1348,7 @@ async fn send(ws: &mut Ws, v: Value) -> Result<(), String> {
 
 async fn run(cfg: Config, mut cmd_rx: mpsc::Receiver<Command>, out: mpsc::Sender<Output>) {
     let connector = if cfg.url.starts_with("wss://") {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::alex_llm::install_pq_provider();
         match tls_connector(cfg.ca_file.as_deref()) {
             Ok(c) => Some(c),
             Err(e) => {
