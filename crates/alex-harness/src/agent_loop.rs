@@ -319,6 +319,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             run_id: cfg.run_id.clone(),
             session_id: cfg.run_id.clone(),
             workspace: cfg.workspace.clone(),
+            turn_progress: None,
         },
     )
     .await?;
@@ -738,6 +739,67 @@ fn summarize_run_latency(
     (ttft_ms, first_answer_ms, decode_tok_s, e2e_tok_s, gateway_headers)
 }
 
+/// Live in-flight turn snapshot shared with interactive callers (e.g. `tui_session`) so
+/// `Ctrl+C` cancellation can preserve the user prompt, completed tool results, and any streamed
+/// partial assistant output instead of rolling back to pre-submit history.
+#[derive(Debug, Default)]
+pub(crate) struct TurnProgress {
+    pub messages: Vec<ChatMessage>,
+    pub known_input_tokens: u64,
+    pub partial_content: String,
+    pub pending_tool_results: Vec<ChatMessage>,
+}
+
+impl TurnProgress {
+    pub(crate) fn new(messages: Vec<ChatMessage>, known_input_tokens: u64) -> Self {
+        Self {
+            messages,
+            known_input_tokens,
+            partial_content: String::new(),
+            pending_tool_results: Vec::new(),
+        }
+    }
+
+    pub(crate) fn sync_messages(
+        slot: &Option<Arc<std::sync::Mutex<Self>>>,
+        messages: &[ChatMessage],
+        known_input_tokens: u64,
+    ) {
+        if let Some(lock) = slot {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.messages.clear();
+            st.messages.extend_from_slice(messages);
+            st.known_input_tokens = known_input_tokens;
+            st.partial_content.clear();
+            st.pending_tool_results.clear();
+        }
+    }
+
+    pub(crate) fn push_partial_content(slot: &Option<Arc<std::sync::Mutex<Self>>>, chunk: &str) {
+        if let Some(lock) = slot {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.partial_content.push_str(chunk);
+        }
+    }
+
+    pub(crate) fn clear_partial_content(slot: &Option<Arc<std::sync::Mutex<Self>>>) {
+        if let Some(lock) = slot {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.partial_content.clear();
+        }
+    }
+
+    pub(crate) fn record_pending_tool_result(
+        slot: &Option<Arc<std::sync::Mutex<Self>>>,
+        msg: ChatMessage,
+    ) {
+        if let Some(lock) = slot {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_tool_results.push(msg);
+        }
+    }
+}
+
 pub(crate) struct LoopOpts {
     pub system_prompt: String,
     pub user_prompt: String,
@@ -774,6 +836,8 @@ pub(crate) struct LoopOpts {
     /// Stable session identifier sent via `X-Alex-Session-ID` (+ `X-Session-ID`) for KV replica affinity.
     pub session_id: String,
     pub workspace: PathBuf,
+    /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
+    pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
 }
 
 #[allow(dead_code)]
@@ -974,6 +1038,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             }
                             _ => true,
                         });
+                        TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                     }
                     Ok(alex_protocol::dataguard::DataGuardRpcResponse::Error { message, .. }) => {
                         if dg.fail_closed {
@@ -1052,6 +1117,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 *known_input_tokens =
                     known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&notice), &[]));
                 messages.push(notice);
+                TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             }
         } else {
             // Radix-Native 3-Zone Compaction (grounded in pro6000-br1:8000 262K FP4 KV calibration):
@@ -1137,6 +1203,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         messages.len(),
                         comp_wall_ms,
                     );
+                    TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                 }
             }
         }
@@ -1151,11 +1218,13 @@ pub(crate) fn run_loop_on_messages<'a>(
         let mut tried_media_degrade = false;
         let mut cur_prefix_fp: Option<PrefixFingerprint>;
         let turn_result = loop {
+            TurnProgress::clear_partial_content(&opts.turn_progress);
             let mut reasoning_chars = 0usize;
             let mut saw_reasoning = false;
             let mut last_tick = Instant::now();
             let agent_label = opts.agent_label.as_str();
             let view = &opts.view;
+            let turn_progress = &opts.turn_progress;
             let cur_known = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
             let configured_mt = max_tokens_override.unwrap_or(client.config.max_tokens);
             let effective_mt = clamp_max_tokens(configured_mt, effective_ctx_window, cur_known);
@@ -1200,12 +1269,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                         view.on_reasoning_delta(agent_label, turn, chunk, reasoning_chars, turn_started.elapsed(), &mut last_tick, first);
                     }
                     StreamEvent::ContentDelta(chunk) => {
+                        // Record partial content BEFORE notifying the TUI so any immediate Cancel
+                        // triggered by the delta observes the exact streamed text.
+                        TurnProgress::push_partial_content(turn_progress, chunk);
                         view.on_content_delta(agent_label, turn, chunk);
                     }
                     StreamEvent::RetryIncident(inc) => {
                         log.record_retry_incident(run_id_ref, turn, inc);
                         incident_stats.record(inc);
                         if !inc.exhausted {
+                            TurnProgress::clear_partial_content(turn_progress);
                             outage_budget_remaining =
                                 outage_budget_remaining.saturating_sub(Duration::from_millis(inc.delay_ms));
                         }
@@ -1261,6 +1334,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "HTTP 400 context-overflow recovery",
                         );
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
+                        TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         continue;
                     }
                     if let Some(LlmError::MediaBadRequest { .. }) = err.downcast_ref::<LlmError>()
@@ -1280,6 +1354,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "stubbed_images": stubbed,
                                 "detail": err.to_string(),
                             }));
+                            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                             continue;
                         }
                     }
@@ -1453,6 +1528,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             } else {
                 final_reasoning = result.reasoning_content.clone();
             }
+            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             status = exhausted_status.to_string();
             break;
         }
@@ -1483,6 +1559,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 prev_prefix_tokens = Some(result.usage.prompt_tokens);
             }
             messages.push(ChatMessage::user_text(user_nudge));
+            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             if turn == opts.max_turns {
                 status = "max_turns_reached".to_string();
             }
@@ -1496,6 +1573,7 @@ pub(crate) fn run_loop_on_messages<'a>(
 
         // CRITICAL: Always push the full assistant turn including verbatim `reasoning_content`!
         messages.push(result.into_assistant_message());
+        TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
 
         if tool_calls.is_empty() {
             if gate.config.enabled {
@@ -1520,6 +1598,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             ),
                         );
                         messages.push(ChatMessage::user_text(msg));
+                        TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         if turn == opts.max_turns {
                             status = "max_turns_reached".to_string();
                         }
@@ -1598,6 +1677,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect above, render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
                             );
                             messages.push(ChatMessage::user_text(msg));
+                            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                             if turn == opts.max_turns {
                                 status = "max_turns_reached".to_string();
                             }
@@ -1635,6 +1715,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     "Before concluding, run a decisive end-to-end verification command checking every requirement, output path, format, and edge case in the task. If no runtime check applies, inspect the final outputs on disk and then conclude.",
                 );
                 messages.push(ChatMessage::user_text(msg));
+                TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                 continue;
             }
 
@@ -1723,6 +1804,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
+        let record_live_tools = dataguard.is_none();
         let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for tc in tool_calls {
@@ -1731,6 +1813,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let log_c = log.clone();
                 let sem_c = opts.sem.clone();
                 let view_c = opts.view.clone();
+                let progress_c = opts.turn_progress.clone();
                 let agent_c = opts.agent_label.clone();
                 let allow_sub = opts.allow_subagents;
                 let fast_c = opts.fast;
@@ -1763,6 +1846,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                         (ctx.execute(&tc.name, &tc.arguments).await, Vec::new())
                     };
                     let elapsed = t0.elapsed();
+                    if record_live_tools {
+                        TurnProgress::record_pending_tool_result(
+                            &progress_c,
+                            ChatMessage::Tool {
+                                tool_call_id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                content: out.output.clone(),
+                            },
+                        );
+                    }
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
                     view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
@@ -1831,6 +1924,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                     None
                 };
                 let elapsed = t0.elapsed();
+                if record_live_tools {
+                    TurnProgress::record_pending_tool_result(
+                        &opts.turn_progress,
+                        ChatMessage::Tool {
+                            tool_call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            content: out.output.clone(),
+                        },
+                    );
+                }
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
                 opts.view.on_tool_end_with_diff(
@@ -1980,6 +2083,9 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
             *known_input_tokens = known_input_tokens.saturating_add(msg_tokens);
             messages.push(msg);
+            if dataguard.is_some() {
+                TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
+            }
         }
 
         // Attach all lossless PNG frames inline behind REATTACH_BOUNDARY with turn & freshness metadata,
@@ -2045,6 +2151,8 @@ pub(crate) fn run_loop_on_messages<'a>(
             *known_input_tokens = known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&notice), &[]));
             messages.push(notice);
         }
+
+        TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
 
         // Under `--max-turns 0` (flexible mode), guard only against a pure infinite identical-failure loop.
         if opts.flexible_turns && consecutive_fail_streak >= 15 {
@@ -2481,6 +2589,7 @@ async fn run_single_subagent_worker(
         run_id: rid.clone(),
         session_id: parent_session_id.clone(),
         workspace: ws.clone(),
+        turn_progress: None,
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;

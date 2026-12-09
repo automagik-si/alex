@@ -5,11 +5,13 @@
 //! - Persistent append-only multi-turn conversation history + Full-Think replay
 //! - Workspace-confined `@file` mention attachment (max 64 KB per file)
 //! - Live `/model`, `/thinking`, `/compact`, `/clear`, `/tools` hot-swapping
-//! - Instant `Ctrl+C` cancellation that aborts in-flight LLM/tool tasks and rolls back
-//!   to the last clean message boundary (never leaving orphan `tool_calls`)
+//! - Instant `Ctrl+C` cancellation that aborts in-flight LLM/tool tasks while retaining
+//!   the interrupted user turn, completed tool results, and any streamed partial response
+//!   at a strictly valid OpenAI message boundary (never leaving unpaired `tool_calls`)
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
@@ -22,7 +24,7 @@ use anyhow::Result;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, run_loop_on_messages};
+use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, TurnProgress, run_loop_on_messages};
 use crate::plugins::{
     format_available_capabilities_index, has_paired_mcp_tools, mcp_catalog_cache_path, plugins_dir,
 };
@@ -37,6 +39,7 @@ use crate::workflows::WorkflowRegistry;
 use crate::verifier::VerifierConfig;
 
 const MAX_ATTACHED_FILE_BYTES: u64 = 64 * 1024;
+const INTERRUPTED_BY_USER_MARKER: &str = "[interrupted by user]";
 
 #[derive(Debug, Clone)]
 pub struct TuiSessionOptions {
@@ -120,6 +123,7 @@ pub async fn run_tui_backend(
         handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64)>)>,
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,
+        progress: Arc<Mutex<TurnProgress>>,
     }
     let mut active: Option<InFlight> = None;
 
@@ -133,9 +137,15 @@ pub async fn run_tui_backend(
                             flight.handle.abort();
                             // Bound join wait so Cancel is ALWAYS instant even if a blocking syscall is unwinding.
                             let _ = tokio::time::timeout(Duration::from_millis(150), flight.handle).await;
-                            // Restore clean pre-turn history so the next prompt never sees an orphan tool_call.
-                            messages = flight.rollback_messages;
-                            known_input_tokens = flight.rollback_tokens;
+                            // Reconcile interrupted turn history so the model remembers what the user asked,
+                            // any completed tool results, and partial streamed output without unpaired `tool_calls`.
+                            let (reconciled, tokens) = recover_cancelled_turn(
+                                &flight.progress,
+                                flight.rollback_messages,
+                                flight.rollback_tokens,
+                            );
+                            messages = reconciled;
+                            known_input_tokens = tokens;
                             let _ = ev_tx.send(TuiEvent::RunCancelled);
                         }
                         Some(TuiCommand::Clear) => {
@@ -184,8 +194,13 @@ pub async fn run_tui_backend(
                             let _ = ev_tx.send(TuiEvent::RunError(format!("{err:#}")));
                         }
                         Err(join_err) if join_err.is_cancelled() => {
-                            messages = flight.rollback_messages;
-                            known_input_tokens = flight.rollback_tokens;
+                            let (reconciled, tokens) = recover_cancelled_turn(
+                                &flight.progress,
+                                flight.rollback_messages,
+                                flight.rollback_tokens,
+                            );
+                            messages = reconciled;
+                            known_input_tokens = tokens;
                             let _ = ev_tx.send(TuiEvent::RunCancelled);
                         }
                         Err(join_err) => {
@@ -301,6 +316,7 @@ pub async fn run_tui_backend(
                 };
                 turn_messages.push(ChatMessage::user_text(user_text));
                 let mut turn_tokens = known_input_tokens;
+                let progress = Arc::new(Mutex::new(TurnProgress::new(turn_messages.clone(), turn_tokens)));
 
                 let flexible_turns = opts.max_turns == 0;
                 let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { opts.max_turns };
@@ -334,6 +350,7 @@ pub async fn run_tui_backend(
                     run_id: run_id.clone(),
                     session_id: run_id.clone(),
                     workspace: opts.workspace.clone(),
+                    turn_progress: Some(Arc::clone(&progress)),
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);
                 let log_c = session_log.clone();
@@ -352,7 +369,7 @@ pub async fn run_tui_backend(
                     .map(|out| (out.turns, started.elapsed().as_millis() as u64));
                     (turn_messages, turn_tokens, res)
                 });
-                active = Some(InFlight { handle, rollback_messages, rollback_tokens });
+                active = Some(InFlight { handle, rollback_messages, rollback_tokens, progress });
             }
         }
     }
@@ -363,6 +380,139 @@ fn apply_model(llm: &mut AlexLlmConfig, model: &str) {
     if let Some(choice) = canonical_alex_models().into_iter().find(|m| m.id == model) {
         llm.context_window = choice.context_window;
     }
+}
+
+fn format_interrupted_assistant_content(partial_content: &str) -> String {
+    let trimmed = partial_content.trim_end();
+    if trimmed.trim().is_empty() {
+        INTERRUPTED_BY_USER_MARKER.to_string()
+    } else if trimmed.ends_with(INTERRUPTED_BY_USER_MARKER) {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}\n\n{INTERRUPTED_BY_USER_MARKER}")
+    }
+}
+
+/// Reconcile an interrupted TUI turn into a strictly valid OpenAI message sequence.
+///
+/// Retains the interrupted user turn, any completed tool call/result pairs (including tools
+/// completed mid-batch), and any partial streamed assistant output while ensuring every
+/// `assistant(tool_calls)` is paired with matching `tool` responses and closing with a plain
+/// `assistant` turn bearing `[interrupted by user]`.
+pub(crate) fn reconcile_cancelled_messages(
+    mut messages: Vec<ChatMessage>,
+    partial_content: &str,
+    pending_tool_results: Vec<ChatMessage>,
+) -> Vec<ChatMessage> {
+    if !messages.iter().any(|m| !matches!(m, ChatMessage::System(_))) {
+        return messages;
+    }
+
+    // Walk back past any contiguous trailing `tool` messages to inspect their owning assistant turn.
+    let mut tail_tools_start = messages.len();
+    while tail_tools_start > 0 && matches!(messages[tail_tools_start - 1], ChatMessage::Tool { .. }) {
+        tail_tools_start -= 1;
+    }
+
+    let owner_tool_calls: Option<Vec<(String, String)>> = if tail_tools_start > 0 {
+        match &messages[tail_tools_start - 1] {
+            ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
+                Some(tool_calls.iter().map(|tc| (tc.id.clone(), tc.name.clone())).collect())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(expected_calls) = owner_tool_calls {
+        let expected_ids: HashSet<&str> = expected_calls.iter().map(|(id, _)| id.as_str()).collect();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let existing_tail = messages.split_off(tail_tools_start);
+        for msg in existing_tail {
+            if let ChatMessage::Tool { ref tool_call_id, .. } = msg
+                && expected_ids.contains(tool_call_id.as_str())
+                && seen_ids.insert(tool_call_id.clone())
+            {
+                messages.push(msg);
+            }
+        }
+
+        let mut pending_by_id: HashMap<String, ChatMessage> = HashMap::new();
+        for msg in pending_tool_results {
+            if let ChatMessage::Tool { ref tool_call_id, .. } = msg
+                && expected_ids.contains(tool_call_id.as_str())
+                && !seen_ids.contains(tool_call_id)
+            {
+                pending_by_id.entry(tool_call_id.clone()).or_insert(msg);
+            }
+        }
+
+        for (call_id, call_name) in expected_calls {
+            if !seen_ids.insert(call_id.clone()) {
+                continue;
+            }
+            if let Some(completed) = pending_by_id.remove(&call_id) {
+                messages.push(completed);
+            } else {
+                messages.push(ChatMessage::Tool {
+                    tool_call_id: call_id,
+                    name: call_name,
+                    content: INTERRUPTED_BY_USER_MARKER.to_string(),
+                });
+            }
+        }
+    } else if tail_tools_start < messages.len() {
+        // Defensive cleanup: never leave orphaned trailing `tool` messages without an owning call.
+        messages.truncate(tail_tools_start);
+    }
+
+    match messages.last_mut() {
+        Some(ChatMessage::User { .. } | ChatMessage::Tool { .. }) => {
+            messages.push(ChatMessage::Assistant {
+                content: Some(format_interrupted_assistant_content(partial_content)),
+                reasoning_content: None,
+                tool_calls: vec![],
+            });
+        }
+        Some(ChatMessage::Assistant { content, tool_calls, .. }) if tool_calls.is_empty() => {
+            let existing = content.as_deref().unwrap_or("");
+            *content = Some(format_interrupted_assistant_content(existing));
+        }
+        _ => {}
+    }
+
+    messages
+}
+
+fn recover_cancelled_turn(
+    progress: &Mutex<TurnProgress>,
+    fallback_messages: Vec<ChatMessage>,
+    fallback_tokens: u64,
+) -> (Vec<ChatMessage>, u64) {
+    let mut guard = progress.lock().unwrap_or_else(|e| e.into_inner());
+    let has_progress = !guard.messages.is_empty();
+    let raw_msgs = if has_progress {
+        std::mem::take(&mut guard.messages)
+    } else {
+        fallback_messages
+    };
+    let base_len = raw_msgs.len();
+    let base_tokens = if has_progress { guard.known_input_tokens } else { fallback_tokens };
+    let partial = std::mem::take(&mut guard.partial_content);
+    let pending_tools = std::mem::take(&mut guard.pending_tool_results);
+    drop(guard);
+
+    let reconciled = reconcile_cancelled_messages(raw_msgs, &partial, pending_tools);
+    let added_tokens = if reconciled.len() > base_len {
+        estimate_messages_tokens(&reconciled[base_len..], &[])
+    } else {
+        0
+    };
+    let updated_tokens = base_tokens
+        .saturating_add(added_tokens)
+        .max(estimate_messages_tokens(&reconciled, &[]));
+    (reconciled, updated_tokens)
 }
 
 /// Safely inline workspace-confined `@file` mentions ahead of the user prompt.
@@ -402,9 +552,81 @@ pub fn assemble_prompt_with_mentions(workspace: &Path, text: &str, mentions: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alex_agentd::alex_llm::ThinkingLevel;
+    use alex_agentd::alex_llm::{ThinkingLevel, ToolCall};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    /// Strict OpenAI Chat Completions wire-message validator:
+    /// - system only at index 0
+    /// - every `assistant(tool_calls)` immediately paired with matching `tool` results for every id
+    /// - zero orphaned `tool` messages
+    /// - no consecutive `user`/`user` or `assistant`/`assistant` messages and no bare `tool -> user`
+    fn assert_valid_openai_wire_messages(msgs: &[serde_json::Value]) {
+        assert!(!msgs.is_empty(), "messages must not be empty");
+        let mut i = 0;
+        while i < msgs.len() {
+            let role = msgs[i]["role"].as_str().expect("message missing role");
+            if i == 0 {
+                assert!(
+                    matches!(role, "system" | "user"),
+                    "first message must be system or user, got {role}"
+                );
+            } else {
+                assert_ne!(role, "system", "unexpected system message at index {i}: {msgs:?}");
+            }
+            if role == "tool" {
+                panic!("orphaned tool message at index {i} without preceding assistant(tool_calls): {msgs:?}");
+            }
+            if role == "user" && i > 0 {
+                let prev_role = msgs[i - 1]["role"].as_str().unwrap();
+                assert_ne!(prev_role, "user", "consecutive user messages at {}/{i}: {msgs:?}", i - 1);
+                assert_ne!(
+                    prev_role, "tool",
+                    "tool message directly followed by user at {}/{i}: {msgs:?}",
+                    i - 1
+                );
+            }
+            if role == "assistant" {
+                if i > 0 {
+                    let prev_role = msgs[i - 1]["role"].as_str().unwrap();
+                    assert_ne!(
+                        prev_role, "assistant",
+                        "consecutive assistant messages at {}/{i}: {msgs:?}",
+                        i - 1
+                    );
+                }
+                if let Some(calls) = msgs[i].get("tool_calls").and_then(|v| v.as_array()) {
+                    assert!(!calls.is_empty(), "empty tool_calls array serialized at {i}");
+                    let expected_ids: Vec<&str> = calls
+                        .iter()
+                        .map(|tc| tc["id"].as_str().expect("tool_call missing id"))
+                        .collect();
+                    let mut seen_ids: HashSet<&str> = HashSet::new();
+                    let mut j = i + 1;
+                    while j < msgs.len() && msgs[j]["role"].as_str() == Some("tool") {
+                        let tid = msgs[j]["tool_call_id"]
+                            .as_str()
+                            .expect("tool message missing tool_call_id");
+                        assert!(
+                            expected_ids.contains(&tid),
+                            "unexpected tool_call_id {tid} at {j} not in {expected_ids:?}"
+                        );
+                        assert!(seen_ids.insert(tid), "duplicate tool response for {tid} at {j}");
+                        j += 1;
+                    }
+                    for eid in &expected_ids {
+                        assert!(
+                            seen_ids.contains(eid),
+                            "unpaired assistant tool_call id={eid} at index {i} (responses={seen_ids:?}): {msgs:?}"
+                        );
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
 
     async fn read_req_json(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
         let mut buf = Vec::new();
@@ -502,11 +724,23 @@ mod tests {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut drain)).await;
             drop(s);
 
-            // Turn 4 (after Cancel rollback): must succeed cleanly with zero orphan messages!
+            // Turn 4 (after Cancel): must retain the interrupted user prompt + partial streamed context
+            // in a strictly valid OpenAI message sequence!
             let (mut s, _) = listener.accept().await.unwrap();
             let req4 = read_req_json(&mut s).await;
             assert_eq!(req4["model"], "alex-fast");
-            let last_msg = req4["messages"].as_array().unwrap().last().unwrap();
+            let msgs4 = req4["messages"].as_array().unwrap();
+            assert_valid_openai_wire_messages(msgs4);
+            assert_eq!(msgs4.len(), 8, "expected retained interrupted turn + follow-up: {msgs4:?}");
+            assert_eq!(msgs4[5]["role"], "user");
+            assert_eq!(msgs4[5]["content"], "hang me");
+            assert_eq!(msgs4[6]["role"], "assistant");
+            let interrupted_reply = msgs4[6]["content"].as_str().unwrap();
+            assert!(
+                interrupted_reply.contains("partial") && interrupted_reply.contains(INTERRUPTED_BY_USER_MARKER),
+                "expected partial text + interruption marker, got: {interrupted_reply:?}"
+            );
+            let last_msg = msgs4.last().unwrap();
             assert_eq!(last_msg["role"], "user");
             assert_eq!(last_msg["content"], "after cancel");
             send_sse(
@@ -600,5 +834,419 @@ mod tests {
         backend.await.unwrap();
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_backend_cancel_mid_stream_preserves_user_turn_and_partial_context() {
+        let dir = std::env::temp_dir().join(format!("alex-tui-cancel-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (pre_ttft_seen_tx, pre_ttft_seen_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: stream two partial chunks, then stall until cancelled.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _req1 = read_req_json(&mut s).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Radix compaction \"}}]}\n\n";
+            let c2 = "data: {\"choices\":[{\"delta\":{\"content\":\"preserves warm KV\"}}]}\n\n";
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(format!("{:x}\r\n{c1}\r\n", c1.len()).as_bytes()).await;
+            let _ = s.write_all(format!("{:x}\r\n{c2}\r\n", c2.len()).as_bytes()).await;
+            let _ = s.flush().await;
+            let mut drain = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut drain)).await;
+            drop(s);
+
+            // Turn 2: follow-up sees Turn 1 user prompt + partial streamed answer + interruption marker,
+            // then stalls BEFORE emitting any delta so we also test pre-TTFT cancellation.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2 = read_req_json(&mut s).await;
+            let msgs2 = req2["messages"].as_array().unwrap();
+            assert_valid_openai_wire_messages(msgs2);
+            assert_eq!(msgs2.len(), 4, "{msgs2:?}");
+            assert_eq!(msgs2[1]["role"], "user");
+            assert!(msgs2[1]["content"].as_str().unwrap().contains("explain radix compaction"));
+            assert_eq!(msgs2[2]["role"], "assistant");
+            assert_eq!(
+                msgs2[2]["content"].as_str().unwrap(),
+                "Radix compaction preserves warm KV\n\n[interrupted by user]"
+            );
+            assert_eq!(msgs2[3]["role"], "user");
+            assert_eq!(msgs2[3]["content"], "never mind, wait");
+            let _ = pre_ttft_seen_tx.send(());
+            let mut drain = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_secs(2), s.read(&mut drain)).await;
+            drop(s);
+
+            // Turn 3: follow-up after pre-TTFT cancel sees valid alternation (no consecutive users!).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req3 = read_req_json(&mut s).await;
+            let msgs3 = req3["messages"].as_array().unwrap();
+            assert_valid_openai_wire_messages(msgs3);
+            assert_eq!(msgs3.len(), 6, "{msgs3:?}");
+            assert_eq!(msgs3[3]["role"], "user");
+            assert_eq!(msgs3[3]["content"], "never mind, wait");
+            assert_eq!(msgs3[4]["role"], "assistant");
+            assert_eq!(msgs3[4]["content"], INTERRUPTED_BY_USER_MARKER);
+            assert_eq!(msgs3[5]["role"], "user");
+            assert_eq!(msgs3[5]["content"], "continue from KV");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Continuing from warm KV.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::Low);
+        llm.api_key = Some("test".into());
+        let opts = TuiSessionOptions {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            system_prompt: Some("Be brief.".into()),
+            enable_tools: false,
+            enable_subagents: false,
+            visual_qc: false,
+            max_turns: 4,
+            max_parallel: 1,
+            fast: false,
+        };
+        let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-stream").unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let backend = tokio::spawn(run_tui_backend(opts, "tui-cancel-stream".into(), log, cmd_rx, ev_tx));
+
+        // 1. Mid-stream cancel after receiving both partial deltas.
+        cmd_tx
+            .send(TuiCommand::Submit { text: "explain radix compaction".into(), file_mentions: vec![] })
+            .unwrap();
+        let mut partial_seen = String::new();
+        while let Some(ev) = ev_rx.recv().await {
+            if let TuiEvent::ContentDelta { delta, .. } = ev {
+                partial_seen.push_str(&delta);
+                if partial_seen.contains("warm KV") {
+                    cmd_tx.send(TuiCommand::Cancel).unwrap();
+                    break;
+                }
+            }
+        }
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, TuiEvent::RunCancelled) {
+                break;
+            }
+        }
+
+        // 2. Pre-TTFT cancel (0 streamed deltas).
+        cmd_tx
+            .send(TuiCommand::Submit { text: "never mind, wait".into(), file_mentions: vec![] })
+            .unwrap();
+        pre_ttft_seen_rx.await.unwrap();
+        cmd_tx.send(TuiCommand::Cancel).unwrap();
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, TuiEvent::RunCancelled) {
+                break;
+            }
+        }
+
+        // 3. Follow-up succeeds with full memory of both cancelled turns.
+        cmd_tx
+            .send(TuiCommand::Submit { text: "continue from KV".into(), file_mentions: vec![] })
+            .unwrap();
+        let mut answer = String::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                TuiEvent::ContentDelta { delta, .. } => answer.push_str(&delta),
+                TuiEvent::RunComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(answer, "Continuing from warm KV.");
+
+        drop(cmd_tx);
+        backend.await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_backend_cancel_mid_tool_execution_pairs_tool_calls_and_preserves_completed_tools() {
+        let dir = std::env::temp_dir().join(format!("alex-tui-cancel-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), "v1\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Turn 1: emit a 2-tool sequential batch: `edit` (completes fast) + `bash` ("sleep 30", cancelled).
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _req1 = read_req_json(&mut s).await;
+            send_sse(
+                &mut s,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Editing note.txt then running slow check\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                    "{\"index\":0,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"old_string\\\":\\\"v1\\\",\\\"new_string\\\":\\\"v2\\\"}\"}},",
+                    "{\"index\":1,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 30\\\"}\"}}",
+                    "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ),
+            )
+            .await;
+
+            // Turn 2 (after mid-tool Cancel): MUST NOT have an unpaired trailing `assistant(tool_calls)`!
+            // Completed `e1` tool output is retained, cancelled `b1` is paired with `[interrupted by user]`,
+            // and the sequence is 100% valid OpenAI Chat Completions format.
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req2 = read_req_json(&mut s).await;
+            let msgs2 = req2["messages"].as_array().unwrap();
+            assert_valid_openai_wire_messages(msgs2);
+            assert_eq!(msgs2.len(), 7, "expected system+user+asst(2 tools)+tool(e1)+tool(b1)+asst(interrupted)+user: {msgs2:?}");
+            assert_eq!(msgs2[1]["role"], "user");
+            assert!(msgs2[1]["content"].as_str().unwrap().contains("update note.txt then run slow check"));
+            assert_eq!(msgs2[2]["role"], "assistant");
+            assert_eq!(msgs2[2]["reasoning_content"], "Editing note.txt then running slow check");
+            assert_eq!(msgs2[2]["tool_calls"].as_array().unwrap().len(), 2);
+            assert_eq!(msgs2[3]["role"], "tool");
+            assert_eq!(msgs2[3]["tool_call_id"], "e1");
+            assert_eq!(msgs2[3]["name"], "edit");
+            assert!(
+                !msgs2[3]["content"].as_str().unwrap().contains(INTERRUPTED_BY_USER_MARKER),
+                "completed edit tool should keep its real result, got: {:?}",
+                msgs2[3]["content"]
+            );
+            assert_eq!(msgs2[4]["role"], "tool");
+            assert_eq!(msgs2[4]["tool_call_id"], "b1");
+            assert_eq!(msgs2[4]["name"], "bash");
+            assert_eq!(msgs2[4]["content"], INTERRUPTED_BY_USER_MARKER);
+            assert_eq!(msgs2[5]["role"], "assistant");
+            assert_eq!(msgs2[5]["content"], INTERRUPTED_BY_USER_MARKER);
+            assert_eq!(msgs2[6]["role"], "user");
+            assert_eq!(msgs2[6]["content"], "skip the slow check and summarize");
+            send_sse(
+                &mut s,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Updated note.txt to v2; skipped slow check.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        llm.api_key = Some("test".into());
+        let opts = TuiSessionOptions {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: dir.join("sessions"),
+            system_prompt: Some("Be brief.".into()),
+            enable_tools: true,
+            enable_subagents: false,
+            visual_qc: false,
+            max_turns: 8,
+            max_parallel: 2,
+            fast: false,
+        };
+        let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-tool").unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let backend = tokio::spawn(run_tui_backend(opts, "tui-cancel-tool".into(), log, cmd_rx, ev_tx));
+
+        cmd_tx
+            .send(TuiCommand::Submit {
+                text: "update note.txt then run slow check".into(),
+                file_mentions: vec![],
+            })
+            .unwrap();
+
+        let mut saw_edit_end = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                TuiEvent::ToolEnd { name, ok, .. } if name == "edit" => {
+                    assert!(ok);
+                    saw_edit_end = true;
+                }
+                TuiEvent::ToolStart { name, .. } if name == "bash" => {
+                    assert!(saw_edit_end, "sequential edit should finish before bash starts");
+                    cmd_tx.send(TuiCommand::Cancel).unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let cancel_started = Instant::now();
+        let mut saw_cancelled = false;
+        while let Some(ev) = ev_rx.recv().await {
+            if matches!(ev, TuiEvent::RunCancelled) {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled);
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "mid-tool cancel should abort sleep immediately"
+        );
+        assert_eq!(std::fs::read_to_string(ws.join("note.txt")).unwrap(), "v2\n");
+
+        // Follow-up turn succeeds with full memory and valid OpenAI sequence!
+        cmd_tx
+            .send(TuiCommand::Submit {
+                text: "skip the slow check and summarize".into(),
+                file_mentions: vec![],
+            })
+            .unwrap();
+        let mut reply = String::new();
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                TuiEvent::ContentDelta { delta, .. } => reply.push_str(&delta),
+                TuiEvent::RunComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reply, "Updated note.txt to v2; skipped slow check.");
+
+        drop(cmd_tx);
+        backend.await.unwrap();
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_cancelled_messages_handles_all_boundaries_with_valid_openai_sequences() {
+        let to_wire = |msgs: &[ChatMessage]| -> Vec<serde_json::Value> {
+            msgs.iter().map(ChatMessage::to_wire_json).collect()
+        };
+
+        // 1. System-only history is untouched.
+        let sys_only = reconcile_cancelled_messages(vec![ChatMessage::System("sys".into())], "ignored", vec![]);
+        assert_eq!(sys_only.len(), 1);
+
+        // 2. Unpaired single assistant(tool_calls) with zero tool outputs -> pairs tool + closes turn.
+        let mut unpaired = reconcile_cancelled_messages(
+            vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::user_text("run build"),
+                ChatMessage::Assistant {
+                    content: Some(String::new()),
+                    reasoning_content: Some("thinking".into()),
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: "{\"command\":\"cargo test\"}".into(),
+                    }],
+                },
+            ],
+            "",
+            vec![],
+        );
+        unpaired.push(ChatMessage::user_text("next"));
+        assert_valid_openai_wire_messages(&to_wire(&unpaired));
+        assert!(matches!(
+            &unpaired[3],
+            ChatMessage::Tool { tool_call_id, content, .. } if tool_call_id == "c1" && content == INTERRUPTED_BY_USER_MARKER
+        ));
+
+        // 3. Partially committed multi-tool batch (c1 already in messages, c2 missing).
+        let mut partial_batch = reconcile_cancelled_messages(
+            vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::user_text("two tools"),
+                ChatMessage::Assistant {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![
+                        ToolCall { id: "c1".into(), name: "read".into(), arguments: "{}".into() },
+                        ToolCall { id: "c2".into(), name: "bash".into(), arguments: "{}".into() },
+                    ],
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "c1".into(),
+                    name: "read".into(),
+                    content: "file contents".into(),
+                },
+            ],
+            "",
+            vec![],
+        );
+        partial_batch.push(ChatMessage::user_text("follow up"));
+        assert_valid_openai_wire_messages(&to_wire(&partial_batch));
+        assert!(matches!(&partial_batch[3], ChatMessage::Tool { content, .. } if content == "file contents"));
+        assert!(matches!(
+            &partial_batch[4],
+            ChatMessage::Tool { tool_call_id, content, .. } if tool_call_id == "c2" && content == INTERRUPTED_BY_USER_MARKER
+        ));
+
+        // 4. Completed tool batch followed by mid-stream partial text on next sub-turn.
+        let mut post_tool_stream = reconcile_cancelled_messages(
+            vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::user_text("inspect"),
+                ChatMessage::Assistant {
+                    content: None,
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall { id: "r1".into(), name: "read".into(), arguments: "{}".into() }],
+                },
+                ChatMessage::Tool {
+                    tool_call_id: "r1".into(),
+                    name: "read".into(),
+                    content: "ok".into(),
+                },
+            ],
+            "I read the file and found ",
+            vec![],
+        );
+        post_tool_stream.push(ChatMessage::user_text("tell me the short version"));
+        assert_valid_openai_wire_messages(&to_wire(&post_tool_stream));
+        assert!(matches!(
+            &post_tool_stream[4],
+            ChatMessage::Assistant { content: Some(c), tool_calls, .. }
+                if tool_calls.is_empty() && c == "I read the file and found\n\n[interrupted by user]"
+        ));
+
+        // 5. Completed plain Assistant turn interrupted during post-check -> marks in place, no double assistant.
+        let mut post_answer = reconcile_cancelled_messages(
+            vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::user_text("finish"),
+                ChatMessage::Assistant {
+                    content: Some("All done.".into()),
+                    reasoning_content: None,
+                    tool_calls: vec![],
+                },
+            ],
+            "",
+            vec![],
+        );
+        post_answer.push(ChatMessage::user_text("actually change X"));
+        assert_valid_openai_wire_messages(&to_wire(&post_answer));
+        assert_eq!(post_answer.len(), 4);
+        assert!(matches!(
+            &post_answer[2],
+            ChatMessage::Assistant { content: Some(c), .. } if c == "All done.\n\n[interrupted by user]"
+        ));
+
+        // 6. Defensive cleanup of orphaned trailing Tool message without owning assistant(tool_calls).
+        let mut orphan_tool = reconcile_cancelled_messages(
+            vec![
+                ChatMessage::System("sys".into()),
+                ChatMessage::user_text("q"),
+                ChatMessage::Tool {
+                    tool_call_id: "ghost".into(),
+                    name: "bash".into(),
+                    content: "oops".into(),
+                },
+            ],
+            "",
+            vec![],
+        );
+        orphan_tool.push(ChatMessage::user_text("next"));
+        assert_valid_openai_wire_messages(&to_wire(&orphan_tool));
+        assert_eq!(orphan_tool.len(), 4);
     }
 }
