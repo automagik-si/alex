@@ -5,3 +5,7 @@
 .DS_Store
 node_modules/
 bench/results/
+
+__pycache__/
+*.pyc
+.pytest_cache/
