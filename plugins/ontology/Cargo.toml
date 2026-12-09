@@ -1,0 +1,31 @@
+[package]
+name = "alex-ontology"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional Alex plugin: deterministic agent ontology engine, Layer-0 blake3 verbatim spine, epistemic provenance guards, auto-ontology shadow miner, Steward trust dial, and continuity gates (0 B Core bloat)"
+
+[lib]
+name = "alex_ontology"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-ontology"
+path = "src/main.rs"
+
+[dependencies]
+alex-protocol.workspace = true
+anyhow.workspace = true
+blake3 = "1.8"
+hex = "0.4"
+regex = "1.13"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+thiserror = "2"
+toml = "0.8"
+zstd = "0.13"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

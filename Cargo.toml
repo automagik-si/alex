@@ -20,6 +20,7 @@ members = [
     "plugins/plugin-creator",
     "plugins/rth-sim",
     "plugins/memory",
+    "plugins/ontology",
     "plugins/memory/vendor/brain-chunking",
     "plugins/memory/vendor/brain-docid",
     "plugins/memory/vendor/brain-ranking",
