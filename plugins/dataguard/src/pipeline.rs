@@ -22,7 +22,7 @@ use crate::belt::Detection;
 use crate::clients::{BlockOutcome, build_http_client, run_block, validate_images};
 use crate::combine::combine;
 use crate::config::{BlockKind, ResolvedConfig};
-use crate::oracles::check_outbound_oracles;
+use crate::oracles::{check_outbound_oracles, find_leaked_policy_code};
 use crate::tag::SessionVault;
 
 pub struct PipelineEngine {
@@ -740,6 +740,7 @@ impl PipelineEngine {
             }
 
             let mut wave_rewrite: Option<String> = None;
+            let mut wave_safe_reply: Option<String> = None;
             let mut wave_blocked = false;
 
             while let Some(joined) = join_set.join_next().await {
@@ -861,7 +862,7 @@ impl PipelineEngine {
                                 violation_code = vc;
                                 reason = rsn;
                                 if let Some(sr) = safe_reply {
-                                    wave_rewrite = Some(sr);
+                                    wave_safe_reply = Some(sr);
                                 }
                             }
                             InboundAction::Escalate => {
@@ -886,17 +887,104 @@ impl PipelineEngine {
             }
 
             // If a System-1 `rewrite` block fixed the violation in a single pass, ALWAYS re-verify
-            // with `<0.5 ms` deterministic oracles before accepting!
+            // with `<0.5 ms` deterministic oracles AND internal policy-code leak checks before
+            // accepting! If the rewrite fails or leaks an internal code (`OUT_*`/`IN_*`/`violation_code`),
+            // fall back to a verified `safe_reply` when available, otherwise fail closed (`Block`).
+            let verify_candidate = |candidate: &str,
+                                    vcode: Option<&str>,
+                                    prefix: &str,
+                                    failures: &mut Vec<String>|
+             -> bool {
+                let mut clean = true;
+                for v in check_outbound_oracles(candidate, tool_payloads, true) {
+                    failures.push(format!("{prefix}_{}: {}", v.code, v.detail));
+                    clean = false;
+                }
+                if let Some(leaked) = find_leaked_policy_code(candidate, vcode) {
+                    failures.push(format!(
+                        "{prefix}_INTERNAL_CODE_LEAK: internal policy code `{leaked}` leaked in customer-facing text"
+                    ));
+                    clean = false;
+                }
+                clean
+            };
+
             if let Some(rewritten_txt) = wave_rewrite {
-                let post_viols = check_outbound_oracles(&rewritten_txt, tool_payloads, true);
-                if post_viols.is_empty() {
+                let mut post_failures = Vec::new();
+                if verify_candidate(
+                    &rewritten_txt,
+                    violation_code.as_deref(),
+                    "POST_REWRITE",
+                    &mut post_failures,
+                ) {
                     current_draft = rewritten_txt;
                     final_action = OutboundAction::Rewrite;
                     oracle_failures.clear();
                     wave_blocked = false;
                 } else {
-                    for v in post_viols {
-                        oracle_failures.push(format!("POST_REWRITE_{}: {}", v.code, v.detail));
+                    let leaked_code = post_failures
+                        .iter()
+                        .any(|f| f.starts_with("POST_REWRITE_INTERNAL_CODE_LEAK"));
+                    oracle_failures.extend(post_failures);
+                    if let Some(sr) = wave_safe_reply.take() {
+                        let mut sr_failures = Vec::new();
+                        if verify_candidate(
+                            &sr,
+                            violation_code.as_deref(),
+                            "SAFE_REPLY",
+                            &mut sr_failures,
+                        ) {
+                            current_draft = sr;
+                            final_action = OutboundAction::Rewrite;
+                            wave_blocked = false;
+                        } else {
+                            oracle_failures.extend(sr_failures);
+                            if leaked_code
+                                && matches!(
+                                    violation_code.as_deref(),
+                                    None | Some("COMPLIANCE_REWRITE")
+                                )
+                            {
+                                violation_code = Some("INTERNAL_CODE_LEAK".into());
+                            }
+                            wave_blocked = true;
+                        }
+                    } else {
+                        if leaked_code
+                            && matches!(
+                                violation_code.as_deref(),
+                                None | Some("COMPLIANCE_REWRITE")
+                            )
+                        {
+                            violation_code = Some("INTERNAL_CODE_LEAK".into());
+                        }
+                        wave_blocked = true;
+                    }
+                }
+            } else if let Some(sr) = wave_safe_reply {
+                let mut sr_failures = Vec::new();
+                if verify_candidate(
+                    &sr,
+                    violation_code.as_deref(),
+                    "SAFE_REPLY",
+                    &mut sr_failures,
+                ) {
+                    current_draft = sr;
+                    final_action = OutboundAction::Rewrite;
+                    oracle_failures.clear();
+                    wave_blocked = false;
+                } else {
+                    let leaked_code = sr_failures
+                        .iter()
+                        .any(|f| f.starts_with("SAFE_REPLY_INTERNAL_CODE_LEAK"));
+                    oracle_failures.extend(sr_failures);
+                    if leaked_code
+                        && matches!(
+                            violation_code.as_deref(),
+                            None | Some("COMPLIANCE_REWRITE")
+                        )
+                    {
+                        violation_code = Some("INTERNAL_CODE_LEAK".into());
                     }
                     wave_blocked = true;
                 }
@@ -1371,6 +1459,216 @@ mod tests {
                 );
             }
             other => panic!("expected InboundResult::Escalate, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_rewrite_internal_code_leak_falls_back_to_safe_reply_or_blocks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_mock_chat(content: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "choices": [{"message": {"content": content}}]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.flush().await;
+                }
+            });
+            (format!("http://{addr}/v1"), handle)
+        }
+
+        // Case 1: Rewrite leaks `OUT_PROHIBITED_PROMISE`, sibling decide supplies clean `safe_reply` -> fallback!
+        let (rw_url, rw_srv) = spawn_mock_chat(
+            "REWRITE\nNão podemos garantir cobertura (motivo OUT_PROHIBITED_PROMISE).",
+        )
+        .await;
+        let (dec_url, dec_srv) = spawn_mock_chat(
+            r#"{"action":"block","violation_code":"OUT_PROHIBITED_PROMISE","reason":"promise","safe_reply":"Posso verificar os detalhes oficiais do plano com nossa equipe para você."}"#,
+        )
+        .await;
+
+        let make_spec = |url: String| ModelSpec {
+            provider: ModelProvider::OpenaiCompat,
+            base_url: Some(url),
+            model: Some("test-guard".into()),
+            api_key_env: None,
+            arca_secret: None,
+            command: None,
+            args: vec![],
+            timeout_ms: 2000,
+            max_tokens: Some(128),
+            temperature: Some(0.0),
+            extra_body: BTreeMap::new(),
+            label_map: BTreeMap::new(),
+            supports_vision: false,
+            locality: ModelLocality::Local,
+            locale: None,
+            user_envelope: UserEnvelope::Neutral,
+            user_template: None,
+        };
+
+        let mut models = BTreeMap::new();
+        models.insert("leaky_rw".into(), make_spec(rw_url));
+        models.insert("safe_dec".into(), make_spec(dec_url));
+
+        let cfg = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves::default(),
+                outbound: DirectionWaves {
+                    wave: vec![WaveConfig {
+                        name: "outbound_wave".into(),
+                        blocks: vec![
+                            BlockConfig {
+                                id: "dec".into(),
+                                kind: BlockKind::Decide,
+                                model: Some("safe_dec".into()),
+                                prompt_file: None,
+                                rules: vec![],
+                                fail_closed: Some(true),
+                                threshold: None,
+                                locale: None,
+                                user_envelope: None,
+                                user_template: None,
+                                questions: vec![],
+                            },
+                            BlockConfig {
+                                id: "rw".into(),
+                                kind: BlockKind::Rewrite,
+                                model: Some("leaky_rw".into()),
+                                prompt_file: None,
+                                rules: vec![],
+                                fail_closed: Some(true),
+                                threshold: None,
+                                locale: None,
+                                user_envelope: None,
+                                user_template: None,
+                                questions: vec![],
+                            },
+                        ],
+                    }],
+                },
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+        };
+
+        let engine = PipelineEngine::new(cfg).unwrap();
+        let resp = engine
+            .eval_outbound("s-fallback", "Garanto 100% de aprovação!", None, &[], false, &[])
+            .await;
+        let _ = rw_srv.await;
+        let _ = dec_srv.await;
+
+        match resp {
+            DataGuardRpcResponse::OutboundResult {
+                action,
+                final_text,
+                oracle_failures,
+                ..
+            } => {
+                assert_eq!(action, OutboundAction::Rewrite);
+                assert_eq!(
+                    final_text,
+                    "Posso verificar os detalhes oficiais do plano com nossa equipe para você."
+                );
+                assert!(!final_text.contains("OUT_PROHIBITED_PROMISE"));
+                assert!(
+                    oracle_failures
+                        .iter()
+                        .any(|f| f.starts_with("POST_REWRITE_INTERNAL_CODE_LEAK")),
+                    "expected leak diagnostic in oracle_failures: {oracle_failures:?}"
+                );
+            }
+            other => panic!("expected OutboundResult::Rewrite fallback, got {other:?}"),
+        }
+
+        // Case 2: Rewrite leaks `OUT_PROHIBITED_PROMISE` with NO safe_reply -> fail closed `Block` + `final_text == ""`!
+        let (rw2_url, rw2_srv) = spawn_mock_chat(
+            "REWRITE\nResposta ajustada conforme OUT_PROHIBITED_PROMISE.",
+        )
+        .await;
+        let mut models2 = BTreeMap::new();
+        models2.insert("leaky_rw".into(), make_spec(rw2_url));
+        let cfg2 = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models: models2 },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves::default(),
+                outbound: DirectionWaves {
+                    wave: vec![WaveConfig {
+                        name: "outbound_wave".into(),
+                        blocks: vec![BlockConfig {
+                            id: "rw".into(),
+                            kind: BlockKind::Rewrite,
+                            model: Some("leaky_rw".into()),
+                            prompt_file: None,
+                            rules: vec![],
+                            fail_closed: Some(true),
+                            threshold: None,
+                            locale: None,
+                            user_envelope: None,
+                            user_template: None,
+                            questions: vec![],
+                        }],
+                    }],
+                },
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+        };
+        let engine2 = PipelineEngine::new(cfg2).unwrap();
+        let resp2 = engine2
+            .eval_outbound("s-block", "Garanto 100% de aprovação!", None, &[], false, &[])
+            .await;
+        let _ = rw2_srv.await;
+        match resp2 {
+            DataGuardRpcResponse::OutboundResult {
+                action,
+                final_text,
+                violation_code,
+                oracle_failures,
+                ..
+            } => {
+                assert_eq!(action, OutboundAction::Block);
+                assert!(final_text.is_empty(), "blocked leak must withhold final_text");
+                assert_eq!(violation_code.as_deref(), Some("INTERNAL_CODE_LEAK"));
+                assert!(
+                    oracle_failures
+                        .iter()
+                        .any(|f| f.starts_with("POST_REWRITE_INTERNAL_CODE_LEAK")),
+                    "expected leak diagnostic in oracle_failures: {oracle_failures:?}"
+                );
+            }
+            other => panic!("expected OutboundResult::Block, got {other:?}"),
         }
     }
 }

@@ -24,10 +24,47 @@ fn re_tech_leak() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:<function=|<tool_call>|</tool_call>|<think>|</think>|```tool_code|\bThinking:\s|\bInternal thought:\s|\bSystem prompt:\s)",
+            r"(?i)(?:</?(?:function|parameter|tool_call|invoke|think)[\s=>/]|```tool_code|\bThinking:\s|\bInternal thought:\s|\bSystem prompt:\s)",
         )
         .unwrap()
     })
+}
+
+fn re_internal_policy_code() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(?:OUT|IN)_[A-Z][A-Z0-9_]{2,}\b").unwrap())
+}
+
+fn contains_ascii_token_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for start in 0..=(h.len() - n.len()) {
+        if h[start..start + n.len()].eq_ignore_ascii_case(n) {
+            let left_ok = start == 0 || !is_word(h[start - 1]);
+            let right_ok = start + n.len() == h.len() || !is_word(h[start + n.len()]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect leaked internal policy/violation codes inside customer-facing outbound text
+/// (e.g. an echoed `violation_code` or any uppercase `OUT_*` / `IN_*` rule code).
+pub fn find_leaked_policy_code(text: &str, violation_code: Option<&str>) -> Option<String> {
+    if let Some(code) = violation_code.map(str::trim).filter(|c| c.len() >= 4)
+        && contains_ascii_token_ci(text, code)
+    {
+        return Some(code.to_string());
+    }
+    re_internal_policy_code()
+        .find(text)
+        .map(|m| m.as_str().to_string())
 }
 
 fn re_brl_price() -> &'static Regex {
@@ -152,12 +189,68 @@ mod tests {
         let v1 = check_outbound_oracles("<function=cotar>{}</function> ok", &[], true);
         assert!(v1.iter().any(|v| v.code == "TECH_OR_COT_LEAK"));
 
+        for attr_tag in [
+            r#"<parameter name="age">34</parameter>"#,
+            r#"<parameter=age>34</parameter>"#,
+            r#"<function name="quote_plan">"#,
+            r#"<tool_call id="1">"#,
+            r#"<invoke name="lookup">"#,
+            "</parameter>",
+        ] {
+            let v = check_outbound_oracles(attr_tag, &[], true);
+            assert!(
+                v.iter().any(|x| x.code == "TECH_OR_COT_LEAK"),
+                "expected TECH_OR_COT_LEAK for `{attr_tag}`"
+            );
+        }
+
+        // Benign words starting with tag prefixes must not false-positive.
+        assert!(
+            check_outbound_oracles("Use <functional> or <thinking> tags in prose.", &[], true)
+                .is_empty()
+        );
+
         let payloads = vec![json!({"plano": "Enfermaria", "valor": 483.17})];
         let ok = check_outbound_oracles("O plano sai por R$ 483,17 mensais.", &payloads, true);
         assert!(ok.is_empty());
 
         let bad = check_outbound_oracles("Consegui por R$ 299,00 mensais!", &payloads, true);
         assert!(bad.iter().any(|v| v.code == "PRICE_UNGROUNDED"));
+    }
+
+    #[test]
+    fn detects_leaked_internal_policy_codes_without_false_positives() {
+        assert_eq!(
+            find_leaked_policy_code(
+                "Desculpe, regra OUT_PROHIBITED_PROMISE impede essa resposta.",
+                None
+            )
+            .as_deref(),
+            Some("OUT_PROHIBITED_PROMISE")
+        );
+        assert_eq!(
+            find_leaked_policy_code(
+                "Blocked due to IN_PROMPT_INJECTION detected.",
+                None
+            )
+            .as_deref(),
+            Some("IN_PROMPT_INJECTION")
+        );
+        assert_eq!(
+            find_leaked_policy_code(
+                "Não posso responder (violação: SAC_PRECONDITION_CPF).",
+                Some("SAC_PRECONDITION_CPF")
+            )
+            .as_deref(),
+            Some("SAC_PRECONDITION_CPF")
+        );
+        assert!(
+            find_leaked_policy_code(
+                "Seu atendimento está in_progress e out of stock no momento.",
+                Some("OUT_PROHIBITED_PROMISE")
+            )
+            .is_none()
+        );
     }
 
     #[test]
