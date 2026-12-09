@@ -1,0 +1,27 @@
+[package]
+name = "alex-rth-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Virtual-clock RTH simulator, production rth_core lock-free primitives, and RT zero-alloc smoke harness (0 B Core bloat)"
+
+[[bin]]
+name = "alex-rth-sim"
+path = "src/main.rs"
+
+[dependencies]
+rtrb = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

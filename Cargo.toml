@@ -17,6 +17,7 @@ members = [
     "plugins/vault",
     "plugins/tools-js",
     "plugins/plugin-creator",
+    "plugins/rth-sim",
 ]
 resolver = "3"
 
