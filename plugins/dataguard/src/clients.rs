@@ -915,6 +915,18 @@ fn collect_verified_spans(
     (detections, unmatched_categories)
 }
 
+/// Parse the first complete JSON value starting at byte 0 of `trimmed`, tolerating trailing
+/// commentary emitted by an LLM after the closing `}` / `]` while still failing closed on
+/// truncated/malformed JSON or empty input.
+fn parse_leading_json<T: serde::de::DeserializeOwned>(trimmed: &str) -> Result<T> {
+    let mut stream = serde_json::Deserializer::from_str(trimmed).into_iter::<T>();
+    match stream.next() {
+        Some(Ok(val)) => Ok(val),
+        Some(Err(e)) => Err(anyhow::Error::from(e)),
+        None => bail!("empty JSON payload"),
+    }
+}
+
 /// Parse structured System-1 text or JSON output cleanly for `extract`, `decide`, `write`, `rewrite`.
 ///
 /// When `has_images == true` and an `Extract` model flags allowed PII categories that do NOT appear
@@ -944,7 +956,7 @@ pub fn parse_block_text_output(
 
             // 1. Typed JSON object envelope: `{"verdict": "MASK"|"BLOCK"|"ESCALATE"|"OK", "spans": [...]}`
             if trimmed.starts_with('{') {
-                let env: JsonExtractEnvelope = serde_json::from_str(trimmed)
+                let env: JsonExtractEnvelope = parse_leading_json(trimmed)
                     .context("invalid JSON extract payload from System-1 extract block")?;
                 let mut action = env
                     .verdict
@@ -975,7 +987,7 @@ pub fn parse_block_text_output(
 
             // 2. Typed JSON span array: `[{"type"|"label": ..., "text": ..., "start"?: ..., "end"?: ...}]`
             if trimmed.starts_with('[') {
-                let spans: Vec<JsonExtractSpan> = serde_json::from_str(trimmed)
+                let spans: Vec<JsonExtractSpan> = parse_leading_json(trimmed)
                     .context("invalid JSON span array from System-1 extract block")?;
                 let (detections, unmatched_cats) =
                     collect_verified_spans(spans, source_text, allowed_guard, label_map);
@@ -1093,7 +1105,7 @@ pub fn parse_block_text_output(
                     #[serde(default)]
                     smart_hint: Option<String>,
                 }
-                let d: JsonDecision = serde_json::from_str(trimmed)
+                let d: JsonDecision = parse_leading_json(trimmed)
                     .context("invalid JSON decision payload from System-1 decide block")?;
                 let action = d
                     .action
@@ -2082,5 +2094,96 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(rw, BlockOutcome::Rewrite { rewritten: false, .. }));
+    }
+
+    #[test]
+    fn parses_leading_json_with_trailing_commentary_and_fails_closed_on_malformed() {
+        let guard: HashSet<String> = ["person_name"].into_iter().map(String::from).collect();
+
+        // 1. BlockKind::Decide valid JSON object followed by trailing model commentary
+        let decide_raw = "{\"action\":\"allow\",\"cards\":[\"sac-decree-13135\"],\"smart_hint\":\"answer directly\"}\n\nNote: customer message is compliant and needs no escalation.";
+        let out = parse_block_text_output(
+            BlockKind::Decide,
+            decide_raw,
+            "Quero consultar meu plano.",
+            &guard,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match out {
+            BlockOutcome::Decide {
+                action,
+                card_ids,
+                smart_hint,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Allow);
+                assert_eq!(card_ids, vec!["sac-decree-13135".to_string()]);
+                assert_eq!(smart_hint.as_deref(), Some("answer directly"));
+            }
+            other => panic!("expected Decide, got {other:?}"),
+        }
+
+        // 2. BlockKind::Extract JSON object & array followed by trailing commentary
+        let ext_obj = "{\"verdict\":\"MASK\",\"spans\":[{\"type\":\"person_name\",\"text\":\"Ana Silva\"}]} // trailing note";
+        let out_obj = parse_block_text_output(
+            BlockKind::Extract,
+            ext_obj,
+            "Sou Ana Silva.",
+            &guard,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match out_obj {
+            BlockOutcome::Extract { detections, .. } => {
+                assert_eq!(detections.len(), 1);
+                assert_eq!(detections[0].text, "Ana Silva");
+            }
+            other => panic!("expected Extract, got {other:?}"),
+        }
+
+        let ext_arr = "[{\"type\":\"person_name\",\"text\":\"Ana Silva\"}]\nDone scanning.";
+        let out_arr = parse_block_text_output(
+            BlockKind::Extract,
+            ext_arr,
+            "Sou Ana Silva.",
+            &guard,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match out_arr {
+            BlockOutcome::Extract { detections, .. } => {
+                assert_eq!(detections.len(), 1);
+                assert_eq!(detections[0].text, "Ana Silva");
+            }
+            other => panic!("expected Extract array, got {other:?}"),
+        }
+
+        // 3. Truncated / malformed JSON MUST still fail closed!
+        assert!(
+            parse_block_text_output(
+                BlockKind::Decide,
+                "{\"action\":\"allow\", \"reason\": \"unterminated",
+                "hi",
+                &guard,
+                &BTreeMap::new(),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_block_text_output(
+                BlockKind::Extract,
+                "[{\"type\":\"person_name\"",
+                "hi",
+                &guard,
+                &BTreeMap::new(),
+                false,
+            )
+            .is_err()
+        );
     }
 }
