@@ -415,6 +415,27 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
     Value::Array(tools)
 }
 
+fn build_voice_decision_payload(
+    cfg: &LiveVoiceConfig,
+    messages: Vec<Value>,
+    allow_delegation: bool,
+) -> Value {
+    json!({
+        "model": cfg.llm_model,
+        "messages": messages,
+        "tools": build_voice_tools(allow_delegation),
+        "tool_choice": "auto",
+        "temperature": 0.3,
+        "max_tokens": 384,
+        "stream": false,
+        // Keep voice routing fast (~150ms) and prevent <think> from exhausting
+        // max_tokens mid-<tool_call> on Qwen4/SGLang reasoning-capable routes.
+        "chat_template_kwargs": {
+            "enable_thinking": false,
+        },
+    })
+}
+
 async fn decide_voice_action(
     http: &reqwest::Client,
     cfg: &LiveVoiceConfig,
@@ -431,15 +452,7 @@ async fn decide_voice_action(
     messages.extend(history.iter().cloned());
 
     let url = format!("{}/chat/completions", cfg.llm_base_url.trim_end_matches('/'));
-    let payload = json!({
-        "model": cfg.llm_model,
-        "messages": messages,
-        "tools": build_voice_tools(allow_delegation),
-        "tool_choice": "auto",
-        "temperature": 0.3,
-        "max_tokens": 256,
-        "stream": false,
-    });
+    let payload = build_voice_decision_payload(cfg, messages, allow_delegation);
 
     let mut req = http
         .post(&url)
@@ -1445,5 +1458,29 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), srv).await;
+    }
+
+    #[test]
+    fn voice_decision_payload_disables_thinking_with_headroom() {
+        let cfg = LiveVoiceConfig {
+            llm_base_url: "http://127.0.0.1:8000/v1".into(),
+            llm_model: "alex".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: None,
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+        };
+        let payload = build_voice_decision_payload(
+            &cfg,
+            vec![json!({ "role": "user", "content": "Hello" })],
+            true,
+        );
+        assert_eq!(payload["max_tokens"], 384);
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["stream"], false);
     }
 }
