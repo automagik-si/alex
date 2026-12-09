@@ -1,19 +1,20 @@
 //! `alex-vault` CLI & Alex Plugin binary (0 B added to `alex` Core).
 
 use alex_vault::crypto::{
-    KdfParams, RecipientPublicKey, SUITE_V1, generate_hybrid_kem_keypair,
-    generate_strong_passphrase, run_pqc_self_test,
+    HybridKemSecretBundle, HybridKemSecretKey, KdfParams, RecipientPublicKey, SUITE_V1,
+    generate_hybrid_kem_keypair, generate_strong_passphrase, run_pqc_self_test,
 };
 use alex_vault::default_vault_dir;
 use alex_vault::detect;
 use alex_vault::store::{
-    RekeyPassphrase, ResolveOutcome, UnlockedVault, VaultOpenOptions,
-    ensure_path_outside_vault_dir, write_private_atomic,
+    BoxDecryptOptions, RekeyPassphrase, ResolveOutcome, TrustAnchor, UnlockedVault, VaultFile,
+    VaultOpenOptions, ensure_path_outside_vault_dir, generate_device_key_file,
+    load_device_key_file, write_private_atomic,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 fn main() -> Result<()> {
@@ -36,10 +37,10 @@ fn main() -> Result<()> {
                     "version": env!("CARGO_PKG_VERSION"),
                     "pqc_suite": SUITE_V1,
                     "subcommands": [
-                        "keygen-passphrase", "verify-pqc", "init", "status", "trust-anchor",
-                        "set", "import-env", "list", "capture", "scrub",
+                        "keygen-passphrase", "keygen-device-key", "verify-pqc", "init", "status",
+                        "trust-anchor", "set", "import-env", "list", "capture", "scrub",
                         "resolve", "approve", "keygen-recipient", "add-recipient",
-                        "remove-recipient", "rekey", "audit-verify"
+                        "remove-recipient", "decrypt-recipient", "rekey", "audit-verify"
                     ],
                     "description": "Sovereign Post-Quantum secret vault & agent broker (alex-pqc-v1: FIPS 203 ML-KEM-1024 + X25519 SP 800-56C, FIPS 204 ML-DSA-87 + FIPS 205 SLH-DSA-SHAKE-256f, AES-256-GCM-SIV Merkle manifest)"
                 }))?
@@ -51,6 +52,7 @@ fn main() -> Result<()> {
             println!("{}", p.as_str());
             Ok(())
         }
+        Some("keygen-device-key") => cmd_keygen_device_key(&args[1..]),
         Some("verify-pqc") => {
             let report = run_pqc_self_test()?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -80,6 +82,7 @@ fn main() -> Result<()> {
         Some("keygen-recipient") => cmd_keygen_recipient(&args[1..]),
         Some("add-recipient") => cmd_add_recipient(&args[1..]),
         Some("remove-recipient") => cmd_remove_recipient(&args[1..]),
+        Some("decrypt-recipient") => cmd_decrypt_recipient(&args[1..]),
         Some("rekey") => cmd_rekey(&args[1..]),
         Some("audit-verify") => cmd_audit_verify(&args[1..]),
         Some(other) => bail!("unknown `alex-vault` subcommand `{other}` (run `alex-vault --help`)"),
@@ -91,6 +94,8 @@ fn print_help() {
         "alex-vault {} — Sovereign Post-Quantum Secret Vault (suite: {SUITE_V1})\n\n\
          USAGE:\n  \
            alex-vault keygen-passphrase                                       Generate unbiased ~184-bit OsRng passphrase\n  \
+           alex-vault keygen-device-key --out PATH [--vault-dir DIR] [--force]\n  \
+                                                                              Generate 32-byte OsRng device key atomically (0600, never printed)\n  \
            alex-vault verify-pqc                                              Run live FIPS 203/204/205/197/202 + SP 800-56C self-test\n  \
            alex-vault init [--dir PATH] --out-passphrase-file PATH [--fast-kdf]\n  \
                                                                               Init new PQ vault (generates ~184-bit passphrase to 0600 file;\n  \
@@ -107,16 +112,18 @@ fn print_help() {
            alex-vault keygen-recipient <LABEL> [--out-pub P] [--out-sec P]    Generate box Hybrid KEM identity (groups granted by owner)\n  \
            alex-vault add-recipient <PUBKEY_JSON> --groups <g1,g2>            Owner-grant least-privilege groups to recipient (no `*`)\n  \
            alex-vault remove-recipient <KEY_ID>                               Remove recipient from future writes (run `rekey` to revoke DEKs)\n  \
+           alex-vault decrypt-recipient <ref> --pub-key P --sec-key P --trust-anchor P [--box-state-file P]\n  \
+                                                                              Box-side PQ decapsulation with persistent monotonic counter state (S6)\n  \
            alex-vault rekey --out-passphrase-file PATH [--keep-passphrase] [--keep-signing-keys]\n  \
                                                                               Rotate KEM, signing keys, passphrase (0600 file) & readable DEKs (L3/B5)\n  \
            alex-vault audit-verify [--checkpoint]                             Verify SHA3-512 + ML-DSA-87 chain across signing rotations\n\n\
          AUTH & ROLLBACK ANCHOR:\n  \
            Passphrase: $ALEX_VAULT_PASSPHRASE or --passphrase-file <PATH>.\n  \
-           External device factor (non-file static secret >= 16 bytes, e.g. from OS keychain,\n  \
-           hardware token hmac-secret helper, or TPM-unsealed key — required for user-chosen passphrases):\n  \
+           External device factor (non-file static secret >= 16 bytes, MUST reside outside vault dir — S5;\n  \
+           required for user-chosen passphrases):\n  \
              $ALEX_VAULT_DEVICE_KEY or --device-key-file <PATH>.\n  \
-           External rollback anchor (stored outside vault dir; fails closed if missing):\n  \
-             --counter-anchor-file <PATH> / $ALEX_VAULT_COUNTER_ANCHOR (disaster recovery: --accept-missing-anchor).",
+           External rollback anchor (stored outside vault dir; fails closed if missing or env unset — B4/S4):\n  \
+             --counter-anchor-file / --anchor-file <PATH> / $ALEX_VAULT_COUNTER_ANCHOR (disaster recovery: --accept-missing-anchor).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -138,7 +145,9 @@ fn resolve_dir(args: &[String]) -> PathBuf {
 }
 
 fn resolve_anchor_override(args: &[String]) -> Option<PathBuf> {
-    if let Some(p) = flag_val(args, "--counter-anchor-file") {
+    if let Some(p) = flag_val(args, "--counter-anchor-file")
+        .or_else(|| flag_val(args, "--anchor-file"))
+    {
         return Some(PathBuf::from(p));
     }
     std::env::var("ALEX_VAULT_COUNTER_ANCHOR")
@@ -178,13 +187,11 @@ fn read_passphrase(args: &[String]) -> Result<Zeroizing<String>> {
     )
 }
 
-fn read_device_factor(args: &[String]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+fn read_device_factor(args: &[String], vault_dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if let Some(p) = flag_val(args, "--device-key-file") {
-        let b = std::fs::read(&p).with_context(|| format!("reading device key file {p}"))?;
-        if b.len() < 16 {
-            bail!("device key file {p} must be at least 16 bytes");
-        }
-        return Ok(Some(Zeroizing::new(b)));
+        // S5: Reject any device key path co-located inside (or equal to) the vault directory BEFORE opening/mutating!
+        let b = load_device_key_file(vault_dir, Path::new(&p))?;
+        return Ok(Some(b));
     }
     if let Ok(v) = std::env::var("ALEX_VAULT_DEVICE_KEY")
         && !v.is_empty()
@@ -208,8 +215,8 @@ fn read_stdin_or_arg(args: &[String]) -> Result<String> {
 
 fn open_vault(args: &[String]) -> Result<UnlockedVault> {
     let dir = resolve_dir(args);
+    let df = read_device_factor(args, &dir)?;
     let pass = read_passphrase(args)?;
-    let df = read_device_factor(args)?;
     let opts = resolve_open_options(args);
     Ok(UnlockedVault::open_with_options(
         &dir,
@@ -219,10 +226,34 @@ fn open_vault(args: &[String]) -> Result<UnlockedVault> {
     )?)
 }
 
+fn cmd_keygen_device_key(args: &[String]) -> Result<()> {
+    let out_path = flag_val(args, "--out")
+        .context("usage: alex-vault keygen-device-key --out <PATH> [--vault-dir <DIR>] [--force]")?;
+    let vault_dir = flag_val(args, "--vault-dir")
+        .or_else(|| flag_val(args, "--dir"))
+        .map(PathBuf::from);
+    let force = has_flag(args, "--force");
+
+    // S7: Generates 32 OsRng bytes into Zeroizing buffer, writes atomically (0600),
+    // refuses overwrite without --force, refuses placement inside --vault-dir,
+    // and NEVER prints raw key bytes (or encodings thereof) to stdout/stderr!
+    generate_device_key_file(Path::new(&out_path), vault_dir.as_deref(), force)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "generated": true,
+            "path": out_path,
+            "bytes": 32,
+            "mode": "0600"
+        }))?
+    );
+    Ok(())
+}
+
 fn cmd_init(args: &[String]) -> Result<()> {
     let dir = resolve_dir(args);
+    let df = read_device_factor(args, &dir)?;
     let user_pass = read_passphrase_opt(args)?;
-    let df = read_device_factor(args)?;
     let calibrate = !has_flag(args, "--fast-kdf");
     let anchor_override = resolve_anchor_override(args);
 
@@ -527,10 +558,76 @@ fn cmd_remove_recipient(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_decrypt_recipient(args: &[String]) -> Result<()> {
+    let reference = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .context("usage: alex-vault decrypt-recipient <ref> --pub-key <PATH> --sec-key <PATH> --trust-anchor <PATH> [--vault-file <PATH> | --dir <DIR>] [--box-state-file <PATH>]")?;
+    let pub_path = flag_val(args, "--pub-key").context("--pub-key <PATH> is required")?;
+    let sec_path = flag_val(args, "--sec-key").context("--sec-key <PATH> is required")?;
+    let anchor_path =
+        flag_val(args, "--trust-anchor").context("--trust-anchor <PATH> is required")?;
+
+    let vault_file_path = if let Some(vf) = flag_val(args, "--vault-file") {
+        PathBuf::from(vf)
+    } else {
+        UnlockedVault::vault_path(&resolve_dir(args))
+    };
+    let vault_dir_guard = flag_val(args, "--dir")
+        .map(PathBuf::from)
+        .or_else(|| {
+            vault_file_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+    let state_file = flag_val(args, "--box-state-file")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("ALEX_VAULT_BOX_STATE_FILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        });
+
+    let file: VaultFile = serde_json::from_str(
+        &std::fs::read_to_string(&vault_file_path)
+            .with_context(|| format!("reading vault file {}", vault_file_path.display()))?,
+    )?;
+    let recipient_pub: RecipientPublicKey = serde_json::from_str(
+        &std::fs::read_to_string(&pub_path)
+            .with_context(|| format!("reading recipient public key {pub_path}"))?,
+    )?;
+    let sec_raw = Zeroizing::new(
+        std::fs::read_to_string(&sec_path)
+            .with_context(|| format!("reading recipient secret key {sec_path}"))?,
+    );
+    let sec_bundle: HybridKemSecretBundle = serde_json::from_str(&sec_raw)?;
+    let recipient_sec = HybridKemSecretKey::from_bundle(&sec_bundle)?;
+    let anchor: TrustAnchor = serde_json::from_str(
+        &std::fs::read_to_string(&anchor_path)
+            .with_context(|| format!("reading trust anchor {anchor_path}"))?,
+    )?;
+
+    let plaintext = UnlockedVault::decrypt_as_recipient_with_options(
+        &file,
+        reference,
+        &recipient_pub,
+        &recipient_sec,
+        &anchor,
+        BoxDecryptOptions {
+            state_file,
+            vault_dir: vault_dir_guard,
+        },
+    )?;
+    println!("{}", plaintext.as_str());
+    Ok(())
+}
+
 fn cmd_rekey(args: &[String]) -> Result<()> {
     let dir = resolve_dir(args);
+    let old_df = read_device_factor(args, &dir)?;
     let old_pass = read_passphrase(args)?;
-    let old_df = read_device_factor(args)?;
     let opts = resolve_open_options(args);
 
     let keep_pass = has_flag(args, "--keep-passphrase");
@@ -567,11 +664,9 @@ fn cmd_rekey(args: &[String]) -> Result<()> {
     let new_df = if has_flag(args, "--clear-device-factor") {
         None
     } else if let Some(p) = flag_val(args, "--new-device-key-file") {
-        let b = std::fs::read(&p).with_context(|| format!("reading new device key file {p}"))?;
-        if b.len() < 16 {
-            bail!("new device key file {p} must be at least 16 bytes");
-        }
-        Some(Zeroizing::new(b))
+        // S5: Reject new device key co-located inside (or equal to) the vault directory BEFORE mutating!
+        let b = load_device_key_file(&dir, Path::new(&p))?;
+        Some(b)
     } else {
         old_df.clone()
     };

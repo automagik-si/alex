@@ -56,6 +56,7 @@ use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VAULT_SCHEMA: &str = "alex.vault.pq.v1";
+pub const BOX_STATE_SCHEMA: &str = "alex.vault.box-state.v1";
 pub const MAX_RECIPIENTS: usize = 1024;
 pub const MAX_WRAPPED_DEKS: usize = 1024;
 
@@ -113,6 +114,43 @@ pub struct VaultOpenOptions {
     pub counter_anchor_path: Option<PathBuf>,
     /// Explicit disaster-recovery opt-in (`--accept-missing-anchor`). Fails closed when `false`.
     pub accept_missing_anchor: bool,
+}
+
+/// Persistent per-`vault_id` highest-observed counter state for recipient boxes (S6).
+/// Closes the stale-`TrustAnchor` replay window across post-rekey TTLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxCounterState {
+    pub schema: String,
+    pub counters: BTreeMap<String, u64>,
+}
+
+impl Default for BoxCounterState {
+    fn default() -> Self {
+        Self {
+            schema: BOX_STATE_SCHEMA.to_string(),
+            counters: BTreeMap::new(),
+        }
+    }
+}
+
+/// Options controlling persistent per-`vault_id` monotonic counter enforcement for boxes (S6).
+#[derive(Debug, Clone, Default)]
+pub struct BoxDecryptOptions {
+    /// Explicit persistent box state file (`--box-state-file <PATH>`).
+    /// When `None`, resolves `$XDG_STATE_HOME/alex-vault-box-state/<vault_id>.json` or
+    /// `$HOME/.local/state/alex-vault-box-state/<vault_id>.json` (failing closed if unset — S4/S6).
+    pub state_file: Option<PathBuf>,
+    /// Optional vault directory to reject co-locating box state inside the vault dir (S6).
+    pub vault_dir: Option<PathBuf>,
+}
+
+impl BoxDecryptOptions {
+    pub fn with_state_file(path: impl Into<PathBuf>) -> Self {
+        Self {
+            state_file: Some(path.into()),
+            vault_dir: None,
+        }
+    }
 }
 
 /// Passphrase selection mode for `rekey` (B3 + B5).
@@ -307,23 +345,54 @@ impl UnlockedVault {
         dir.join("receipts.jsonl")
     }
 
-    /// Default external rollback counter anchor path, stored **outside** the vault directory (B4).
+    /// Default external rollback counter anchor path, stored **outside** the vault directory (B4/S4).
     /// Resolves to `$XDG_STATE_HOME/alex-vault-anchors/<vault_id>.counter` or
     /// `$HOME/.local/state/alex-vault-anchors/<vault_id>.counter`.
-    pub fn default_counter_anchor_path(vault_id: &str) -> PathBuf {
-        let base = std::env::var("XDG_STATE_HOME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|h| PathBuf::from(h).join(".local").join("state"))
-            })
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("alex-vault-anchors")
-            .join(format!("{vault_id}.counter"))
+    /// Fails closed (NO `temp_dir()` fallback!) when neither env var is set (S4).
+    pub fn default_counter_anchor_path(vault_id: &str) -> Result<PathBuf, VaultError> {
+        let xdg = std::env::var("XDG_STATE_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        Self::resolve_default_counter_anchor_path(vault_id, xdg.as_deref(), home.as_deref())
+    }
+
+    /// Pure env-injected resolver for the external monotonic counter anchor path (S4).
+    pub fn resolve_default_counter_anchor_path(
+        vault_id: &str,
+        xdg_state_home: Option<&str>,
+        home: Option<&str>,
+    ) -> Result<PathBuf, VaultError> {
+        validate_vault_id(vault_id)?;
+        let base = resolve_state_base_dir(
+            xdg_state_home,
+            home,
+            "--anchor-file / --counter-anchor-file <PATH>",
+        )?;
+        Ok(base
+            .join("alex-vault-anchors")
+            .join(format!("{vault_id}.counter")))
+    }
+
+    /// Default persistent recipient-box monotonic counter state path (S6/S4).
+    /// Resolves to `$XDG_STATE_HOME/alex-vault-box-state/<vault_id>.json` or
+    /// `$HOME/.local/state/alex-vault-box-state/<vault_id>.json`.
+    /// Fails closed (NO `temp_dir()` fallback!) when neither env var is set.
+    pub fn default_box_state_path(vault_id: &str) -> Result<PathBuf, VaultError> {
+        let xdg = std::env::var("XDG_STATE_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        Self::resolve_default_box_state_path(vault_id, xdg.as_deref(), home.as_deref())
+    }
+
+    /// Pure env-injected resolver for recipient-box monotonic counter state path (S6/S4).
+    pub fn resolve_default_box_state_path(
+        vault_id: &str,
+        xdg_state_home: Option<&str>,
+        home: Option<&str>,
+    ) -> Result<PathBuf, VaultError> {
+        validate_vault_id(vault_id)?;
+        let base = resolve_state_base_dir(xdg_state_home, home, "--box-state-file <PATH>")?;
+        Ok(base
+            .join("alex-vault-box-state")
+            .join(format!("{vault_id}.json")))
     }
 
     /// Initialize a brand-new sovereign Post-Quantum vault with an auto-generated unbiased ~184-bit
@@ -376,11 +445,14 @@ impl UnlockedVault {
         if vpath.exists() {
             return Err(VaultError::AlreadyExists(vpath.display().to_string()));
         }
-        ensure_private_dir(dir)?;
 
         let vault_id = format!("avq_{}", hex_lower(&random_bytes_32()[..12]));
-        let anchor_path = counter_anchor_override
-            .unwrap_or_else(|| Self::default_counter_anchor_path(&vault_id));
+        let anchor_path = match counter_anchor_override {
+            Some(p) => p,
+            None => Self::default_counter_anchor_path(&vault_id)?,
+        };
+        ensure_anchor_outside_vault_dir(dir, &anchor_path)?;
+        ensure_private_dir(dir)?;
         ensure_anchor_outside_vault_dir(dir, &anchor_path)?;
 
         let kdf = if calibrate_kdf {
@@ -494,9 +566,10 @@ impl UnlockedVault {
             serde_json::from_str(&raw).map_err(|e| VaultError::Format(e.to_string()))?;
         validate_vault_id(&file.vault_id)?;
 
-        let anchor_path = options
-            .counter_anchor_path
-            .unwrap_or_else(|| Self::default_counter_anchor_path(&file.vault_id));
+        let anchor_path = match options.counter_anchor_path {
+            Some(p) => p,
+            None => Self::default_counter_anchor_path(&file.vault_id)?,
+        };
         ensure_anchor_outside_vault_dir(dir, &anchor_path)?;
 
         let anchored_counter = read_counter_anchor(&anchor_path)?;
@@ -572,6 +645,19 @@ impl UnlockedVault {
         let pepper_arr: [u8; 32] = pepper_raw
             .try_into()
             .map_err(|_| CryptoError::Encoding("invalid pepper length".into()))?;
+
+        // S3: Recover or discard any write-ahead staged signing-key rotation receipt from an
+        // interrupted `rekey` BEFORE appending any new receipts!
+        match audit::recover_pending_rotation(
+            &Self::receipts_path(dir),
+            &file.genesis_signing_pks,
+            &file.signing_pks,
+        ) {
+            Ok(_) => {}
+            // Keep tampered/unverifiable staged files intact so `verify_audit()` reports them.
+            Err(CryptoError::Verify(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
 
         // Re-establish or advance external anchor ONLY AFTER owner authentication succeeds!
         if anchored_counter.is_none() && options.accept_missing_anchor {
@@ -1040,6 +1126,13 @@ impl UnlockedVault {
     ) -> Result<(RekeyReport, Option<Zeroizing<String>>), VaultError> {
         new_kdf.validate()?;
 
+        // S3: Ensure any prior staged signing rotation is finalized or discarded before staging anew.
+        audit::recover_pending_rotation(
+            &Self::receipts_path(&self.dir),
+            &self.file.genesis_signing_pks,
+            &self.file.signing_pks,
+        )?;
+
         let (effective_pass, generated_out, rotated_passphrase): (
             Zeroizing<String>,
             Option<Zeroizing<String>>,
@@ -1175,17 +1268,28 @@ impl UnlockedVault {
         self.file.salt_b64 = B64.encode(new_salt.as_ref());
         self.file.device_factor_bound = new_device_factor.is_some();
         self.file.master_identity_box = aead_seal(&new_kek, &master_aad, &payload_bytes)?;
-        self.commit_manifest()?;
 
-        // B5: Emit `vault.signing.rotate` signed by the OLD key BEFORE old_signing_sk drops & zeroizes!
-        if let Some(old_sk) = old_signing_sk {
-            audit::append_signing_rotation(
+        // S3: Write-ahead stage `vault.signing.rotate` signed by the OLD key BEFORE committing
+        // the rotated manifest so a crash at any point recovers cleanly without losing `old_sk`!
+        let staged_rotation = if let Some(ref old_sk) = old_signing_sk {
+            Some(audit::stage_signing_rotation(
                 &Self::receipts_path(&self.dir),
-                &old_sk,
+                old_sk,
                 &self.file.vault_id,
                 &self.file.signing_pks,
-            )?;
+            )?)
+        } else {
+            None
+        };
+
+        self.commit_manifest()?;
+
+        // S3/B5: Finalize staged rotation receipt into `receipts.jsonl` (`fsync`) and remove WAL
+        // before dropping & zeroizing `old_signing_sk`!
+        if let Some(staged) = staged_rotation {
+            audit::finalize_staged_rotation(&Self::receipts_path(&self.dir), &staged)?;
         }
+        drop(old_signing_sk);
 
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
@@ -1233,8 +1337,9 @@ impl UnlockedVault {
 
     /// Decapsulate an entry using an authorized recipient's Hybrid `ML-KEM-1024 + X25519` keypair
     /// (e.g. inside an Arca Living Box after `ready`, never inside a class snapshot — L4!).
-    /// Requires a provisioned `TrustAnchor { vault_id, signing_pks_hash, min_counter }` (B1 + B4),
-    /// rejecting untrusted signing keys, vault IDs, or rolled-back counters BEFORE decryption!
+    /// Requires a provisioned `TrustAnchor { vault_id, signing_pks_hash, min_counter }` (B1 + B4)
+    /// AND enforces persistent per-`vault_id` highest-observed counter state (S6) via
+    /// `default_box_state_path`.
     pub fn decrypt_as_recipient(
         file: &VaultFile,
         reference: &str,
@@ -1242,11 +1347,33 @@ impl UnlockedVault {
         recipient_sec: &HybridKemSecretKey,
         anchor: &TrustAnchor,
     ) -> Result<Zeroizing<String>, VaultError> {
+        Self::decrypt_as_recipient_with_options(
+            file,
+            reference,
+            recipient_pub,
+            recipient_sec,
+            anchor,
+            BoxDecryptOptions::default(),
+        )
+    }
+
+    /// Decapsulate an entry as a recipient with explicit persistent monotonic counter state options (S6).
+    /// Fails closed if `file.counter < max(anchor.min_counter, highest_observed_counter)` even when
+    /// `TrustAnchor.min_counter` was stale across a post-rekey TTL!
+    pub fn decrypt_as_recipient_with_options(
+        file: &VaultFile,
+        reference: &str,
+        recipient_pub: &RecipientPublicKey,
+        recipient_sec: &HybridKemSecretKey,
+        anchor: &TrustAnchor,
+        options: BoxDecryptOptions,
+    ) -> Result<Zeroizing<String>, VaultError> {
         if anchor.min_counter < 1 {
             return Err(VaultError::TrustAnchorMismatch(
                 "trust anchor min_counter must be >= 1".into(),
             ));
         }
+        validate_vault_id(&file.vault_id)?;
         if file.vault_id != anchor.vault_id {
             return Err(VaultError::TrustAnchorMismatch(format!(
                 "vault_id mismatch (expected {}, got {})",
@@ -1261,7 +1388,29 @@ impl UnlockedVault {
             )));
         }
 
-        verify_vault_file_integrity(file, Some(anchor.min_counter))?;
+        let state_path = match options.state_file {
+            Some(p) => p,
+            None => Self::default_box_state_path(&file.vault_id)?,
+        };
+        if let Some(ref vdir) = options.vault_dir {
+            ensure_path_outside_vault_dir(vdir, &state_path, "box state file (S6)")?;
+        }
+        let mut box_state = read_box_counter_state(&state_path)?;
+        let observed = box_state.counters.get(&file.vault_id).copied();
+        let effective_min = match observed {
+            Some(obs) => anchor.min_counter.max(obs),
+            None => anchor.min_counter,
+        };
+
+        verify_vault_file_integrity(file, Some(effective_min))?;
+
+        // S6: Once the owner-signed manifest matching `TrustAnchor` is cryptographically verified,
+        // durably latch the highest observed counter BEFORE releasing plaintext!
+        if observed.is_none_or(|obs| file.counter > obs) {
+            box_state.counters.insert(file.vault_id.clone(), file.counter);
+            write_box_counter_state(&state_path, &box_state)?;
+        }
+
         recipient_pub.validate_components_and_key_id()?;
 
         let entry = file
@@ -1475,6 +1624,8 @@ pub fn verify_vault_file_integrity(
     if file.counter < 1 {
         return Err(VaultError::Format("vault counter must be >= 1".into()));
     }
+    // S2: Enforce Argon2id DoS bounds BEFORE signature verification or KDF execution!
+    file.kdf.validate()?;
     // N1: Enforce explicit structural caps BEFORE canonical framing (zero panic on untrusted JSON!).
     if file.recipients.len() > MAX_RECIPIENTS {
         return Err(VaultError::Format(format!(
@@ -1700,22 +1851,115 @@ fn validate_vault_id(vault_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Verify `target_path` resides outside `vault_dir` (lexical + canonical parent check).
+fn resolve_state_base_dir(
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+    flag_hint: &str,
+) -> Result<PathBuf, VaultError> {
+    xdg_state_home
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("state"))
+        })
+        .ok_or_else(|| {
+            VaultError::InvalidRef(format!(
+                "cannot resolve external state directory: neither XDG_STATE_HOME nor HOME is set (refusing temp_dir fallback — S4); pass {flag_hint} or set XDG_STATE_HOME / HOME"
+            ))
+        })
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve `path` as completely as possible for vault-dir containment checks (S5):
+/// canonicalizes the path itself or its deepest existing ancestor, follows dangling leaf symlinks
+/// (bounded to 16 hops), and normalizes trailing `.` / `..` components.
+fn resolve_for_containment_check(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    for _ in 0..16 {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return canon;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&current)
+            && meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::read_link(&current)
+        {
+            current = if target.is_absolute() {
+                target
+            } else {
+                current
+                    .parent()
+                    .map(|p| p.join(&target))
+                    .unwrap_or(target)
+            };
+            continue;
+        }
+        break;
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = current.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return normalize_lexical(&full);
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return normalize_lexical(&current),
+        }
+    }
+}
+
+/// Verify `target_path` resides strictly outside `vault_dir` (not equal to, not inside, and not
+/// reachable via nested subdirs or symlinks into `vault_dir` — B4 / S1 / S5 / S6 / S7).
 pub fn ensure_path_outside_vault_dir(
     vault_dir: &Path,
     target_path: &Path,
     label: &str,
 ) -> Result<(), VaultError> {
+    if target_path.as_os_str().is_empty() {
+        return Err(VaultError::InvalidRef(format!("{label} path must not be empty")));
+    }
     if target_path.starts_with(vault_dir) {
         return Err(VaultError::InvalidRef(format!(
             "{label} path must reside outside the vault directory"
         )));
     }
-    if let (Ok(canon_vault), Some(target_parent)) =
-        (std::fs::canonicalize(vault_dir), target_path.parent())
-        && let Ok(canon_parent) = std::fs::canonicalize(target_parent)
-        && canon_parent.starts_with(&canon_vault)
-    {
+    let resolved_vault = resolve_for_containment_check(vault_dir);
+    let resolved_target = resolve_for_containment_check(target_path);
+    if resolved_target.starts_with(&resolved_vault) {
         return Err(VaultError::InvalidRef(format!(
             "{label} path must reside outside the vault directory"
         )));
@@ -1723,8 +1967,117 @@ pub fn ensure_path_outside_vault_dir(
     Ok(())
 }
 
+/// Load a non-file device factor after enforcing S5 placement strictly outside `vault_dir`.
+pub fn load_device_key_file(
+    vault_dir: &Path,
+    key_path: &Path,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    ensure_path_outside_vault_dir(vault_dir, key_path, "device key file (S5)")?;
+    let bytes = Zeroizing::new(std::fs::read(key_path).map_err(|e| {
+        VaultError::Io(format!("reading device key file {}: {e}", key_path.display()))
+    })?);
+    if bytes.len() < 16 {
+        return Err(VaultError::InvalidRef(format!(
+            "device key file {} must be at least 16 bytes",
+            key_path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Generate a 32-byte cryptographic device factor from `OsRng` and persist it atomically (`0o600`)
+/// using a `Zeroizing` buffer (S7). NEVER prints or returns raw key bytes.
+///
+/// - Rejects placement inside (or equal to) `vault_dir` when `vault_dir` is provided (S5/S7).
+/// - Refuses to overwrite an existing file or symlink unless `force == true`.
+pub fn generate_device_key_file(
+    out_path: &Path,
+    vault_dir: Option<&Path>,
+    force: bool,
+) -> Result<(), VaultError> {
+    if let Some(vdir) = vault_dir {
+        ensure_path_outside_vault_dir(vdir, out_path, "device key output file (S7)")?;
+    }
+    if !force && std::fs::symlink_metadata(out_path).is_ok() {
+        return Err(VaultError::AlreadyExists(format!(
+            "{} (pass --force to overwrite)",
+            out_path.display()
+        )));
+    }
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir(parent)?;
+    }
+    let key = random_bytes_32();
+    if force {
+        write_private_atomic(out_path, key.as_ref())
+    } else {
+        write_private_atomic_no_overwrite(out_path, key.as_ref())
+    }
+}
+
 fn ensure_anchor_outside_vault_dir(vault_dir: &Path, anchor_path: &Path) -> Result<(), VaultError> {
     ensure_path_outside_vault_dir(vault_dir, anchor_path, "counter anchor (B4)")
+}
+
+/// Read persistent per-`vault_id` box monotonic counter state (S6).
+/// Returns an empty state ONLY when the file does not exist (`NotFound`); malformed/corrupted files fail closed!
+pub fn read_box_counter_state(state_path: &Path) -> Result<BoxCounterState, VaultError> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = match opts.open(state_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BoxCounterState::default()),
+        Err(e) => {
+            return Err(VaultError::Io(format!(
+                "reading box state {}: {e}",
+                state_path.display()
+            )));
+        }
+    };
+    let mut raw = String::new();
+    f.read_to_string(&mut raw).map_err(|e| {
+        VaultError::Io(format!(
+            "reading box state {}: {e}",
+            state_path.display()
+        ))
+    })?;
+    let state: BoxCounterState = serde_json::from_str(&raw).map_err(|_| {
+        VaultError::Format(format!(
+            "corrupted box counter state file at {}",
+            state_path.display()
+        ))
+    })?;
+    if state.schema != BOX_STATE_SCHEMA {
+        return Err(VaultError::Format(format!(
+            "unsupported box counter state schema `{}` at {}",
+            state.schema,
+            state_path.display()
+        )));
+    }
+    for (vid, &ctr) in &state.counters {
+        validate_vault_id(vid)?;
+        if ctr < 1 {
+            return Err(VaultError::Format(format!(
+                "invalid box counter state value 0 for vault `{vid}`"
+            )));
+        }
+    }
+    Ok(state)
+}
+
+fn write_box_counter_state(state_path: &Path, state: &BoxCounterState) -> Result<(), VaultError> {
+    if let Some(parent) = state_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| VaultError::Format(format!("serialize box state: {e}")))?;
+    write_private_atomic(state_path, &bytes)
 }
 
 /// Read the external monotonic counter anchor.
@@ -1828,6 +2181,51 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError>
     Ok(())
 }
 
+/// Atomic mode-0600 creation that refuses to overwrite any existing path or symlink (S7).
+fn write_private_atomic_no_overwrite(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| VaultError::Io("invalid target filename".into()))?;
+    let nonce = hex_lower(&random_bytes_32()[..8]);
+    let tmp_path = parent.join(format!(".{fname}.tmp.{nonce}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(e.to_string()));
+    }
+
+    let link_res = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(VaultError::AlreadyExists(
+            format!("{} (pass --force to overwrite)", path.display()),
+        )),
+        Err(e) => Err(VaultError::Io(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1909,24 +2307,28 @@ mod tests {
         let anchor_v1 = vault.trust_anchor();
         let disk_v1_str = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
         let disk_v1: VaultFile = serde_json::from_str(&disk_v1_str).unwrap();
+        let box_a_state = anchor_dir.join("box-a.state.json");
+        let old_owner_state = anchor_dir.join("old-owner.state.json");
 
         // Box A CAN decrypt group "alpha" with valid TrustAnchor and CANNOT decrypt group "beta"!
-        let dec_a = UnlockedVault::decrypt_as_recipient(
+        let dec_a = UnlockedVault::decrypt_as_recipient_with_options(
             &disk_v1,
             "vault:alpha/api_key",
             &box_a_pk,
             &box_a_sk,
             &anchor_v1,
+            BoxDecryptOptions::with_state_file(&box_a_state),
         )
         .unwrap();
         assert_eq!(dec_a.as_str(), "alpha_real_secret_9876");
         assert!(
-            UnlockedVault::decrypt_as_recipient(
+            UnlockedVault::decrypt_as_recipient_with_options(
                 &disk_v1,
                 "vault:beta/api_key",
                 &box_a_pk,
                 &box_a_sk,
                 &anchor_v1,
+                BoxDecryptOptions::with_state_file(&box_a_state),
             )
             .is_err(),
             "L5 violation: box A must not be able to decrypt group beta"
@@ -1944,7 +2346,14 @@ mod tests {
         slot.ciphertext = rogue_ct;
         assert!(
             matches!(
-                UnlockedVault::decrypt_as_recipient(&sub_file, "vault:alpha/api_key", &box_a_pk, &box_a_sk, &anchor_v1),
+                UnlockedVault::decrypt_as_recipient_with_options(
+                    &sub_file,
+                    "vault:alpha/api_key",
+                    &box_a_pk,
+                    &box_a_sk,
+                    &anchor_v1,
+                    BoxDecryptOptions::with_state_file(&box_a_state),
+                ),
                 Err(VaultError::EntriesRootMismatch)
             ),
             "L1 CRITICAL: credential substitution under same AAD MUST fail Merkle root check!"
@@ -1961,12 +2370,13 @@ mod tests {
         // L7 — Tampered schema in decrypt_as_recipient MUST fail closed!
         let mut bad_schema = disk_v1.clone();
         bad_schema.schema = "evil.schema.v0".into();
-        assert!(UnlockedVault::decrypt_as_recipient(
+        assert!(UnlockedVault::decrypt_as_recipient_with_options(
             &bad_schema,
             "vault:alpha/api_key",
             &box_a_pk,
             &box_a_sk,
             &anchor_v1,
+            BoxDecryptOptions::with_state_file(&box_a_state),
         )
         .is_err());
 
@@ -1989,14 +2399,21 @@ mod tests {
         let disk_v2: VaultFile =
             serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap()).unwrap();
         assert!(
-            UnlockedVault::decrypt_as_recipient(&disk_v2, "vault:alpha/api_key", &old_owner_pk, &old_owner_sk, &anchor_v2)
-                .is_err(),
+            UnlockedVault::decrypt_as_recipient_with_options(
+                &disk_v2,
+                "vault:alpha/api_key",
+                &old_owner_pk,
+                &old_owner_sk,
+                &anchor_v2,
+                BoxDecryptOptions::with_state_file(&old_owner_state),
+            )
+            .is_err(),
             "L3 CRITICAL: stolen old owner KEM key MUST NOT decrypt post-rekey entries!"
         );
 
         // B4 box path: TrustAnchor with newer min_counter rejects older signed snapshot!
         assert!(matches!(
-            UnlockedVault::decrypt_as_recipient(
+            UnlockedVault::decrypt_as_recipient_with_options(
                 &disk_v1,
                 "vault:alpha/api_key",
                 &box_a_pk,
@@ -2006,6 +2423,7 @@ mod tests {
                     signing_pks_hash: anchor_v1.signing_pks_hash.clone(),
                     min_counter: disk_v1.counter + 1,
                 },
+                BoxDecryptOptions::with_state_file(&box_a_state),
             ),
             Err(VaultError::RollbackDetected { .. })
         ));
@@ -2147,9 +2565,17 @@ mod tests {
             "B1 CRITICAL: owner open() MUST reject forged signing_pks with AEAD Decrypt error!"
         );
         // Box path MUST reject (TrustAnchor pins authentic signing_pks_hash)!
+        let box_state = anchor_dir.join("b1-box.state.json");
         assert!(
             matches!(
-                UnlockedVault::decrypt_as_recipient(&f, "vault:alpha/api_key", &box_pk, &box_sk, &legit_anchor),
+                UnlockedVault::decrypt_as_recipient_with_options(
+                    &f,
+                    "vault:alpha/api_key",
+                    &box_pk,
+                    &box_sk,
+                    &legit_anchor,
+                    BoxDecryptOptions::with_state_file(&box_state),
+                ),
                 Err(VaultError::TrustAnchorMismatch(_))
             ),
             "B1 CRITICAL: box decrypt_as_recipient MUST reject forged signing_pks!"
@@ -2450,5 +2876,547 @@ mod tests {
         assert_eq!(link_mode, 0o600);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test] // S2: Tampered manifest with extreme Argon2id params fails instantaneously (<50ms) BEFORE Argon2 runs!
+    fn s2_tampered_manifest_with_extreme_kdf_fails_instantaneously_before_argon2() {
+        use std::time::{Duration, Instant};
+        let dir = tmp_dir("s2");
+        let (anchor_dir, anchor_path) = tmp_anchor("s2");
+        let (v, pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        let orig = v.file.clone();
+        drop(v);
+
+        let vpath = UnlockedVault::vault_path(&dir);
+        let (apk, ask) = generate_pqc_signing_keypairs().unwrap();
+
+        let cases = [
+            ("memory_kib=u32::MAX", KdfParams { memory_kib: u32::MAX, ..KdfParams::floor() }),
+            ("iterations=1_000_000", KdfParams { iterations: 1_000_000, ..KdfParams::floor() }),
+            ("parallelism=1_000_000", KdfParams { parallelism: 1_000_000, ..KdfParams::floor() }),
+        ];
+
+        for (label, bad_kdf) in cases {
+            let mut tampered = orig.clone();
+            tampered.kdf = bad_kdf;
+            // Even if an attacker swaps signing_pks and re-signs the manifest validly, S2 MUST reject
+            // BEFORE Argon2id ever executes!
+            tampered.signing_pks = apk.clone();
+            tampered.manifest_sig =
+                sign_dual_pqc(&ask, SigDomain::Manifest, &manifest_signing_bytes(&tampered)).unwrap();
+            std::fs::write(&vpath, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+
+            let t0 = Instant::now();
+            let res = UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path));
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(res, Err(VaultError::Crypto(CryptoError::Kdf(_)))),
+                "S2 case `{label}` expected CryptoError::Kdf, got err={:?}",
+                res.err()
+            );
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "S2 case `{label}` took {elapsed:?}, expected instantaneous (<50ms) rejection before Argon2"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // S3: Crash right after manifest write (staged rotation WAL present) recovers cleanly!
+    fn s3_crash_after_manifest_write_with_staged_rotation_recovers_cleanly() {
+        let dir = tmp_dir("s3-after");
+        let (anchor_dir, anchor_path) = tmp_anchor("s3-after");
+        let (mut v, _pass1) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("app", "key", "secret_value_one", Some("app.internal"), "token", None)
+            .unwrap();
+
+        let receipts_path = UnlockedVault::receipts_path(&dir);
+        let pending_path = audit::pending_rotation_path(&receipts_path);
+        let pre_rekey_receipts = std::fs::read_to_string(&receipts_path).unwrap();
+        let genesis_pks = v.genesis_signing_public_keys().clone();
+
+        // Execute real rekey (K1 -> K2), then capture the signed `vault.signing.rotate` receipt.
+        let (_rep, pass2_opt) = v
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let pass2 = pass2_opt.unwrap();
+        let k2_pks = v.signing_public_keys().clone();
+        assert!(!pending_path.exists(), "clean rekey must unlink pending staging file");
+
+        let full_receipts = std::fs::read_to_string(&receipts_path).unwrap();
+        let rotate_line = full_receipts
+            .lines()
+            .find(|l| l.contains(audit::EVENT_SIGNING_ROTATE))
+            .expect("rekey must have emitted vault.signing.rotate")
+            .to_string();
+        drop(v);
+
+        // SIMULATE CRASH RIGHT AFTER `commit_manifest()` AND BEFORE `finalize_staged_rotation()`:
+        // - `vault.pq.json` on disk already has K2 (and no longer has K1 private key!)
+        // - `receipts.jsonl` only has pre-rekey lines (signed by K1)
+        // - `receipts.jsonl.rotate.pending` holds the staged rotation receipt signed by K1
+        std::fs::write(&receipts_path, &pre_rekey_receipts).unwrap();
+        write_private_atomic(&pending_path, rotate_line.as_bytes()).unwrap();
+
+        // 1. Even BEFORE `open`, `verify_chain` verifies the staged rotation seamlessly!
+        let pre_open_verify = audit::verify_chain(&receipts_path, &genesis_pks, &k2_pks);
+        assert!(
+            pre_open_verify.valid,
+            "verify_chain should verify staged rotation before open: {pre_open_verify:#?}"
+        );
+        assert_eq!(pre_open_verify.key_rotations, 1);
+
+        // 2. Opening the vault automatically recovers `receipts.jsonl` and deletes the staging file!
+        let mut reopened =
+            UnlockedVault::open_with_options(&dir, &pass2, None, opts_for(&anchor_path)).unwrap();
+        assert!(
+            !pending_path.exists(),
+            "open_with_options must finalize and remove staged rotation WAL"
+        );
+        let rep_after_open = reopened.verify_audit();
+        assert!(rep_after_open.valid, "recovered audit chain invalid: {rep_after_open:#?}");
+        assert_eq!(rep_after_open.key_rotations, 1);
+
+        // 3. Subsequent mutations signed by K2 chain cleanly onto the recovered rotation receipt!
+        reopened
+            .set("app", "key2", "secret_value_two", Some("app.internal"), "token", None)
+            .unwrap();
+        let rep_after_set = reopened.verify_audit();
+        assert!(rep_after_set.valid, "post-recovery append broke chain: {rep_after_set:#?}");
+        assert_eq!(rep_after_set.key_rotations, 1);
+        let cp = reopened.checkpoint_audit().unwrap();
+        audit::verify_checkpoint(&cp, reopened.signing_public_keys()).unwrap();
+
+        // 4. SIMULATE CRASH AFTER APPEND TO `receipts.jsonl` AND BEFORE UNLINKING PENDING FILE:
+        //    Verify idempotent recovery without duplicating the rotation line!
+        let lines_before = std::fs::read_to_string(&receipts_path).unwrap().lines().count();
+        write_private_atomic(&pending_path, rotate_line.as_bytes()).unwrap();
+        drop(reopened);
+        let reopened2 =
+            UnlockedVault::open_with_options(&dir, &pass2, None, opts_for(&anchor_path)).unwrap();
+        assert!(!pending_path.exists());
+        let lines_after = std::fs::read_to_string(&receipts_path).unwrap().lines().count();
+        assert_eq!(lines_before, lines_after, "recovery must not duplicate an already-appended receipt");
+        assert!(reopened2.verify_audit().valid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // S3: Crash BEFORE manifest write (staged rotation WAL present, manifest still on K1) discards stale WAL!
+    fn s3_crash_before_manifest_write_discards_uncommitted_staged_rotation() {
+        let dir = tmp_dir("s3-before");
+        let (anchor_dir, anchor_path) = tmp_anchor("s3-before");
+        let (mut v, pass1) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("app", "key", "secret_value_one", Some("app.internal"), "token", None)
+            .unwrap();
+
+        let receipts_path = UnlockedVault::receipts_path(&dir);
+        let pending_path = audit::pending_rotation_path(&receipts_path);
+        let k1_pks = v.signing_public_keys().clone();
+
+        // SIMULATE CRASH AFTER `stage_signing_rotation()` AND BEFORE `commit_manifest()`:
+        let (aborted_k2_pks, _aborted_k2_sks) = generate_pqc_signing_keypairs().unwrap();
+        audit::stage_signing_rotation(&receipts_path, &v.signing_sk, v.vault_id(), &aborted_k2_pks)
+            .unwrap();
+        assert!(pending_path.exists());
+        drop(v);
+
+        // 1. Before open, `verify_chain` still validates cleanly against K1 (uncommitted WAL ignored)!
+        let pre_open_verify = audit::verify_chain(&receipts_path, &k1_pks, &k1_pks);
+        assert!(pre_open_verify.valid, "uncommitted WAL broke verify_chain: {pre_open_verify:#?}");
+        assert_eq!(pre_open_verify.key_rotations, 0);
+
+        // 2. Opening with pass1 discards the stale uncommitted WAL cleanly!
+        let mut reopened =
+            UnlockedVault::open_with_options(&dir, &pass1, None, opts_for(&anchor_path)).unwrap();
+        assert!(!pending_path.exists(), "open must discard stale uncommitted staged rotation");
+        assert!(reopened.verify_audit().valid);
+        assert_eq!(reopened.verify_audit().key_rotations, 0);
+
+        // 3. Subsequent writes and a real rekey succeed with an unbroken chain!
+        reopened
+            .set("app", "key2", "secret_value_two", Some("app.internal"), "token", None)
+            .unwrap();
+        let (_rep, _p2) = reopened
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let final_rep = reopened.verify_audit();
+        assert!(final_rep.valid, "subsequent rekey audit invalid: {final_rep:#?}");
+        assert_eq!(final_rep.key_rotations, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // S3 adversarial: forged staged rotation receipt signed by attacker key MUST fail closed!
+    fn s3_forged_staged_rotation_receipt_fails_closed() {
+        let dir = tmp_dir("s3-forged");
+        let (anchor_dir, anchor_path) = tmp_anchor("s3-forged");
+        let (mut v, _pass1) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        let receipts_path = UnlockedVault::receipts_path(&dir);
+        let pending_path = audit::pending_rotation_path(&receipts_path);
+        let pre_rekey_receipts = std::fs::read_to_string(&receipts_path).unwrap();
+        let genesis_pks = v.genesis_signing_public_keys().clone();
+        let vault_id = v.vault_id().to_string();
+
+        let (_rep, pass2_opt) = v
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let pass2 = pass2_opt.unwrap();
+        let k2_pks = v.signing_public_keys().clone();
+        drop(v);
+
+        // Truncate receipts back to K1 and plant a FORGED staged rotation signed by an attacker key!
+        std::fs::write(&receipts_path, &pre_rekey_receipts).unwrap();
+        let (_atk_pks, atk_sks) = generate_pqc_signing_keypairs().unwrap();
+        audit::stage_signing_rotation(&receipts_path, &atk_sks, &vault_id, &k2_pks).unwrap();
+
+        assert!(!audit::verify_chain(&receipts_path, &genesis_pks, &k2_pks).valid);
+        assert!(audit::recover_pending_rotation(&receipts_path, &genesis_pks, &k2_pks).is_err());
+
+        let reopened =
+            UnlockedVault::open_with_options(&dir, &pass2, None, opts_for(&anchor_path)).unwrap();
+        assert!(
+            !reopened.verify_audit().valid,
+            "forged staged rotation MUST NOT be accepted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&receipts_path).unwrap(),
+            pre_rekey_receipts,
+            "forged staged rotation MUST NOT mutate receipts.jsonl"
+        );
+        assert!(pending_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // S4: Default external anchor & box-state resolvers fail closed when XDG_STATE_HOME & HOME are unset!
+    fn s4_default_anchor_and_box_state_fail_closed_without_env_vars() {
+        let vid = "avq_0123456789abcdef01234567";
+
+        // Neither XDG_STATE_HOME nor HOME set -> MUST fail closed (NO temp_dir fallback!)
+        let err = UnlockedVault::resolve_default_counter_anchor_path(vid, None, None)
+            .expect_err("must fail closed when XDG_STATE_HOME and HOME are unset");
+        let msg = err.to_string();
+        assert!(msg.contains("--anchor-file"), "error must be actionable: {msg}");
+        assert!(msg.contains("XDG_STATE_HOME") && msg.contains("HOME"), "error must mention env vars: {msg}");
+
+        // Blank/whitespace env vars also fail closed!
+        assert!(UnlockedVault::resolve_default_counter_anchor_path(vid, Some("   "), Some("")).is_err());
+
+        // Box state resolver also fails closed without env vars!
+        let box_err = UnlockedVault::resolve_default_box_state_path(vid, None, None)
+            .expect_err("box state resolver must fail closed without env vars");
+        assert!(box_err.to_string().contains("--box-state-file"));
+
+        // Explicit XDG_STATE_HOME takes precedence over HOME
+        let p_xdg = UnlockedVault::resolve_default_counter_anchor_path(
+            vid,
+            Some("/var/lib/alex-state"),
+            Some("/home/alice"),
+        )
+        .unwrap();
+        assert_eq!(
+            p_xdg,
+            PathBuf::from(format!("/var/lib/alex-state/alex-vault-anchors/{vid}.counter"))
+        );
+
+        // Falls back to HOME/.local/state when XDG_STATE_HOME is unset
+        let p_home =
+            UnlockedVault::resolve_default_counter_anchor_path(vid, None, Some("/home/alice"))
+                .unwrap();
+        assert_eq!(
+            p_home,
+            PathBuf::from(format!("/home/alice/.local/state/alex-vault-anchors/{vid}.counter"))
+        );
+    }
+
+    #[test] // S5: Device-key placement guard rejects equal, direct child, nested subdir, and symlinks into vault dir!
+    fn s5_device_key_placement_guard_rejects_vault_dir_nested_and_symlinks() {
+        let base = tmp_dir("s5");
+        let vault_dir = base.join("vault");
+        let outside_dir = base.join("outside");
+        ensure_private_dir(&vault_dir).unwrap();
+        ensure_private_dir(&outside_dir).unwrap();
+
+        let key_bytes = [0xABu8; 32];
+
+        // 1. Equal to vault_dir -> rejected
+        assert!(ensure_path_outside_vault_dir(&vault_dir, &vault_dir, "device key").is_err());
+        assert!(load_device_key_file(&vault_dir, &vault_dir).is_err());
+
+        // 2. Direct child inside vault_dir -> rejected
+        let direct_child = vault_dir.join("device.key");
+        std::fs::write(&direct_child, key_bytes).unwrap();
+        assert!(load_device_key_file(&vault_dir, &direct_child).is_err());
+
+        // 3. Nested subdir inside vault_dir (existing AND non-existent) -> rejected
+        let nested_dir = vault_dir.join("a").join("b");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested_key = nested_dir.join("device.key");
+        std::fs::write(&nested_key, key_bytes).unwrap();
+        assert!(load_device_key_file(&vault_dir, &nested_key).is_err());
+        assert!(ensure_path_outside_vault_dir(
+            &vault_dir,
+            &vault_dir.join("uncreated").join("deep").join("device.key"),
+            "device key"
+        )
+        .is_err());
+
+        // 4. Lexical `..` traversal into vault_dir -> rejected
+        let traversal = outside_dir.join("..").join("vault").join("device.key");
+        assert!(load_device_key_file(&vault_dir, &traversal).is_err());
+
+        // 5. Symlinks pointing into vault_dir (dir symlink, dir symlink + uncreated subdir, file symlink, dangling file symlink) -> ALL rejected!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir_link = outside_dir.join("link_to_vault");
+            symlink(&vault_dir, &dir_link).unwrap();
+            assert!(load_device_key_file(&vault_dir, &dir_link.join("device.key")).is_err());
+            assert!(ensure_path_outside_vault_dir(
+                &vault_dir,
+                &dir_link.join("not_yet_created").join("device.key"),
+                "device key"
+            )
+            .is_err());
+
+            let file_link = outside_dir.join("link_to_key");
+            symlink(&direct_child, &file_link).unwrap();
+            assert!(load_device_key_file(&vault_dir, &file_link).is_err());
+
+            let dangling_link = outside_dir.join("dangling_into_vault");
+            symlink(vault_dir.join("future.key"), &dangling_link).unwrap();
+            assert!(ensure_path_outside_vault_dir(&vault_dir, &dangling_link, "device key").is_err());
+        }
+
+        // 6. Legitimate paths OUTSIDE vault_dir (including sibling with shared prefix!) -> allowed!
+        let outside_key = outside_dir.join("device.key");
+        std::fs::write(&outside_key, key_bytes).unwrap();
+        assert_eq!(load_device_key_file(&vault_dir, &outside_key).unwrap().as_slice(), &key_bytes);
+
+        let prefix_sibling = base.join("vault-device.key");
+        std::fs::write(&prefix_sibling, key_bytes).unwrap();
+        assert_eq!(load_device_key_file(&vault_dir, &prefix_sibling).unwrap().as_slice(), &key_bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test] // S6: Persistent per-vault_id box counter rejects replayed counter N snapshot even with stale TrustAnchor{min_counter: N}!
+    fn s6_box_monotonic_counter_rejects_replayed_snapshot_despite_stale_trust_anchor() {
+        let dir_a = tmp_dir("s6-a");
+        let (anchor_dir_a, anchor_path_a) = tmp_anchor("s6-a");
+        let dir_b = tmp_dir("s6-b");
+        let (anchor_dir_b, anchor_path_b) = tmp_anchor("s6-b");
+        let state_dir = tmp_dir("s6-state");
+        let box_state_file = state_dir.join("box-counters.json");
+
+        let (mut va, _pass_a) =
+            UnlockedVault::init_generated(&dir_a, None, false, Some(anchor_path_a)).unwrap();
+        va.set("alpha", "api_key", "secret_at_counter_N", Some("alpha.internal"), "api_key", None)
+            .unwrap();
+        let (box_pk, box_sk) = generate_hybrid_kem_keypair("arca-box-s6", 1, vec![]).unwrap();
+        va.add_recipient(box_pk.clone(), vec!["alpha".into()]).unwrap();
+
+        // Snapshot at counter N and stale TrustAnchor{min_counter: N}
+        let counter_n = va.counter();
+        let stale_anchor = va.trust_anchor();
+        assert_eq!(stale_anchor.min_counter, counter_n);
+        let snap_n: VaultFile =
+            serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir_a)).unwrap())
+                .unwrap();
+
+        // Advance vault to counter N + 1 (same signing keys, updated secret)
+        va.set("alpha", "api_key", "secret_at_counter_N_plus_1", Some("alpha.internal"), "api_key", None)
+            .unwrap();
+        let counter_n1 = va.counter();
+        assert_eq!(counter_n1, counter_n + 1);
+        let snap_n1: VaultFile =
+            serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir_a)).unwrap())
+                .unwrap();
+
+        // 1. Box observes counter N + 1 using the OLDER TrustAnchor{min_counter: N} -> succeeds & latches N + 1!
+        let pt_n1 = UnlockedVault::decrypt_as_recipient_with_options(
+            &snap_n1,
+            "vault:alpha/api_key",
+            &box_pk,
+            &box_sk,
+            &stale_anchor,
+            BoxDecryptOptions {
+                state_file: Some(box_state_file.clone()),
+                vault_dir: Some(dir_a.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(pt_n1.as_str(), "secret_at_counter_N_plus_1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&box_state_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "box state file must be persisted mode 0600");
+        }
+        let persisted = read_box_counter_state(&box_state_file).unwrap();
+        assert_eq!(persisted.counters.get(va.vault_id()).copied(), Some(counter_n1));
+
+        // 2. Replaying snapshot at counter N with the SAME stale TrustAnchor{min_counter: N} MUST FAIL CLOSED!
+        let replay = UnlockedVault::decrypt_as_recipient_with_options(
+            &snap_n,
+            "vault:alpha/api_key",
+            &box_pk,
+            &box_sk,
+            &stale_anchor,
+            BoxDecryptOptions {
+                state_file: Some(box_state_file.clone()),
+                vault_dir: Some(dir_a.clone()),
+            },
+        );
+        assert!(
+            matches!(
+                replay,
+                Err(VaultError::RollbackDetected {
+                    file_counter,
+                    anchored_counter,
+                }) if file_counter == counter_n && anchored_counter == counter_n1
+            ),
+            "S6 CRITICAL: box observing N+1 must reject replayed counter N snapshot even with stale TrustAnchor(N), got {replay:?}"
+        );
+
+        // 3. Re-reading current counter N + 1 still succeeds!
+        let pt_again = UnlockedVault::decrypt_as_recipient_with_options(
+            &snap_n1,
+            "vault:alpha/api_key",
+            &box_pk,
+            &box_sk,
+            &stale_anchor,
+            BoxDecryptOptions::with_state_file(&box_state_file),
+        )
+        .unwrap();
+        assert_eq!(pt_again.as_str(), "secret_at_counter_N_plus_1");
+
+        // 4. Per-vault_id isolation: a second vault at a lower counter sharing the SAME state file works independently!
+        let (mut vb, _pass_b) =
+            UnlockedVault::init_generated(&dir_b, None, false, Some(anchor_path_b)).unwrap();
+        vb.add_recipient(box_pk.clone(), vec!["alpha".into()]).unwrap();
+        vb.set("alpha", "api_key", "vault_b_secret", Some("b.internal"), "api_key", None)
+            .unwrap();
+        assert!(vb.counter() < counter_n1 || vb.vault_id() != va.vault_id());
+        let anchor_b = vb.trust_anchor();
+        let snap_b: VaultFile =
+            serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir_b)).unwrap())
+                .unwrap();
+        let pt_b = UnlockedVault::decrypt_as_recipient_with_options(
+            &snap_b,
+            "vault:alpha/api_key",
+            &box_pk,
+            &box_sk,
+            &anchor_b,
+            BoxDecryptOptions::with_state_file(&box_state_file),
+        )
+        .unwrap();
+        assert_eq!(pt_b.as_str(), "vault_b_secret");
+
+        // 5. Box state file inside vault_dir MUST be rejected!
+        assert!(matches!(
+            UnlockedVault::decrypt_as_recipient_with_options(
+                &snap_n1,
+                "vault:alpha/api_key",
+                &box_pk,
+                &box_sk,
+                &stale_anchor,
+                BoxDecryptOptions {
+                    state_file: Some(dir_a.join("box-state.json")),
+                    vault_dir: Some(dir_a.clone()),
+                },
+            ),
+            Err(VaultError::InvalidRef(_))
+        ));
+
+        // 6. Corrupted box state file MUST fail closed!
+        std::fs::write(&box_state_file, b"{corrupted json").unwrap();
+        assert!(matches!(
+            UnlockedVault::decrypt_as_recipient_with_options(
+                &snap_n1,
+                "vault:alpha/api_key",
+                &box_pk,
+                &box_sk,
+                &stale_anchor,
+                BoxDecryptOptions::with_state_file(&box_state_file),
+            ),
+            Err(VaultError::Format(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&anchor_dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&anchor_dir_b);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test] // S7: generate_device_key_file writes 32 OsRng bytes atomically (0600), refuses overwrite & vault-dir placement!
+    fn s7_generate_device_key_file_enforces_0600_32_bytes_no_overwrite_and_vault_dir_guard() {
+        let base = tmp_dir("s7");
+        let vault_dir = base.join("vault");
+        let out_dir = base.join("keys");
+        ensure_private_dir(&vault_dir).unwrap();
+
+        // 1. Rejects placement inside vault_dir (direct child, nested, symlink)
+        assert!(generate_device_key_file(&vault_dir.join("dev.key"), Some(&vault_dir), false).is_err());
+        assert!(
+            generate_device_key_file(&vault_dir.join("sub").join("dev.key"), Some(&vault_dir), false)
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            ensure_private_dir(&out_dir).unwrap();
+            let link_in = out_dir.join("link_to_vault");
+            symlink(&vault_dir, &link_in).unwrap();
+            assert!(
+                generate_device_key_file(&link_in.join("dev.key"), Some(&vault_dir), false).is_err()
+            );
+        }
+
+        // 2. Generates 32-byte mode-0600 key outside vault_dir
+        let key_path = out_dir.join("device.key");
+        generate_device_key_file(&key_path, Some(&vault_dir), false).unwrap();
+        let bytes1 = load_device_key_file(&vault_dir, &key_path).unwrap();
+        assert_eq!(bytes1.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 3. Refuses overwrite unless force == true, leaving bytes untouched!
+        assert!(matches!(
+            generate_device_key_file(&key_path, Some(&vault_dir), false),
+            Err(VaultError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read(&key_path).unwrap(), bytes1.as_slice());
+
+        // 4. Overwrites cleanly when force == true with fresh 32 bytes & mode 0600
+        generate_device_key_file(&key_path, Some(&vault_dir), true).unwrap();
+        let bytes2 = load_device_key_file(&vault_dir, &key_path).unwrap();
+        assert_eq!(bytes2.len(), 32);
+        assert_ne!(bytes1.as_slice(), bytes2.as_slice());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
