@@ -268,6 +268,177 @@ impl GenerationArtifacts {
     }
 }
 
+/// Optimization direction for a business funnel metric in [`BusinessMetricsRatchet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricDirection {
+    /// Higher candidate values are better (e.g. conversion rate, quote rate, compliance rate).
+    #[default]
+    HigherIsBetter,
+    /// Lower candidate values are better (e.g. p95 latency, drop-off rate).
+    LowerIsBetter,
+}
+
+/// One locked-holdout funnel metric comparison (`baseline` active gen vs `candidate` gen).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunnelMetricDelta {
+    pub baseline: f64,
+    pub candidate: f64,
+    #[serde(default)]
+    pub direction: MetricDirection,
+    /// Maximum allowed regression before failing the ratchet (default `0.0`: strict non-regression).
+    #[serde(default)]
+    pub max_regression: f64,
+}
+
+impl FunnelMetricDelta {
+    /// Signed improvement (`>= 0.0` means candidate held or beat baseline).
+    pub fn improvement(&self) -> f64 {
+        match self.direction {
+            MetricDirection::HigherIsBetter => self.candidate - self.baseline,
+            MetricDirection::LowerIsBetter => self.baseline - self.candidate,
+        }
+    }
+
+    /// True when the candidate regressed strictly beyond `max_regression` (with operand-scaled
+    /// IEEE-754 roundoff tolerance for positive tolerances at exact decimal boundaries like
+    /// `0.410 - 0.435` vs `0.025`).
+    pub fn regressed(&self) -> bool {
+        if self.max_regression == 0.0 {
+            return self.improvement() < 0.0;
+        }
+        let scale = self
+            .baseline
+            .abs()
+            .max(self.candidate.abs())
+            .max(self.max_regression.abs());
+        let eps = 64.0 * f64::EPSILON * scale;
+        self.improvement() + self.max_regression < -eps
+    }
+}
+
+/// Hard "improve every day" business-funnel non-regression ratchet embedded in [`ShadowProof`].
+///
+/// When present, `alex-simworld evolution promote` refuses promotion if `no_sell_regression` is
+/// false, `conversion_delta_pp < 0.0`, or any metric in `funnel_metrics` regressed beyond its
+/// `max_regression` tolerance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BusinessMetricsRatchet {
+    /// Net conversion delta vs active parent generation on locked holdout (percentage points).
+    pub conversion_delta_pp: f64,
+    /// Hard boolean gate: true iff zero business funnel metrics regressed past tolerance.
+    pub no_sell_regression: bool,
+    /// Named funnel metrics (e.g. `conversion_rate`, `quote_rate`, `closing_step_rate`,
+    /// `reactivation_rate`, `p95_latency_ms`, `compliance_rate`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub funnel_metrics: BTreeMap<String, FunnelMetricDelta>,
+    /// Optional SHA-256 (`sha256:<64-lower-hex>`) of the locked-holdout business bench receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench_receipt_sha256: Option<String>,
+}
+
+impl BusinessMetricsRatchet {
+    /// Structural & anti-sandbagging validation (rejects non-finite values, negative tolerances,
+    /// invalid SHA-256 refs, and dishonest `no_sell_regression: true` claims when metrics regressed).
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if !self.conversion_delta_pp.is_finite() {
+            errs.push("shadow_proof.business_metrics.conversion_delta_pp must be finite".into());
+        }
+        if let Some(ref s) = self.bench_receipt_sha256
+            && !is_valid_sha256_ref(s)
+        {
+            errs.push(format!(
+                "invalid shadow_proof.business_metrics.bench_receipt_sha256 `{s}`"
+            ));
+        }
+        let mut regressed_metrics = Vec::new();
+        for (name, m) in &self.funnel_metrics {
+            if name.trim().is_empty() {
+                errs.push("shadow_proof.business_metrics.funnel_metrics contains empty key".into());
+            }
+            if !m.baseline.is_finite() {
+                errs.push(format!(
+                    "shadow_proof.business_metrics.funnel_metrics[{name}].baseline must be finite"
+                ));
+            }
+            if !m.candidate.is_finite() {
+                errs.push(format!(
+                    "shadow_proof.business_metrics.funnel_metrics[{name}].candidate must be finite"
+                ));
+            }
+            if !m.max_regression.is_finite() || m.max_regression < 0.0 {
+                errs.push(format!(
+                    "shadow_proof.business_metrics.funnel_metrics[{name}].max_regression must be finite and >= 0.0"
+                ));
+            }
+            if m.baseline.is_finite()
+                && m.candidate.is_finite()
+                && m.max_regression.is_finite()
+                && m.max_regression >= 0.0
+                && m.regressed()
+            {
+                regressed_metrics.push(format!(
+                    "{name} (baseline={}, candidate={}, improvement={:+.4}, max_regression={})",
+                    m.baseline,
+                    m.candidate,
+                    m.improvement(),
+                    m.max_regression
+                ));
+            }
+        }
+        if self.no_sell_regression {
+            if self.conversion_delta_pp.is_finite() && self.conversion_delta_pp < 0.0 {
+                errs.push(format!(
+                    "inconsistent business_metrics: no_sell_regression=true but conversion_delta_pp={} < 0.0",
+                    self.conversion_delta_pp
+                ));
+            }
+            if !regressed_metrics.is_empty() {
+                errs.push(format!(
+                    "inconsistent business_metrics: no_sell_regression=true despite regressed funnel metric(s): {}",
+                    regressed_metrics.join(", ")
+                ));
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+
+    /// Enforce the hard "never sell less" promotion ratchet on locked holdout.
+    pub fn check_non_regression(&self) -> Result<(), Vec<String>> {
+        let mut errs = match self.validate() {
+            Ok(()) => Vec::new(),
+            Err(e) => e,
+        };
+        if !self.no_sell_regression {
+            errs.push("business_metrics.no_sell_regression is false".into());
+        }
+        if self.conversion_delta_pp.is_finite() && self.conversion_delta_pp < 0.0 {
+            errs.push(format!(
+                "business_metrics.conversion_delta_pp={} < 0.0 (conversion regression)",
+                self.conversion_delta_pp
+            ));
+        }
+        for (name, m) in &self.funnel_metrics {
+            if m.baseline.is_finite()
+                && m.candidate.is_finite()
+                && m.max_regression.is_finite()
+                && m.max_regression >= 0.0
+                && m.regressed()
+            {
+                errs.push(format!(
+                    "funnel metric `{name}` regressed: baseline={}, candidate={}, improvement={:+.4} < -{}",
+                    m.baseline,
+                    m.candidate,
+                    m.improvement(),
+                    m.max_regression
+                ));
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(errs) }
+    }
+}
+
 /// Offline `simworld` shadow-evaluation summary embedded in `gen-NNNN.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowProof {
@@ -276,6 +447,9 @@ pub struct ShadowProof {
     pub compliance_regressions: u32,
     pub anchor_canary_drop_pp: f64,
     pub kv_hit_rate: f64,
+    /// Optional business-funnel non-regression ratchet (`#[serde(default)]` for backwards compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_metrics: Option<BusinessMetricsRatchet>,
 }
 
 impl ShadowProof {
@@ -292,6 +466,11 @@ impl ShadowProof {
                 "shadow_proof.kv_hit_rate {} out of [0.0, 1.0]",
                 self.kv_hit_rate
             ));
+        }
+        if let Some(ref bm) = self.business_metrics
+            && let Err(mut bm_errs) = bm.validate()
+        {
+            errs.append(&mut bm_errs);
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -641,6 +820,7 @@ mod tests {
                 compliance_regressions: 0,
                 anchor_canary_drop_pp: 0.0,
                 kv_hit_rate: 0.993,
+                business_metrics: None,
             },
         };
         gen_bundle.validate().unwrap();
@@ -733,5 +913,127 @@ mod tests {
             count: 1,
         });
         assert!(bundle.validate().is_err());
+    }
+
+    #[test]
+    fn business_metrics_ratchet_enforces_non_regression_and_anti_sandbagging() {
+        // Legacy ShadowProof JSON without `business_metrics` still deserializes cleanly.
+        let legacy = r#"{"simworld_pass":true,"promotion_split_delta":0.02,"compliance_regressions":0,"anchor_canary_drop_pp":0.0,"kv_hit_rate":0.99}"#;
+        let parsed: ShadowProof = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.business_metrics.is_none());
+        parsed.validate().unwrap();
+
+        // Passing ratchet (conversion up +2.4pp, latency down 230ms, compliance flat 1.0).
+        let mut metrics = BTreeMap::new();
+        metrics.insert(
+            "conversion_rate".into(),
+            FunnelMetricDelta {
+                baseline: 0.142,
+                candidate: 0.166,
+                direction: MetricDirection::HigherIsBetter,
+                max_regression: 0.0,
+            },
+        );
+        metrics.insert(
+            "p95_latency_ms".into(),
+            FunnelMetricDelta {
+                baseline: 1600.0,
+                candidate: 1370.0,
+                direction: MetricDirection::LowerIsBetter,
+                max_regression: 50.0,
+            },
+        );
+        metrics.insert(
+            "compliance_rate".into(),
+            FunnelMetricDelta {
+                baseline: 1.0,
+                candidate: 1.0,
+                direction: MetricDirection::HigherIsBetter,
+                max_regression: 0.0,
+            },
+        );
+        let good = BusinessMetricsRatchet {
+            conversion_delta_pp: 2.4,
+            no_sell_regression: true,
+            funnel_metrics: metrics.clone(),
+            bench_receipt_sha256: Some(sample_sha('a')),
+        };
+        good.validate().unwrap();
+        good.check_non_regression().unwrap();
+
+        // Anti-sandbagging: claiming no_sell_regression=true while conversion_delta_pp < 0 fails validate()!
+        let mut dishonest = good.clone();
+        dishonest.conversion_delta_pp = -0.3;
+        assert!(dishonest.validate().is_err());
+        assert!(dishonest.check_non_regression().is_err());
+
+        // Honest regression (no_sell_regression=false) validates structurally (can be recorded),
+        // yet MUST fail check_non_regression() so promotion blocks!
+        dishonest.no_sell_regression = false;
+        dishonest.validate().unwrap();
+        assert!(dishonest.check_non_regression().is_err());
+
+        // Latency spike beyond max_regression (1600 -> 1700, max_regression=50) blocks promotion!
+        let mut latency_regressed = good.clone();
+        latency_regressed
+            .funnel_metrics
+            .get_mut("p95_latency_ms")
+            .unwrap()
+            .candidate = 1700.0;
+        assert!(latency_regressed.validate().is_err()); // dishonest no_sell_regression=true
+        latency_regressed.no_sell_regression = false;
+        latency_regressed.validate().unwrap();
+        assert!(latency_regressed.check_non_regression().is_err());
+
+        // Within tolerance (1600 -> 1630, max_regression=50) still passes!
+        let mut within_tol = good;
+        within_tol
+            .funnel_metrics
+            .get_mut("p95_latency_ms")
+            .unwrap()
+            .candidate = 1630.0;
+        within_tol.validate().unwrap();
+        within_tol.check_non_regression().unwrap();
+
+        // Exact decimal tolerance boundary (0.435 -> 0.410, max_regression=0.025) must not
+        // spuriously fail due to IEEE-754 roundoff (-0.025000000000000022).
+        let exact_boundary = BusinessMetricsRatchet {
+            conversion_delta_pp: 0.0,
+            no_sell_regression: true,
+            funnel_metrics: BTreeMap::from([(
+                "quote_rate".into(),
+                FunnelMetricDelta {
+                    baseline: 0.435,
+                    candidate: 0.410,
+                    direction: MetricDirection::HigherIsBetter,
+                    max_regression: 0.025,
+                },
+            )]),
+            bench_receipt_sha256: None,
+        };
+        exact_boundary.validate().unwrap();
+        exact_boundary.check_non_regression().unwrap();
+
+        // Tiny operand scale (1e-15 -> 0 with tolerance 1e-17): decline is 100x tolerance and
+        // MUST still be rejected (no `.max(1.0)` floor masking small-scale regressions!).
+        let mut tiny_regressed = BusinessMetricsRatchet {
+            conversion_delta_pp: 0.0,
+            no_sell_regression: true,
+            funnel_metrics: BTreeMap::from([(
+                "tiny_rate".into(),
+                FunnelMetricDelta {
+                    baseline: 1e-15,
+                    candidate: 0.0,
+                    direction: MetricDirection::HigherIsBetter,
+                    max_regression: 1e-17,
+                },
+            )]),
+            bench_receipt_sha256: None,
+        };
+        assert!(tiny_regressed.validate().is_err());
+        assert!(tiny_regressed.check_non_regression().is_err());
+        tiny_regressed.no_sell_regression = false;
+        tiny_regressed.validate().unwrap();
+        assert!(tiny_regressed.check_non_regression().is_err());
     }
 }
