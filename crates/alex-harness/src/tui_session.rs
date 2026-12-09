@@ -24,13 +24,15 @@ use tokio::task::JoinHandle;
 
 use crate::agent_loop::{FLEXIBLE_MAX_TURNS_CEILING, LoopOpts, run_loop_on_messages};
 use crate::plugins::{
-    format_available_capabilities_index, has_paired_mcp_tools, mcp_catalog_cache_path, plugins_dir,
+    format_available_capabilities_index_with_servers, has_paired_mcp_servers, mcp_catalog_cache_path,
+    mcp_servers_file_path, plugins_dir,
 };
 use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
 use crate::live_view::LiveView;
 use crate::session_log::SessionLog;
+use crate::skills::SkillRegistry;
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, tool_definitions};
 use crate::workflows::WorkflowRegistry;
@@ -269,14 +271,21 @@ pub async fn run_tui_backend(
                 let rollback_tokens = known_input_tokens;
                 let mut turn_messages = std::mem::take(&mut messages);
                 let cache_path = mcp_catalog_cache_path();
+                let servers_path = mcp_servers_file_path();
                 let plugins_locked = alex_agentd::auth::is_plugins_locked();
-                let include_capabilities =
-                    opts.enable_tools && (!plugins_locked || has_paired_mcp_tools(&cache_path));
+                let include_capabilities = opts.enable_tools
+                    && (!plugins_locked || has_paired_mcp_servers(&cache_path, &servers_path));
                 let task_types = Arc::new(TaskTypeRegistry::discover(&opts.workspace));
                 let workflows = Arc::new(WorkflowRegistry::discover(&opts.workspace));
+                let skills = SkillRegistry::discover(&opts.workspace);
                 let first_user_turn = !turn_messages.iter().any(|m| matches!(m, ChatMessage::User { .. }));
                 let user_text = if first_user_turn {
                     let mut idx_parts = Vec::new();
+                    if opts.enable_tools
+                        && let Some(sk) = skills.format_available_index()
+                    {
+                        idx_parts.push(sk);
+                    }
                     if opts.enable_tools && opts.enable_subagents {
                         if let Some(tt) = task_types.format_available_index() {
                             idx_parts.push(tt);
@@ -286,8 +295,12 @@ pub async fn run_tui_backend(
                         }
                     }
                     if include_capabilities
-                        && let Some(cap_idx) =
-                            format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
+                        && let Some(cap_idx) = format_available_capabilities_index_with_servers(
+                            &plugins_dir(),
+                            &cache_path,
+                            Some(&servers_path),
+                            plugins_locked,
+                        )
                     {
                         idx_parts.push(cap_idx);
                     }

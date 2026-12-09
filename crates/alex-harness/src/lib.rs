@@ -17,6 +17,7 @@ pub mod prompt;
 pub mod pty_exec;
 pub mod runtime_token;
 pub mod session_log;
+pub mod skills;
 pub mod task_types;
 pub mod tools;
 pub mod tui_session;

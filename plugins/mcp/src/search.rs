@@ -101,14 +101,16 @@ pub fn parse_tool_ref(raw: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Normalize an `rmcp::model::Tool` into a lean, bounded `CachedTool`.
-pub fn normalize_rmcp_tool(server_name: &str, tool: &rmcp::model::Tool) -> CachedTool {
-    let name = tool.name.to_string();
+/// Normalize raw MCP tool metadata (`name`, `description`, `inputSchema`) into a lean `CachedTool`.
+pub fn normalize_tool_fields(
+    server_name: &str,
+    name: String,
+    raw_desc: &str,
+    mut schema: Value,
+) -> CachedTool {
     let canonical_id = format!("{server_name}.{name}");
-    let raw_desc = tool.description.as_deref().unwrap_or("");
     let description = clip_utf8(raw_desc.trim(), MAX_MCP_TOOL_DESCRIPTION_BYTES);
 
-    let mut schema = Value::Object(tool.input_schema.as_ref().clone());
     if let Value::Object(obj) = &mut schema {
         if obj.get("type").is_none() {
             obj.insert("type".into(), Value::String("object".into()));
@@ -127,6 +129,16 @@ pub fn normalize_rmcp_tool(server_name: &str, tool: &rmcp::model::Tool) -> Cache
         description,
         input_schema,
     }
+}
+
+/// Normalize an `rmcp::model::Tool` into a lean, bounded `CachedTool`.
+pub fn normalize_rmcp_tool(server_name: &str, tool: &rmcp::model::Tool) -> CachedTool {
+    normalize_tool_fields(
+        server_name,
+        tool.name.to_string(),
+        tool.description.as_deref().unwrap_or(""),
+        Value::Object(tool.input_schema.as_ref().clone()),
+    )
 }
 
 fn compact_schema_if_oversized(mut schema: Value, max_bytes: usize) -> Value {

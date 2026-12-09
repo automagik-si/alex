@@ -33,8 +33,8 @@ use crate::dataguard_bridge::DataGuardSession;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
 use crate::live_view::{LiveView, ViewMode, first_error_line};
 use crate::plugins::{
-    format_available_capabilities_index, has_paired_mcp_tools, mcp_catalog_cache_path, plugins_dir,
-    resolve_plugin_binary,
+    format_available_capabilities_index_with_servers, has_paired_mcp_servers, mcp_catalog_cache_path,
+    mcp_servers_file_path, plugins_dir, resolve_plugin_binary,
 };
 use crate::prompt::{
     PromptProfile, REATTACH_BOUNDARY, build_initial_user_message_with_task_types, build_system_prompt,
@@ -45,6 +45,7 @@ use crate::session_log::{
     EditStats, EconomicsLedger, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord,
     TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview, env_checkpoint_gen_id,
 };
+use crate::skills::SkillRegistry;
 use crate::task_types::TaskTypeRegistry;
 use crate::tools::{ToolContext, ToolOutcome, tool_definitions_with_capabilities};
 use crate::turn_guard::{
@@ -248,7 +249,13 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
 
     let task_types = Arc::new(TaskTypeRegistry::discover(&cfg.workspace));
     let workflows = Arc::new(WorkflowRegistry::discover(&cfg.workspace));
+    let skills = SkillRegistry::discover(&cfg.workspace);
     let mut extra_indices = Vec::new();
+    if cfg.enable_tools
+        && let Some(skills_idx) = skills.format_available_index()
+    {
+        extra_indices.push(skills_idx);
+    }
     if cfg.enable_tools && cfg.enable_subagents {
         if let Some(idx) = task_types.format_available_index() {
             extra_indices.push(idx);
@@ -258,16 +265,22 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         }
     }
     let cache_path = mcp_catalog_cache_path();
+    let servers_path = mcp_servers_file_path();
     let plugins_locked = alex_agentd::auth::is_plugins_locked();
     let include_capabilities = cfg.enable_tools
-        && (has_paired_mcp_tools(&cache_path)
+        && (has_paired_mcp_servers(&cache_path, &servers_path)
             || (!plugins_locked
                 && (resolve_plugin_binary("mcp").is_some()
                     || std::env::var("ALEX_ENABLE_PLUGINS")
                         .ok()
                         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")))));
     if include_capabilities
-        && let Some(cap_idx) = format_available_capabilities_index(&plugins_dir(), &cache_path, plugins_locked)
+        && let Some(cap_idx) = format_available_capabilities_index_with_servers(
+            &plugins_dir(),
+            &cache_path,
+            Some(&servers_path),
+            plugins_locked,
+        )
     {
         extra_indices.push(cap_idx);
     }

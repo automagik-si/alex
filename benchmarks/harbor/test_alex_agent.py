@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from harbor.models.agent.context import AgentContext
+from harbor.models.task.config import MCPServerConfig
 from harbor.models.trajectories import Trajectory
 
-from benchmarks.harbor.alex_agent import AlexHarnessAgent, convert_alex_session_to_atif
+from benchmarks.harbor.alex_agent import (
+    AlexHarnessAgent,
+    convert_alex_session_to_atif,
+    normalize_alex_mcp_server_name,
+)
 from benchmarks.harbor.summarize_tb4 import build_alexandria_receipt, summarize_jobs
 
 
@@ -266,9 +274,354 @@ def test_summarize_tb4_emits_canonical_data_driven_final_answer_slop_receipt() -
         assert fas["metrics"]["unexpected_script_leak_count"] == 0
 
 
+@dataclass
+class _FakeExecResult:
+    return_code: int = 0
+    stdout: str = ""
+    stderr: str = ""
+
+
+class _FakeEnvironment:
+    """Minimal async Harbor BaseEnvironment stub capturing uploads and exec calls."""
+
+    def __init__(self, *, native_skills: bool = True, skill_files: dict[str, str] | None = None) -> None:
+        self.default_user: str | None = None
+        self.native_skills = native_skills
+        self.skill_files = skill_files or {}
+        self.uploads: list[tuple[Path, str]] = []
+        self.exec_calls: list[dict[str, Any]] = []
+
+    async def upload_file(self, source_path: Path | str, target_path: str) -> None:
+        self.uploads.append((Path(source_path), target_path))
+
+    async def download_file(self, source_path: str, target_path: Path | str) -> None:
+        raise FileNotFoundError(source_path)
+
+    async def exec(
+        self,
+        command: str,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int | None = None,
+        user: str | int | None = None,
+    ) -> _FakeExecResult:
+        self.exec_calls.append(
+            {"command": command, "cwd": cwd, "env": dict(env) if env else None, "user": user}
+        )
+        if "alex help run env" in command:
+            if self.native_skills:
+                return _FakeExecResult(
+                    return_code=0,
+                    stdout="skills/<name>/SKILL.md      global Agent Skills ($ALEX_SKILLS_DIR)\n",
+                )
+            return _FakeExecResult(return_code=0, stdout="tasks/<name>.md ($ALEX_TASKS_DIR)\n")
+        if "find -L " in command and "SKILL.md" in command:
+            return _FakeExecResult(
+                return_code=0,
+                stdout="\n".join(sorted(self.skill_files.keys())) + ("\n" if self.skill_files else ""),
+            )
+        if command.startswith("head -c 8192 "):
+            for path, content in self.skill_files.items():
+                if path in command:
+                    return _FakeExecResult(return_code=0, stdout=content)
+            return _FakeExecResult(return_code=1, stdout="")
+        if "alex --version" in command:
+            return _FakeExecResult(return_code=0, stdout="alex 0.5.1\n")
+        return _FakeExecResult(return_code=0, stdout="")
+
+
+def test_capabilities_declare_skills_mcp_servers_and_http_headers() -> None:
+    caps = AlexHarnessAgent.capabilities
+    assert caps.base_url is True
+    assert caps.reasoning_effort is True
+    assert caps.atif is True
+    assert caps.skills is True
+    assert caps.mcp_servers is True
+    assert caps.mcp_http_headers is True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = AlexHarnessAgent(
+            logs_dir=Path(tmp),
+            skills_dir="/skills",
+            mcp_servers=[
+                MCPServerConfig(
+                    name="claims-server",
+                    transport="sse",
+                    url="http://mcp-claims:8000/sse",
+                    headers={"Authorization": "Bearer ${CLAIMS_API_KEY}"},
+                )
+            ],
+            extra_env={"CLAIMS_API_KEY": "tok-123"},
+        )
+        assert agent.capabilities.skills is True
+        assert agent.capabilities.mcp_servers is True
+        assert agent.capabilities.mcp_http_headers is True
+        assert agent.skills_dir == "/skills"
+        assert len(agent.mcp_servers) == 1
+        assert agent.mcp_header_env.refs["claims-server"]["Authorization"].startswith("MCP_AUTH_")
+
+
+def test_skills_dir_native_wiring_and_staging() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = AlexHarnessAgent(
+            logs_dir=Path(tmp),
+            model_name="openai/alex",
+            skills_dir="/skills",
+        )
+        env = _FakeEnvironment(native_skills=True)
+        ctx = AgentContext()
+
+        asyncio.run(agent.configure(env))
+        asyncio.run(agent.run("Eliminate layout shift on index.html.", env, ctx))
+
+        # configure() stages /skills/. into ${ALEX_HOME:-$HOME/.alex}/skills/
+        assert any(
+            'SKILLS_DST="${ALEX_HOME:-$HOME/.alex}/skills"' in call["command"]
+            and "/skills/." in call["command"]
+            for call in env.exec_calls
+        )
+        # run() passes ALEX_SKILLS_DIR=/skills and invokes alex run without duplicating <available_skills>
+        run_calls = [c for c in env.exec_calls if "alex run --model " in c["command"]]
+        assert len(run_calls) == 1
+        run_call = run_calls[0]
+        assert run_call["env"] is not None
+        assert run_call["env"]["ALEX_SKILLS_DIR"] == "/skills"
+        assert "/skills/." in run_call["command"]
+        assert "<available_skills>" not in run_call["command"]
+
+
+def test_skills_dir_legacy_fallback_injects_available_skills_ahead_of_instruction() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = AlexHarnessAgent(
+            logs_dir=Path(tmp),
+            model_name="openai/alex",
+            skills_dir="/skills",
+        )
+        env = _FakeEnvironment(
+            native_skills=False,
+            skill_files={
+                "/skills/cls-audit/SKILL.md": (
+                    "---\n"
+                    "name: cls-audit\n"
+                    "description: >\n"
+                    "  Measure and fix Cumulative Layout Shift\n"
+                    "  in static web pages.\n"
+                    "---\n"
+                    "# CLS Audit\n"
+                )
+            },
+        )
+        ctx = AgentContext()
+        asyncio.run(agent.run("Fix layout shift.", env, ctx))
+
+        run_calls = [c for c in env.exec_calls if "alex run --model " in c["command"]]
+        assert len(run_calls) == 1
+        cmd = run_calls[0]["command"]
+        assert run_calls[0]["env"]["ALEX_SKILLS_DIR"] == "/skills"
+        assert "<available_skills>" in cmd
+        assert "cls-audit" in cmd
+        assert "/skills/cls-audit/SKILL.md" in cmd
+        assert "Measure and fix Cumulative Layout Shift in static web pages." in cmd
+        # Respects prompt-context-order: <available_skills> must precede the user instruction.
+        assert cmd.index("<available_skills>") < cmd.index("Fix layout shift.")
+
+
+def test_mcp_servers_config_stdio_sse_http_headers_and_plugin_install() -> None:
+    assert normalize_alex_mcp_server_name("Medical.Claims") == "medical-claims"
+    assert normalize_alex_mcp_server_name(" Claims API ") == "claims-api"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        fake_alex = tmp_path / "alex"
+        fake_alex_mcp = tmp_path / "alex-mcp"
+        fake_alex.write_bytes(b"#!/bin/sh\necho alex 0.5.1\n")
+        fake_alex_mcp.write_bytes(b"#!/bin/sh\necho alex-mcp 0.5.1\n")
+
+        servers = [
+            MCPServerConfig(
+                name="Local.Tools",
+                transport="stdio",
+                command="python3",
+                args=["/opt/mcp/server.py", "--mode", "strict"],
+            ),
+            MCPServerConfig(
+                name="Claims API",
+                transport="sse",
+                url="http://claims-mcp:8000/sse",
+                headers={"Authorization": "Bearer ${CLAIMS_TOKEN}"},
+            ),
+            MCPServerConfig(
+                name="Docs-HTTP",
+                transport="streamable-http",
+                url="https://docs.internal/mcp",
+                headers={"X-Api-Key": "${DOCS_KEY}"},
+            ),
+        ]
+        agent = AlexHarnessAgent(
+            logs_dir=tmp_path / "logs",
+            model_name="openai/alex",
+            local_bin=str(fake_alex),
+            mcp_servers=servers,
+            extra_env={
+                "CLAIMS_TOKEN": "super-secret-claims-token",
+                "DOCS_KEY": "super-secret-docs-key",
+            },
+        )
+        cfg = agent._build_mcp_servers_config()
+        assert cfg is not None
+        srvs = cfg["servers"]
+        assert set(srvs.keys()) == {"local-tools", "claims-api", "docs-http"}
+
+        assert srvs["local-tools"]["transport"] == {
+            "type": "stdio",
+            "command": "python3",
+            "args": ["/opt/mcp/server.py", "--mode", "strict"],
+        }
+        assert srvs["claims-api"]["transport"]["type"] == "sse"
+        assert srvs["claims-api"]["transport"]["url"] == "http://claims-mcp:8000/sse"
+        claims_var = srvs["claims-api"]["transport"]["env_headers"]["Authorization"]
+        assert claims_var.startswith("MCP_AUTH_")
+
+        assert srvs["docs-http"]["transport"]["type"] == "streamable_http"
+        assert srvs["docs-http"]["transport"]["allow_stateless"] is True
+        docs_var = srvs["docs-http"]["transport"]["env_headers"]["X-Api-Key"]
+        assert docs_var.startswith("MCP_AUTH_")
+
+        # Raw secrets must NEVER appear in the serialized servers.json config!
+        serialized = json.dumps(cfg)
+        assert "super-secret-claims-token" not in serialized
+        assert "super-secret-docs-key" not in serialized
+
+        # install() uploads both alex AND sibling alex-mcp when mcp_servers is non-empty!
+        env = _FakeEnvironment()
+        asyncio.run(agent.install(env))
+        uploaded_targets = [target for _, target in env.uploads]
+        assert "/usr/local/bin/alex" in uploaded_targets
+        assert "/usr/local/bin/alex-mcp" in uploaded_targets
+
+        # run() passes resolved MCP_AUTH_* env vars, writes servers.json (0600), and pre-warms alex-mcp refresh
+        ctx = AgentContext()
+        asyncio.run(agent.run("Process the medical claims.", env, ctx))
+        run_calls = [c for c in env.exec_calls if "alex run --model " in c["command"]]
+        assert len(run_calls) == 1
+        run_call = run_calls[0]
+        assert run_call["env"][claims_var] == "Bearer super-secret-claims-token"
+        assert run_call["env"][docs_var] == "super-secret-docs-key"
+        assert "servers.json" in run_call["command"]
+        assert "umask 077" in run_call["command"]
+        assert "alex-mcp refresh --json" in run_call["command"]
+        assert "super-secret-claims-token" not in run_call["command"]
+        assert "super-secret-docs-key" not in run_call["command"]
+
+
+def test_remote_mcp_plugin_unlock_when_no_local_mcp_bin_exists() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        fake_alex = tmp_path / "alex"
+        fake_alex.write_bytes(b"#!/bin/sh\necho alex 0.5.1\n")
+
+        agent = AlexHarnessAgent(
+            logs_dir=tmp_path / "logs",
+            model_name="openai/alex",
+            local_bin=str(fake_alex),
+            install_channel="v0.5.1",
+            mcp_servers=[
+                MCPServerConfig(name="claims", transport="sse", url="http://claims:8000/sse")
+            ],
+        )
+        env = _FakeEnvironment()
+        asyncio.run(agent.install(env))
+
+        # Only alex uploaded; alex-mcp unlocked via signed `alex plugins unlock mcp`
+        assert [t for _, t in env.uploads] == ["/usr/local/bin/alex"]
+        assert any(
+            "plugins unlock mcp" in c["command"]
+            and "ALEX_PLUGINS_DIR=/usr/local/bin" in c["command"]
+            and "releases/download/v0.5.1" in c["command"]
+            and c["user"] == "root"
+            for c in env.exec_calls
+        )
+
+
+def test_vanilla_task_without_skills_or_mcp_has_zero_extra_overhead() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        fake_alex = tmp_path / "alex"
+        fake_alex_mcp = tmp_path / "alex-mcp"
+        fake_alex.write_bytes(b"#!/bin/sh\necho alex 0.5.1\n")
+        fake_alex_mcp.write_bytes(b"#!/bin/sh\necho alex-mcp 0.5.1\n")
+
+        agent = AlexHarnessAgent(
+            logs_dir=tmp_path / "logs",
+            model_name="openai/alex",
+            local_bin=str(fake_alex),
+        )
+        assert agent._build_register_skills_command() is None
+        assert agent._build_mcp_servers_config() is None
+        assert agent._build_register_mcp_servers_command() is None
+
+        env = _FakeEnvironment()
+        asyncio.run(agent.install(env))
+        asyncio.run(agent.configure(env))
+        asyncio.run(agent.run("Solve standard task.", env, AgentContext()))
+
+        # Sibling alex-mcp must NOT be uploaded when task configures no MCP servers!
+        assert [t for _, t in env.uploads] == ["/usr/local/bin/alex"]
+        run_calls = [c for c in env.exec_calls if "alex run --model " in c["command"]]
+        assert len(run_calls) == 1
+        assert "ALEX_SKILLS_DIR" not in run_calls[0]["env"]
+        assert "servers.json" not in run_calls[0]["command"]
+        assert "alex-mcp" not in run_calls[0]["command"]
+        assert "SKILLS_DST" not in run_calls[0]["command"]
+
+
+def test_explicit_local_mcp_bin_and_skip_install_configure_path() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        custom_mcp = tmp_path / "custom-alex-mcp"
+        custom_mcp.write_bytes(b"#!/bin/sh\necho alex-mcp 0.5.1\n")
+
+        agent = AlexHarnessAgent(
+            logs_dir=tmp_path / "logs",
+            model_name="openai/alex",
+            local_mcp_bin=str(custom_mcp),
+            skip_install=True,
+            mcp_servers=[
+                MCPServerConfig(name="claims", transport="sse", url="http://claims:8000/sse"),
+                MCPServerConfig(name="Claims.", transport="stdio", command="echo", args=["ok"]),
+            ],
+        )
+        cfg = agent._build_mcp_servers_config()
+        assert cfg is not None
+        assert set(cfg["servers"].keys()) == {"claims", "claims-2"}
+
+        env = _FakeEnvironment()
+        asyncio.run(agent.configure(env))
+        assert env.uploads == [(custom_mcp, "/usr/local/bin/alex-mcp")]
+        assert any("servers.json" in c["command"] for c in env.exec_calls)
+
+        missing_agent = AlexHarnessAgent(
+            logs_dir=tmp_path / "logs2",
+            local_mcp_bin=str(tmp_path / "does-not-exist"),
+            mcp_servers=[MCPServerConfig(name="claims", transport="sse", url="http://claims:8000/sse")],
+        )
+        try:
+            asyncio.run(missing_agent.install(_FakeEnvironment()))
+            raise AssertionError("expected FileNotFoundError for missing local_mcp_bin")
+        except FileNotFoundError:
+            pass
+
+
 if __name__ == "__main__":
     test_atif_conversion_produces_valid_harbor_trajectory()
     test_agent_instantiation_and_options()
     test_post_run_populates_metadata_and_recovers_bind_mounted_sessions()
     test_summarize_tb4_emits_canonical_data_driven_final_answer_slop_receipt()
-    print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF & Final-Answer Unslop tests passed")
+    test_capabilities_declare_skills_mcp_servers_and_http_headers()
+    test_skills_dir_native_wiring_and_staging()
+    test_skills_dir_legacy_fallback_injects_available_skills_ahead_of_instruction()
+    test_mcp_servers_config_stdio_sse_http_headers_and_plugin_install()
+    test_remote_mcp_plugin_unlock_when_no_local_mcp_bin_exists()
+    test_vanilla_task_without_skills_or_mcp_has_zero_extra_overhead()
+    test_explicit_local_mcp_bin_and_skip_install_configure_path()
+    print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF, Skills, MCP & Final-Answer Unslop tests passed")
