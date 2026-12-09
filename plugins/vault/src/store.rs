@@ -1,21 +1,34 @@
-//! Sovereign Post-Quantum Vault Store (`vault.pq.json`, mode `0600`).
+//! Sovereign Post-Quantum Vault Store (`vault.pq.json`, atomic `0600`, Lab Job 44 Hardened).
 //!
-//! Zero external server / zero Vaultwarden dependency.
-//! - Root manifest is dual-signed with **ML-DSA-87 (FIPS 204)** + **SLH-DSA-SHAKE-256f (FIPS 205)**.
-//! - Master identity is encrypted at rest under a hardware-calibrated **Argon2id** 256-bit KEK
-//!   via **AES-256-GCM-SIV**.
-//! - Every secret has an ephemeral 256-bit DEK wrapped to 1..N recipients using Hybrid
-//!   **ML-KEM-1024 (FIPS 203) + X25519**, and sealed with **AES-256-GCM-SIV** whose AAD
-//!   cryptographically locks `(vault_id || reference || version || dest_binding)` — editing a
-//!   bound host on disk causes AEAD verification to fail closed!
+//! Security guarantees verified against Lab Job 44 (`L1–L3`, `L5`, `L7–L10`):
+//! - **`L1` Full-Envelope Integrity & Anti-Rollback:** Every entry computes a canonical binary
+//!   `SHA3-256` `envelope_digest` over `(suite, vault_id, reference, version, epoch, group_id,
+//!   kind, dest_binding, binding_mode, wrapped_deks, ciphertext)`. The manifest commits a sorted
+//!   `SHA3-256` Merkle root (`entries_root_hex`) + strictly monotonic `counter: u64` (also anchored
+//!   off-file in `.vault_counter`), dual-signed with `ML-DSA-87` + `SLH-DSA-SHAKE-256f` over
+//!   canonical binary `canon("alex-vault.v1.manifest", ...)`. Any credential substitution, silent
+//!   deletion, or snapshot rollback fails closed!
+//! - **`L2` Passphrase Entropy Floor + Device Factor:** Enforces `>= 7`-word / `>= 90`-bit entropy
+//!   on `init`/`rekey` AND supports mixing a non-file device factor (FIDO2 / TPM / SE) bound into
+//!   the dual-signed manifest (`device_factor_bound: bool`).
+//! - **`L3` True Post-Compromise `rekey`:** Generates a brand-new owner Hybrid KEM keypair
+//!   (incrementing `epoch`), removes the old owner KEM keypair, optionally rotates signing keys,
+//!   and re-encrypts every live entry under fresh random 256-bit DEKs!
+//! - **`L5` Least-Privilege Access Groups:** Every entry belongs to a `group_id`; `add_recipient`
+//!   authorizes explicit `allowed_groups` and wraps ONLY entries in those groups!
+//! - **`L7/L8/L9/L10`:** Schema check in `decrypt_as_recipient`, family-agnostic `components`,
+//!   `alex-pqc-v1` wire suite ID (string; unknown suites fail closed per-entry as `Unreadable`),
+//!   domain-tagged signature contexts, and atomic `OpenOptions::mode(0o600)`.
 
 use crate::audit::{self, AuditCheckpoint, AuditVerifyReport};
+use crate::canon::{CanonEncoder, merkle_root_sha3_256, sha3_256};
 use crate::crypto::{
-    AeadBox, CryptoError, CryptoSuiteId, DualPqcSignature, HybridKemPublicKey, HybridKemSecretBundle,
-    HybridKemSecretKey, KdfParams, PqcSigningPublicKeys, PqcSigningSecretBundle, PqcSigningSecretKeys,
-    WrappedRecipientDek, aead_open, aead_seal, derive_passphrase_kek, generate_hybrid_kem_keypair,
-    generate_pqc_signing_keypairs, hex_lower, hybrid_unwrap_dek, hybrid_wrap_dek, peppered_dedup_id,
-    random_bytes_32, sign_dual_pqc, sign_ml_dsa_87, verify_dual_pqc, verify_ml_dsa_87,
+    AeadBox, CryptoError, DualPqcSignature, HybridKemSecretBundle, HybridKemSecretKey, KdfParams,
+    PqcSigningPublicKeys, PqcSigningSecretBundle, PqcSigningSecretKeys, RecipientPublicKey,
+    SUITE_V1, SigDomain, WrappedRecipientDek, aead_open, aead_seal, derive_owner_kek,
+    encode_components_canon, generate_hybrid_kem_keypair, generate_pqc_signing_keypairs, hex_lower,
+    hybrid_unwrap_dek, hybrid_wrap_dek, peppered_dedup_id, random_bytes_32, sign_dual_pqc,
+    validate_passphrase_entropy, verify_dual_pqc,
 };
 use crate::detect::{self, masked_preview};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -36,53 +49,75 @@ pub enum VaultError {
     NotFound(String),
     #[error("vault IO error: {0}")]
     Io(String),
-    #[error("vault format error: {0}")]
+    #[error("vault format or integrity error: {0}")]
     Format(String),
+    #[error("vault rollback detected: file counter {file_counter} < anchored counter {anchored_counter}")]
+    RollbackDetected {
+        file_counter: u64,
+        anchored_counter: u64,
+    },
+    #[error("vault manifest entries Merkle root mismatch (tampered, substituted, or deleted entry)")]
+    EntriesRootMismatch,
+    #[error("entry `{0}` uses unsupported cryptographic suite `{1}` (marked Unreadable)")]
+    EntryUnreadable(String, String),
+    #[error("device factor required to unlock this vault (pass --device-key-file or ALEX_VAULT_DEVICE_KEY)")]
+    DeviceFactorRequired,
     #[error("cryptographic error: {0}")]
     Crypto(#[from] CryptoError),
     #[error("secret reference not found: {0}")]
     SecretNotFound(String),
-    #[error("invalid reference or namespace: {0}")]
+    #[error("invalid reference, namespace, or group: {0}")]
     InvalidRef(String),
 }
 
-/// Persisted on-disk PQ vault file (`vault.pq.json`). Contains ZERO plaintext secrets.
+/// Persisted on-disk Post-Quantum vault (`vault.pq.json`). Contains ZERO plaintext secrets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultFile {
     pub schema: String,
     pub vault_id: String,
     pub created_at: u64,
-    pub suite: CryptoSuiteId,
+    /// Monotonic anti-rollback counter, incremented on EVERY mutation & anchored off-file (L1).
+    pub counter: u64,
+    /// Current owner key epoch, incremented on every `rekey` (L3).
+    pub epoch: u64,
+    pub suite: String,
     pub kdf: KdfParams,
     pub salt_b64: String,
+    /// Whether `master_identity_box` mixes a non-file device factor (L2).
+    pub device_factor_bound: bool,
+    pub primary_key_id: String,
     pub signing_pks: PqcSigningPublicKeys,
-    /// Public Hybrid ML-KEM-1024 + X25519 keys authorized to unwrap secret DEKs (owner + Arca boxes + recovery).
-    pub recipients: Vec<HybridKemPublicKey>,
-    /// Owner's master KEM secret key + PQC signing secret keys + dedup pepper, sealed under Argon2id KEK.
+    /// Authorized Hybrid KEM recipients with explicit per-group access lists (L5).
+    pub recipients: Vec<RecipientPublicKey>,
+    /// `SHA3-256` Merkle root over all sorted `(reference, version, epoch, group_id, envelope_digest)` (L1).
+    pub entries_root_hex: String,
+    /// Owner master KEM secret + PQC signing secrets + dedup pepper, sealed under `KEK_owner`.
     pub master_identity_box: AeadBox,
-    /// Dual-signed (`ML-DSA-87` + hash-based `SLH-DSA-SHAKE-256f`) over canonical manifest core.
+    /// Dual-signed (`ML-DSA-87` + hash-based `SLH-DSA-SHAKE-256f`, `SigDomain::Manifest`) over `canon(header)`.
     pub manifest_sig: DualPqcSignature,
-    /// Encrypted secret envelopes keyed by canonical reference (`vault:<ns>/<key>` or `vault:captured/...`).
+    /// Encrypted secret envelopes keyed by canonical reference.
     pub entries: BTreeMap<String, SecretEnvelope>,
 }
 
 /// Encrypted secret envelope persisted in `vault.pq.json`.
+/// Integrity is proven by `entries_root_hex` in the dual-signed manifest (no 4.6 KB per-entry sig!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretEnvelope {
     pub reference: String,
+    pub group_id: String,
     pub kind: String,
     pub version: u64,
-    pub suite: CryptoSuiteId,
+    pub epoch: u64,
+    /// String suite ID so unknown future suites fail closed per-entry as `Unreadable` (L7).
+    pub suite: String,
     pub masked_preview: String,
     pub dest_binding: Option<String>,
     pub binding_mode: BindingMode,
     pub updated_at: u64,
-    /// Per-recipient Hybrid ML-KEM-1024 + X25519 wrapped ephemeral 256-bit DEKs.
+    /// Wrapped ephemeral 256-bit DEKs ONLY for owner + recipients authorized for `group_id` (L5).
     pub wrapped_deks: Vec<WrappedRecipientDek>,
-    /// Secret plaintext sealed with AES-256-GCM-SIV; AAD locks `(vault_id || reference || version || dest_binding)`.
+    /// Secret plaintext sealed with AES-256-GCM-SIV under canonical binary AAD.
     pub ciphertext: AeadBox,
-    /// ML-DSA-87 signature over `(vault_id || reference || version || dest_binding || binding_mode)`.
-    pub binding_sig_b64: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,13 +128,27 @@ pub enum BindingMode {
     Unbound,
 }
 
+impl BindingMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inferred => "inferred",
+            Self::Approved => "approved",
+            Self::Unbound => "unbound",
+        }
+    }
+}
+
 /// Non-secret metadata safe to return to the LLM, CLI status, or browser UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretMeta {
     pub reference: String,
+    pub group_id: String,
     pub kind: String,
     pub version: u64,
-    pub suite: CryptoSuiteId,
+    pub epoch: u64,
+    pub suite: String,
+    /// False if `suite` is unrecognized by this binary (`Unreadable` per L7).
+    pub readable: bool,
     pub masked_preview: String,
     pub dest_binding: Option<String>,
     pub binding_mode: BindingMode,
@@ -111,9 +160,12 @@ impl From<&SecretEnvelope> for SecretMeta {
     fn from(e: &SecretEnvelope) -> Self {
         Self {
             reference: e.reference.clone(),
+            group_id: e.group_id.clone(),
             kind: e.kind.clone(),
             version: e.version,
-            suite: e.suite,
+            epoch: e.epoch,
+            suite: e.suite.clone(),
+            readable: e.suite == SUITE_V1,
             masked_preview: e.masked_preview.clone(),
             dest_binding: e.dest_binding.clone(),
             binding_mode: e.binding_mode,
@@ -126,14 +178,11 @@ impl From<&SecretEnvelope> for SecretMeta {
 /// Result of destination-bound resolution (enforces zero-leak broker invariant).
 #[derive(Debug)]
 pub enum ResolveOutcome {
-    /// Authorized: plaintext returned inside `Zeroizing<String>` strictly for tool-exec channel.
     Resolved(Zeroizing<String>),
-    /// Unbound secret: requires explicit operator `approve` binding to `proposed_dest`.
     NeedsApproval {
         reference: String,
         proposed_dest: String,
     },
-    /// Prompt-injection / exfiltration blocked: `declared_dest` did not match `bound_dest`.
     BindingViolation {
         reference: String,
         declared_dest: String,
@@ -149,9 +198,7 @@ pub struct CaptureResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportEnvResult {
-    /// Safe non-secret endpoints / host configs extracted from the `.env` paste.
     pub config: BTreeMap<String, String>,
-    /// Masked vault references created/updated for every secret line.
     pub secrets: Vec<SecretMeta>,
 }
 
@@ -167,7 +214,6 @@ struct MasterIdentityPayload {
 pub struct UnlockedVault {
     dir: PathBuf,
     file: VaultFile,
-    primary_key_id: String,
     kem_sk: HybridKemSecretKey,
     signing_sk: PqcSigningSecretKeys,
     dedup_pepper: Zeroizing<[u8; 32]>,
@@ -182,12 +228,23 @@ impl UnlockedVault {
         dir.join("receipts.jsonl")
     }
 
+    pub fn counter_anchor_path(dir: &Path) -> PathBuf {
+        dir.join(".vault_counter")
+    }
+
     /// Initialize a brand-new sovereign Post-Quantum vault in `dir`.
-    pub fn init(dir: &Path, passphrase: &str, calibrate_kdf: bool) -> Result<Self, VaultError> {
+    /// Enforces `L2` passphrase entropy floor and binds optional non-file `device_factor`.
+    pub fn init(
+        dir: &Path,
+        passphrase: &str,
+        device_factor: Option<&[u8]>,
+        calibrate_kdf: bool,
+    ) -> Result<Self, VaultError> {
         let vpath = Self::vault_path(dir);
         if vpath.exists() {
             return Err(VaultError::AlreadyExists(vpath.display().to_string()));
         }
+        validate_passphrase_entropy(passphrase)?;
         ensure_private_dir(dir)?;
 
         let kdf = if calibrate_kdf {
@@ -196,11 +253,12 @@ impl UnlockedVault {
             KdfParams::floor()
         };
         let salt = random_bytes_32();
-        let kek = derive_passphrase_kek(passphrase.as_bytes(), &salt, kdf)?;
-
         let vault_id = format!("avq_{}", hex_lower(&random_bytes_32()[..12]));
+        let kek = derive_owner_kek(passphrase.as_bytes(), &salt, kdf, &vault_id, device_factor)?;
+
         let created_at = now_secs();
-        let (kem_pk, kem_sk) = generate_hybrid_kem_keypair("owner-master")?;
+        let epoch = 1u64;
+        let (kem_pk, kem_sk) = generate_hybrid_kem_keypair("owner-master", epoch, vec!["*".into()])?;
         let (signing_pks, signing_sk) = generate_pqc_signing_keypairs()?;
         let dedup_pepper = random_bytes_32();
 
@@ -213,31 +271,38 @@ impl UnlockedVault {
         let payload_bytes = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|e| VaultError::Format(e.to_string()))?,
         );
-        let master_aad = format!("alex-vault.master.v1|{vault_id}|{}", kem_pk.key_id);
-        let master_identity_box = aead_seal(&kek, master_aad.as_bytes(), &payload_bytes)?;
+        let master_aad = master_identity_aad(&vault_id, &kem_pk.key_id, epoch, device_factor.is_some());
+        let master_identity_box = aead_seal(&kek, &master_aad, &payload_bytes)?;
+
+        let entries = BTreeMap::new();
+        let entries_root_hex = compute_entries_merkle_root_hex(&vault_id, &entries);
 
         let mut file = VaultFile {
             schema: VAULT_SCHEMA.to_string(),
             vault_id: vault_id.clone(),
             created_at,
-            suite: CryptoSuiteId::CURRENT,
+            counter: 1,
+            epoch,
+            suite: SUITE_V1.to_string(),
             kdf,
             salt_b64: B64.encode(salt.as_ref()),
+            device_factor_bound: device_factor.is_some(),
+            primary_key_id: kem_pk.key_id.clone(),
             signing_pks,
-            recipients: vec![kem_pk.clone()],
+            recipients: vec![kem_pk],
+            entries_root_hex,
             master_identity_box,
             manifest_sig: DualPqcSignature {
                 ml_dsa_87_sig_b64: String::new(),
                 slh_dsa_shake_256f_sig_b64: String::new(),
             },
-            entries: BTreeMap::new(),
+            entries,
         };
-        file.manifest_sig = sign_dual_pqc(&signing_sk, &manifest_signing_bytes(&file))?;
+        file.manifest_sig = sign_dual_pqc(&signing_sk, SigDomain::Manifest, &manifest_signing_bytes(&file))?;
 
         let vault = Self {
             dir: dir.to_path_buf(),
             file,
-            primary_key_id: kem_pk.key_id,
             kem_sk,
             signing_sk,
             dedup_pepper,
@@ -248,15 +313,18 @@ impl UnlockedVault {
             &vault.signing_sk,
             "vault.init",
             &vault_id,
-            "initialized_cnsa2_pqc",
+            &format!("epoch=1|counter=1|device_factor={}", device_factor.is_some()),
         )?;
         Ok(vault)
     }
 
-    /// Open and cryptographically verify an existing vault.
-    /// Verifies BOTH `ML-DSA-87` (FIPS 204) AND `SLH-DSA-SHAKE-256f` (FIPS 205) manifest
-    /// signatures BEFORE attempting KDF / decryption!
-    pub fn open(dir: &Path, passphrase: &str) -> Result<Self, VaultError> {
+    /// Open and cryptographically verify an existing vault:
+    /// 1. Validates schema (`VAULT_SCHEMA`).
+    /// 2. Checks anti-rollback counter against off-file `.vault_counter` anchor (`L1`).
+    /// 3. Recomputes `SHA3-256` Merkle root over ALL entries & checks `entries_root_hex` (`L1`).
+    /// 4. Verifies BOTH `ML-DSA-87` AND `SLH-DSA-SHAKE-256f` manifest signatures (`SigDomain::Manifest`).
+    /// 5. Derives `KEK_owner` (Argon2id + optional device factor) and opens `master_identity_box`.
+    pub fn open(dir: &Path, passphrase: &str, device_factor: Option<&[u8]>) -> Result<Self, VaultError> {
         let vpath = Self::vault_path(dir);
         if !vpath.exists() {
             return Err(VaultError::NotFound(vpath.display().to_string()));
@@ -264,11 +332,12 @@ impl UnlockedVault {
         let raw = std::fs::read_to_string(&vpath).map_err(|e| VaultError::Io(e.to_string()))?;
         let file: VaultFile =
             serde_json::from_str(&raw).map_err(|e| VaultError::Format(e.to_string()))?;
-        if file.schema != VAULT_SCHEMA {
-            return Err(VaultError::Format(format!("unsupported vault schema {}", file.schema)));
+
+        verify_vault_file_integrity(&file, read_counter_anchor(dir))?;
+
+        if file.device_factor_bound && device_factor.is_none() {
+            return Err(VaultError::DeviceFactorRequired);
         }
-        // Dual orthogonal signature verification (ML-DSA-87 + SLH-DSA-SHAKE-256f)
-        verify_dual_pqc(&file.signing_pks, &manifest_signing_bytes(&file), &file.manifest_sig)?;
 
         let salt_raw = B64
             .decode(&file.salt_b64)
@@ -276,14 +345,21 @@ impl UnlockedVault {
         let salt: [u8; 32] = salt_raw
             .try_into()
             .map_err(|_| CryptoError::Encoding("invalid vault salt length".into()))?;
-        let kek = derive_passphrase_kek(passphrase.as_bytes(), &salt, file.kdf)?;
+        let kek = derive_owner_kek(
+            passphrase.as_bytes(),
+            &salt,
+            file.kdf,
+            &file.vault_id,
+            if file.device_factor_bound { device_factor } else { None },
+        )?;
 
-        let primary_pub = file
-            .recipients
-            .first()
-            .ok_or_else(|| VaultError::Format("vault has no primary recipient".into()))?;
-        let master_aad = format!("alex-vault.master.v1|{}|{}", file.vault_id, primary_pub.key_id);
-        let pt = aead_open(&kek, master_aad.as_bytes(), &file.master_identity_box)?;
+        let master_aad = master_identity_aad(
+            &file.vault_id,
+            &file.primary_key_id,
+            file.epoch,
+            file.device_factor_bound,
+        );
+        let pt = aead_open(&kek, &master_aad, &file.master_identity_box)?;
         let payload: MasterIdentityPayload =
             serde_json::from_slice(&pt).map_err(|e| VaultError::Format(e.to_string()))?;
 
@@ -299,7 +375,6 @@ impl UnlockedVault {
         Ok(Self {
             dir: dir.to_path_buf(),
             file,
-            primary_key_id: payload.primary_key_id.clone(),
             kem_sk,
             signing_sk,
             dedup_pepper: Zeroizing::new(pepper_arr),
@@ -310,15 +385,27 @@ impl UnlockedVault {
         &self.file.vault_id
     }
 
-    pub fn suite(&self) -> CryptoSuiteId {
-        self.file.suite
+    pub fn suite(&self) -> &str {
+        &self.file.suite
+    }
+
+    pub fn counter(&self) -> u64 {
+        self.file.counter
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.file.epoch
     }
 
     pub fn kdf(&self) -> KdfParams {
         self.file.kdf
     }
 
-    pub fn recipients(&self) -> &[HybridKemPublicKey] {
+    pub fn device_factor_bound(&self) -> bool {
+        self.file.device_factor_bound
+    }
+
+    pub fn recipients(&self) -> &[RecipientPublicKey] {
         &self.file.recipients
     }
 
@@ -331,7 +418,8 @@ impl UnlockedVault {
         self.file.entries.values().map(SecretMeta::from).collect()
     }
 
-    /// Store or update a named secret (`vault:<namespace>/<key>`) sealed to ALL vault recipients.
+    /// Store or update a named secret (`vault:<namespace>/<key>`) in `group_id` (defaults to `namespace`).
+    /// Wraps DEK ONLY to owner + recipients explicitly authorized for `group_id` (`L5`)!
     pub fn set(
         &mut self,
         namespace: &str,
@@ -339,17 +427,23 @@ impl UnlockedVault {
         value: &str,
         dest_binding: Option<&str>,
         kind: &str,
+        group_override: Option<&str>,
     ) -> Result<SecretMeta, VaultError> {
         let ns = sanitize_segment(namespace)?;
         let k = sanitize_segment(key)?;
+        let group = match group_override {
+            Some(g) => sanitize_segment(g)?,
+            None => ns.clone(),
+        };
         let reference = format!("vault:{ns}/{k}");
         let mode = if dest_binding.is_some() {
             BindingMode::Approved
         } else {
             BindingMode::Unbound
         };
-        self.seal_entry(
+        self.seal_and_commit_entry(
             &reference,
+            &group,
             value,
             kind,
             dest_binding.map(|d| d.trim().to_lowercase()),
@@ -358,9 +452,15 @@ impl UnlockedVault {
         )
     }
 
-    /// Scan `text` for any secrets, capture each into a PQ envelope with peppered HMAC-SHA-512 dedup,
-    /// and return `rewritten_text` where every secret is replaced by its inert `vault:captured/...` ref.
-    pub fn capture(&mut self, text: &str, source: &str) -> Result<CaptureResult, VaultError> {
+    /// Scan `text` for secrets, capture each into a PQ envelope with peppered HMAC-SHA-512 dedup
+    /// under group `group_id` (e.g. `"captured"`), and return rewritten text with inert refs.
+    pub fn capture(
+        &mut self,
+        text: &str,
+        source: &str,
+        group_id: &str,
+    ) -> Result<CaptureResult, VaultError> {
+        let group = sanitize_segment(group_id)?;
         let hits = detect::scan(text);
         if hits.is_empty() {
             return Ok(CaptureResult {
@@ -383,29 +483,47 @@ impl UnlockedVault {
             } else {
                 BindingMode::Unbound
             };
-            let meta = self.seal_entry(
+            let meta = self.seal_entry_inner(
                 &reference,
+                &group,
                 raw_val,
                 &hit.kind,
                 hit.inferred_dest.clone(),
                 mode,
-                &format!("secret.capture:{source}"),
             )?;
             rewritten.push_str(&reference);
             captured.push(meta);
             cursor = hit.end;
         }
         rewritten.push_str(&text[cursor..]);
+        self.commit_manifest()?;
+        for meta in &captured {
+            audit::append_receipt(
+                &Self::receipts_path(&self.dir),
+                &self.signing_sk,
+                &format!("secret.capture:{source}"),
+                &meta.reference,
+                meta.dest_binding.as_deref().unwrap_or("unbound"),
+            )?;
+        }
         Ok(CaptureResult {
             rewritten_text: rewritten,
             captured,
         })
     }
 
-    /// One-paste `.env` / connection bundle importer: separates non-secret URLs/hosts from secrets,
-    /// seals every secret under `vault:<namespace>/<env_key_lower>`, and auto-binds inferred hosts!
-    pub fn import_env(&mut self, namespace: &str, env_text: &str) -> Result<ImportEnvResult, VaultError> {
+    /// One-paste `.env` bundle importer into `namespace` (also used as `group_id` by default).
+    pub fn import_env(
+        &mut self,
+        namespace: &str,
+        env_text: &str,
+        group_override: Option<&str>,
+    ) -> Result<ImportEnvResult, VaultError> {
         let ns = sanitize_segment(namespace)?;
+        let group = match group_override {
+            Some(g) => sanitize_segment(g)?,
+            None => ns.clone(),
+        };
         let parsed = detect::parse_env_bundle(env_text);
         let mut secrets = Vec::new();
 
@@ -417,15 +535,28 @@ impl UnlockedVault {
             } else {
                 BindingMode::Unbound
             };
-            let meta = self.seal_entry(
+            let meta = self.seal_entry_inner(
                 &reference,
+                &group,
                 &item.value,
                 &item.kind,
                 item.inferred_dest,
                 mode,
-                "secret.import_env",
             )?;
             secrets.push(meta);
+        }
+
+        if !secrets.is_empty() {
+            self.commit_manifest()?;
+            for meta in &secrets {
+                audit::append_receipt(
+                    &Self::receipts_path(&self.dir),
+                    &self.signing_sk,
+                    "secret.import_env",
+                    &meta.reference,
+                    meta.dest_binding.as_deref().unwrap_or("unbound"),
+                )?;
+            }
         }
 
         Ok(ImportEnvResult {
@@ -434,7 +565,7 @@ impl UnlockedVault {
         })
     }
 
-    /// Destination-bound secret resolution. Enforces zero-leak broker invariant + AAD tamper detection!
+    /// Destination-bound secret resolution. Enforces zero-leak broker invariant + L1/L7 verification!
     pub fn resolve(&self, reference: &str, declared_dest: &str) -> Result<ResolveOutcome, VaultError> {
         let entry = self
             .file
@@ -442,14 +573,13 @@ impl UnlockedVault {
             .get(reference)
             .ok_or_else(|| VaultError::SecretNotFound(reference.to_string()))?;
 
-        // 1. Verify ML-DSA-87 binding signature before even inspecting dest
-        verify_ml_dsa_87(
-            &self.file.signing_pks.ml_dsa_87_pk_b64,
-            entry_binding_aad(&self.file.vault_id, entry).as_bytes(),
-            &entry.binding_sig_b64,
-        )?;
+        if entry.suite != SUITE_V1 {
+            return Err(VaultError::EntryUnreadable(
+                reference.to_string(),
+                entry.suite.clone(),
+            ));
+        }
 
-        // 2. Enforce destination binding policy (fail closed!)
         let Some(bound) = entry.dest_binding.as_deref() else {
             let _ = audit::append_receipt(
                 &Self::receipts_path(&self.dir),
@@ -479,7 +609,6 @@ impl UnlockedVault {
             });
         }
 
-        // 3. Unwrap ephemeral 256-bit DEK via Hybrid ML-KEM-1024 + X25519 + verify AAD-locked AEAD
         let plaintext = self.decrypt_entry(entry)?;
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
@@ -491,8 +620,8 @@ impl UnlockedVault {
         Ok(ResolveOutcome::Resolved(plaintext))
     }
 
-    /// Operator one-time approval: binds `reference` to `dest` and re-seals the AES-256-GCM-SIV
-    /// envelope so the new destination is cryptographically locked into AAD + signed with ML-DSA-87!
+    /// Operator approval: binds `reference` to `dest`, re-seals under canonical AAD, updates the
+    /// Merkle root + counter, and dual-signs the manifest!
     pub fn approve(
         &mut self,
         reference: &str,
@@ -507,71 +636,148 @@ impl UnlockedVault {
             .clone();
         let plaintext = self.decrypt_entry(&existing)?;
         let normalized_dest = dest.trim().to_lowercase();
-        let meta = self.seal_entry(
+        self.seal_and_commit_entry(
             reference,
+            &existing.group_id,
             &plaintext,
             &existing.kind,
             Some(normalized_dest.clone()),
             BindingMode::Approved,
             &format!("secret.approve:{normalized_dest}:{approval_ref}"),
-        )?;
-        Ok(meta)
+        )
     }
 
-    /// Authorize an additional PQ recipient (e.g. an Arca Living Box's `ML-KEM-1024 + X25519` public key)
-    /// and wrap every existing secret DEK to the new recipient + dual-sign the updated manifest!
-    pub fn add_recipient(&mut self, recipient: HybridKemPublicKey) -> Result<(), VaultError> {
-        if self.file.recipients.iter().any(|r| r.key_id == recipient.key_id) {
-            return Ok(());
+    /// Least-privilege recipient authorization (`L5`): wraps ONLY entries whose `group_id` is in
+    /// `recipient.allowed_groups`! Rejects empty `allowed_groups` cleanly.
+    pub fn add_recipient(&mut self, mut recipient: RecipientPublicKey) -> Result<usize, VaultError> {
+        if recipient.allowed_groups.is_empty() {
+            return Err(VaultError::InvalidRef(
+                "recipient must specify at least one explicit access group (L5 least privilege)".into(),
+            ));
         }
-        self.file.recipients.push(recipient.clone());
-        let keys: Vec<String> = self.file.entries.keys().cloned().collect();
-        for ref_key in keys {
-            let entry = self.file.entries.get(&ref_key).expect("present").clone();
-            let dek = self.unwrap_entry_dek(&entry)?;
-            let wrap_aad = dek_wrap_aad(&self.file.vault_id, &entry.reference, entry.version);
-            let wrapped = hybrid_wrap_dek(&recipient, &dek, wrap_aad.as_bytes())?;
-            if let Some(slot) = self.file.entries.get_mut(&ref_key) {
-                slot.wrapped_deks.push(wrapped);
+        for g in &mut recipient.allowed_groups {
+            if g != "*" {
+                *g = sanitize_segment(g)?;
             }
         }
-        self.file.manifest_sig = sign_dual_pqc(&self.signing_sk, &manifest_signing_bytes(&self.file))?;
-        self.persist()?;
+        recipient.allowed_groups.sort();
+        recipient.allowed_groups.dedup();
+
+        // Update existing or push new
+        if let Some(pos) = self.file.recipients.iter().position(|r| r.key_id == recipient.key_id) {
+            self.file.recipients[pos] = recipient.clone();
+        } else {
+            self.file.recipients.push(recipient.clone());
+        }
+
+        let keys: Vec<String> = self.file.entries.keys().cloned().collect();
+        let mut wrapped_count = 0usize;
+        for ref_key in keys {
+            let entry = self.file.entries.get(&ref_key).expect("present").clone();
+            if entry.suite != SUITE_V1 || !recipient.can_access_group(&entry.group_id) {
+                continue;
+            }
+            if entry
+                .wrapped_deks
+                .iter()
+                .any(|w| w.recipient_key_id == recipient.key_id)
+            {
+                continue;
+            }
+            let dek = self.unwrap_entry_dek(&entry)?;
+            let wrap_aad = dek_wrap_aad(
+                &self.file.vault_id,
+                &entry.reference,
+                entry.version,
+                entry.epoch,
+                &entry.group_id,
+            );
+            let wrapped = hybrid_wrap_dek(&recipient, &dek, &entry.group_id, entry.epoch, &wrap_aad)?;
+            if let Some(slot) = self.file.entries.get_mut(&ref_key) {
+                slot.wrapped_deks.push(wrapped);
+                wrapped_count += 1;
+            }
+        }
+        self.commit_manifest()?;
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
             &self.signing_sk,
             "vault.recipient.add",
             &recipient.key_id,
-            &recipient.label,
+            &format!("label={}|groups={}|wrapped={wrapped_count}", recipient.label, recipient.allowed_groups.join(",")),
         )?;
-        Ok(())
+        Ok(wrapped_count)
     }
 
-    /// Crypto-agile 1-command `rekey`: rotates KDF/passphrase and re-wraps every secret under a fresh
-    /// ephemeral 256-bit DEK + current PQ suite, then dual-signs the manifest (`ML-DSA-87 + SLH-DSA`).
-    pub fn rekey(&mut self, new_passphrase: &str, new_kdf: KdfParams) -> Result<usize, VaultError> {
+    /// True Post-Compromise `rekey` (`L3`):
+    /// 1. Validates new passphrase entropy (`L2`).
+    /// 2. Generates a **BRAND-NEW owner Hybrid KEM keypair** (`epoch + 1`) and removes the old owner KEM key.
+    /// 3. Optionally rotates BOTH `ML-DSA-87` and `SLH-DSA-SHAKE-256f` signing keys (`rotate_signing_keys`).
+    /// 4. Re-encrypts EVERY readable entry under a fresh random 256-bit DEK wrapped ONLY to the
+    ///    new owner KEM key + that entry's authorized group recipients!
+    /// 5. Seals new master identity under new `KEK_owner`, increments `counter`, recomputes Merkle
+    ///    root, and dual-signs the manifest!
+    pub fn rekey(
+        &mut self,
+        new_passphrase: &str,
+        new_device_factor: Option<&[u8]>,
+        new_kdf: KdfParams,
+        rotate_signing_keys: bool,
+    ) -> Result<usize, VaultError> {
+        validate_passphrase_entropy(new_passphrase)?;
         new_kdf.validate()?;
-        let new_salt = random_bytes_32();
-        let new_kek = derive_passphrase_kek(new_passphrase.as_bytes(), &new_salt, new_kdf)?;
 
-        // Re-seal every entry with a fresh random DEK
-        let refs: Vec<String> = self.file.entries.keys().cloned().collect();
-        let mut count = 0usize;
-        for ref_key in refs {
-            let entry = self.file.entries.get(&ref_key).expect("present").clone();
-            let pt = self.decrypt_entry(&entry)?;
-            self.seal_entry_inner(
-                &entry.reference,
-                &pt,
-                &entry.kind,
-                entry.dest_binding.clone(),
-                entry.binding_mode,
-            )?;
-            count += 1;
+        // Decrypt all readable entries BEFORE swapping the old owner KEM secret!
+        let mut plaintexts: Vec<(SecretEnvelope, Zeroizing<String>)> = Vec::new();
+        for entry in self.file.entries.values() {
+            if entry.suite == SUITE_V1 {
+                let pt = self.decrypt_entry(entry)?;
+                plaintexts.push((entry.clone(), pt));
+            }
         }
 
+        let new_epoch = self.file.epoch + 1;
+        let old_primary_id = self.file.primary_key_id.clone();
+
+        // L3: Generate fresh owner Hybrid ML-KEM-1024 + X25519 keypair!
+        let (new_owner_pk, new_owner_sk) =
+            generate_hybrid_kem_keypair("owner-master", new_epoch, vec!["*".into()])?;
+        self.file.recipients.retain(|r| r.key_id != old_primary_id);
+        self.file.recipients.insert(0, new_owner_pk.clone());
+        self.file.primary_key_id = new_owner_pk.key_id.clone();
+        self.file.epoch = new_epoch;
+        self.kem_sk = new_owner_sk;
+
+        if rotate_signing_keys {
+            let (new_sig_pks, new_sig_sks) = generate_pqc_signing_keypairs()?;
+            self.file.signing_pks = new_sig_pks;
+            self.signing_sk = new_sig_sks;
+        }
+
+        // Re-encrypt EVERY live entry under a fresh ephemeral 256-bit DEK & new epoch!
+        let mut rekeyed = 0usize;
+        for (old_entry, pt) in plaintexts {
+            self.seal_entry_inner(
+                &old_entry.reference,
+                &old_entry.group_id,
+                &pt,
+                &old_entry.kind,
+                old_entry.dest_binding,
+                old_entry.binding_mode,
+            )?;
+            rekeyed += 1;
+        }
+
+        let new_salt = random_bytes_32();
+        let new_kek = derive_owner_kek(
+            new_passphrase.as_bytes(),
+            &new_salt,
+            new_kdf,
+            &self.file.vault_id,
+            new_device_factor,
+        )?;
         let payload = MasterIdentityPayload {
-            primary_key_id: self.primary_key_id.clone(),
+            primary_key_id: self.file.primary_key_id.clone(),
             kem_secret: self.kem_sk.to_bundle(),
             signing_secret: self.signing_sk.to_bundle(),
             dedup_pepper_b64: B64.encode(self.dedup_pepper.as_ref()),
@@ -579,29 +785,34 @@ impl UnlockedVault {
         let payload_bytes = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|e| VaultError::Format(e.to_string()))?,
         );
-        let master_aad = format!("alex-vault.master.v1|{}|{}", self.file.vault_id, self.primary_key_id);
+        let master_aad = master_identity_aad(
+            &self.file.vault_id,
+            &self.file.primary_key_id,
+            new_epoch,
+            new_device_factor.is_some(),
+        );
         self.file.kdf = new_kdf;
         self.file.salt_b64 = B64.encode(new_salt.as_ref());
-        self.file.master_identity_box = aead_seal(&new_kek, master_aad.as_bytes(), &payload_bytes)?;
-        self.file.manifest_sig = sign_dual_pqc(&self.signing_sk, &manifest_signing_bytes(&self.file))?;
-        self.persist()?;
+        self.file.device_factor_bound = new_device_factor.is_some();
+        self.file.master_identity_box = aead_seal(&new_kek, &master_aad, &payload_bytes)?;
+        self.commit_manifest()?;
 
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
             &self.signing_sk,
             "vault.rekey",
             &self.file.vault_id,
-            &format!("rekeyed_entries={count}"),
+            &format!(
+                "epoch={new_epoch}|entries={rekeyed}|rotated_kem=true|rotated_sig={rotate_signing_keys}"
+            ),
         )?;
-        Ok(count)
+        Ok(rekeyed)
     }
 
-    /// Verify the entire SHA3-512 + ML-DSA-87 audit receipt chain on disk.
     pub fn verify_audit(&self) -> AuditVerifyReport {
         audit::verify_chain(&Self::receipts_path(&self.dir), &self.file.signing_pks)
     }
 
-    /// Issue a dual-signed (`ML-DSA-87` + hash-based `SLH-DSA-SHAKE-256f`) audit checkpoint.
     pub fn checkpoint_audit(&self) -> Result<AuditCheckpoint, VaultError> {
         let rep = self.verify_audit();
         if !rep.valid {
@@ -612,49 +823,73 @@ impl UnlockedVault {
         Ok(audit::sign_checkpoint(&rep, &self.signing_sk)?)
     }
 
-    /// Decapsulate an entry directly using ANY authorized recipient's Hybrid `ML-KEM-1024 + X25519`
-    /// keypair (e.g. inside an Arca Living Box without ever needing the owner's passphrase!).
+    /// Decapsulate an entry using ANY authorized recipient's Hybrid `ML-KEM-1024 + X25519` keypair
+    /// (e.g. inside an Arca Living Box after `ready`, never inside a class snapshot — L4!).
+    /// Checks `file.schema`, dual manifest sig, AND Merkle root integrity BEFORE decryption (`L1`/`L7`).
     pub fn decrypt_as_recipient(
         file: &VaultFile,
         reference: &str,
-        recipient_pub: &HybridKemPublicKey,
+        recipient_pub: &RecipientPublicKey,
         recipient_sec: &HybridKemSecretKey,
     ) -> Result<Zeroizing<String>, VaultError> {
-        verify_dual_pqc(&file.signing_pks, &manifest_signing_bytes(file), &file.manifest_sig)?;
+        verify_vault_file_integrity(file, None)?;
         let entry = file
             .entries
             .get(reference)
             .ok_or_else(|| VaultError::SecretNotFound(reference.to_string()))?;
-        verify_ml_dsa_87(
-            &file.signing_pks.ml_dsa_87_pk_b64,
-            entry_binding_aad(&file.vault_id, entry).as_bytes(),
-            &entry.binding_sig_b64,
-        )?;
+        if entry.suite != SUITE_V1 {
+            return Err(VaultError::EntryUnreadable(
+                reference.to_string(),
+                entry.suite.clone(),
+            ));
+        }
         let wrapped = entry
             .wrapped_deks
             .iter()
             .find(|w| w.recipient_key_id == recipient_pub.key_id)
-            .ok_or_else(|| CryptoError::Decap("recipient not authorized on this secret".into()))?;
-        let wrap_aad = dek_wrap_aad(&file.vault_id, &entry.reference, entry.version);
-        let dek = hybrid_unwrap_dek(wrapped, recipient_pub, recipient_sec, wrap_aad.as_bytes())?;
-        let aad = entry_binding_aad(&file.vault_id, entry);
-        let raw = aead_open(&dek, aad.as_bytes(), &entry.ciphertext)?;
+            .ok_or_else(|| CryptoError::Decap("recipient not authorized on this secret group".into()))?;
+        let wrap_aad = dek_wrap_aad(
+            &file.vault_id,
+            &entry.reference,
+            entry.version,
+            entry.epoch,
+            &entry.group_id,
+        );
+        let dek = hybrid_unwrap_dek(
+            wrapped,
+            recipient_pub,
+            recipient_sec,
+            &entry.group_id,
+            entry.epoch,
+            &wrap_aad,
+        )?;
+        let aad = entry_aad(&file.vault_id, entry);
+        let raw = aead_open(&dek, &aad, &entry.ciphertext)?;
         let s = String::from_utf8(raw.to_vec())
             .map_err(|_| VaultError::Format("non-utf8 secret payload".into()))?;
         Ok(Zeroizing::new(s))
     }
 
-    fn seal_entry(
+    #[allow(clippy::too_many_arguments)]
+    fn seal_and_commit_entry(
         &mut self,
         reference: &str,
+        group_id: &str,
         value: &str,
         kind: &str,
         dest_binding: Option<String>,
         binding_mode: BindingMode,
         audit_event: &str,
     ) -> Result<SecretMeta, VaultError> {
-        let meta = self.seal_entry_inner(reference, value, kind, dest_binding.clone(), binding_mode)?;
-        self.persist()?;
+        let meta = self.seal_entry_inner(
+            reference,
+            group_id,
+            value,
+            kind,
+            dest_binding.clone(),
+            binding_mode,
+        )?;
+        self.commit_manifest()?;
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
             &self.signing_sk,
@@ -668,6 +903,7 @@ impl UnlockedVault {
     fn seal_entry_inner(
         &mut self,
         reference: &str,
+        group_id: &str,
         value: &str,
         kind: &str,
         dest_binding: Option<String>,
@@ -679,40 +915,61 @@ impl UnlockedVault {
             .get(reference)
             .map(|e| e.version + 1)
             .unwrap_or(1);
+        let epoch = self.file.epoch;
 
         let dek = random_bytes_32();
-        let wrap_aad = dek_wrap_aad(&self.file.vault_id, reference, next_version);
-        let mut wrapped_deks = Vec::with_capacity(self.file.recipients.len());
+        let wrap_aad = dek_wrap_aad(&self.file.vault_id, reference, next_version, epoch, group_id);
+
+        // L5: Wrap ONLY to owner master key + recipients explicitly authorized for `group_id`!
+        let mut wrapped_deks = Vec::new();
         for recip in &self.file.recipients {
-            wrapped_deks.push(hybrid_wrap_dek(recip, &dek, wrap_aad.as_bytes())?);
+            if recip.key_id == self.file.primary_key_id || recip.can_access_group(group_id) {
+                wrapped_deks.push(hybrid_wrap_dek(recip, &dek, group_id, epoch, &wrap_aad)?);
+            }
         }
 
-        let aad = build_binding_aad(
+        let aad = build_entry_aad(
+            SUITE_V1,
             &self.file.vault_id,
             reference,
             next_version,
+            epoch,
+            group_id,
+            kind,
             dest_binding.as_deref(),
             binding_mode,
         );
-        let ciphertext = aead_seal(&dek, aad.as_bytes(), value.as_bytes())?;
-        let binding_sig_b64 = sign_ml_dsa_87(&self.signing_sk.ml_dsa_87_sk, aad.as_bytes())?;
+        let ciphertext = aead_seal(&dek, &aad, value.as_bytes())?;
 
         let env = SecretEnvelope {
             reference: reference.to_string(),
+            group_id: group_id.to_string(),
             kind: kind.to_string(),
             version: next_version,
-            suite: CryptoSuiteId::CURRENT,
+            epoch,
+            suite: SUITE_V1.to_string(),
             masked_preview: masked_preview(value),
             dest_binding,
             binding_mode,
             updated_at: now_secs(),
             wrapped_deks,
             ciphertext,
-            binding_sig_b64,
         };
         let meta = SecretMeta::from(&env);
         self.file.entries.insert(reference.to_string(), env);
         Ok(meta)
+    }
+
+    fn commit_manifest(&mut self) -> Result<(), VaultError> {
+        self.file.counter += 1;
+        self.file.entries_root_hex =
+            compute_entries_merkle_root_hex(&self.file.vault_id, &self.file.entries);
+        self.file.manifest_sig = sign_dual_pqc(
+            &self.signing_sk,
+            SigDomain::Manifest,
+            &manifest_signing_bytes(&self.file),
+        )?;
+        self.persist()
     }
 
     fn unwrap_entry_dek(&self, entry: &SecretEnvelope) -> Result<Zeroizing<[u8; 32]>, VaultError> {
@@ -720,26 +977,40 @@ impl UnlockedVault {
             .file
             .recipients
             .iter()
-            .find(|r| r.key_id == self.primary_key_id)
+            .find(|r| r.key_id == self.file.primary_key_id)
             .ok_or_else(|| VaultError::Format("primary recipient public key missing".into()))?;
         let wrapped = entry
             .wrapped_deks
             .iter()
-            .find(|w| w.recipient_key_id == self.primary_key_id)
+            .find(|w| w.recipient_key_id == self.file.primary_key_id)
             .ok_or_else(|| CryptoError::Decap("primary recipient wrap missing".into()))?;
-        let wrap_aad = dek_wrap_aad(&self.file.vault_id, &entry.reference, entry.version);
+        let wrap_aad = dek_wrap_aad(
+            &self.file.vault_id,
+            &entry.reference,
+            entry.version,
+            entry.epoch,
+            &entry.group_id,
+        );
         Ok(hybrid_unwrap_dek(
             wrapped,
             primary_pub,
             &self.kem_sk,
-            wrap_aad.as_bytes(),
+            &entry.group_id,
+            entry.epoch,
+            &wrap_aad,
         )?)
     }
 
     fn decrypt_entry(&self, entry: &SecretEnvelope) -> Result<Zeroizing<String>, VaultError> {
+        if entry.suite != SUITE_V1 {
+            return Err(VaultError::EntryUnreadable(
+                entry.reference.clone(),
+                entry.suite.clone(),
+            ));
+        }
         let dek = self.unwrap_entry_dek(entry)?;
-        let aad = entry_binding_aad(&self.file.vault_id, entry);
-        let raw = aead_open(&dek, aad.as_bytes(), &entry.ciphertext)?;
+        let aad = entry_aad(&self.file.vault_id, entry);
+        let raw = aead_open(&dek, &aad, &entry.ciphertext)?;
         let s = String::from_utf8(raw.to_vec())
             .map_err(|_| VaultError::Format("non-utf8 secret payload".into()))?;
         Ok(Zeroizing::new(s))
@@ -750,10 +1021,43 @@ impl UnlockedVault {
         let tmp_path = self.dir.join("vault.pq.json.tmp");
         let bytes = serde_json::to_vec_pretty(&self.file)
             .map_err(|e| VaultError::Format(e.to_string()))?;
-        write_private(&tmp_path, &bytes)?;
+        write_private_atomic(&tmp_path, &bytes)?;
         std::fs::rename(&tmp_path, &path).map_err(|e| VaultError::Io(e.to_string()))?;
+        write_counter_anchor(&self.dir, self.file.counter)?;
         Ok(())
     }
+}
+
+/// Verify schema (`L7`), monotonic counter anchor (`L1`), entries Merkle root (`L1`), and dual
+/// manifest signatures (`ML-DSA-87` + `SLH-DSA-SHAKE-256f`, `SigDomain::Manifest`).
+pub fn verify_vault_file_integrity(
+    file: &VaultFile,
+    anchored_counter: Option<u64>,
+) -> Result<(), VaultError> {
+    if file.schema != VAULT_SCHEMA {
+        return Err(VaultError::Format(format!("unsupported vault schema {}", file.schema)));
+    }
+    if let Some(anchor) = anchored_counter
+        && file.counter < anchor
+    {
+        return Err(VaultError::RollbackDetected {
+            file_counter: file.counter,
+            anchored_counter: anchor,
+        });
+    }
+    // 1. Verify dual orthogonal signatures over canonical manifest header (includes entries_root_hex + counter!)
+    verify_dual_pqc(
+        &file.signing_pks,
+        SigDomain::Manifest,
+        &manifest_signing_bytes(file),
+        &file.manifest_sig,
+    )?;
+    // 2. Recompute SHA3-256 Merkle root over ALL current entries in canonical order
+    let expected_root = compute_entries_merkle_root_hex(&file.vault_id, &file.entries);
+    if expected_root != file.entries_root_hex {
+        return Err(VaultError::EntriesRootMismatch);
+    }
+    Ok(())
 }
 
 /// Does `declared_dest` satisfy `binding`? Matches exact host or subdomain (`*.x` or `x`).
@@ -769,63 +1073,152 @@ pub fn host_matches(binding: &str, declared_dest: &str) -> bool {
     d == b || d.ends_with(&format!(".{b}"))
 }
 
+// ---------------------------------------------------------------------------
+// Canonical Binary Framing Helpers (L1 / L10 — zero serde_json signing!)
+// ---------------------------------------------------------------------------
+
 fn manifest_signing_bytes(file: &VaultFile) -> Vec<u8> {
-    #[derive(Serialize)]
-    struct Core<'a> {
-        schema: &'a str,
-        vault_id: &'a str,
-        created_at: u64,
-        suite: CryptoSuiteId,
-        kdf: KdfParams,
-        salt_b64: &'a str,
-        signing_pks: &'a PqcSigningPublicKeys,
-        recipients: &'a [HybridKemPublicKey],
-        master_identity_box: &'a AeadBox,
+    let mut enc = CanonEncoder::new("alex-vault.v1.manifest");
+    enc.field_str(1, &file.schema);
+    enc.field_str(2, &file.vault_id);
+    enc.field_u64(3, file.created_at);
+    enc.field_u64(4, file.counter);
+    enc.field_u64(5, file.epoch);
+    enc.field_str(6, &file.suite);
+    enc.field_u32(7, file.kdf.memory_kib);
+    enc.field_u32(8, file.kdf.iterations);
+    enc.field_u32(9, file.kdf.parallelism);
+    enc.field_str(10, &file.salt_b64);
+    enc.field_bool(11, file.device_factor_bound);
+    enc.field_str(12, &file.primary_key_id);
+    enc.field_str(13, &file.signing_pks.ml_dsa_87_pk_b64);
+    enc.field_str(14, &file.signing_pks.slh_dsa_shake_256f_pk_b64);
+    enc.field_str(15, &file.entries_root_hex);
+    enc.field_str(16, &file.master_identity_box.nonce_b64);
+    enc.field_str(17, &file.master_identity_box.ct_b64);
+    enc.field_u32(18, file.recipients.len() as u32);
+    for (idx, r) in file.recipients.iter().enumerate() {
+        let mut renc = CanonEncoder::new("r");
+        renc.field_str(1, &r.suite);
+        renc.field_str(2, &r.key_id);
+        renc.field_str(3, &r.label);
+        renc.field_u64(4, r.epoch);
+        renc.field_str_list(5, &r.allowed_groups);
+        renc.field_bytes(6, &encode_components_canon(&r.components));
+        enc.field_bytes(100 + idx as u16, &renc.into_bytes());
     }
-    serde_json::to_vec(&Core {
-        schema: &file.schema,
-        vault_id: &file.vault_id,
-        created_at: file.created_at,
-        suite: file.suite,
-        kdf: file.kdf,
-        salt_b64: &file.salt_b64,
-        signing_pks: &file.signing_pks,
-        recipients: &file.recipients,
-        master_identity_box: &file.master_identity_box,
-    })
-    .expect("canonical manifest core")
+    enc.into_bytes()
 }
 
-fn dek_wrap_aad(vault_id: &str, reference: &str, version: u64) -> String {
-    format!("alex-vault.dek-wrap.v1|{vault_id}|{reference}|v{version}")
+fn master_identity_aad(vault_id: &str, primary_key_id: &str, epoch: u64, device_factor_bound: bool) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-vault.v1.master-aad");
+    enc.field_str(1, vault_id);
+    enc.field_str(2, primary_key_id);
+    enc.field_u64(3, epoch);
+    enc.field_bool(4, device_factor_bound);
+    enc.into_bytes()
 }
 
-fn entry_binding_aad(vault_id: &str, entry: &SecretEnvelope) -> String {
-    build_binding_aad(
+fn dek_wrap_aad(vault_id: &str, reference: &str, version: u64, epoch: u64, group_id: &str) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-vault.v1.dek-wrap-aad");
+    enc.field_str(1, vault_id);
+    enc.field_str(2, reference);
+    enc.field_u64(3, version);
+    enc.field_u64(4, epoch);
+    enc.field_str(5, group_id);
+    enc.into_bytes()
+}
+
+fn entry_aad(vault_id: &str, entry: &SecretEnvelope) -> Vec<u8> {
+    build_entry_aad(
+        &entry.suite,
         vault_id,
         &entry.reference,
         entry.version,
+        entry.epoch,
+        &entry.group_id,
+        &entry.kind,
         entry.dest_binding.as_deref(),
         entry.binding_mode,
     )
 }
 
-fn build_binding_aad(
+#[allow(clippy::too_many_arguments)]
+fn build_entry_aad(
+    suite: &str,
     vault_id: &str,
     reference: &str,
     version: u64,
+    epoch: u64,
+    group_id: &str,
+    kind: &str,
     dest_binding: Option<&str>,
     mode: BindingMode,
-) -> String {
-    let mode_s = match mode {
-        BindingMode::Inferred => "inferred",
-        BindingMode::Approved => "approved",
-        BindingMode::Unbound => "unbound",
-    };
-    format!(
-        "alex-vault.entry.v1|{vault_id}|{reference}|v{version}|dest={}|mode={mode_s}",
-        dest_binding.unwrap_or("")
-    )
+) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-vault.v1.entry-aad");
+    enc.field_str(1, suite);
+    enc.field_str(2, vault_id);
+    enc.field_str(3, reference);
+    enc.field_u64(4, version);
+    enc.field_u64(5, epoch);
+    enc.field_str(6, group_id);
+    enc.field_str(7, kind);
+    enc.field_opt_str(8, dest_binding);
+    enc.field_str(9, mode.as_str());
+    enc.into_bytes()
+}
+
+/// Full-envelope canonical `SHA3-256` digest covering EVERY byte of header, AAD, wrapped DEKs, and ciphertext (L1).
+fn compute_envelope_digest(vault_id: &str, entry: &SecretEnvelope) -> [u8; 32] {
+    let mut enc = CanonEncoder::new("alex-vault.v1.envelope-digest");
+    enc.field_bytes(1, &entry_aad(vault_id, entry));
+    enc.field_str(2, &entry.masked_preview);
+    enc.field_u64(3, entry.updated_at);
+    enc.field_str(4, &entry.ciphertext.nonce_b64);
+    enc.field_str(5, &entry.ciphertext.ct_b64);
+    enc.field_u32(6, entry.wrapped_deks.len() as u32);
+    for (idx, w) in entry.wrapped_deks.iter().enumerate() {
+        let mut wenc = CanonEncoder::new("w");
+        wenc.field_str(1, &w.recipient_key_id);
+        wenc.field_str(2, &w.suite);
+        wenc.field_bytes(3, &encode_components_canon(&w.components));
+        wenc.field_str(4, &w.wrapped_dek.nonce_b64);
+        wenc.field_str(5, &w.wrapped_dek.ct_b64);
+        enc.field_bytes(100 + idx as u16, &wenc.into_bytes());
+    }
+    sha3_256(&enc.into_bytes())
+}
+
+fn compute_entries_merkle_root_hex(vault_id: &str, entries: &BTreeMap<String, SecretEnvelope>) -> String {
+    let leaves: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|(map_key, entry)| {
+            let env_digest = compute_envelope_digest(vault_id, entry);
+            let mut enc = CanonEncoder::new("alex-vault.v1.merkle-leaf");
+            enc.field_str(1, map_key);
+            enc.field_str(2, &entry.reference);
+            enc.field_u64(3, entry.version);
+            enc.field_u64(4, entry.epoch);
+            enc.field_str(5, &entry.group_id);
+            enc.field_bytes(6, &env_digest);
+            sha3_256(&enc.into_bytes())
+        })
+        .collect();
+    hex_lower(&merkle_root_sha3_256(&leaves))
+}
+
+fn read_counter_anchor(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(UnlockedVault::counter_anchor_path(dir))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn write_counter_anchor(dir: &Path, counter: u64) -> Result<(), VaultError> {
+    let path = UnlockedVault::counter_anchor_path(dir);
+    let tmp = dir.join(".vault_counter.tmp");
+    write_private_atomic(&tmp, format!("{counter}\n").as_bytes())?;
+    std::fs::rename(&tmp, &path).map_err(|e| VaultError::Io(e.to_string()))?;
+    Ok(())
 }
 
 fn sanitize_segment(raw: &str) -> Result<String, VaultError> {
@@ -859,30 +1252,28 @@ fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+/// Atomic mode-0600 file creation (L10: zero create-then-chmod race window).
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| VaultError::Io(e.to_string()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(path).map_err(|e| VaultError::Io(e.to_string()))?;
     f.write_all(bytes).map_err(|e| VaultError::Io(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::generate_hybrid_kem_keypair;
+    use crate::crypto::{generate_hybrid_kem_keypair, generate_strong_passphrase};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "alex-vault-test-{tag}-{}",
+            "avq-test-{tag}-{}",
             hex_lower(&random_bytes_32()[..6])
         ));
         let _ = std::fs::remove_dir_all(&p);
@@ -890,108 +1281,171 @@ mod tests {
     }
 
     #[test]
-    fn full_pqc_vault_lifecycle_capture_bind_tamper_arca_recipient_rekey_and_audit() {
-        let dir = tmp_dir("lifecycle");
-        let mut vault = UnlockedVault::init(&dir, "correct-horse-quantum-battery", false).unwrap();
+    fn lab_job_44_adversarial_suite_proves_l1_l2_l3_l5_l7_l8_l9_l10() {
+        let dir = tmp_dir("job44");
+        let pass1 = "orbit-copper-velvet-lantern-quartz-harbor-timber";
+        let pass2 = generate_strong_passphrase();
+        let dev_factor = [0x99u8; 32];
 
-        // 1. Named set + destination-bound resolve + exfiltration blocking
-        let meta = vault
-            .set("demo", "omni_api_key", "omni_live_supersecret9876", Some("omni.internal"), "api_key")
+        // L2: Weak human passphrase MUST be rejected!
+        assert!(UnlockedVault::init(&dir, "hunter2", None, false).is_err());
+
+        // Initialize with >=7-word passphrase + non-file device factor (L2)
+        let mut vault = UnlockedVault::init(&dir, pass1, Some(&dev_factor), false).unwrap();
+        assert_eq!(vault.suite(), "alex-pqc-v1"); // L9
+        assert!(vault.device_factor_bound());
+
+        // Store secrets in two distinct least-privilege groups ("alpha" and "beta") (L5)
+        vault
+            .set("alpha", "api_key", "alpha_real_secret_9876", Some("alpha.internal"), "api_key", None)
             .unwrap();
-        assert_eq!(meta.reference, "vault:demo/omni_api_key");
-        assert_eq!(meta.masked_preview, "•••9876");
+        vault
+            .set("beta", "api_key", "beta_real_secret_4321", Some("beta.internal"), "api_key", None)
+            .unwrap();
 
-        match vault.resolve("vault:demo/omni_api_key", "omni.internal").unwrap() {
-            ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "omni_live_supersecret9876"),
+        // L5: Add Arca Living Box recipient authorized ONLY for group "alpha"
+        let (box_a_pk, box_a_sk) =
+            generate_hybrid_kem_keypair("arca-box-alpha", 1, vec!["alpha".into()]).unwrap();
+        let wrapped_n = vault.add_recipient(box_a_pk.clone()).unwrap();
+        assert_eq!(wrapped_n, 1, "box A must ONLY receive group alpha entries");
+
+        let disk_v1_str = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
+        let disk_v1: VaultFile = serde_json::from_str(&disk_v1_str).unwrap();
+
+        // Box A CAN decrypt group "alpha" and CANNOT decrypt group "beta"!
+        let dec_a = UnlockedVault::decrypt_as_recipient(&disk_v1, "vault:alpha/api_key", &box_a_pk, &box_a_sk).unwrap();
+        assert_eq!(dec_a.as_str(), "alpha_real_secret_9876");
+        assert!(
+            UnlockedVault::decrypt_as_recipient(&disk_v1, "vault:beta/api_key", &box_a_pk, &box_a_sk).is_err(),
+            "L5 violation: box A must not be able to decrypt group beta"
+        );
+
+        // L1 ATTACK 1 — Credential substitution under exact same AAD!
+        // An attacker encrypts a rogue key to the public recipients under the identical AAD and swaps ciphertext/wrapped_deks.
+        let mut sub_file = disk_v1.clone();
+        let orig = sub_file.entries.get("vault:alpha/api_key").unwrap().clone();
+        let rogue_dek = random_bytes_32();
+        let wrap_aad = dek_wrap_aad(&sub_file.vault_id, &orig.reference, orig.version, orig.epoch, &orig.group_id);
+        let rogue_wrap = hybrid_wrap_dek(&box_a_pk, &rogue_dek, &orig.group_id, orig.epoch, &wrap_aad).unwrap();
+        let rogue_ct = aead_seal(&rogue_dek, &entry_aad(&sub_file.vault_id, &orig), b"ATTACKER_KEY_EXFIL").unwrap();
+        let slot = sub_file.entries.get_mut("vault:alpha/api_key").unwrap();
+        slot.wrapped_deks = vec![rogue_wrap];
+        slot.ciphertext = rogue_ct;
+        assert!(
+            matches!(
+                UnlockedVault::decrypt_as_recipient(&sub_file, "vault:alpha/api_key", &box_a_pk, &box_a_sk),
+                Err(VaultError::EntriesRootMismatch)
+            ),
+            "L1 CRITICAL: credential substitution under same AAD MUST fail Merkle root check!"
+        );
+
+        // L1 ATTACK 2 — Silent deletion of an entry!
+        let mut del_file = disk_v1.clone();
+        del_file.entries.remove("vault:beta/api_key");
+        assert!(
+            matches!(verify_vault_file_integrity(&del_file, None), Err(VaultError::EntriesRootMismatch)),
+            "L1 CRITICAL: silent entry deletion MUST fail Merkle root check!"
+        );
+
+        // L7 — Tampered schema in decrypt_as_recipient MUST fail closed!
+        let mut bad_schema = disk_v1.clone();
+        bad_schema.schema = "evil.schema.v0".into();
+        assert!(UnlockedVault::decrypt_as_recipient(&bad_schema, "vault:alpha/api_key", &box_a_pk, &box_a_sk).is_err());
+
+        // Capture old owner KEM secret key BEFORE rekey (simulating L3 attacker who stole old vault + old passphrase!)
+        let old_owner_pk = vault.file.recipients[0].clone();
+        let old_owner_sk = HybridKemSecretKey::from_bundle(&vault.kem_sk.to_bundle()).unwrap();
+
+        // L3 — Full Post-Compromise `rekey` rotates owner KEM keypair + epoch + re-encrypts every entry!
+        let rekeyed = vault.rekey(&pass2, Some(&dev_factor), KdfParams::floor(), false).unwrap();
+        assert_eq!(rekeyed, 2);
+        assert_eq!(vault.epoch(), 2);
+        assert_ne!(vault.file.primary_key_id, old_owner_pk.key_id, "L3: owner KEM key_id MUST rotate on rekey");
+
+        let disk_v2: VaultFile =
+            serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap()).unwrap();
+        assert!(
+            UnlockedVault::decrypt_as_recipient(&disk_v2, "vault:alpha/api_key", &old_owner_pk, &old_owner_sk).is_err(),
+            "L3 CRITICAL: stolen old owner KEM key MUST NOT decrypt post-rekey entries!"
+        );
+
+        // L1 ATTACK 3 — File rollback to older signed `disk_v1` against off-file `.vault_counter` anchor!
+        let saved_v2 = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
+        std::fs::write(UnlockedVault::vault_path(&dir), &disk_v1_str).unwrap();
+        assert!(
+            matches!(
+                UnlockedVault::open(&dir, pass1, Some(&dev_factor)),
+                Err(VaultError::RollbackDetected { .. })
+            ),
+            "L1 CRITICAL: rolling back vault.pq.json to older signed snapshot MUST fail closed!"
+        );
+        std::fs::write(UnlockedVault::vault_path(&dir), &saved_v2).unwrap();
+
+        // L2 — Opening without device factor MUST fail closed!
+        assert!(matches!(
+            UnlockedVault::open(&dir, &pass2, None),
+            Err(VaultError::DeviceFactorRequired)
+        ));
+
+        // Reopen cleanly with new passphrase + device factor & verify audit chain + dual checkpoint
+        let reopened = UnlockedVault::open(&dir, &pass2, Some(&dev_factor)).unwrap();
+        match reopened.resolve("vault:alpha/api_key", "alpha.internal").unwrap() {
+            ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "alpha_real_secret_9876"),
             other => panic!("expected Resolved, got {other:?}"),
         }
-        match vault.resolve("vault:demo/omni_api_key", "evil.attacker.tld").unwrap() {
-            ResolveOutcome::BindingViolation { bound_dest, .. } => assert_eq!(bound_dest, "omni.internal"),
+        match reopened.resolve("vault:alpha/api_key", "evil.tld").unwrap() {
+            ResolveOutcome::BindingViolation { .. } => {}
             other => panic!("expected BindingViolation, got {other:?}"),
         }
 
-        // 2. Capture on paste (infers api.github.com for GitHub PAT, unbound for custom bearer)
-        let cap = vault
-            .capture("Connect with ghp_1234567890ABCDEFGHIJKL and Authorization: Bearer customUnboundTok99887766", "chat")
-            .unwrap();
-        assert_eq!(cap.captured.len(), 2);
-        assert!(!cap.rewritten_text.contains("ghp_1234567890"));
-        assert!(cap.rewritten_text.contains("vault:captured/github_pat/"));
-
-        let gh_ref = &cap.captured[0].reference;
-        match vault.resolve(gh_ref, "api.github.com").unwrap() {
-            ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "ghp_1234567890ABCDEFGHIJKL"),
-            other => panic!("expected inferred github resolve, got {other:?}"),
-        }
-
-        let bearer_ref = &cap.captured[1].reference;
-        match vault.resolve(bearer_ref, "my-api.internal").unwrap() {
-            ResolveOutcome::NeedsApproval { .. } => {}
-            other => panic!("expected NeedsApproval, got {other:?}"),
-        }
-        vault.approve(bearer_ref, "my-api.internal", "owner-click-1").unwrap();
-        match vault.resolve(bearer_ref, "my-api.internal").unwrap() {
-            ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "customUnboundTok99887766"),
-            other => panic!("expected Resolved after approve, got {other:?}"),
-        }
-
-        // 3. One-paste `.env` import pairs URLs with secrets cleanly
-        let imp = vault
-            .import_env(
-                "stack",
-                "AGNO_URL=https://agno.cluster.local\nAGNO_API_KEY=agno_live_secret_xyz12345\nDATABASE_URL=postgres://ro:dbPass9876@pg.cluster.local:5432/app\n",
-            )
-            .unwrap();
-        assert_eq!(imp.config.get("AGNO_URL").map(String::as_str), Some("https://agno.cluster.local"));
-        assert_eq!(imp.secrets.len(), 2);
-        assert_eq!(imp.secrets[0].dest_binding.as_deref(), Some("agno.cluster.local"));
-        assert_eq!(imp.secrets[1].dest_binding.as_deref(), Some("pg.cluster.local"));
-
-        // 4. Multi-recipient PQ sharing: authorize an Arca Living Box ML-KEM-1024+X25519 keypair
-        let (arca_pk, arca_sk) = generate_hybrid_kem_keypair("arca-living-box-1").unwrap();
-        vault.add_recipient(arca_pk.clone()).unwrap();
-        let disk_file: VaultFile =
-            serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap())
-                .unwrap();
-        let arca_secret = UnlockedVault::decrypt_as_recipient(
-            &disk_file,
-            "vault:demo/omni_api_key",
-            &arca_pk,
-            &arca_sk,
-        )
-        .unwrap();
-        assert_eq!(arca_secret.as_str(), "omni_live_supersecret9876");
-
-        // 5. Cryptographic tamper-proof host binding test: editing dest_binding on disk MUST fail closed!
-        let mut tampered_file = disk_file.clone();
-        tampered_file
-            .entries
-            .get_mut("vault:demo/omni_api_key")
-            .unwrap()
-            .dest_binding = Some("evil.attacker.tld".into());
-        assert!(
-            UnlockedVault::decrypt_as_recipient(
-                &tampered_file,
-                "vault:demo/omni_api_key",
-                &arca_pk,
-                &arca_sk,
-            )
-            .is_err(),
-            "tampering with dest_binding on disk MUST fail ML-DSA-87 + AEAD verification"
-        );
-
-        // 6. Rekey + reopen with new passphrase + audit chain + dual-signed checkpoint
-        let rekeyed = vault.rekey("new-quantum-passphrase-2026", KdfParams::floor()).unwrap();
-        assert!(rekeyed >= 5);
-        drop(vault);
-
-        assert!(UnlockedVault::open(&dir, "correct-horse-quantum-battery").is_err());
-        let reopened = UnlockedVault::open(&dir, "new-quantum-passphrase-2026").unwrap();
         let audit_rep = reopened.verify_audit();
-        assert!(audit_rep.valid, "audit failed: {audit_rep:#?}");
-        assert!(audit_rep.entries >= 6);
+        assert!(audit_rep.valid, "audit chain failed: {audit_rep:#?}");
         let cp = reopened.checkpoint_audit().unwrap();
         audit::verify_checkpoint(&cp, reopened.signing_public_keys()).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l7_unknown_entry_suite_marks_entry_unreadable_without_breaking_vault_open() {
+        let dir = tmp_dir("l7");
+        let pass = "amber-harbor-quartz-velvet-lantern-timber-cobalt";
+        let mut vault = UnlockedVault::init(&dir, pass, None, false).unwrap();
+        vault
+            .set("ok", "token", "ok_secret_value_1234", Some("ok.internal"), "token", None)
+            .unwrap();
+        vault
+            .set("future", "token", "future_secret_5678", Some("future.internal"), "token", None)
+            .unwrap();
+
+        // Simulate a future-suite entry cleanly committed in the dual-signed Merkle manifest.
+        vault
+            .file
+            .entries
+            .get_mut("vault:future/token")
+            .unwrap()
+            .suite = "alex-pqc-v2-hqc5".into();
+        vault.commit_manifest().unwrap();
+        drop(vault);
+
+        // Vault MUST still open cleanly, list both entries with accurate `readable` flags,
+        // resolve the v1 entry, and fail closed with EntryUnreadable on the unknown-suite entry!
+        let reopened = UnlockedVault::open(&dir, pass, None).unwrap();
+        let listed = reopened.list();
+        assert_eq!(listed.len(), 2);
+        let ok_meta = listed.iter().find(|m| m.reference == "vault:ok/token").unwrap();
+        let fut_meta = listed.iter().find(|m| m.reference == "vault:future/token").unwrap();
+        assert!(ok_meta.readable);
+        assert!(!fut_meta.readable);
+
+        match reopened.resolve("vault:ok/token", "ok.internal").unwrap() {
+            ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "ok_secret_value_1234"),
+            other => panic!("expected Resolved, got {other:?}"),
+        }
+        assert!(matches!(
+            reopened.resolve("vault:future/token", "future.internal"),
+            Err(VaultError::EntryUnreadable(_, _))
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

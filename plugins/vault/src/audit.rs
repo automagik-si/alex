@@ -1,15 +1,15 @@
-//! Post-Quantum Tamper-Evident Audit Log (`receipts.jsonl`, mode `0600`).
+//! Post-Quantum Tamper-Evident Audit Log (`receipts.jsonl`, atomic `0600`).
 //!
-//! Every vault operation appends a canonical JSON event linked by a **SHA3-512** (NIST FIPS 202)
-//! hash chain and signed with **ML-DSA-87** (NIST FIPS 204, Category 5). Records references,
-//! destinations, and action outcomes ONLY — never secret values.
+//! Canonical binary framing (`canon(x)`), `SHA3-512` hash chain, domain-isolated `ML-DSA-87`
+//! (`SigDomain::Receipt`) signatures per event, and dual-signed (`ML-DSA-87` + `SLH-DSA-SHAKE-256f`,
+//! `SigDomain::Checkpoint`) checkpoints. Records refs & destinations ONLY — never secret bytes.
 
+use crate::canon::CanonEncoder;
 use crate::crypto::{
-    CryptoError, DualPqcSignature, PqcSigningPublicKeys, PqcSigningSecretKeys, sha3_512_hex,
-    sign_dual_pqc, sign_ml_dsa_87, verify_dual_pqc, verify_ml_dsa_87,
+    CryptoError, DualPqcSignature, PqcSigningPublicKeys, PqcSigningSecretKeys, SigDomain,
+    sha3_512_hex, sign_dual_pqc, sign_ml_dsa_87, verify_dual_pqc, verify_ml_dsa_87,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,25 +44,33 @@ pub struct AuditCheckpoint {
     pub dual_sig: DualPqcSignature,
 }
 
-fn canonical_payload(
+fn canonical_receipt_bytes(
     seq: u64,
     ts: u64,
     event_type: &str,
     subject: &str,
     action: &str,
     previous_hash: &str,
-) -> String {
-    let mut map = BTreeMap::new();
-    map.insert("action", action.to_string());
-    map.insert("event_type", event_type.to_string());
-    map.insert("previous_hash", previous_hash.to_string());
-    map.insert("seq", seq.to_string());
-    map.insert("subject", subject.to_string());
-    map.insert("ts", ts.to_string());
-    serde_json::to_string(&map).expect("canonical json")
+) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-vault.v1.receipt-event");
+    enc.field_u64(1, seq);
+    enc.field_u64(2, ts);
+    enc.field_str(3, event_type);
+    enc.field_str(4, subject);
+    enc.field_str(5, action);
+    enc.field_str(6, previous_hash);
+    enc.into_bytes()
 }
 
-/// Append a SHA3-512 hash-chained, ML-DSA-87 signed audit receipt to `path`.
+fn canonical_checkpoint_bytes(entries: usize, head_hash: &str, ts: u64) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-vault.v1.audit-checkpoint");
+    enc.field_u64(1, entries as u64);
+    enc.field_str(2, head_hash);
+    enc.field_u64(3, ts);
+    enc.into_bytes()
+}
+
+/// Append a SHA3-512 hash-chained, ML-DSA-87 (`SigDomain::Receipt`) signed audit receipt.
 pub fn append_receipt(
     path: &Path,
     signing_keys: &PqcSigningSecretKeys,
@@ -82,14 +90,13 @@ pub fn append_receipt(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let canonical = canonical_payload(next_seq, ts, event_type, subject, action, &prev_hash);
-    let mut hash_input = Vec::with_capacity(prev_hash.len() + canonical.len() + 1);
-    hash_input.extend_from_slice(prev_hash.as_bytes());
-    hash_input.push(b'|');
-    hash_input.extend_from_slice(canonical.as_bytes());
-    let event_hash = sha3_512_hex(&hash_input);
-
-    let ml_dsa_87_sig_b64 = sign_ml_dsa_87(&signing_keys.ml_dsa_87_sk, event_hash.as_bytes())?;
+    let canonical = canonical_receipt_bytes(next_seq, ts, event_type, subject, action, &prev_hash);
+    let event_hash = sha3_512_hex(&canonical);
+    let ml_dsa_87_sig_b64 = sign_ml_dsa_87(
+        &signing_keys.ml_dsa_87_sk,
+        SigDomain::Receipt,
+        event_hash.as_bytes(),
+    )?;
 
     let receipt = AuditReceipt {
         seq: next_seq,
@@ -105,16 +112,17 @@ pub fn append_receipt(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| CryptoError::Encoding(format!("open receipts: {e}")))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts
+        .open(path)
+        .map_err(|e| CryptoError::Encoding(format!("open receipts: {e}")))?;
+
     let mut line = serde_json::to_string(&receipt).expect("serialize receipt");
     line.push('\n');
     f.write_all(line.as_bytes())
@@ -122,7 +130,7 @@ pub fn append_receipt(
     Ok(receipt)
 }
 
-/// Verify the entire SHA3-512 hash chain and EVERY ML-DSA-87 signature on `path`.
+/// Verify the entire SHA3-512 hash chain and EVERY ML-DSA-87 (`SigDomain::Receipt`) signature.
 pub fn verify_chain(path: &Path, pks: &PqcSigningPublicKeys) -> AuditVerifyReport {
     let Ok(body) = std::fs::read_to_string(path) else {
         return AuditVerifyReport {
@@ -160,7 +168,7 @@ pub fn verify_chain(path: &Path, pks: &PqcSigningPublicKeys) -> AuditVerifyRepor
                 error: Some(format!("line {}: broken hash chain or seq mismatch", idx + 1)),
             };
         }
-        let canonical = canonical_payload(
+        let canonical = canonical_receipt_bytes(
             rec.seq,
             rec.ts,
             &rec.event_type,
@@ -168,11 +176,7 @@ pub fn verify_chain(path: &Path, pks: &PqcSigningPublicKeys) -> AuditVerifyRepor
             &rec.action,
             &rec.previous_hash,
         );
-        let mut hash_input = Vec::with_capacity(rec.previous_hash.len() + canonical.len() + 1);
-        hash_input.extend_from_slice(rec.previous_hash.as_bytes());
-        hash_input.push(b'|');
-        hash_input.extend_from_slice(canonical.as_bytes());
-        let computed = sha3_512_hex(&hash_input);
+        let computed = sha3_512_hex(&canonical);
         if computed != rec.event_hash {
             return AuditVerifyReport {
                 entries: count,
@@ -181,7 +185,12 @@ pub fn verify_chain(path: &Path, pks: &PqcSigningPublicKeys) -> AuditVerifyRepor
                 error: Some(format!("line {}: SHA3-512 digest mismatch", idx + 1)),
             };
         }
-        if let Err(e) = verify_ml_dsa_87(&pks.ml_dsa_87_pk_b64, rec.event_hash.as_bytes(), &rec.ml_dsa_87_sig_b64) {
+        if let Err(e) = verify_ml_dsa_87(
+            &pks.ml_dsa_87_pk_b64,
+            SigDomain::Receipt,
+            rec.event_hash.as_bytes(),
+            &rec.ml_dsa_87_sig_b64,
+        ) {
             return AuditVerifyReport {
                 entries: count,
                 valid: false,
@@ -202,7 +211,7 @@ pub fn verify_chain(path: &Path, pks: &PqcSigningPublicKeys) -> AuditVerifyRepor
     }
 }
 
-/// Produce a dual-signed (`ML-DSA-87` + hash-based `SLH-DSA-SHAKE-256f`) checkpoint over the chain head.
+/// Produce a dual-signed (`ML-DSA-87` + `SLH-DSA-SHAKE-256f`, `SigDomain::Checkpoint`) checkpoint.
 pub fn sign_checkpoint(
     report: &AuditVerifyReport,
     keys: &PqcSigningSecretKeys,
@@ -211,8 +220,8 @@ pub fn sign_checkpoint(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let msg = format!("alex-vault.checkpoint.v1|{}|{}|{}", report.entries, report.head_hash, ts);
-    let dual_sig = sign_dual_pqc(keys, msg.as_bytes())?;
+    let msg = canonical_checkpoint_bytes(report.entries, &report.head_hash, ts);
+    let dual_sig = sign_dual_pqc(keys, SigDomain::Checkpoint, &msg)?;
     Ok(AuditCheckpoint {
         entries: report.entries,
         head_hash: report.head_hash.clone(),
@@ -225,6 +234,6 @@ pub fn verify_checkpoint(
     cp: &AuditCheckpoint,
     pks: &PqcSigningPublicKeys,
 ) -> Result<(), CryptoError> {
-    let msg = format!("alex-vault.checkpoint.v1|{}|{}|{}", cp.entries, cp.head_hash, cp.ts);
-    verify_dual_pqc(pks, msg.as_bytes(), &cp.dual_sig)
+    let msg = canonical_checkpoint_bytes(cp.entries, &cp.head_hash, cp.ts);
+    verify_dual_pqc(pks, SigDomain::Checkpoint, &msg, &cp.dual_sig)
 }

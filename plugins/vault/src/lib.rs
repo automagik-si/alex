@@ -1,15 +1,21 @@
-//! `alex-vault` — Sovereign Post-Quantum Secret Vault & Agent Broker Plugin.
+//! `alex-vault` — Sovereign Post-Quantum Secret Vault & Agent Broker Plugin (`alex-pqc-v1`).
 //!
-//! Compliant with NIST Post-Quantum Cryptography standards (December 2026 CNSA 2.0 Category 5):
-//! - **FIPS 203 (`ML-KEM-1024`) + `X25519`** Hybrid Key Encapsulation
-//! - **FIPS 204 (`ML-DSA-87`) + FIPS 205 (`SLH-DSA-SHAKE-256f`)** Dual Orthogonal Digital Signatures
-//! - **FIPS 197 (`AES-256`) + RFC 8452 (`AES-256-GCM-SIV`)** Nonce-Misuse-Resistant AAD-Locked Envelopes
-//! - **FIPS 202 (`SHA3-512`) + FIPS 180-4 (`HMAC-SHA-512`) + RFC 9106 (`Argon2id`)**
+//! Hardened per Lab Job 44 (`L1–L3`, `L5`, `L7–L10`):
+//! - **Hybrid KEM (`L8`):** NIST FIPS 203 `ML-KEM-1024` + RFC 7748 `X25519` (`was_contributory`)
+//!   combined via NIST SP 800-56C Rev. 2 §4.1 one-step `SHA3-256` (`Z || T || FixedInfo`), with
+//!   family-agnostic `components` ready for `HQC-5` at KAT gate.
+//! - **Dual Orthogonal Signatures (`L10`):** NIST FIPS 204 `ML-DSA-87` + NIST FIPS 205
+//!   `SLH-DSA-SHAKE-256f` with distinct domain-tagged contexts (`manifest` | `receipt` | `checkpoint`).
+//! - **Full-Envelope Integrity & Anti-Rollback (`L1`):** Canonical binary framing `canon(x)`,
+//!   sorted `SHA3-256` Merkle `entries_root`, and off-file monotonic anti-rollback `counter`.
+//! - **Owner KEK (`L2`):** `>= 90`-bit passphrase entropy floor + hardware-calibrated `Argon2id`
+//!   + optional non-file device factor (FIDO2 / TPM / Secure Enclave).
+//! - **Post-Compromise `rekey` (`L3`) & Least-Privilege Access Groups (`L5`).**
 //!
-//! Zero external Vaultwarden/Bitwarden runtime dependency. Importers for external vaults plug into
-//! [`VaultImporter`] cleanly in future milestones.
+//! Zero external Vaultwarden/Bitwarden runtime dependency.
 
 pub mod audit;
+pub mod canon;
 pub mod crypto;
 pub mod detect;
 pub mod store;
@@ -17,14 +23,12 @@ pub mod store;
 use crate::store::{UnlockedVault, VaultError};
 use std::path::PathBuf;
 
-/// Future importer contract (e.g. Bitwarden/Vaultwarden export, 1Password, BWS) without coupling
-/// the sovereign runtime to any external vault server.
+/// Future importer contract (Bitwarden/1Password/BWS) without coupling runtime to external servers.
 pub trait VaultImporter {
     fn source_name(&self) -> &'static str;
     fn import_into(&self, vault: &mut UnlockedVault, namespace: &str) -> Result<usize, VaultError>;
 }
 
-/// Default vault directory (`$ALEX_VAULT_DIR` or `~/.alex/vault`).
 pub fn default_vault_dir() -> PathBuf {
     if let Ok(d) = std::env::var("ALEX_VAULT_DIR")
         && !d.trim().is_empty()

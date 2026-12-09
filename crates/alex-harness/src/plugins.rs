@@ -115,7 +115,7 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
     OfficialPluginSpec {
         name: "vault",
         binary: "alex-vault",
-        summary: "Sovereign Post-Quantum secret vault & agent broker (NIST FIPS 203/204/205, AES-256-GCM-SIV, CNSA 2.0 Cat 5)",
+        summary: "Sovereign Post-Quantum secret vault & agent broker (alex-pqc-v1: FIPS 203/204/205, AES-256-GCM-SIV Merkle manifest)",
         subcommands: &["vault"],
         builtin_transition: false,
     },
