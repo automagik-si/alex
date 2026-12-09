@@ -1,34 +1,50 @@
-//! Sovereign Post-Quantum Vault Store (`vault.pq.json`, atomic `0600`, Lab Job 44 Hardened).
+//! Sovereign Post-Quantum Vault Store (`vault.pq.json`, atomic `0600`, Lab Job 44 + B1–B5 Hardened).
 //!
-//! Security guarantees verified against Lab Job 44 (`L1–L3`, `L5`, `L7–L10`):
-//! - **`L1` Full-Envelope Integrity & Anti-Rollback:** Every entry computes a canonical binary
-//!   `SHA3-256` `envelope_digest` over `(suite, vault_id, reference, version, epoch, group_id,
-//!   kind, dest_binding, binding_mode, wrapped_deks, ciphertext)`. The manifest commits a sorted
-//!   `SHA3-256` Merkle root (`entries_root_hex`) + strictly monotonic `counter: u64` (also anchored
-//!   off-file in `.vault_counter`), dual-signed with `ML-DSA-87` + `SLH-DSA-SHAKE-256f` over
-//!   canonical binary `canon("alex-vault.v1.manifest", ...)`. Any credential substitution, silent
-//!   deletion, or snapshot rollback fails closed!
-//! - **`L2` Passphrase Entropy Floor + Device Factor:** Enforces `>= 7`-word / `>= 90`-bit entropy
-//!   on `init`/`rekey` AND supports mixing a non-file device factor (FIDO2 / TPM / SE) bound into
-//!   the dual-signed manifest (`device_factor_bound: bool`).
-//! - **`L3` True Post-Compromise `rekey`:** Generates a brand-new owner Hybrid KEM keypair
-//!   (incrementing `epoch`), removes the old owner KEM keypair, optionally rotates signing keys,
-//!   and re-encrypts every live entry under fresh random 256-bit DEKs!
-//! - **`L5` Least-Privilege Access Groups:** Every entry belongs to a `group_id`; `add_recipient`
-//!   authorizes explicit `allowed_groups` and wraps ONLY entries in those groups!
-//! - **`L7/L8/L9/L10`:** Schema check in `decrypt_as_recipient`, family-agnostic `components`,
-//!   `alex-pqc-v1` wire suite ID (string; unknown suites fail closed per-entry as `Unreadable`),
-//!   domain-tagged signature contexts, and atomic `OpenOptions::mode(0o600)`.
+//! Security guarantees verified against Lab Job 44 (`L1–L3`, `L5`, `L7–L10`) & Shaka Re-Audit (`B1–B5`, `N1–N7`):
+//! - **`L1` / `B1` Authenticated Manifest & Merkle Integrity:**
+//!   - Every entry computes a canonical binary `SHA3-256` `envelope_digest` over all header, AAD,
+//!     wrapped DEKs, and ciphertext bytes; the manifest commits the sorted `SHA3-256` Merkle root
+//!     (`entries_root_hex`) + monotonic `counter: u64`, dual-signed with `ML-DSA-87` +
+//!     `SLH-DSA-SHAKE-256f` (`SigDomain::Manifest`).
+//!   - **Owner trust anchor (`B1`):** `SHA3-256(canon(signing_pks))` and
+//!     `SHA3-256(canon(genesis_signing_pks))` are bound into `master_identity_aad` AND verified inside
+//!     `MasterIdentityPayload` under `KEK_owner`. Swapping `signing_pks` and re-signing fails AEAD!
+//!   - **Box trust anchor (`B1` + `B4`):** `decrypt_as_recipient` requires a provisioned
+//!     `TrustAnchor { vault_id, signing_pks_hash, min_counter }` (never self-certified).
+//! - **`L1` / `B4` External Fail-Closed Rollback Anchor:**
+//!   - Monotonic `counter` is anchored **outside** the vault directory (`$XDG_STATE_HOME/alex-vault-anchors/`
+//!     or `~/.local/state/alex-vault-anchors/<vault_id>.counter`, or explicit `--counter-anchor-file`).
+//!   - Missing anchor fails closed with `VaultError::MissingCounterAnchor` unless explicit recovery
+//!     `accept_missing_anchor: true` (`--accept-missing-anchor`, which appends a signed audit receipt).
+//! - **`L2` / `B3` / `N2` / `N5` Unbiased Generated Passphrase + Mandatory Device Factor for User Passphrases:**
+//!   - `init_generated` / `rekey(Generate)` generate an unbiased ~184-bit CSPRNG passphrase via `OsRng`.
+//!   - User-supplied passphrases (`init_with_user_passphrase`, `RekeyPassphrase::UserSupplied`) are
+//!     accepted **ONLY** together with a mandatory non-file external device factor (`>= 16 B`).
+//! - **`L3` / `B5` / `N7` True Post-Compromise `rekey` + Audit Key-Rotation Schedule:**
+//!   - Rotates owner Hybrid KEM keypair (`epoch + 1`), rotates signing keys by default (emitting a
+//!     `vault.signing.rotate` receipt signed by the OLD key so `audit::verify_chain` verifies across
+//!     rotations from `genesis_signing_pks` to `signing_pks`), rotates passphrase by default, and
+//!     re-encrypts every **readable** (`suite == alex-pqc-v1`) entry under fresh 256-bit DEKs (leaving
+//!     unrecognized future-suite `Unreadable` entries intact at their prior epoch — `N7`).
+//! - **`L5` / `B2` / `N6` Owner-Granted Least-Privilege Access Groups:**
+//!   - `add_recipient` takes explicit owner-specified `granted_groups` (ignoring box-supplied
+//!     `allowed_groups`), rejects `"*"` for non-owners, recomputes `key_id` from `components`,
+//!     validates exact FIPS 203 / X25519 key lengths, rejects `key_id == primary_key_id`, and rejects
+//!     narrowing an existing recipient's groups without `remove_recipient` + `rekey` (`N6`).
+//! - **`N1` / `N3` / `L7–L10`:** Explicit caps on recipients (`1024`), wrapped DEKs (`1024`), and KEM
+//!   components (`64`); symlink-safe unique temp-file `create_new(true)` + `mode(0o600)` + `O_NOFOLLOW`
+//!   atomic replacement; per-entry `Unreadable` future-suite handling; `alex-pqc-v1` wire suite.
 
 use crate::audit::{self, AuditCheckpoint, AuditVerifyReport};
 use crate::canon::{CanonEncoder, merkle_root_sha3_256, sha3_256};
 use crate::crypto::{
     AeadBox, CryptoError, DualPqcSignature, HybridKemSecretBundle, HybridKemSecretKey, KdfParams,
-    PqcSigningPublicKeys, PqcSigningSecretBundle, PqcSigningSecretKeys, RecipientPublicKey,
-    SUITE_V1, SigDomain, WrappedRecipientDek, aead_open, aead_seal, derive_owner_kek,
-    encode_components_canon, generate_hybrid_kem_keypair, generate_pqc_signing_keypairs, hex_lower,
-    hybrid_unwrap_dek, hybrid_wrap_dek, peppered_dedup_id, random_bytes_32, sign_dual_pqc,
-    validate_passphrase_entropy, verify_dual_pqc,
+    MAX_KEM_COMPONENTS, PqcSigningPublicKeys, PqcSigningSecretBundle, PqcSigningSecretKeys,
+    RecipientPublicKey, SUITE_V1, SigDomain, WrappedRecipientDek, aead_open, aead_seal,
+    derive_owner_kek, encode_components_canon, generate_hybrid_kem_keypair,
+    generate_pqc_signing_keypairs, generate_strong_passphrase, hex_lower, hybrid_unwrap_dek,
+    hybrid_wrap_dek, peppered_dedup_id, random_bytes_32, sign_dual_pqc,
+    validate_user_passphrase_policy, verify_dual_pqc,
 };
 use crate::detect::{self, masked_preview};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -40,6 +56,8 @@ use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const VAULT_SCHEMA: &str = "alex.vault.pq.v1";
+pub const MAX_RECIPIENTS: usize = 1024;
+pub const MAX_WRAPPED_DEKS: usize = 1024;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -56,18 +74,74 @@ pub enum VaultError {
         file_counter: u64,
         anchored_counter: u64,
     },
+    #[error("missing external rollback anchor at {anchor_path} for vault {vault_id} (counter={file_counter}); refusing to fail open (B4) — pass --accept-missing-anchor only for verified disaster recovery")]
+    MissingCounterAnchor {
+        vault_id: String,
+        file_counter: u64,
+        anchor_path: String,
+    },
+    #[error("vault trust anchor mismatch (B1): {0}")]
+    TrustAnchorMismatch(String),
     #[error("vault manifest entries Merkle root mismatch (tampered, substituted, or deleted entry)")]
     EntriesRootMismatch,
     #[error("entry `{0}` uses unsupported cryptographic suite `{1}` (marked Unreadable)")]
     EntryUnreadable(String, String),
-    #[error("device factor required to unlock this vault (pass --device-key-file or ALEX_VAULT_DEVICE_KEY)")]
+    #[error("external device factor required to unlock this vault (pass --device-key-file or ALEX_VAULT_DEVICE_KEY)")]
     DeviceFactorRequired,
     #[error("cryptographic error: {0}")]
     Crypto(#[from] CryptoError),
     #[error("secret reference not found: {0}")]
     SecretNotFound(String),
-    #[error("invalid reference, namespace, or group: {0}")]
+    #[error("invalid reference, namespace, or policy: {0}")]
     InvalidRef(String),
+}
+
+/// Out-of-band trust anchor provisioned to Arca Living Boxes alongside their recipient keypair (B1 + B4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAnchor {
+    pub vault_id: String,
+    /// Canonical `SHA3-256` hex hash of the owner's active `PqcSigningPublicKeys`.
+    pub signing_pks_hash: String,
+    /// Minimum accepted monotonic manifest `counter` (prevents snapshot rollback on box path).
+    pub min_counter: u64,
+}
+
+/// Options controlling external anti-rollback counter anchor verification on `open` (B4).
+#[derive(Debug, Clone, Default)]
+pub struct VaultOpenOptions {
+    /// Explicit external counter anchor path (MUST reside outside the vault directory).
+    pub counter_anchor_path: Option<PathBuf>,
+    /// Explicit disaster-recovery opt-in (`--accept-missing-anchor`). Fails closed when `false`.
+    pub accept_missing_anchor: bool,
+}
+
+/// Passphrase selection mode for `rekey` (B3 + B5).
+pub enum RekeyPassphrase<'a> {
+    /// Default: generate a fresh unbiased ~184-bit CSPRNG passphrase via `OsRng`.
+    Generate,
+    /// User-supplied passphrase: accepted ONLY together with a non-file device factor (`B3`).
+    UserSupplied(&'a str),
+    /// Explicit opt-out (`--keep-passphrase`): verifies `current_passphrase` + `current_device_factor`
+    /// actually unlock the current `master_identity_box`, and refuses to strip a bound device factor.
+    KeepCurrent {
+        current_passphrase: &'a str,
+        current_device_factor: Option<&'a [u8]>,
+    },
+}
+
+/// Structured result of `rekey` (L3 + B5 + N7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RekeyReport {
+    pub epoch: u64,
+    pub counter: u64,
+    /// Readable (`alex-pqc-v1`) entries re-encrypted under fresh 256-bit DEKs & new owner KEM key.
+    pub rekeyed_entries: usize,
+    /// Unrecognized future-suite (`Unreadable`) entries preserved intact at their prior epoch (N7).
+    pub skipped_unreadable_entries: usize,
+    pub rotated_kem: bool,
+    pub rotated_signing_keys: bool,
+    pub rotated_passphrase: bool,
+    pub device_factor_bound: bool,
 }
 
 /// Persisted on-disk Post-Quantum vault (`vault.pq.json`). Contains ZERO plaintext secrets.
@@ -76,18 +150,21 @@ pub struct VaultFile {
     pub schema: String,
     pub vault_id: String,
     pub created_at: u64,
-    /// Monotonic anti-rollback counter, incremented on EVERY mutation & anchored off-file (L1).
+    /// Monotonic anti-rollback counter, incremented on EVERY mutation & anchored outside vault dir (L1/B4).
     pub counter: u64,
     /// Current owner key epoch, incremented on every `rekey` (L3).
     pub epoch: u64,
     pub suite: String,
     pub kdf: KdfParams,
     pub salt_b64: String,
-    /// Whether `master_identity_box` mixes a non-file device factor (L2).
+    /// Whether `master_identity_box` mixes a non-file external device factor (L2/B3).
     pub device_factor_bound: bool,
     pub primary_key_id: String,
+    /// Initial signing public keys at vault genesis (anchored in master AAD for audit chain verification — B5).
+    pub genesis_signing_pks: PqcSigningPublicKeys,
+    /// Currently active signing public keys (anchored in master AAD — B1).
     pub signing_pks: PqcSigningPublicKeys,
-    /// Authorized Hybrid KEM recipients with explicit per-group access lists (L5).
+    /// Authorized Hybrid KEM recipients with owner-granted per-group access lists (L5/B2).
     pub recipients: Vec<RecipientPublicKey>,
     /// `SHA3-256` Merkle root over all sorted `(reference, version, epoch, group_id, envelope_digest)` (L1).
     pub entries_root_hex: String,
@@ -100,7 +177,6 @@ pub struct VaultFile {
 }
 
 /// Encrypted secret envelope persisted in `vault.pq.json`.
-/// Integrity is proven by `entries_root_hex` in the dual-signed manifest (no 4.6 KB per-entry sig!).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretEnvelope {
     pub reference: String,
@@ -205,6 +281,8 @@ pub struct ImportEnvResult {
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct MasterIdentityPayload {
     primary_key_id: String,
+    signing_pks_hash: String,
+    genesis_signing_pks_hash: String,
     kem_secret: HybridKemSecretBundle,
     signing_secret: PqcSigningSecretBundle,
     dedup_pepper_b64: String,
@@ -213,6 +291,7 @@ struct MasterIdentityPayload {
 /// Live unlocked vault session in memory. All private keys & pepper zeroize on drop.
 pub struct UnlockedVault {
     dir: PathBuf,
+    anchor_path: PathBuf,
     file: VaultFile,
     kem_sk: HybridKemSecretKey,
     signing_sk: PqcSigningSecretKeys,
@@ -228,24 +307,81 @@ impl UnlockedVault {
         dir.join("receipts.jsonl")
     }
 
-    pub fn counter_anchor_path(dir: &Path) -> PathBuf {
-        dir.join(".vault_counter")
+    /// Default external rollback counter anchor path, stored **outside** the vault directory (B4).
+    /// Resolves to `$XDG_STATE_HOME/alex-vault-anchors/<vault_id>.counter` or
+    /// `$HOME/.local/state/alex-vault-anchors/<vault_id>.counter`.
+    pub fn default_counter_anchor_path(vault_id: &str) -> PathBuf {
+        let base = std::env::var("XDG_STATE_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("alex-vault-anchors")
+            .join(format!("{vault_id}.counter"))
     }
 
-    /// Initialize a brand-new sovereign Post-Quantum vault in `dir`.
-    /// Enforces `L2` passphrase entropy floor and binds optional non-file `device_factor`.
-    pub fn init(
+    /// Initialize a brand-new sovereign Post-Quantum vault with an auto-generated unbiased ~184-bit
+    /// CSPRNG passphrase (`OsRng`, B3 default). Returns `(vault, generated_passphrase)`.
+    pub fn init_generated(
+        dir: &Path,
+        device_factor: Option<&[u8]>,
+        calibrate_kdf: bool,
+        counter_anchor_override: Option<PathBuf>,
+    ) -> Result<(Self, Zeroizing<String>), VaultError> {
+        let generated = generate_strong_passphrase();
+        let vault = Self::init_inner(
+            dir,
+            &generated,
+            device_factor,
+            calibrate_kdf,
+            counter_anchor_override,
+        )?;
+        Ok((vault, generated))
+    }
+
+    /// Initialize a brand-new vault with a user-supplied passphrase.
+    /// Per B3, user-supplied passphrases are accepted **ONLY** together with a mandatory non-file
+    /// external `device_factor` (`>= 16 bytes`).
+    pub fn init_with_user_passphrase(
         dir: &Path,
         passphrase: &str,
         device_factor: Option<&[u8]>,
         calibrate_kdf: bool,
+        counter_anchor_override: Option<PathBuf>,
+    ) -> Result<Self, VaultError> {
+        validate_user_passphrase_policy(passphrase, device_factor.is_some())?;
+        Self::init_inner(
+            dir,
+            passphrase,
+            device_factor,
+            calibrate_kdf,
+            counter_anchor_override,
+        )
+    }
+
+    fn init_inner(
+        dir: &Path,
+        passphrase: &str,
+        device_factor: Option<&[u8]>,
+        calibrate_kdf: bool,
+        counter_anchor_override: Option<PathBuf>,
     ) -> Result<Self, VaultError> {
         let vpath = Self::vault_path(dir);
         if vpath.exists() {
             return Err(VaultError::AlreadyExists(vpath.display().to_string()));
         }
-        validate_passphrase_entropy(passphrase)?;
         ensure_private_dir(dir)?;
+
+        let vault_id = format!("avq_{}", hex_lower(&random_bytes_32()[..12]));
+        let anchor_path = counter_anchor_override
+            .unwrap_or_else(|| Self::default_counter_anchor_path(&vault_id));
+        ensure_anchor_outside_vault_dir(dir, &anchor_path)?;
 
         let kdf = if calibrate_kdf {
             KdfParams::calibrate(250)?
@@ -253,17 +389,21 @@ impl UnlockedVault {
             KdfParams::floor()
         };
         let salt = random_bytes_32();
-        let vault_id = format!("avq_{}", hex_lower(&random_bytes_32()[..12]));
         let kek = derive_owner_kek(passphrase.as_bytes(), &salt, kdf, &vault_id, device_factor)?;
 
         let created_at = now_secs();
         let epoch = 1u64;
         let (kem_pk, kem_sk) = generate_hybrid_kem_keypair("owner-master", epoch, vec!["*".into()])?;
         let (signing_pks, signing_sk) = generate_pqc_signing_keypairs()?;
+        let genesis_signing_pks = signing_pks.clone();
+        let signing_pks_hash = signing_pks.canonical_hash_hex();
+        let genesis_signing_pks_hash = genesis_signing_pks.canonical_hash_hex();
         let dedup_pepper = random_bytes_32();
 
         let payload = MasterIdentityPayload {
             primary_key_id: kem_pk.key_id.clone(),
+            signing_pks_hash: signing_pks_hash.clone(),
+            genesis_signing_pks_hash: genesis_signing_pks_hash.clone(),
             kem_secret: kem_sk.to_bundle(),
             signing_secret: signing_sk.to_bundle(),
             dedup_pepper_b64: B64.encode(dedup_pepper.as_ref()),
@@ -271,7 +411,14 @@ impl UnlockedVault {
         let payload_bytes = Zeroizing::new(
             serde_json::to_vec(&payload).map_err(|e| VaultError::Format(e.to_string()))?,
         );
-        let master_aad = master_identity_aad(&vault_id, &kem_pk.key_id, epoch, device_factor.is_some());
+        let master_aad = master_identity_aad(
+            &vault_id,
+            &kem_pk.key_id,
+            epoch,
+            device_factor.is_some(),
+            &signing_pks_hash,
+            &genesis_signing_pks_hash,
+        );
         let master_identity_box = aead_seal(&kek, &master_aad, &payload_bytes)?;
 
         let entries = BTreeMap::new();
@@ -288,6 +435,7 @@ impl UnlockedVault {
             salt_b64: B64.encode(salt.as_ref()),
             device_factor_bound: device_factor.is_some(),
             primary_key_id: kem_pk.key_id.clone(),
+            genesis_signing_pks,
             signing_pks,
             recipients: vec![kem_pk],
             entries_root_hex,
@@ -302,6 +450,7 @@ impl UnlockedVault {
 
         let vault = Self {
             dir: dir.to_path_buf(),
+            anchor_path,
             file,
             kem_sk,
             signing_sk,
@@ -318,13 +467,24 @@ impl UnlockedVault {
         Ok(vault)
     }
 
-    /// Open and cryptographically verify an existing vault:
-    /// 1. Validates schema (`VAULT_SCHEMA`).
-    /// 2. Checks anti-rollback counter against off-file `.vault_counter` anchor (`L1`).
-    /// 3. Recomputes `SHA3-256` Merkle root over ALL entries & checks `entries_root_hex` (`L1`).
-    /// 4. Verifies BOTH `ML-DSA-87` AND `SLH-DSA-SHAKE-256f` manifest signatures (`SigDomain::Manifest`).
-    /// 5. Derives `KEK_owner` (Argon2id + optional device factor) and opens `master_identity_box`.
+    /// Open and cryptographically verify an existing vault using default external anchor options.
     pub fn open(dir: &Path, passphrase: &str, device_factor: Option<&[u8]>) -> Result<Self, VaultError> {
+        Self::open_with_options(dir, passphrase, device_factor, VaultOpenOptions::default())
+    }
+
+    /// Open and cryptographically verify an existing vault:
+    /// 1. Validates schema, `vault_id`, and count caps (`N1`, `L7`).
+    /// 2. Enforces external rollback anchor outside vault dir; fails closed if missing unless
+    ///    `options.accept_missing_anchor == true` (`B4`).
+    /// 3. Verifies dual manifest signatures (`SigDomain::Manifest`) AND `SHA3-256` entries Merkle root (`L1`).
+    /// 4. Derives `KEK_owner` and opens `master_identity_box` with `signing_pks_hash` +
+    ///    `genesis_signing_pks_hash` bound into AAD and verified inside `MasterIdentityPayload` (`B1`!).
+    pub fn open_with_options(
+        dir: &Path,
+        passphrase: &str,
+        device_factor: Option<&[u8]>,
+        options: VaultOpenOptions,
+    ) -> Result<Self, VaultError> {
         let vpath = Self::vault_path(dir);
         if !vpath.exists() {
             return Err(VaultError::NotFound(vpath.display().to_string()));
@@ -332,8 +492,23 @@ impl UnlockedVault {
         let raw = std::fs::read_to_string(&vpath).map_err(|e| VaultError::Io(e.to_string()))?;
         let file: VaultFile =
             serde_json::from_str(&raw).map_err(|e| VaultError::Format(e.to_string()))?;
+        validate_vault_id(&file.vault_id)?;
 
-        verify_vault_file_integrity(&file, read_counter_anchor(dir))?;
+        let anchor_path = options
+            .counter_anchor_path
+            .unwrap_or_else(|| Self::default_counter_anchor_path(&file.vault_id));
+        ensure_anchor_outside_vault_dir(dir, &anchor_path)?;
+
+        let anchored_counter = read_counter_anchor(&anchor_path)?;
+        if anchored_counter.is_none() && !options.accept_missing_anchor {
+            return Err(VaultError::MissingCounterAnchor {
+                vault_id: file.vault_id.clone(),
+                file_counter: file.counter,
+                anchor_path: anchor_path.display().to_string(),
+            });
+        }
+
+        verify_vault_file_integrity(&file, anchored_counter)?;
 
         if file.device_factor_bound && device_factor.is_none() {
             return Err(VaultError::DeviceFactorRequired);
@@ -350,18 +525,44 @@ impl UnlockedVault {
             &salt,
             file.kdf,
             &file.vault_id,
-            if file.device_factor_bound { device_factor } else { None },
+            if file.device_factor_bound {
+                device_factor
+            } else {
+                None
+            },
         )?;
 
+        // B1 OWNER TRUST ANCHOR: Both current & genesis signing public keys are bound into the
+        // master box AAD AND verified inside the decrypted payload! A file-write attacker who swaps
+        // `file.signing_pks` and re-signs with their own keys fails `aead_open` immediately!
+        let signing_pks_hash = file.signing_pks.canonical_hash_hex();
+        let genesis_signing_pks_hash = file.genesis_signing_pks.canonical_hash_hex();
         let master_aad = master_identity_aad(
             &file.vault_id,
             &file.primary_key_id,
             file.epoch,
             file.device_factor_bound,
+            &signing_pks_hash,
+            &genesis_signing_pks_hash,
         );
         let pt = aead_open(&kek, &master_aad, &file.master_identity_box)?;
         let payload: MasterIdentityPayload =
             serde_json::from_slice(&pt).map_err(|e| VaultError::Format(e.to_string()))?;
+        if payload.primary_key_id != file.primary_key_id
+            || payload.signing_pks_hash != signing_pks_hash
+            || payload.genesis_signing_pks_hash != genesis_signing_pks_hash
+        {
+            return Err(VaultError::TrustAnchorMismatch(
+                "master identity payload disagrees with vault header keys".into(),
+            ));
+        }
+
+        let primary_pub = file
+            .recipients
+            .iter()
+            .find(|r| r.key_id == file.primary_key_id)
+            .ok_or_else(|| VaultError::Format("primary recipient public key missing".into()))?;
+        primary_pub.validate_components_and_key_id()?;
 
         let kem_sk = HybridKemSecretKey::from_bundle(&payload.kem_secret)?;
         let signing_sk = PqcSigningSecretKeys::from_bundle(&payload.signing_secret)?;
@@ -372,8 +573,23 @@ impl UnlockedVault {
             .try_into()
             .map_err(|_| CryptoError::Encoding("invalid pepper length".into()))?;
 
+        // Re-establish or advance external anchor ONLY AFTER owner authentication succeeds!
+        if anchored_counter.is_none() && options.accept_missing_anchor {
+            write_counter_anchor(&anchor_path, file.counter)?;
+            audit::append_receipt(
+                &Self::receipts_path(dir),
+                &signing_sk,
+                "vault.recovery.missing_anchor",
+                &file.vault_id,
+                &format!("counter={}|anchor={}", file.counter, anchor_path.display()),
+            )?;
+        } else if anchored_counter.is_some_and(|a| file.counter > a) {
+            write_counter_anchor(&anchor_path, file.counter)?;
+        }
+
         Ok(Self {
             dir: dir.to_path_buf(),
+            anchor_path,
             file,
             kem_sk,
             signing_sk,
@@ -405,6 +621,10 @@ impl UnlockedVault {
         self.file.device_factor_bound
     }
 
+    pub fn anchor_path(&self) -> &Path {
+        &self.anchor_path
+    }
+
     pub fn recipients(&self) -> &[RecipientPublicKey] {
         &self.file.recipients
     }
@@ -413,13 +633,26 @@ impl UnlockedVault {
         &self.file.signing_pks
     }
 
+    pub fn genesis_signing_public_keys(&self) -> &PqcSigningPublicKeys {
+        &self.file.genesis_signing_pks
+    }
+
+    /// Export the out-of-band `TrustAnchor` to provision alongside an Arca Living Box recipient keypair (B1/B4).
+    pub fn trust_anchor(&self) -> TrustAnchor {
+        TrustAnchor {
+            vault_id: self.file.vault_id.clone(),
+            signing_pks_hash: self.file.signing_pks.canonical_hash_hex(),
+            min_counter: self.file.counter,
+        }
+    }
+
     /// List all stored secret metadata (ONLY opaque refs + masked previews — NEVER plaintext!).
     pub fn list(&self) -> Vec<SecretMeta> {
         self.file.entries.values().map(SecretMeta::from).collect()
     }
 
     /// Store or update a named secret (`vault:<namespace>/<key>`) in `group_id` (defaults to `namespace`).
-    /// Wraps DEK ONLY to owner + recipients explicitly authorized for `group_id` (`L5`)!
+    /// Wraps DEK ONLY to owner + recipients explicitly authorized for `group_id` (`L5`).
     pub fn set(
         &mut self,
         namespace: &str,
@@ -453,7 +686,7 @@ impl UnlockedVault {
     }
 
     /// Scan `text` for secrets, capture each into a PQ envelope with peppered HMAC-SHA-512 dedup
-    /// under group `group_id` (e.g. `"captured"`), and return rewritten text with inert refs.
+    /// under group `group_id`, and return rewritten text with inert refs.
     pub fn capture(
         &mut self,
         text: &str,
@@ -565,7 +798,7 @@ impl UnlockedVault {
         })
     }
 
-    /// Destination-bound secret resolution. Enforces zero-leak broker invariant + L1/L7 verification!
+    /// Destination-bound secret resolution. Enforces zero-leak broker invariant + L1/L7 verification.
     pub fn resolve(&self, reference: &str, declared_dest: &str) -> Result<ResolveOutcome, VaultError> {
         let entry = self
             .file
@@ -621,7 +854,7 @@ impl UnlockedVault {
     }
 
     /// Operator approval: binds `reference` to `dest`, re-seals under canonical AAD, updates the
-    /// Merkle root + counter, and dual-signs the manifest!
+    /// Merkle root + counter, and dual-signs the manifest.
     pub fn approve(
         &mut self,
         reference: &str,
@@ -647,26 +880,71 @@ impl UnlockedVault {
         )
     }
 
-    /// Least-privilege recipient authorization (`L5`): wraps ONLY entries whose `group_id` is in
-    /// `recipient.allowed_groups`! Rejects empty `allowed_groups` cleanly.
-    pub fn add_recipient(&mut self, mut recipient: RecipientPublicKey) -> Result<usize, VaultError> {
-        if recipient.allowed_groups.is_empty() {
+    /// Owner-granted least-privilege recipient authorization (`L5` / `B2` / `N6`):
+    /// - Completely ignores `recipient.allowed_groups` from the untrusted public key file; uses ONLY
+    ///   the owner-supplied `granted_groups`!
+    /// - Rejects empty `granted_groups` AND rejects `"*"` for non-owners (`B2`).
+    /// - Recomputes `key_id` from `components`, validates exact FIPS 203 (`1,568 B`) & X25519 (`32 B`)
+    ///   lengths, and rejects `key_id == primary_key_id` (`B2`).
+    /// - Rejects narrowing an existing recipient's groups without `remove_recipient` + `rekey` (`N6`),
+    ///   since existing DEK wraps cannot be cryptographically revoked without re-encryption!
+    pub fn add_recipient(
+        &mut self,
+        mut recipient: RecipientPublicKey,
+        granted_groups: Vec<String>,
+    ) -> Result<usize, VaultError> {
+        // B2: Cryptographically verify suite, component lengths, FIPS 203 decode, and recomputed key_id!
+        recipient.validate_components_and_key_id()?;
+        if recipient.key_id == self.file.primary_key_id {
             return Err(VaultError::InvalidRef(
-                "recipient must specify at least one explicit access group (L5 least privilege)".into(),
+                "cannot overwrite primary owner recipient slot (B2)".into(),
             ));
         }
-        for g in &mut recipient.allowed_groups {
-            if g != "*" {
-                *g = sanitize_segment(g)?;
-            }
-        }
-        recipient.allowed_groups.sort();
-        recipient.allowed_groups.dedup();
 
-        // Update existing or push new
-        if let Some(pos) = self.file.recipients.iter().position(|r| r.key_id == recipient.key_id) {
+        // B2: Owner MUST state explicit non-wildcard access groups; box-supplied groups are ignored!
+        if granted_groups.is_empty() {
+            return Err(VaultError::InvalidRef(
+                "owner must explicitly grant at least one access group via --groups (B2/L5)".into(),
+            ));
+        }
+        let mut clean_groups = Vec::with_capacity(granted_groups.len());
+        for g in granted_groups {
+            let trimmed = g.trim();
+            if trimmed == "*" {
+                return Err(VaultError::InvalidRef(
+                    "wildcard `*` is reserved for the vault owner; non-owner recipients must specify explicit groups (B2/L5)".into(),
+                ));
+            }
+            clean_groups.push(sanitize_segment(trimmed)?);
+        }
+        clean_groups.sort();
+        clean_groups.dedup();
+        recipient.allowed_groups = clean_groups;
+
+        if let Some(pos) = self
+            .file
+            .recipients
+            .iter()
+            .position(|r| r.key_id == recipient.key_id)
+        {
+            // N6: Refuse silently narrowing groups — revoking prior wraps requires remove_recipient + rekey!
+            let existing = &self.file.recipients[pos];
+            if existing
+                .allowed_groups
+                .iter()
+                .any(|old_g| !recipient.allowed_groups.contains(old_g))
+            {
+                return Err(VaultError::InvalidRef(
+                    "narrowing an existing recipient's groups does not revoke existing wrapped DEKs; call `remove-recipient` followed by `rekey` to re-encrypt DEKs (N6)".into(),
+                ));
+            }
             self.file.recipients[pos] = recipient.clone();
         } else {
+            if self.file.recipients.len() >= MAX_RECIPIENTS {
+                return Err(VaultError::Format(format!(
+                    "recipient limit exceeded (max {MAX_RECIPIENTS})"
+                )));
+            }
             self.file.recipients.push(recipient.clone());
         }
 
@@ -683,6 +961,11 @@ impl UnlockedVault {
                 .any(|w| w.recipient_key_id == recipient.key_id)
             {
                 continue;
+            }
+            if entry.wrapped_deks.len() >= MAX_WRAPPED_DEKS {
+                return Err(VaultError::Format(format!(
+                    "wrapped DEK limit exceeded on `{ref_key}` (max {MAX_WRAPPED_DEKS})"
+                )));
             }
             let dek = self.unwrap_entry_dek(&entry)?;
             let wrap_aad = dek_wrap_aad(
@@ -704,35 +987,123 @@ impl UnlockedVault {
             &self.signing_sk,
             "vault.recipient.add",
             &recipient.key_id,
-            &format!("label={}|groups={}|wrapped={wrapped_count}", recipient.label, recipient.allowed_groups.join(",")),
+            &format!(
+                "label={}|groups={}|wrapped={wrapped_count}",
+                recipient.label,
+                recipient.allowed_groups.join(",")
+            ),
         )?;
         Ok(wrapped_count)
     }
 
-    /// True Post-Compromise `rekey` (`L3`):
-    /// 1. Validates new passphrase entropy (`L2`).
+    /// Remove a non-owner recipient from future writes (`N6`).
+    /// NOTE: Existing wrapped DEKs remain decryptable by the removed key until `rekey` rotates DEKs!
+    pub fn remove_recipient(&mut self, key_id: &str) -> Result<bool, VaultError> {
+        if key_id == self.file.primary_key_id {
+            return Err(VaultError::InvalidRef(
+                "cannot remove primary owner recipient; use `rekey` to rotate owner keys".into(),
+            ));
+        }
+        let before = self.file.recipients.len();
+        self.file.recipients.retain(|r| r.key_id != key_id);
+        let removed = self.file.recipients.len() < before;
+        if removed {
+            self.commit_manifest()?;
+            audit::append_receipt(
+                &Self::receipts_path(&self.dir),
+                &self.signing_sk,
+                "vault.recipient.remove",
+                key_id,
+                "requires_rekey_to_revoke_existing_deks",
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// True Post-Compromise `rekey` (`L3` / `B3` / `B5` / `N7`):
+    /// 1. Resolves passphrase mode (`Generate` default ~184-bit CSPRNG, `UserSupplied` requiring a
+    ///    non-file device factor, or explicit `KeepCurrent` verified against current `master_identity_box`).
     /// 2. Generates a **BRAND-NEW owner Hybrid KEM keypair** (`epoch + 1`) and removes the old owner KEM key.
-    /// 3. Optionally rotates BOTH `ML-DSA-87` and `SLH-DSA-SHAKE-256f` signing keys (`rotate_signing_keys`).
-    /// 4. Re-encrypts EVERY readable entry under a fresh random 256-bit DEK wrapped ONLY to the
-    ///    new owner KEM key + that entry's authorized group recipients!
-    /// 5. Seals new master identity under new `KEK_owner`, increments `counter`, recomputes Merkle
-    ///    root, and dual-signs the manifest!
+    /// 3. Rotates BOTH `ML-DSA-87` and `SLH-DSA-SHAKE-256f` signing keys when `rotate_signing_keys == true`
+    ///    (recommended default!), keeping `genesis_signing_pks` fixed and emitting a `vault.signing.rotate`
+    ///    receipt signed by the **OLD** signing key so `verify_audit()` stays valid across rotations (`B5`)!
+    /// 4. Re-encrypts every **readable** (`suite == alex-pqc-v1`) entry under a fresh random 256-bit DEK;
+    ///    unrecognized future-suite (`Unreadable`) entries are preserved intact at their prior epoch (`N7`).
+    /// 5. Re-seals `master_identity_box` binding the new `signing_pks_hash` + `genesis_signing_pks_hash`,
+    ///    increments `counter`, recomputes Merkle root, and dual-signs the manifest!
     pub fn rekey(
         &mut self,
-        new_passphrase: &str,
+        passphrase_mode: RekeyPassphrase<'_>,
         new_device_factor: Option<&[u8]>,
         new_kdf: KdfParams,
         rotate_signing_keys: bool,
-    ) -> Result<usize, VaultError> {
-        validate_passphrase_entropy(new_passphrase)?;
+    ) -> Result<(RekeyReport, Option<Zeroizing<String>>), VaultError> {
         new_kdf.validate()?;
 
-        // Decrypt all readable entries BEFORE swapping the old owner KEM secret!
+        let (effective_pass, generated_out, rotated_passphrase): (
+            Zeroizing<String>,
+            Option<Zeroizing<String>>,
+            bool,
+        ) = match passphrase_mode {
+            RekeyPassphrase::Generate => {
+                let p = generate_strong_passphrase();
+                (p.clone(), Some(p), true)
+            }
+            RekeyPassphrase::UserSupplied(user_pass) => {
+                validate_user_passphrase_policy(user_pass, new_device_factor.is_some())?;
+                (Zeroizing::new(user_pass.to_string()), None, true)
+            }
+            RekeyPassphrase::KeepCurrent {
+                current_passphrase,
+                current_device_factor,
+            } => {
+                // Verify caller actually supplied the vault's current passphrase (prevents B3 bypass!).
+                let old_salt_raw = B64
+                    .decode(&self.file.salt_b64)
+                    .map_err(|e| CryptoError::Encoding(e.to_string()))?;
+                let old_salt: [u8; 32] = old_salt_raw
+                    .try_into()
+                    .map_err(|_| CryptoError::Encoding("invalid vault salt length".into()))?;
+                let old_kek = derive_owner_kek(
+                    current_passphrase.as_bytes(),
+                    &old_salt,
+                    self.file.kdf,
+                    &self.file.vault_id,
+                    if self.file.device_factor_bound {
+                        current_device_factor
+                    } else {
+                        None
+                    },
+                )?;
+                let old_aad = master_identity_aad(
+                    &self.file.vault_id,
+                    &self.file.primary_key_id,
+                    self.file.epoch,
+                    self.file.device_factor_bound,
+                    &self.file.signing_pks.canonical_hash_hex(),
+                    &self.file.genesis_signing_pks.canonical_hash_hex(),
+                );
+                let _ = aead_open(&old_kek, &old_aad, &self.file.master_identity_box)?;
+                // Never allow stripping a bound device factor while keeping an existing passphrase!
+                if self.file.device_factor_bound && new_device_factor.is_none() {
+                    return Err(CryptoError::WeakPassphrase(
+                        "cannot remove a bound device factor while keeping the existing passphrase; generate a new passphrase instead".into(),
+                    )
+                    .into());
+                }
+                (Zeroizing::new(current_passphrase.to_string()), None, false)
+            }
+        };
+
+        // Decrypt all readable entries BEFORE swapping the old owner KEM secret (N7).
         let mut plaintexts: Vec<(SecretEnvelope, Zeroizing<String>)> = Vec::new();
+        let mut skipped_unreadable_entries = 0usize;
         for entry in self.file.entries.values() {
             if entry.suite == SUITE_V1 {
                 let pt = self.decrypt_entry(entry)?;
                 plaintexts.push((entry.clone(), pt));
+            } else {
+                skipped_unreadable_entries += 1;
             }
         }
 
@@ -748,14 +1119,17 @@ impl UnlockedVault {
         self.file.epoch = new_epoch;
         self.kem_sk = new_owner_sk;
 
-        if rotate_signing_keys {
+        // B5: Rotate signing keys by default, retaining old key briefly to sign the rotation receipt!
+        let old_signing_sk = if rotate_signing_keys {
             let (new_sig_pks, new_sig_sks) = generate_pqc_signing_keypairs()?;
             self.file.signing_pks = new_sig_pks;
-            self.signing_sk = new_sig_sks;
-        }
+            Some(std::mem::replace(&mut self.signing_sk, new_sig_sks))
+        } else {
+            None
+        };
 
-        // Re-encrypt EVERY live entry under a fresh ephemeral 256-bit DEK & new epoch!
-        let mut rekeyed = 0usize;
+        // Re-encrypt EVERY readable entry under a fresh ephemeral 256-bit DEK & new epoch!
+        let mut rekeyed_entries = 0usize;
         for (old_entry, pt) in plaintexts {
             self.seal_entry_inner(
                 &old_entry.reference,
@@ -765,19 +1139,23 @@ impl UnlockedVault {
                 old_entry.dest_binding,
                 old_entry.binding_mode,
             )?;
-            rekeyed += 1;
+            rekeyed_entries += 1;
         }
 
         let new_salt = random_bytes_32();
         let new_kek = derive_owner_kek(
-            new_passphrase.as_bytes(),
+            effective_pass.as_bytes(),
             &new_salt,
             new_kdf,
             &self.file.vault_id,
             new_device_factor,
         )?;
+        let signing_pks_hash = self.file.signing_pks.canonical_hash_hex();
+        let genesis_signing_pks_hash = self.file.genesis_signing_pks.canonical_hash_hex();
         let payload = MasterIdentityPayload {
             primary_key_id: self.file.primary_key_id.clone(),
+            signing_pks_hash: signing_pks_hash.clone(),
+            genesis_signing_pks_hash: genesis_signing_pks_hash.clone(),
             kem_secret: self.kem_sk.to_bundle(),
             signing_secret: self.signing_sk.to_bundle(),
             dedup_pepper_b64: B64.encode(self.dedup_pepper.as_ref()),
@@ -790,6 +1168,8 @@ impl UnlockedVault {
             &self.file.primary_key_id,
             new_epoch,
             new_device_factor.is_some(),
+            &signing_pks_hash,
+            &genesis_signing_pks_hash,
         );
         self.file.kdf = new_kdf;
         self.file.salt_b64 = B64.encode(new_salt.as_ref());
@@ -797,20 +1177,48 @@ impl UnlockedVault {
         self.file.master_identity_box = aead_seal(&new_kek, &master_aad, &payload_bytes)?;
         self.commit_manifest()?;
 
+        // B5: Emit `vault.signing.rotate` signed by the OLD key BEFORE old_signing_sk drops & zeroizes!
+        if let Some(old_sk) = old_signing_sk {
+            audit::append_signing_rotation(
+                &Self::receipts_path(&self.dir),
+                &old_sk,
+                &self.file.vault_id,
+                &self.file.signing_pks,
+            )?;
+        }
+
         audit::append_receipt(
             &Self::receipts_path(&self.dir),
             &self.signing_sk,
             "vault.rekey",
             &self.file.vault_id,
             &format!(
-                "epoch={new_epoch}|entries={rekeyed}|rotated_kem=true|rotated_sig={rotate_signing_keys}"
+                "epoch={new_epoch}|entries={rekeyed_entries}|skipped_unreadable={skipped_unreadable_entries}|rotated_kem=true|rotated_sig={rotate_signing_keys}|rotated_pass={rotated_passphrase}"
             ),
         )?;
-        Ok(rekeyed)
+
+        Ok((
+            RekeyReport {
+                epoch: new_epoch,
+                counter: self.file.counter,
+                rekeyed_entries,
+                skipped_unreadable_entries,
+                rotated_kem: true,
+                rotated_signing_keys: rotate_signing_keys,
+                rotated_passphrase,
+                device_factor_bound: self.file.device_factor_bound,
+            },
+            generated_out,
+        ))
     }
 
+    /// Verify the full audit chain from `genesis_signing_pks` through all signed key rotations to `signing_pks` (B5).
     pub fn verify_audit(&self) -> AuditVerifyReport {
-        audit::verify_chain(&Self::receipts_path(&self.dir), &self.file.signing_pks)
+        audit::verify_chain(
+            &Self::receipts_path(&self.dir),
+            &self.file.genesis_signing_pks,
+            &self.file.signing_pks,
+        )
     }
 
     pub fn checkpoint_audit(&self) -> Result<AuditCheckpoint, VaultError> {
@@ -823,16 +1231,39 @@ impl UnlockedVault {
         Ok(audit::sign_checkpoint(&rep, &self.signing_sk)?)
     }
 
-    /// Decapsulate an entry using ANY authorized recipient's Hybrid `ML-KEM-1024 + X25519` keypair
+    /// Decapsulate an entry using an authorized recipient's Hybrid `ML-KEM-1024 + X25519` keypair
     /// (e.g. inside an Arca Living Box after `ready`, never inside a class snapshot — L4!).
-    /// Checks `file.schema`, dual manifest sig, AND Merkle root integrity BEFORE decryption (`L1`/`L7`).
+    /// Requires a provisioned `TrustAnchor { vault_id, signing_pks_hash, min_counter }` (B1 + B4),
+    /// rejecting untrusted signing keys, vault IDs, or rolled-back counters BEFORE decryption!
     pub fn decrypt_as_recipient(
         file: &VaultFile,
         reference: &str,
         recipient_pub: &RecipientPublicKey,
         recipient_sec: &HybridKemSecretKey,
+        anchor: &TrustAnchor,
     ) -> Result<Zeroizing<String>, VaultError> {
-        verify_vault_file_integrity(file, None)?;
+        if anchor.min_counter < 1 {
+            return Err(VaultError::TrustAnchorMismatch(
+                "trust anchor min_counter must be >= 1".into(),
+            ));
+        }
+        if file.vault_id != anchor.vault_id {
+            return Err(VaultError::TrustAnchorMismatch(format!(
+                "vault_id mismatch (expected {}, got {})",
+                anchor.vault_id, file.vault_id
+            )));
+        }
+        let actual_pks_hash = file.signing_pks.canonical_hash_hex();
+        if actual_pks_hash != anchor.signing_pks_hash {
+            return Err(VaultError::TrustAnchorMismatch(format!(
+                "signing_pks hash mismatch (expected {}, got {actual_pks_hash})",
+                anchor.signing_pks_hash
+            )));
+        }
+
+        verify_vault_file_integrity(file, Some(anchor.min_counter))?;
+        recipient_pub.validate_components_and_key_id()?;
+
         let entry = file
             .entries
             .get(reference)
@@ -924,6 +1355,11 @@ impl UnlockedVault {
         let mut wrapped_deks = Vec::new();
         for recip in &self.file.recipients {
             if recip.key_id == self.file.primary_key_id || recip.can_access_group(group_id) {
+                if wrapped_deks.len() >= MAX_WRAPPED_DEKS {
+                    return Err(VaultError::Format(format!(
+                        "wrapped DEK limit exceeded (max {MAX_WRAPPED_DEKS})"
+                    )));
+                }
                 wrapped_deks.push(hybrid_wrap_dek(recip, &dek, group_id, epoch, &wrap_aad)?);
             }
         }
@@ -1018,18 +1454,16 @@ impl UnlockedVault {
 
     fn persist(&self) -> Result<(), VaultError> {
         let path = Self::vault_path(&self.dir);
-        let tmp_path = self.dir.join("vault.pq.json.tmp");
         let bytes = serde_json::to_vec_pretty(&self.file)
             .map_err(|e| VaultError::Format(e.to_string()))?;
-        write_private_atomic(&tmp_path, &bytes)?;
-        std::fs::rename(&tmp_path, &path).map_err(|e| VaultError::Io(e.to_string()))?;
-        write_counter_anchor(&self.dir, self.file.counter)?;
+        write_private_atomic(&path, &bytes)?;
+        write_counter_anchor(&self.anchor_path, self.file.counter)?;
         Ok(())
     }
 }
 
-/// Verify schema (`L7`), monotonic counter anchor (`L1`), entries Merkle root (`L1`), and dual
-/// manifest signatures (`ML-DSA-87` + `SLH-DSA-SHAKE-256f`, `SigDomain::Manifest`).
+/// Verify schema (`L7`), count caps (`N1`), monotonic counter anchor (`L1`/`B4`), dual manifest
+/// signatures (`SigDomain::Manifest`), and `SHA3-256` entries Merkle root (`L1`).
 pub fn verify_vault_file_integrity(
     file: &VaultFile,
     anchored_counter: Option<u64>,
@@ -1037,6 +1471,39 @@ pub fn verify_vault_file_integrity(
     if file.schema != VAULT_SCHEMA {
         return Err(VaultError::Format(format!("unsupported vault schema {}", file.schema)));
     }
+    validate_vault_id(&file.vault_id)?;
+    if file.counter < 1 {
+        return Err(VaultError::Format("vault counter must be >= 1".into()));
+    }
+    // N1: Enforce explicit structural caps BEFORE canonical framing (zero panic on untrusted JSON!).
+    if file.recipients.len() > MAX_RECIPIENTS {
+        return Err(VaultError::Format(format!(
+            "vault exceeds maximum recipients ({MAX_RECIPIENTS})"
+        )));
+    }
+    for r in &file.recipients {
+        if r.components.len() > MAX_KEM_COMPONENTS {
+            return Err(VaultError::Format(format!(
+                "recipient `{}` exceeds maximum KEM components ({MAX_KEM_COMPONENTS})",
+                r.key_id
+            )));
+        }
+    }
+    for (k, e) in &file.entries {
+        if e.wrapped_deks.len() > MAX_WRAPPED_DEKS {
+            return Err(VaultError::Format(format!(
+                "entry `{k}` exceeds maximum wrapped DEKs ({MAX_WRAPPED_DEKS})"
+            )));
+        }
+        for w in &e.wrapped_deks {
+            if w.components.len() > MAX_KEM_COMPONENTS {
+                return Err(VaultError::Format(format!(
+                    "wrapped DEK on `{k}` exceeds maximum KEM components ({MAX_KEM_COMPONENTS})"
+                )));
+            }
+        }
+    }
+
     if let Some(anchor) = anchored_counter
         && file.counter < anchor
     {
@@ -1074,10 +1541,11 @@ pub fn host_matches(binding: &str, declared_dest: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical Binary Framing Helpers (L1 / L10 — zero serde_json signing!)
+// Canonical Binary Framing Helpers (L1 / L10 / B1 / N1 — zero serde_json signing!)
 // ---------------------------------------------------------------------------
 
 fn manifest_signing_bytes(file: &VaultFile) -> Vec<u8> {
+    assert!(file.recipients.len() <= MAX_RECIPIENTS, "recipient cap exceeded (N1)");
     let mut enc = CanonEncoder::new("alex-vault.v1.manifest");
     enc.field_str(1, &file.schema);
     enc.field_str(2, &file.vault_id);
@@ -1097,6 +1565,8 @@ fn manifest_signing_bytes(file: &VaultFile) -> Vec<u8> {
     enc.field_str(16, &file.master_identity_box.nonce_b64);
     enc.field_str(17, &file.master_identity_box.ct_b64);
     enc.field_u32(18, file.recipients.len() as u32);
+    enc.field_str(19, &file.genesis_signing_pks.ml_dsa_87_pk_b64);
+    enc.field_str(20, &file.genesis_signing_pks.slh_dsa_shake_256f_pk_b64);
     for (idx, r) in file.recipients.iter().enumerate() {
         let mut renc = CanonEncoder::new("r");
         renc.field_str(1, &r.suite);
@@ -1110,12 +1580,22 @@ fn manifest_signing_bytes(file: &VaultFile) -> Vec<u8> {
     enc.into_bytes()
 }
 
-fn master_identity_aad(vault_id: &str, primary_key_id: &str, epoch: u64, device_factor_bound: bool) -> Vec<u8> {
+/// Canonical AAD for `master_identity_box` — binds BOTH current and genesis `signing_pks` hashes (B1/B5)!
+fn master_identity_aad(
+    vault_id: &str,
+    primary_key_id: &str,
+    epoch: u64,
+    device_factor_bound: bool,
+    signing_pks_hash: &str,
+    genesis_signing_pks_hash: &str,
+) -> Vec<u8> {
     let mut enc = CanonEncoder::new("alex-vault.v1.master-aad");
     enc.field_str(1, vault_id);
     enc.field_str(2, primary_key_id);
     enc.field_u64(3, epoch);
     enc.field_bool(4, device_factor_bound);
+    enc.field_str(5, signing_pks_hash);
+    enc.field_str(6, genesis_signing_pks_hash);
     enc.into_bytes()
 }
 
@@ -1170,6 +1650,7 @@ fn build_entry_aad(
 
 /// Full-envelope canonical `SHA3-256` digest covering EVERY byte of header, AAD, wrapped DEKs, and ciphertext (L1).
 fn compute_envelope_digest(vault_id: &str, entry: &SecretEnvelope) -> [u8; 32] {
+    assert!(entry.wrapped_deks.len() <= MAX_WRAPPED_DEKS, "wrapped_deks cap exceeded (N1)");
     let mut enc = CanonEncoder::new("alex-vault.v1.envelope-digest");
     enc.field_bytes(1, &entry_aad(vault_id, entry));
     enc.field_str(2, &entry.masked_preview);
@@ -1207,18 +1688,62 @@ fn compute_entries_merkle_root_hex(vault_id: &str, entries: &BTreeMap<String, Se
     hex_lower(&merkle_root_sha3_256(&leaves))
 }
 
-fn read_counter_anchor(dir: &Path) -> Option<u64> {
-    std::fs::read_to_string(UnlockedVault::counter_anchor_path(dir))
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
+fn validate_vault_id(vault_id: &str) -> Result<(), VaultError> {
+    if vault_id.len() < 4
+        || vault_id.len() > 64
+        || !vault_id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(VaultError::Format(format!("invalid vault_id `{vault_id}`")));
+    }
+    Ok(())
 }
 
-fn write_counter_anchor(dir: &Path, counter: u64) -> Result<(), VaultError> {
-    let path = UnlockedVault::counter_anchor_path(dir);
-    let tmp = dir.join(".vault_counter.tmp");
-    write_private_atomic(&tmp, format!("{counter}\n").as_bytes())?;
-    std::fs::rename(&tmp, &path).map_err(|e| VaultError::Io(e.to_string()))?;
+fn ensure_anchor_outside_vault_dir(vault_dir: &Path, anchor_path: &Path) -> Result<(), VaultError> {
+    if anchor_path.starts_with(vault_dir) {
+        return Err(VaultError::InvalidRef(
+            "counter anchor path must reside outside the vault directory (B4)".into(),
+        ));
+    }
+    if let (Ok(canon_vault), Some(anchor_parent)) =
+        (std::fs::canonicalize(vault_dir), anchor_path.parent())
+        && let Ok(canon_parent) = std::fs::canonicalize(anchor_parent)
+        && canon_parent.starts_with(&canon_vault)
+    {
+        return Err(VaultError::InvalidRef(
+            "counter anchor path must reside outside the vault directory (B4)".into(),
+        ));
+    }
     Ok(())
+}
+
+/// Read the external monotonic counter anchor.
+/// Returns `Ok(None)` ONLY when the file does not exist (`NotFound`); malformed/corrupted files fail closed!
+fn read_counter_anchor(anchor_path: &Path) -> Result<Option<u64>, VaultError> {
+    match std::fs::read_to_string(anchor_path) {
+        Ok(s) => {
+            let v = s.trim().parse::<u64>().map_err(|_| {
+                VaultError::Format(format!(
+                    "corrupted counter anchor file at {}",
+                    anchor_path.display()
+                ))
+            })?;
+            Ok(Some(v))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(VaultError::Io(format!(
+            "reading counter anchor {}: {e}",
+            anchor_path.display()
+        ))),
+    }
+}
+
+fn write_counter_anchor(anchor_path: &Path, counter: u64) -> Result<(), VaultError> {
+    if let Some(parent) = anchor_path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    write_private_atomic(anchor_path, format!("{counter}\n").as_bytes())
 }
 
 fn sanitize_segment(raw: &str) -> Result<String, VaultError> {
@@ -1252,24 +1777,52 @@ fn ensure_private_dir(dir: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Atomic mode-0600 file creation (L10: zero create-then-chmod race window).
+/// Symlink-safe, race-free atomic mode-0600 file replacement (`L10` / `N3`):
+/// creates a fresh unique sibling temp file with `create_new(true)` + `mode(0o600)` + `O_NOFOLLOW`,
+/// writes and flushes it, and atomically `rename`s it into place!
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| VaultError::Io("invalid target filename".into()))?;
+    let nonce = hex_lower(&random_bytes_32()[..8]);
+    let tmp_path = parent.join(format!(".{fname}.tmp.{nonce}"));
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut f = opts.open(path).map_err(|e| VaultError::Io(e.to_string()))?;
-    f.write_all(bytes).map_err(|e| VaultError::Io(e.to_string()))
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(VaultError::Io(e.to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{generate_hybrid_kem_keypair, generate_strong_passphrase};
+    use crate::crypto::{generate_hybrid_kem_keypair, validate_user_passphrase_policy};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -1280,18 +1833,52 @@ mod tests {
         p
     }
 
+    fn tmp_anchor(tag: &str) -> (PathBuf, PathBuf) {
+        let parent = tmp_dir(&format!("{tag}-anchor"));
+        let file = parent.join("vault.counter");
+        (parent, file)
+    }
+
+    fn opts_for(anchor: &Path) -> VaultOpenOptions {
+        VaultOpenOptions {
+            counter_anchor_path: Some(anchor.to_path_buf()),
+            accept_missing_anchor: false,
+        }
+    }
+
     #[test]
     fn lab_job_44_adversarial_suite_proves_l1_l2_l3_l5_l7_l8_l9_l10() {
         let dir = tmp_dir("job44");
+        let (anchor_dir, anchor_path) = tmp_anchor("job44");
         let pass1 = "orbit-copper-velvet-lantern-quartz-harbor-timber";
-        let pass2 = generate_strong_passphrase();
         let dev_factor = [0x99u8; 32];
 
-        // L2: Weak human passphrase MUST be rejected!
-        assert!(UnlockedVault::init(&dir, "hunter2", None, false).is_err());
+        // L2/B3: User-supplied passphrase WITHOUT device factor MUST be rejected!
+        assert!(
+            UnlockedVault::init_with_user_passphrase(&dir, pass1, None, false, Some(anchor_path.clone()))
+                .is_err()
+        );
+        // L2: Too-short passphrase even WITH device factor MUST be rejected!
+        assert!(
+            UnlockedVault::init_with_user_passphrase(
+                &dir,
+                "hunter2",
+                Some(&dev_factor),
+                false,
+                Some(anchor_path.clone()),
+            )
+            .is_err()
+        );
 
-        // Initialize with >=7-word passphrase + non-file device factor (L2)
-        let mut vault = UnlockedVault::init(&dir, pass1, Some(&dev_factor), false).unwrap();
+        // Initialize with user passphrase + mandatory non-file device factor (L2/B3)
+        let mut vault = UnlockedVault::init_with_user_passphrase(
+            &dir,
+            pass1,
+            Some(&dev_factor),
+            false,
+            Some(anchor_path.clone()),
+        )
+        .unwrap();
         assert_eq!(vault.suite(), "alex-pqc-v1"); // L9
         assert!(vault.device_factor_bound());
 
@@ -1303,25 +1890,40 @@ mod tests {
             .set("beta", "api_key", "beta_real_secret_4321", Some("beta.internal"), "api_key", None)
             .unwrap();
 
-        // L5: Add Arca Living Box recipient authorized ONLY for group "alpha"
+        // L5/B2: Add Arca Living Box recipient authorized by OWNER ONLY for group "alpha"
+        // (even if the box-supplied key file tried to claim "*"!)
         let (box_a_pk, box_a_sk) =
-            generate_hybrid_kem_keypair("arca-box-alpha", 1, vec!["alpha".into()]).unwrap();
-        let wrapped_n = vault.add_recipient(box_a_pk.clone()).unwrap();
-        assert_eq!(wrapped_n, 1, "box A must ONLY receive group alpha entries");
+            generate_hybrid_kem_keypair("arca-box-alpha", 1, vec!["*".into()]).unwrap();
+        let wrapped_n = vault.add_recipient(box_a_pk.clone(), vec!["alpha".into()]).unwrap();
+        assert_eq!(wrapped_n, 1, "box A must ONLY receive owner-granted group alpha entries");
 
+        let anchor_v1 = vault.trust_anchor();
         let disk_v1_str = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
         let disk_v1: VaultFile = serde_json::from_str(&disk_v1_str).unwrap();
 
-        // Box A CAN decrypt group "alpha" and CANNOT decrypt group "beta"!
-        let dec_a = UnlockedVault::decrypt_as_recipient(&disk_v1, "vault:alpha/api_key", &box_a_pk, &box_a_sk).unwrap();
+        // Box A CAN decrypt group "alpha" with valid TrustAnchor and CANNOT decrypt group "beta"!
+        let dec_a = UnlockedVault::decrypt_as_recipient(
+            &disk_v1,
+            "vault:alpha/api_key",
+            &box_a_pk,
+            &box_a_sk,
+            &anchor_v1,
+        )
+        .unwrap();
         assert_eq!(dec_a.as_str(), "alpha_real_secret_9876");
         assert!(
-            UnlockedVault::decrypt_as_recipient(&disk_v1, "vault:beta/api_key", &box_a_pk, &box_a_sk).is_err(),
+            UnlockedVault::decrypt_as_recipient(
+                &disk_v1,
+                "vault:beta/api_key",
+                &box_a_pk,
+                &box_a_sk,
+                &anchor_v1,
+            )
+            .is_err(),
             "L5 violation: box A must not be able to decrypt group beta"
         );
 
         // L1 ATTACK 1 — Credential substitution under exact same AAD!
-        // An attacker encrypts a rogue key to the public recipients under the identical AAD and swaps ciphertext/wrapped_deks.
         let mut sub_file = disk_v1.clone();
         let orig = sub_file.entries.get("vault:alpha/api_key").unwrap().clone();
         let rogue_dek = random_bytes_32();
@@ -1333,7 +1935,7 @@ mod tests {
         slot.ciphertext = rogue_ct;
         assert!(
             matches!(
-                UnlockedVault::decrypt_as_recipient(&sub_file, "vault:alpha/api_key", &box_a_pk, &box_a_sk),
+                UnlockedVault::decrypt_as_recipient(&sub_file, "vault:alpha/api_key", &box_a_pk, &box_a_sk, &anchor_v1),
                 Err(VaultError::EntriesRootMismatch)
             ),
             "L1 CRITICAL: credential substitution under same AAD MUST fail Merkle root check!"
@@ -1350,31 +1952,61 @@ mod tests {
         // L7 — Tampered schema in decrypt_as_recipient MUST fail closed!
         let mut bad_schema = disk_v1.clone();
         bad_schema.schema = "evil.schema.v0".into();
-        assert!(UnlockedVault::decrypt_as_recipient(&bad_schema, "vault:alpha/api_key", &box_a_pk, &box_a_sk).is_err());
+        assert!(UnlockedVault::decrypt_as_recipient(
+            &bad_schema,
+            "vault:alpha/api_key",
+            &box_a_pk,
+            &box_a_sk,
+            &anchor_v1,
+        )
+        .is_err());
 
-        // Capture old owner KEM secret key BEFORE rekey (simulating L3 attacker who stole old vault + old passphrase!)
+        // Capture old owner KEM secret key BEFORE rekey (L3)
         let old_owner_pk = vault.file.recipients[0].clone();
         let old_owner_sk = HybridKemSecretKey::from_bundle(&vault.kem_sk.to_bundle()).unwrap();
 
-        // L3 — Full Post-Compromise `rekey` rotates owner KEM keypair + epoch + re-encrypts every entry!
-        let rekeyed = vault.rekey(&pass2, Some(&dev_factor), KdfParams::floor(), false).unwrap();
-        assert_eq!(rekeyed, 2);
-        assert_eq!(vault.epoch(), 2);
+        // L3 + B5 — Full Post-Compromise `rekey`: generates new passphrase, rotates KEM + signing keys!
+        let (rep, new_pass_opt) = vault
+            .rekey(RekeyPassphrase::Generate, Some(&dev_factor), KdfParams::floor(), true)
+            .unwrap();
+        let pass2 = new_pass_opt.expect("rekey Generate must return generated passphrase");
+        assert_eq!(rep.rekeyed_entries, 2);
+        assert_eq!(rep.epoch, 2);
+        assert!(rep.rotated_signing_keys);
         assert_ne!(vault.file.primary_key_id, old_owner_pk.key_id, "L3: owner KEM key_id MUST rotate on rekey");
 
+        let anchor_v2 = vault.trust_anchor();
+        assert_ne!(anchor_v2.signing_pks_hash, anchor_v1.signing_pks_hash);
         let disk_v2: VaultFile =
             serde_json::from_str(&std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap()).unwrap();
         assert!(
-            UnlockedVault::decrypt_as_recipient(&disk_v2, "vault:alpha/api_key", &old_owner_pk, &old_owner_sk).is_err(),
+            UnlockedVault::decrypt_as_recipient(&disk_v2, "vault:alpha/api_key", &old_owner_pk, &old_owner_sk, &anchor_v2)
+                .is_err(),
             "L3 CRITICAL: stolen old owner KEM key MUST NOT decrypt post-rekey entries!"
         );
 
-        // L1 ATTACK 3 — File rollback to older signed `disk_v1` against off-file `.vault_counter` anchor!
+        // B4 box path: TrustAnchor with newer min_counter rejects older signed snapshot!
+        assert!(matches!(
+            UnlockedVault::decrypt_as_recipient(
+                &disk_v1,
+                "vault:alpha/api_key",
+                &box_a_pk,
+                &box_a_sk,
+                &TrustAnchor {
+                    vault_id: anchor_v1.vault_id.clone(),
+                    signing_pks_hash: anchor_v1.signing_pks_hash.clone(),
+                    min_counter: disk_v1.counter + 1,
+                },
+            ),
+            Err(VaultError::RollbackDetected { .. })
+        ));
+
+        // L1 ATTACK 3 — File rollback to older signed `disk_v1` against external counter anchor!
         let saved_v2 = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
         std::fs::write(UnlockedVault::vault_path(&dir), &disk_v1_str).unwrap();
         assert!(
             matches!(
-                UnlockedVault::open(&dir, pass1, Some(&dev_factor)),
+                UnlockedVault::open_with_options(&dir, pass1, Some(&dev_factor), opts_for(&anchor_path)),
                 Err(VaultError::RollbackDetected { .. })
             ),
             "L1 CRITICAL: rolling back vault.pq.json to older signed snapshot MUST fail closed!"
@@ -1383,12 +2015,14 @@ mod tests {
 
         // L2 — Opening without device factor MUST fail closed!
         assert!(matches!(
-            UnlockedVault::open(&dir, &pass2, None),
+            UnlockedVault::open_with_options(&dir, &pass2, None, opts_for(&anchor_path)),
             Err(VaultError::DeviceFactorRequired)
         ));
 
-        // Reopen cleanly with new passphrase + device factor & verify audit chain + dual checkpoint
-        let reopened = UnlockedVault::open(&dir, &pass2, Some(&dev_factor)).unwrap();
+        // Reopen cleanly with new generated passphrase + device factor & verify audit chain + dual checkpoint
+        let reopened =
+            UnlockedVault::open_with_options(&dir, &pass2, Some(&dev_factor), opts_for(&anchor_path))
+                .unwrap();
         match reopened.resolve("vault:alpha/api_key", "alpha.internal").unwrap() {
             ResolveOutcome::Resolved(v) => assert_eq!(v.as_str(), "alpha_real_secret_9876"),
             other => panic!("expected Resolved, got {other:?}"),
@@ -1399,18 +2033,21 @@ mod tests {
         }
 
         let audit_rep = reopened.verify_audit();
-        assert!(audit_rep.valid, "audit chain failed: {audit_rep:#?}");
+        assert!(audit_rep.valid, "audit chain failed after signing rotation: {audit_rep:#?}");
+        assert_eq!(audit_rep.key_rotations, 1);
         let cp = reopened.checkpoint_audit().unwrap();
         audit::verify_checkpoint(&cp, reopened.signing_public_keys()).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
     }
 
     #[test]
     fn l7_unknown_entry_suite_marks_entry_unreadable_without_breaking_vault_open() {
         let dir = tmp_dir("l7");
-        let pass = "amber-harbor-quartz-velvet-lantern-timber-cobalt";
-        let mut vault = UnlockedVault::init(&dir, pass, None, false).unwrap();
+        let (anchor_dir, anchor_path) = tmp_anchor("l7");
+        let (mut vault, pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
         vault
             .set("ok", "token", "ok_secret_value_1234", Some("ok.internal"), "token", None)
             .unwrap();
@@ -1418,7 +2055,6 @@ mod tests {
             .set("future", "token", "future_secret_5678", Some("future.internal"), "token", None)
             .unwrap();
 
-        // Simulate a future-suite entry cleanly committed in the dual-signed Merkle manifest.
         vault
             .file
             .entries
@@ -1426,11 +2062,18 @@ mod tests {
             .unwrap()
             .suite = "alex-pqc-v2-hqc5".into();
         vault.commit_manifest().unwrap();
+
+        // N7: Rekey preserves unreadable future-suite entry cleanly and reports skipped_unreadable_entries = 1!
+        let (rep, new_pass) = vault
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let pass2 = new_pass.unwrap();
+        assert_eq!(rep.rekeyed_entries, 1);
+        assert_eq!(rep.skipped_unreadable_entries, 1);
         drop(vault);
 
-        // Vault MUST still open cleanly, list both entries with accurate `readable` flags,
-        // resolve the v1 entry, and fail closed with EntryUnreadable on the unknown-suite entry!
-        let reopened = UnlockedVault::open(&dir, pass, None).unwrap();
+        let reopened =
+            UnlockedVault::open_with_options(&dir, &pass2, None, opts_for(&anchor_path)).unwrap();
         let listed = reopened.list();
         assert_eq!(listed.len(), 2);
         let ok_meta = listed.iter().find(|m| m.reference == "vault:ok/token").unwrap();
@@ -1446,6 +2089,353 @@ mod tests {
             reopened.resolve("vault:future/token", "future.internal"),
             Err(VaultError::EntryUnreadable(_, _))
         ));
+        assert!(UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // Shaka B1: forged manifest signed with attacker keys MUST be rejected on BOTH owner and box paths!
+    fn b1_forged_manifest_with_attacker_signing_keys_is_rejected() {
+        let dir = tmp_dir("b1");
+        let (anchor_dir, anchor_path) = tmp_anchor("b1");
+        let (mut v, pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("alpha", "api_key", "real_secret_value", Some("alpha.internal"), "api_key", None)
+            .unwrap();
+        let (box_pk, box_sk) = generate_hybrid_kem_keypair("box-a", 1, vec![]).unwrap();
+        v.add_recipient(box_pk.clone(), vec!["alpha".into()]).unwrap();
+        let legit_anchor = v.trust_anchor();
+        drop(v);
+
+        let p = UnlockedVault::vault_path(&dir);
+        let mut f: VaultFile = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let owner = f.recipients.iter().find(|r| r.key_id == f.primary_key_id).unwrap().clone();
+        let e = f.entries.get("vault:alpha/api_key").unwrap().clone();
+        let dek = random_bytes_32();
+        let waad = dek_wrap_aad(&f.vault_id, &e.reference, e.version, e.epoch, &e.group_id);
+        let w_owner = hybrid_wrap_dek(&owner, &dek, &e.group_id, e.epoch, &waad).unwrap();
+        let w_box = hybrid_wrap_dek(&box_pk, &dek, &e.group_id, e.epoch, &waad).unwrap();
+        let ct = aead_seal(&dek, &entry_aad(&f.vault_id, &e), b"ATTACKER_TOKEN").unwrap();
+        {
+            let s = f.entries.get_mut("vault:alpha/api_key").unwrap();
+            s.wrapped_deks = vec![w_owner, w_box];
+            s.ciphertext = ct;
+        }
+        let (apk, ask) = generate_pqc_signing_keypairs().unwrap();
+        f.signing_pks = apk;
+        f.counter += 1;
+        f.entries_root_hex = compute_entries_merkle_root_hex(&f.vault_id, &f.entries);
+        f.manifest_sig = sign_dual_pqc(&ask, SigDomain::Manifest, &manifest_signing_bytes(&f)).unwrap();
+        std::fs::write(&p, serde_json::to_vec_pretty(&f).unwrap()).unwrap();
+
+        // Owner path MUST reject (master_identity_box AAD binds authentic signing_pks_hash)!
+        assert!(
+            UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path)).is_err(),
+            "B1 CRITICAL: owner open() MUST reject forged signing_pks!"
+        );
+        // Box path MUST reject (TrustAnchor pins authentic signing_pks_hash)!
+        assert!(
+            matches!(
+                UnlockedVault::decrypt_as_recipient(&f, "vault:alpha/api_key", &box_pk, &box_sk, &legit_anchor),
+                Err(VaultError::TrustAnchorMismatch(_))
+            ),
+            "B1 CRITICAL: box decrypt_as_recipient MUST reject forged signing_pks!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // Shaka B2 + N6: wildcard, spoofed key_id, bad key lengths, owner-slot hijack, and group narrowing rejected!
+    fn b2_add_recipient_rejects_wildcard_and_spoofed_key_id() {
+        let dir = tmp_dir("b2");
+        let (anchor_dir, anchor_path) = tmp_anchor("b2");
+        let (mut v, _pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("beta", "api_key", "beta_secret_value", Some("beta.internal"), "api_key", None)
+            .unwrap();
+        v.set("alpha", "api_key", "alpha_secret_value", Some("alpha.internal"), "api_key", None)
+            .unwrap();
+
+        // Wildcard "*" MUST be rejected for non-owners even when passed explicitly!
+        let (star, _) = generate_hybrid_kem_keypair("box", 1, vec!["*".into()]).unwrap();
+        assert!(
+            v.add_recipient(star.clone(), vec!["*".into()]).is_err(),
+            "non-owner wildcard must be rejected"
+        );
+        // Empty owner grant MUST be rejected (box-supplied allowed_groups is ignored)!
+        assert!(v.add_recipient(star.clone(), vec![]).is_err());
+
+        // Spoofed key_id (pointing at owner slot) MUST be rejected!
+        let (mut spoof, _) = generate_hybrid_kem_keypair("box", 1, vec!["nothing".into()]).unwrap();
+        spoof.key_id = v.file.primary_key_id.clone();
+        assert!(
+            v.add_recipient(spoof, vec!["alpha".into()]).is_err(),
+            "key_id must match components and never equal the owner's"
+        );
+
+        // Passing the owner's actual public key MUST also be rejected (cannot overwrite owner slot)!
+        let owner_pk = v.file.recipients[0].clone();
+        assert!(v.add_recipient(owner_pk, vec!["alpha".into()]).is_err());
+
+        // Malformed component lengths MUST be rejected at add_recipient time!
+        let (mut bad_len, _) = generate_hybrid_kem_keypair("bad", 1, vec![]).unwrap();
+        bad_len.components[1].bytes_b64 = B64.encode([0x11u8; 16]);
+        bad_len.key_id = crate::crypto::compute_recipient_key_id(&bad_len.components);
+        assert!(v.add_recipient(bad_len, vec!["alpha".into()]).is_err());
+
+        // N6: Granting ["alpha", "beta"] then trying to narrow to ["alpha"] MUST fail (requires remove + rekey)!
+        let wrapped = v.add_recipient(star.clone(), vec!["alpha".into(), "beta".into()]).unwrap();
+        assert_eq!(wrapped, 2);
+        assert!(v.add_recipient(star, vec!["alpha".into()]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // Shaka B3: BOTH structural bypass strings MUST fail without a device factor!
+    fn b3_low_entropy_shapes_are_rejected() {
+        let dir = tmp_dir("b3");
+        let (anchor_dir, anchor_path) = tmp_anchor("b3");
+        assert!(validate_user_passphrase_policy("Password1234567890!!", false).is_err());
+        assert!(
+            validate_user_passphrase_policy("the quick brown fox jumps over the lazy dog", false)
+                .is_err()
+        );
+        assert!(UnlockedVault::init_with_user_passphrase(
+            &dir,
+            "Password1234567890!!",
+            None,
+            false,
+            Some(anchor_path.clone()),
+        )
+        .is_err());
+        assert!(UnlockedVault::init_with_user_passphrase(
+            &dir,
+            "the quick brown fox jumps over the lazy dog",
+            None,
+            false,
+            Some(anchor_path),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // Shaka B4: anchor lives outside vault dir AND deleting the anchor MUST fail closed!
+    fn b4_missing_anchor_does_not_allow_rollback() {
+        let dir = tmp_dir("b4");
+        let (anchor_dir, anchor_path) = tmp_anchor("b4");
+
+        // Refuses placing counter anchor inside the vault directory!
+        let bad_inside = dir.join(".vault_counter");
+        assert!(UnlockedVault::init_generated(&dir, None, false, Some(bad_inside)).is_err());
+
+        let (mut v, pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("a", "k", "first_secret_value", Some("a.internal"), "token", None)
+            .unwrap();
+        let old = std::fs::read_to_string(UnlockedVault::vault_path(&dir)).unwrap();
+        v.set("a", "k", "second_secret_value", Some("a.internal"), "token", None)
+            .unwrap();
+        drop(v);
+
+        // Rollback vault.pq.json AND delete the external anchor file: MUST fail closed!
+        std::fs::write(UnlockedVault::vault_path(&dir), &old).unwrap();
+        std::fs::remove_file(&anchor_path).unwrap();
+        assert!(matches!(
+            UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path)),
+            Err(VaultError::MissingCounterAnchor { .. })
+        ));
+
+        // Explicit disaster-recovery opt-in re-anchors and logs signed audit receipt!
+        let recovered = UnlockedVault::open_with_options(
+            &dir,
+            &pass,
+            None,
+            VaultOpenOptions {
+                counter_anchor_path: Some(anchor_path.clone()),
+                accept_missing_anchor: true,
+            },
+        )
+        .unwrap();
+        assert!(anchor_path.exists());
+        assert!(recovered.verify_audit().valid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // Shaka B5: rotating signing keys (even multiple times!) keeps audit chain & checkpoint valid!
+    fn b5_rotating_signing_keys_keeps_audit_valid() {
+        let dir = tmp_dir("b5");
+        let (anchor_dir, anchor_path) = tmp_anchor("b5");
+        let (mut v, pass1) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path.clone())).unwrap();
+        v.set("a", "k", "some_secret_value", Some("a.internal"), "token", None)
+            .unwrap();
+
+        // First signing-key + passphrase + KEM rotation (epoch 1 -> 2)
+        let (rep1, p2_opt) = v
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let p2 = p2_opt.unwrap();
+        assert!(rep1.rotated_signing_keys);
+        assert!(rep1.rotated_passphrase);
+        assert!(v.verify_audit().valid);
+
+        // Write another entry under epoch 2 signing key, then rotate AGAIN (epoch 2 -> 3)!
+        v.set("a", "k2", "second_secret_value", Some("a.internal"), "token", None)
+            .unwrap();
+        let (rep2, p3_opt) = v
+            .rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        let p3 = p3_opt.unwrap();
+        assert_eq!(rep2.epoch, 3);
+        drop(v);
+
+        // Old passphrase MUST fail; new passphrase opens and verifies full 2-rotation audit chain!
+        assert!(UnlockedVault::open_with_options(&dir, &pass1, None, opts_for(&anchor_path)).is_err());
+        assert!(UnlockedVault::open_with_options(&dir, &p2, None, opts_for(&anchor_path)).is_err());
+        let reopened =
+            UnlockedVault::open_with_options(&dir, &p3, None, opts_for(&anchor_path)).unwrap();
+        let audit_rep = reopened.verify_audit();
+        assert!(audit_rep.valid, "multi-rotation audit failed: {audit_rep:#?}");
+        assert_eq!(audit_rep.key_rotations, 2);
+        let cp = reopened.checkpoint_audit().unwrap();
+        audit::verify_checkpoint(&cp, reopened.signing_public_keys()).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // B5 + B3: KeepCurrent refuses wrong passphrase and refuses stripping a bound device factor!
+    fn b5_keep_current_verifies_passphrase_and_preserves_device_factor() {
+        let dir = tmp_dir("b5-keep");
+        let (anchor_dir, anchor_path) = tmp_anchor("b5-keep");
+        let dev = [0x44u8; 32];
+        let user_pass = "my-device-bound-passphrase";
+        let mut v = UnlockedVault::init_with_user_passphrase(
+            &dir,
+            user_pass,
+            Some(&dev),
+            false,
+            Some(anchor_path.clone()),
+        )
+        .unwrap();
+
+        // Trying to sneak a different weak passphrase into KeepCurrent MUST fail!
+        assert!(v
+            .rekey(
+                RekeyPassphrase::KeepCurrent {
+                    current_passphrase: "hunter2",
+                    current_device_factor: Some(&dev),
+                },
+                Some(&dev),
+                KdfParams::floor(),
+                true,
+            )
+            .is_err());
+
+        // Trying to strip device factor while keeping user passphrase MUST fail!
+        assert!(v
+            .rekey(
+                RekeyPassphrase::KeepCurrent {
+                    current_passphrase: user_pass,
+                    current_device_factor: Some(&dev),
+                },
+                None,
+                KdfParams::floor(),
+                true,
+            )
+            .is_err());
+
+        // Legitimate KeepCurrent preserving device factor succeeds!
+        let (rep, out) = v
+            .rekey(
+                RekeyPassphrase::KeepCurrent {
+                    current_passphrase: user_pass,
+                    current_device_factor: Some(&dev),
+                },
+                Some(&dev),
+                KdfParams::floor(),
+                true,
+            )
+            .unwrap();
+        assert!(out.is_none());
+        assert!(!rep.rotated_passphrase);
+        assert!(rep.rotated_signing_keys);
+        assert!(v.verify_audit().valid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // N1: Oversized component / recipient lists fail cleanly with Err instead of panicking!
+    fn n1_oversized_untrusted_file_fails_cleanly_without_panic() {
+        let dir = tmp_dir("n1");
+        let (anchor_dir, anchor_path) = tmp_anchor("n1");
+        let (v, _pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path)).unwrap();
+        let mut bad = v.file.clone();
+        while bad.recipients[0].components.len() <= MAX_KEM_COMPONENTS {
+            bad.recipients[0].components.push(crate::crypto::KemComponent {
+                alg: "dummy".into(),
+                bytes_b64: "AAAA".into(),
+            });
+        }
+        assert!(matches!(
+            verify_vault_file_integrity(&bad, None),
+            Err(VaultError::Format(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[test] // B5 tamper check: truncating receipts.jsonl to hide a signing rotation MUST fail verify_audit!
+    fn b5_truncating_audit_log_before_rotation_fails_verification() {
+        let dir = tmp_dir("b5-trunc");
+        let (anchor_dir, anchor_path) = tmp_anchor("b5-trunc");
+        let (mut v, _pass) =
+            UnlockedVault::init_generated(&dir, None, false, Some(anchor_path)).unwrap();
+        let pre_rotate_log = std::fs::read_to_string(UnlockedVault::receipts_path(&dir)).unwrap();
+        v.rekey(RekeyPassphrase::Generate, None, KdfParams::floor(), true)
+            .unwrap();
+        assert!(v.verify_audit().valid);
+        // Truncate audit log back to before rotation: active_pks != current_pks -> MUST FAIL!
+        std::fs::write(UnlockedVault::receipts_path(&dir), pre_rotate_log).unwrap();
+        assert!(!v.verify_audit().valid);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&anchor_dir);
+    }
+
+    #[cfg(unix)]
+    #[test] // N3: Atomic 0600 permissions replace stale 0644 files and NEVER write through a symlink target!
+    fn n3_write_private_atomic_enforces_0600_and_replaces_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tmp_dir("n3");
+        ensure_private_dir(&dir).unwrap();
+
+        // 1. Stale 0644 file MUST be replaced with a fresh 0600 inode!
+        let target = dir.join("secret.dat");
+        std::fs::write(&target, b"old-world-readable").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_atomic(&target, b"fresh-private").unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"fresh-private");
+
+        // 2. Pre-existing symlink MUST NOT be followed into victim file!
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let link = dir.join("link.dat");
+        symlink(&victim, &link).unwrap();
+        write_private_atomic(&link, b"replaced-link").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&link).unwrap(), b"replaced-link");
+        let link_mode = std::fs::symlink_metadata(&link).unwrap().permissions().mode() & 0o777;
+        assert_eq!(link_mode, 0o600);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

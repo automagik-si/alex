@@ -28,3 +28,6 @@ x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 fips203 = "0.5"
 fips204 = "0.5"
 fips205 = "0.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

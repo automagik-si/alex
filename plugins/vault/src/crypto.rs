@@ -1,25 +1,19 @@
-//! Post-Quantum Cryptographic Engine for `alex-vault` (Lab Job 44 Hardened).
-//!
-//! Wire Suite ID: **`alex-pqc-v1`** (never overclaims CNSA 2.0 on non-CNSA hybrid parts — L9).
+//! Post-Quantum Cryptographic Engine for `alex-vault` (`alex-pqc-v1`, Lab Job 44 + B1–B5 Hardened).
 //!
 //! Cryptographic design:
 //! - **Hybrid KEM (`L8` family-agnostic `components: Vec<KemComponent>`):**
 //!   - `ml-kem-1024` (NIST FIPS 203 Category 5 — approved `Z`, placed FIRST)
 //!   - `x25519` (RFC 7748 — classical defense-in-depth `T`, enforces `was_contributory()`)
-//!   - Family-agnostic component list ready to add `hqc-5` as a 3rd component with zero migration!
 //!   - **NIST SP 800-56C Rev. 2 §4.1 One-Step Combiner:**
 //!     `K_wrap = SHA3-256(0x00000001 || Z(ml-kem-1024) || T(x25519) || FixedInfo)`
-//!     where `FixedInfo` canonically binds domain, suite, recipient key_id, group_id, epoch,
-//!     all ciphertexts, and all public-key hashes.
 //! - **Dual Orthogonal Signatures (`L10` domain-tagged contexts):**
-//!   - NIST FIPS 204 `ML-DSA-87` (Lattice, Category 5)
-//!   - NIST FIPS 205 `SLH-DSA-SHAKE-256f` (Pure Hash-Based, zero lattice assumption)
-//!   - Separate signature context strings per domain (`manifest` | `receipt` | `checkpoint`).
-//! - **Per-Secret Envelope AEAD:** `AES-256-GCM-SIV` (FIPS 197 AES-256 + RFC 8452 nonce-misuse
-//!   resistant for microVM snapshots) with canonical binary AAD.
-//! - **Owner KEK (`L2`):** Hardware-calibrated `Argon2id` (RFC 9106, `>= 64 MiB` floor) with
-//!   enforced `>= 90`-bit passphrase entropy floor **AND** optional non-file device factor
-//!   (FIDO2 `hmac-secret` / TPM / Secure Enclave) mixed via SP 800-56C one-step `SHA3-256`.
+//!   - NIST FIPS 204 `ML-DSA-87` + NIST FIPS 205 `SLH-DSA-SHAKE-256f`
+//!   - Separate signature contexts: `manifest` | `receipt` | `checkpoint`.
+//! - **Per-Secret Envelope AEAD:** `AES-256-GCM-SIV` (FIPS 197 AES-256 + RFC 8452) with canonical AAD.
+//! - **Owner KEK (`L2` / `B3` / `N2` / `N5`):**
+//!   - Default: unbiased rejection-sampled CSPRNG passphrase (`~184 bits` from `OsRng`).
+//!   - User-supplied passphrase: accepted **ONLY** together with a mandatory non-file device factor
+//!     (`>= 16 bytes`), length-framed into SP 800-56C `SHA3-256`.
 //! - **RNG (`L4`):** Strictly `rand_core::OsRng` everywhere — NEVER `ThreadRng`.
 
 use crate::canon::{CanonEncoder, sha3_256};
@@ -38,7 +32,6 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use sha3::{Digest, Sha3_256, Sha3_512};
-use std::collections::BTreeSet;
 use std::time::Instant;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
@@ -46,10 +39,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha512 = Hmac<Sha512>;
 
-/// Wire suite ID (L9: clean versioned ID, never overclaims CNSA 2.0 on non-CNSA hybrid parts).
 pub const SUITE_V1: &str = "alex-pqc-v1";
 pub const ALG_ML_KEM_1024: &str = "ml-kem-1024";
 pub const ALG_X25519: &str = "x25519";
+pub const MAX_KEM_COMPONENTS: usize = 64;
 
 /// Distinct FIPS 204 / 205 signature context strings per artifact domain (L10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +80,7 @@ pub enum CryptoError {
     Decrypt,
     #[error("KDF derivation failed: {0}")]
     Kdf(String),
-    #[error("passphrase below minimum entropy floor: {0}")]
+    #[error("passphrase policy violation (L2/B3): {0}")]
     WeakPassphrase(String),
     #[error("unsupported cryptographic suite or algorithm: {0}")]
     UnsupportedSuite(String),
@@ -96,76 +89,57 @@ pub enum CryptoError {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Passphrase Entropy Floor (L2) + Hardware-Calibrated Argon2id + Device Factor
+// 1. Passphrase Policy (L2/B3) + Unbiased CSPRNG Generator (N5) + Owner KEK (N2)
 // ---------------------------------------------------------------------------
 
-/// Minimum estimated entropy floor (L2): >= 7 distinct passphrase words (>= 28 chars) OR
-/// high-entropy generated secret (>= 20 chars with >= 3 character classes, or >= 32 chars).
-pub fn validate_passphrase_entropy(passphrase: &str) -> Result<(), CryptoError> {
-    let trimmed = passphrase.trim();
-    if trimmed.is_empty() {
+/// Enforce B3 passphrase policy:
+/// - **Without a device factor (`has_device_factor == false`):** user-chosen passphrases are
+///   NEVER accepted because no string heuristic can certify real entropy (Shaka B3). Callers
+///   MUST use `init_generated` / `rekey_generated` (which generates ~184 unbiased bits via `OsRng`).
+/// - **With a non-file device factor (`has_device_factor == true`):** user-supplied passphrase is
+///   accepted after a basic non-empty typo guard (`>= 12` trimmed chars).
+pub fn validate_user_passphrase_policy(
+    passphrase: &str,
+    has_device_factor: bool,
+) -> Result<(), CryptoError> {
+    if !has_device_factor {
         return Err(CryptoError::WeakPassphrase(
-            "empty passphrase; generate >=7 words (`alex-vault keygen-passphrase`)".into(),
+            "user-supplied passphrases require a non-file device factor (--device-key-file / ALEX_VAULT_DEVICE_KEY); omit user passphrase to auto-generate an unbiased ~184-bit CSPRNG passphrase".into(),
         ));
     }
-
-    // Path A: Diceware / multi-word passphrase (>= 7 distinct words, total >= 28 chars).
-    let words: Vec<&str> = trimmed
-        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let unique_words: BTreeSet<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
-    if words.len() >= 7 && unique_words.len() >= 6 && trimmed.len() >= 28 {
-        return Ok(());
+    if passphrase.trim().len() < 12 {
+        return Err(CryptoError::WeakPassphrase(
+            "passphrase must be at least 12 characters even with a device factor".into(),
+        ));
     }
-
-    // Path B: Machine-generated random secret (>= 20 chars, >= 3 char classes, >= 12 unique chars)
-    // or long hex/base64 secret (>= 32 chars, >= 10 unique chars).
-    let unique_chars: BTreeSet<char> = trimmed.chars().collect();
-    let classes = char_class_count(trimmed);
-    if (trimmed.len() >= 20 && classes >= 3 && unique_chars.len() >= 12)
-        || (trimmed.len() >= 32 && unique_chars.len() >= 10)
-    {
-        return Ok(());
-    }
-
-    Err(CryptoError::WeakPassphrase(
-        "passphrase is too weak for an offline-encrypted vault (L2): use >=7 random words (>=28 chars), >=20 mixed random chars, or run `alex-vault keygen-passphrase`".into(),
-    ))
+    Ok(())
 }
 
-/// Generate a CSPRNG high-entropy passphrase (~192 bits from `OsRng`, 32 URL-safe chars in 4-char groups).
+/// Generate an unbiased CSPRNG passphrase (~184.16 bits from `OsRng`: 32 symbols over a 54-char
+/// unambiguous alphabet using rejection sampling to eliminate modulo bias — N5).
 pub fn generate_strong_passphrase() -> Zeroizing<String> {
-    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789ABCDEFGHJKMNPQRSTUVWXYZ";
-    let mut raw = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(raw.as_mut());
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // 54 chars
+    const REJECT_THRESHOLD: u8 = 216; // 4 * 54 -> zero modulo bias!
     let mut out = String::with_capacity(39);
-    for (i, &b) in raw.iter().enumerate() {
-        if i > 0 && i % 4 == 0 {
-            out.push('-');
+    let mut buf = Zeroizing::new([0u8; 64]);
+    let mut count = 0usize;
+    while count < 32 {
+        OsRng.fill_bytes(buf.as_mut());
+        for &b in buf.iter() {
+            if b >= REJECT_THRESHOLD {
+                continue;
+            }
+            if count > 0 && count % 4 == 0 {
+                out.push('-');
+            }
+            out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+            count += 1;
+            if count == 32 {
+                break;
+            }
         }
-        out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
     }
     Zeroizing::new(out)
-}
-
-fn char_class_count(s: &str) -> usize {
-    let mut lower = false;
-    let mut upper = false;
-    let mut digit = false;
-    let mut sym = false;
-    for c in s.chars() {
-        if c.is_ascii_lowercase() {
-            lower = true;
-        } else if c.is_ascii_uppercase() {
-            upper = true;
-        } else if c.is_ascii_digit() {
-            digit = true;
-        } else {
-            sym = true;
-        }
-    }
-    usize::from(lower) + usize::from(upper) + usize::from(digit) + usize::from(sym)
 }
 
 /// Stored KDF parameters inside the authenticated vault manifest.
@@ -189,7 +163,7 @@ pub enum KdfAlgorithm {
 }
 
 impl KdfParams {
-    pub const MIN_MEMORY_KIB: u32 = 65_536; // 64 MiB OWASP floor
+    pub const MIN_MEMORY_KIB: u32 = 65_536;
     pub const MIN_ITERATIONS: u32 = 3;
     pub const MIN_PARALLELISM: u32 = 4;
 
@@ -286,8 +260,8 @@ fn derive_argon2id(
     Ok(out)
 }
 
-/// Derive the 256-bit owner KEK from `Argon2id(passphrase, salt)` AND optional non-file device factor
-/// (FIDO2 `hmac-secret` / TPM / Secure Enclave, L2) via SP 800-56C one-step `SHA3-256`.
+/// Derive the 256-bit owner KEK from `Argon2id(passphrase, salt)` AND length-framed optional
+/// non-file device factor (`N2`) via SP 800-56C one-step `SHA3-256`.
 pub fn derive_owner_kek(
     passphrase: &[u8],
     salt: &[u8; 32],
@@ -307,7 +281,14 @@ pub fn derive_owner_kek(
         if df.len() < 16 {
             return Err(CryptoError::Kdf("device factor must be at least 16 bytes".into()));
         }
+        let df_len: u32 = df
+            .len()
+            .try_into()
+            .map_err(|_| CryptoError::Kdf("device factor too large".into()))?;
+        h.update(df_len.to_be_bytes()); // N2: explicit length-prefix framing
         h.update(df);
+    } else {
+        h.update(0u32.to_be_bytes());
     }
     h.update(fixed.into_bytes());
     let mut out = Zeroizing::new([0u8; 32]);
@@ -361,15 +342,12 @@ pub fn aead_open(key: &[u8; 32], aad: &[u8], boxed: &AeadBox) -> Result<Zeroizin
 // 3. Family-Agnostic Hybrid KEM (L8) + SP 800-56C Rev.2 §4.1 One-Step Combiner
 // ---------------------------------------------------------------------------
 
-/// A single algorithm-tagged KEM component (public key or ciphertext).
-/// Family-agnostic (L8): adding `hqc-5` as a 3rd component requires ZERO struct changes!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KemComponent {
     pub alg: String,
     pub bytes_b64: String,
 }
 
-/// Public half of a Hybrid KEM recipient keypair, carrying its least-privilege access groups (L5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipientPublicKey {
     pub suite: String,
@@ -377,9 +355,9 @@ pub struct RecipientPublicKey {
     pub key_id: String,
     pub label: String,
     pub epoch: u64,
-    /// Least-privilege access groups this recipient may unwrap (owner uses `["*"]`; L5).
+    /// Owner-granted access groups (ignored from untrusted box files during `add_recipient` — B2!).
+    #[serde(default)]
     pub allowed_groups: Vec<String>,
-    /// Ordered KEM public key components (`ml-kem-1024`, `x25519`, future `hqc-5`).
     pub components: Vec<KemComponent>,
 }
 
@@ -396,12 +374,64 @@ impl RecipientPublicKey {
             .find(|c| c.alg == alg)
             .map(|c| c.bytes_b64.as_str())
     }
+
+    /// Strict B2 validation: verifies suite, recomputes `key_id` from `components`, validates
+    /// exact component byte lengths (`1,568` B ML-KEM-1024 EK, `32` B X25519 PK) & FIPS 203 decode!
+    pub fn validate_components_and_key_id(&self) -> Result<(), CryptoError> {
+        if self.suite != SUITE_V1 {
+            return Err(CryptoError::UnsupportedSuite(self.suite.clone()));
+        }
+        if self.components.is_empty() || self.components.len() > MAX_KEM_COMPONENTS {
+            return Err(CryptoError::Encoding("invalid KEM component count".into()));
+        }
+        let mut seen_algs = std::collections::BTreeSet::new();
+        for c in &self.components {
+            if !seen_algs.insert(c.alg.as_str()) {
+                return Err(CryptoError::Encoding(format!(
+                    "duplicate KEM component algorithm `{}`",
+                    c.alg
+                )));
+            }
+        }
+        let expected_id = compute_recipient_key_id(&self.components);
+        if self.key_id != expected_id {
+            return Err(CryptoError::Encoding(format!(
+                "recipient key_id mismatch (claimed {}, computed {expected_id})",
+                self.key_id
+            )));
+        }
+
+        let ek_b64 = self
+            .component(ALG_ML_KEM_1024)
+            .ok_or_else(|| CryptoError::Encoding("missing ml-kem-1024 component".into()))?;
+        let ek_raw = B64
+            .decode(ek_b64)
+            .map_err(|e| CryptoError::Encoding(format!("ml-kem-1024 b64: {e}")))?;
+        let ek_arr: [u8; ml_kem_1024::EK_LEN] = ek_raw
+            .try_into()
+            .map_err(|_| CryptoError::Encoding(format!("ml-kem-1024 ek must be {} bytes", ml_kem_1024::EK_LEN)))?;
+        ml_kem_1024::EncapsKey::try_from_bytes(ek_arr)
+            .map_err(|e| CryptoError::Encoding(format!("invalid ml-kem-1024 encaps key: {e}")))?;
+
+        let x_b64 = self
+            .component(ALG_X25519)
+            .ok_or_else(|| CryptoError::Encoding("missing x25519 component".into()))?;
+        let x_raw = B64
+            .decode(x_b64)
+            .map_err(|e| CryptoError::Encoding(format!("x25519 b64: {e}")))?;
+        if x_raw.len() != 32 {
+            return Err(CryptoError::Encoding("x25519 public key must be 32 bytes".into()));
+        }
+        if x_raw.iter().all(|&b| b == 0) {
+            return Err(CryptoError::Encoding("x25519 public key must not be all-zero".into()));
+        }
+        Ok(())
+    }
 }
 
-/// Private half of a Hybrid `ML-KEM-1024 + X25519` keypair (zeroized on drop).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct HybridKemSecretKey {
-    pub ml_kem_1024_dk: Vec<u8>, // 3,168 bytes
+    pub ml_kem_1024_dk: Vec<u8>,
     pub x25519_sk: [u8; 32],
 }
 
@@ -416,14 +446,11 @@ pub struct SecretKemComponent {
     pub bytes_b64: String,
 }
 
-/// Per-recipient wrapped 256-bit DEK stanza (family-agnostic `components`, L8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrappedRecipientDek {
     pub recipient_key_id: String,
     pub suite: String,
-    /// Ordered KEM ciphertext/ephemeral public key components (`ml-kem-1024`, `x25519`, future `hqc-5`).
     pub components: Vec<KemComponent>,
-    /// Ephemeral 256-bit DEK sealed under `K_wrap` via AES-256-GCM-SIV.
     pub wrapped_dek: AeadBox,
 }
 
@@ -436,7 +463,6 @@ impl WrappedRecipientDek {
     }
 }
 
-/// Generate a fresh Hybrid `ML-KEM-1024 (FIPS 203) + X25519` recipient keypair using `OsRng`.
 pub fn generate_hybrid_kem_keypair(
     label: &str,
     epoch: u64,
@@ -524,6 +550,7 @@ impl HybridKemSecretKey {
 }
 
 pub fn encode_components_canon(components: &[KemComponent]) -> Vec<u8> {
+    assert!(components.len() <= MAX_KEM_COMPONENTS, "KEM component cap exceeded (N1)");
     let mut enc = CanonEncoder::new("alex-vault.v1.kem-components");
     enc.field_u32(1, components.len() as u32);
     for (idx, c) in components.iter().enumerate() {
@@ -540,10 +567,6 @@ pub fn compute_recipient_key_id(components: &[KemComponent]) -> String {
     format!("pqk_{}", hex_lower(&digest))
 }
 
-/// NIST SP 800-56C Rev. 2 §4.1 One-Step Key Derivation (`Option 1`, `SHA3-256`):
-/// `K_wrap = SHA3-256(0x00000001 || Z(ml-kem-1024) || T(x25519) || FixedInfo)`
-/// with canonical length-prefixed `FixedInfo` binding domain, suite, recipient_key_id,
-/// group_id, epoch, all ciphertexts, and all recipient public key hashes!
 #[allow(clippy::too_many_arguments)]
 fn sp800_56c_one_step_combine(
     suite: &str,
@@ -568,9 +591,9 @@ fn sp800_56c_one_step_combine(
     fixed.field_bytes(8, x_rpk);
 
     let mut h = Sha3_256::new();
-    h.update(1u32.to_be_bytes()); // counter = 0x00000001
-    h.update(pq_ss); // Z = approved FIPS 203 ML-KEM-1024 FIRST!
-    h.update(x_ss);  // T = X25519 auxiliary shared secret
+    h.update(1u32.to_be_bytes());
+    h.update(pq_ss);
+    h.update(x_ss);
     h.update(fixed.into_bytes());
 
     let mut out = Zeroizing::new([0u8; 32]);
@@ -578,7 +601,6 @@ fn sp800_56c_one_step_combine(
     out
 }
 
-/// Encapsulate a 256-bit DEK to a recipient's Hybrid `ML-KEM-1024 + X25519` public key.
 pub fn hybrid_wrap_dek(
     recipient: &RecipientPublicKey,
     dek: &[u8; 32],
@@ -662,7 +684,6 @@ pub fn hybrid_wrap_dek(
     })
 }
 
-/// Decapsulate a 256-bit DEK using the recipient's Hybrid `ML-KEM-1024 + X25519` secret key.
 pub fn hybrid_unwrap_dek(
     wrapped: &WrappedRecipientDek,
     recipient_pub: &RecipientPublicKey,
@@ -766,6 +787,16 @@ pub fn hybrid_unwrap_dek(
 pub struct PqcSigningPublicKeys {
     pub ml_dsa_87_pk_b64: String,
     pub slh_dsa_shake_256f_pk_b64: String,
+}
+
+impl PqcSigningPublicKeys {
+    /// Canonical `SHA3-256` digest of both signing public keys (bound into master AAD & TrustAnchor — B1).
+    pub fn canonical_hash_hex(&self) -> String {
+        let mut enc = CanonEncoder::new("alex-vault.v1.signing-pks");
+        enc.field_str(1, &self.ml_dsa_87_pk_b64);
+        enc.field_str(2, &self.slh_dsa_shake_256f_pk_b64);
+        hex_lower(&sha3_256(&enc.into_bytes()))
+    }
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -975,7 +1006,6 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
     let t0 = Instant::now();
     let mut checks = Vec::new();
 
-    // 1. Hybrid ML-KEM-1024 + X25519 SP 800-56C combiner roundtrip + AAD tamper rejection
     let (kem_pk, kem_sk) = generate_hybrid_kem_keypair("self-test", 1, vec!["*".into()])?;
     let dek = random_bytes_32();
     let wrapped = hybrid_wrap_dek(&kem_pk, &dek, "self-test", 1, b"self-test-aad")?;
@@ -990,7 +1020,6 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
         detail: format!("ek={}B ct={}B key_id={}..", ml_kem_1024::EK_LEN, ml_kem_1024::CT_LEN, &kem_pk.key_id[..16]),
     });
 
-    // 2. Dual Orthogonal Signatures + Cross-Domain Rejection (L10)
     let (sig_pk, sig_sk) = generate_pqc_signing_keypairs()?;
     let msg = b"alex-vault-pqc-compliance-kat-v1";
     let dual = sign_dual_pqc(&sig_sk, SigDomain::Manifest, msg)?;
@@ -1004,7 +1033,6 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
         detail: format!("ml_dsa_sig={}B slh_dsa_sig={}B cross_domain_rejected=true", ml_dsa_87::SIG_LEN, slh_dsa_shake_256f::SIG_LEN),
     });
 
-    // 3. AES-256-GCM-SIV + Canonical AAD Binding
     let boxed = aead_seal(&dek, b"vault:demo/service_key|api.example.internal", b"top-secret-payload")?;
     let opened = aead_open(&dek, b"vault:demo/service_key|api.example.internal", &boxed)?;
     let aead_ok = opened.as_slice() == b"top-secret-payload"
@@ -1016,7 +1044,6 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
         detail: "256-bit ephemeral DEK + nonce-misuse resistant + canonical AAD lock".into(),
     });
 
-    // 4. Owner KEK (Argon2id + Device Factor) & Passphrase Entropy Floor (L2)
     let salt = [0x42u8; 32];
     let df = [0x77u8; 32];
     let strong = generate_strong_passphrase();
@@ -1025,13 +1052,14 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
     let k_no_df = derive_owner_kek(strong.as_bytes(), &salt, KdfParams::floor(), "avq_test", None)?;
     let kdf_ok = k1.as_ref() == k2.as_ref()
         && k1.as_ref() != k_no_df.as_ref()
-        && validate_passphrase_entropy(&strong).is_ok()
-        && validate_passphrase_entropy("weakpass").is_err();
+        && validate_user_passphrase_policy("Password1234567890!!", false).is_err()
+        && validate_user_passphrase_policy("the quick brown fox jumps over the lazy dog", false).is_err()
+        && validate_user_passphrase_policy("my-user-passphrase", true).is_ok();
     checks.push(PqcCheckResult {
-        name: "owner_kek_argon2id_device_factor_and_entropy_floor".into(),
-        standard: "RFC 9106 (Argon2id >= 64 MiB) + SP 800-56C (SHA3-256) + >=90-bit floor".into(),
+        name: "owner_kek_argon2id_device_factor_and_b3_policy".into(),
+        standard: "RFC 9106 (Argon2id >= 64 MiB) + SP 800-56C (SHA3-256) + ~184-bit unbiased CSPRNG".into(),
         passed: kdf_ok,
-        detail: "device-factor bound + weak passphrase rejected".into(),
+        detail: "user-supplied without device factor rejected; length-framed device factor bound".into(),
     });
 
     let all_passed = checks.iter().all(|c| c.passed);
@@ -1048,7 +1076,7 @@ pub fn run_pqc_self_test() -> Result<PqcSelfTestReport, CryptoError> {
         defense_in_depth_components: vec![
             "RFC 7748 (X25519 auxiliary hybrid KEM with was_contributory check)".into(),
             "RFC 8452 (AES-256-GCM-SIV nonce-misuse-resistant AEAD)".into(),
-            "RFC 9106 (Argon2id memory-hard KDF + optional FIDO2/TPM/SE device factor)".into(),
+            "RFC 9106 (Argon2id memory-hard KDF + length-framed device factor input)".into(),
         ],
         checks,
         all_passed,
@@ -1061,7 +1089,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pqc_self_test_passes_all_checks_and_rejects_cross_domain_and_weak_passphrases() {
+    fn pqc_self_test_passes_all_checks_and_enforces_b3_policy() {
         let report = run_pqc_self_test().expect("self-test should execute");
         assert!(report.all_passed, "failed check: {report:#?}");
         assert_eq!(report.suite, "alex-pqc-v1");

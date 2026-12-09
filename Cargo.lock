@@ -249,6 +249,7 @@ dependencies = [
  "fips204",
  "fips205",
  "hmac",
+ "libc",
  "rand_core 0.6.4",
  "regex",
  "serde",
