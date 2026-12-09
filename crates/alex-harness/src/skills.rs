@@ -492,4 +492,24 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn discovers_repo_alex_guard_specialist_skill_cleanly() {
+        let repo_skills_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("skills");
+        let reg = SkillRegistry::discover_from_dirs(&[repo_skills_dir], None);
+        let guard = reg
+            .list()
+            .into_iter()
+            .find(|s| s.name == "alex-guard")
+            .expect("expected skills/alex-guard/SKILL.md to be discovered");
+        assert_eq!(guard.name, "alex-guard");
+        assert!(!guard.description.is_empty());
+        assert!(guard.description.chars().count() <= MAX_SKILL_DESCRIPTION_CHARS);
+        assert!(guard.path.ends_with("alex-guard/SKILL.md"));
+        let index = reg.format_available_index().expect("non-empty index");
+        assert!(index.contains("`alex-guard`"));
+    }
 }
