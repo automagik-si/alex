@@ -125,6 +125,40 @@ pub enum ModelProvider {
 /// Core OpenAI request fields that `ModelSpec::extra_body` is NEVER allowed to overwrite.
 pub const RESERVED_EXTRA_BODY_KEYS: &[&str] = &["model", "messages", "stream"];
 
+/// Wire envelope dialect used to format the user message sent to an `openai_compat` model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserEnvelope {
+    /// Language-neutral protocol envelope (`DIRECTION:` / `LOCALE:` / `GUARD:` / `RULES:` / `<DATA>`).
+    #[default]
+    Neutral,
+    /// Exact `weunfold/zelo` PT-BR Track 2/3 envelope (`DIRECAO:` / `GUARD:` / `REGRAS:` / `CONTEXTO:` / `<DADOS>`).
+    ZeloPtbr,
+    /// Single-token calibrated code readout (`<<SHA256_6>>` state framing + `A/B/C/...` logprobs + selective abstention).
+    MarteloCode,
+}
+
+/// One option inside a `martelo_code` single-token calibrated question.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeOptionSpec {
+    pub value: String,
+    pub description: String,
+}
+
+/// One single-token calibrated decision question (Track 1 `martelo_code` readout).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeQuestionSpec {
+    pub name: String,
+    pub instructions: String,
+    pub options: Vec<CodeOptionSpec>,
+    /// Optional post-hoc temperature scaling applied to option logprobs (`> 0.0`, default `1.0`).
+    #[serde(default)]
+    pub temperature_scale: Option<f64>,
+    /// Optional selective abstention probability threshold (`0.0..=1.0`); below threshold escalates cleanly.
+    #[serde(default)]
+    pub abstain_threshold: Option<f64>,
+}
+
 /// Infrastructure locality classification for a System-1 model endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -178,6 +212,13 @@ pub struct ModelSpec {
     /// Optional language/locale hint (e.g. `"pt-BR"`, `"en-US"`) passed in config-driven guard envelopes.
     #[serde(default)]
     pub locale: Option<String>,
+    /// User-message envelope format (`neutral` | `zelo_ptbr` | `martelo_code`).
+    #[serde(default)]
+    pub user_envelope: UserEnvelope,
+    /// Optional custom user-message template with `{{direction}}`, `{{locale}}`, `{{guard}}`,
+    /// `{{rules}}`, `{{context}}`, `{{text}}` placeholders (overrides `user_envelope` when set).
+    #[serde(default)]
+    pub user_template: Option<String>,
 }
 
 impl ModelSpec {
@@ -287,6 +328,15 @@ pub struct BlockConfig {
     /// Optional per-block locale/profile override (e.g. `"pt-BR"`, `"en-US"`).
     #[serde(default)]
     pub locale: Option<String>,
+    /// Optional per-block user-envelope override (`neutral` | `zelo_ptbr` | `martelo_code`).
+    #[serde(default)]
+    pub user_envelope: Option<UserEnvelope>,
+    /// Optional per-block custom user-message template override.
+    #[serde(default)]
+    pub user_template: Option<String>,
+    /// Optional single-token calibrated questions for `user_envelope = "martelo_code"` decide blocks.
+    #[serde(default)]
+    pub questions: Vec<CodeQuestionSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,6 +594,8 @@ impl ResolvedConfig {
             supports_vision: false,
             locality: ModelLocality::Local,
             locale: None,
+            user_envelope: UserEnvelope::Neutral,
+            user_template: None,
         });
 
         // If user dropped ONLY `.alex/dataguard.toml` with `enabled = true`, synthesize the clean default pipeline!
@@ -563,6 +615,9 @@ impl ResolvedConfig {
                             fail_closed: Some(dataguard.fail_closed),
                             threshold: None,
                             locale: None,
+                            user_envelope: None,
+                            user_template: None,
+                            questions: Vec::new(),
                         }],
                     }],
                 },
@@ -578,6 +633,9 @@ impl ResolvedConfig {
                             fail_closed: Some(dataguard.fail_closed),
                             threshold: None,
                             locale: None,
+                            user_envelope: None,
+                            user_template: None,
+                            questions: Vec::new(),
                         }],
                     }],
                 },
@@ -719,6 +777,8 @@ mod tests {
                 supports_vision: false,
                 locality: ModelLocality::Local,
                 locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
             },
         );
         for (alias, provider) in extra_models {
@@ -740,6 +800,8 @@ mod tests {
                     supports_vision: false,
                     locality: ModelLocality::Auto,
                     locale: None,
+                    user_envelope: UserEnvelope::Neutral,
+                    user_template: None,
                 },
             );
         }
@@ -772,6 +834,9 @@ mod tests {
             fail_closed: None,
             threshold: None,
             locale: None,
+            user_envelope: None,
+            user_template: None,
+            questions: Vec::new(),
         }
     }
 

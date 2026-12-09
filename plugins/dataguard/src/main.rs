@@ -18,6 +18,7 @@ mod detect;
 mod oracles;
 mod pipeline;
 mod tag;
+mod templates;
 mod util;
 
 use std::fs;
@@ -52,14 +53,22 @@ async fn main() -> Result<()> {
                 "binary": "alex-dataguard",
                 "version": env!("CARGO_PKG_VERSION"),
                 "description": "Invisible PII/secret DataGuard & composable System-1 Lego wave pipeline (RFC 0003)",
-                "subcommands": ["dataguard", "guard", "system1"],
+                "subcommands": [
+                    "templates", "inspect-template", "init", "validate",
+                    "scrub", "clean", "eval-inbound", "eval-outbound", "serve-rpc"
+                ],
+                "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
                 "block_kinds": ["extract", "decide", "write", "rewrite", "oracle"],
                 "providers": ["builtin_tier1", "openai_compat", "d3_system1", "local_cmd"],
+                "envelopes": ["neutral", "zelo_ptbr", "martelo_code"],
             });
             println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
+        Some("templates") => run_templates(&args[1..]),
+        Some("inspect-template") => run_inspect_template(&args[1..]),
+        Some("init") => run_init(&args[1..]),
         Some("validate") => run_validate(&args[1..]),
         Some("scrub") => run_scrub(&args[1..]),
         Some("clean") => run_clean(&args[1..]),
@@ -74,6 +83,10 @@ fn print_help() {
     println!(
         "alex-dataguard {} — Invisible PII/secret DataGuard & Composable System-1 Lego Pipeline\n\n\
          USAGE:\n  \
+           alex-dataguard templates [--json]                                  List built-in Zelo & model-agnostic guard/workflow templates\n  \
+           alex-dataguard inspect-template <TEMPLATE> [--json]                Preview all files inside a built-in template pack\n  \
+           alex-dataguard init <TEMPLATE> [--dir PATH] [--model ID] [--base-url URL] [--locality local|sovereign] [--name SLUG] [--force] [--json]\n  \
+                                                                              Scaffold or duplicate a complete .alex/ guard + prompts + cards + workflow pack\n  \
            alex-dataguard validate [--dir PATH] [--json]\n  \
            alex-dataguard scrub (--text TEXT | --file PATH) [--dir PATH] [--style hmac|tokens] [--json]\n  \
            alex-dataguard clean <INPUT_FILE> --out <OUTPUT_FILE> [--dir PATH] [--style hmac|tokens]\n  \
@@ -84,9 +97,122 @@ fn print_help() {
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
            .alex/models.toml           Register any custom System-1 model\n  \
            .alex/pipeline.toml         Compose parallel/sequential inbound & outbound waves\n  \
-           .alex/prompts/system1/*.md  Block prompts & atomic rule cards",
+           .alex/prompts/system1/*.md  Block prompts & atomic rule cards\n  \
+           .alex/workflows/*.js        Dynamic RFC 0002 QuickJS-NG audit & eval workflows",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn run_templates(args: &[String]) -> Result<()> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let list = templates::list_templates();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(list)?);
+    } else {
+        println!("Built-in alex-dataguard templates ({}):\n", list.len());
+        for t in list {
+            println!(
+                "  {:24}  [{}]  vision={}  workflow={}\n      {}",
+                t.id,
+                t.languages.join(","),
+                t.supports_vision,
+                t.workflow,
+                t.summary
+            );
+        }
+        println!("\nScaffold any template: alex-dataguard init <template> [--dir PATH] [--model ID] [--base-url URL] [--name SLUG]");
+    }
+    Ok(())
+}
+
+fn run_inspect_template(args: &[String]) -> Result<()> {
+    let template_id = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .ok_or_else(|| anyhow!("usage: alex-dataguard inspect-template <TEMPLATE> [--json]"))?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let info = templates::find_template(template_id)
+        .ok_or_else(|| anyhow!("unknown template `{template_id}` (run `alex-dataguard templates`)"))?;
+    let files = templates::render_template_files(template_id, &templates::ScaffoldOptions::default())?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "template": info,
+                "files": files.iter().map(|(path, content)| json!({ "path": path, "bytes": content.len(), "content": content })).collect::<Vec<_>>(),
+            }))?
+        );
+    } else {
+        println!("Template: {} — {}\n", info.id, info.title);
+        for (path, content) in files {
+            println!("--- {path} ({} bytes) ---\n{content}\n", content.len());
+        }
+    }
+    Ok(())
+}
+
+fn run_init(args: &[String]) -> Result<()> {
+    let template_id = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .ok_or_else(|| {
+            anyhow!("usage: alex-dataguard init <TEMPLATE> [--dir PATH] [--model ID] [--base-url URL] [--locality local|sovereign] [--name SLUG] [--force] [--json]")
+        })?;
+    let mut dir: Option<PathBuf> = None;
+    let mut opts = templates::ScaffoldOptions::default();
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?));
+            }
+            "--model" => {
+                i += 1;
+                opts.model = args.get(i).ok_or_else(|| anyhow!("--model needs a value"))?.clone();
+            }
+            "--base-url" => {
+                i += 1;
+                opts.base_url = args.get(i).ok_or_else(|| anyhow!("--base-url needs a value"))?.clone();
+            }
+            "--locality" => {
+                i += 1;
+                opts.locality = args.get(i).ok_or_else(|| anyhow!("--locality needs a value"))?.clone();
+            }
+            "--api-key-env" => {
+                i += 1;
+                opts.api_key_env = args.get(i).ok_or_else(|| anyhow!("--api-key-env needs a value"))?.clone();
+            }
+            "--name" => {
+                i += 1;
+                opts.name_override = Some(args.get(i).ok_or_else(|| anyhow!("--name needs a slug"))?.clone());
+            }
+            "--force" => opts.force = true,
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let target = match dir {
+        Some(d) => d,
+        None => std::env::current_dir().context("failed determining current working directory")?,
+    };
+    let report = templates::scaffold_template(template_id, &target, &opts)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Scaffolded template `{}` into {} (model={}, base_url={}, locality={}):",
+            report.template, report.target_dir, report.model, report.base_url, report.locality
+        );
+        for f in &report.files_written {
+            println!("  + {f}");
+        }
+        println!("\nVerify anytime with: alex-dataguard validate --dir {}", report.target_dir);
+    }
+    Ok(())
 }
 
 fn load_cfg(dir_opt: Option<&Path>) -> Result<ResolvedConfig> {

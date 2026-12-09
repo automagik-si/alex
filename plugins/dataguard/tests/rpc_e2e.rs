@@ -411,3 +411,68 @@ MED = "health_condition"
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn templates_init_inspect_and_validate_all_eight_packs_cli_e2e() {
+    let list_out = Command::new(bin())
+        .args(["templates", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let templates: Vec<Value> = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(templates.len(), 8, "expected 8 built-in templates");
+
+    let base_tmp =
+        std::env::temp_dir().join(format!("alex-dg-tpl-cli-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base_tmp);
+
+    for tpl in &templates {
+        let id = tpl["id"].as_str().unwrap();
+
+        // inspect-template --json works cleanly
+        let insp = Command::new(bin())
+            .args(["inspect-template", id, "--json"])
+            .output()
+            .unwrap();
+        assert!(insp.status.success(), "inspect-template failed for {id}");
+
+        // init scaffolds complete .alex/ pack
+        let dir = base_tmp.join(id);
+        let init = Command::new(bin())
+            .args([
+                "init",
+                id,
+                "--dir",
+                dir.to_str().unwrap(),
+                "--base-url",
+                "https://llm.automagik.si/v1",
+                "--locality",
+                "sovereign",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "init failed for {id}: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        // validate --json MUST return valid=true, errors=[], warnings=[]!
+        let val = Command::new(bin())
+            .args(["validate", "--dir", dir.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            val.status.success(),
+            "validate failed for {id}: {}",
+            String::from_utf8_lossy(&val.stderr)
+        );
+        let val_json: Value = serde_json::from_slice(&val.stdout).unwrap();
+        assert_eq!(val_json["valid"], true, "template {id} not valid: {val_json}");
+        assert_eq!(val_json["errors"].as_array().unwrap().len(), 0, "template {id} errors: {val_json}");
+        assert_eq!(val_json["warnings"].as_array().unwrap().len(), 0, "template {id} warnings: {val_json}");
+    }
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}
