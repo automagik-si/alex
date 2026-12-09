@@ -3,13 +3,19 @@
 //! Emits structured `thread/expression/updated` signals across three clean layers:
 //! 1. **Lifecycle** (0 ms, 0 tokens): `turn/started -> focused`, error -> `sad`, idle -> `calm`.
 //! 2. **Voice brain** (`live_voice.rs`, 0 extra calls): tightened `speak` tool enum + subtle
-//!    Drama 3 inline tag fallback when the spoken text carries none.
-//! 3. **Reply side-pass** (opt-in async after `turn/completed`, `enable_thinking: false`,
-//!    `max_tokens: 24`): consciously returns `null` for dry JSON/code/terminal output so no
-//!    forced emotion is ever projected onto technical output.
+//!    Drama 3 inline tag fallback when the spoken text carries none, with rolling inertia.
+//! 3. **Reply side-pass (Shared-KV RadixAttention Prefix Fork + Rolling Inertia)**:
+//!    reuses the exact live thread conversation prefix (`thread.messages`, same model, same
+//!    `tools`, same `session_id`) so SGLang RadixAttention hits ~99% KV cache, appending only
+//!    one temporary `[expression-tick]` check message (never persisted into `thread.messages`)
+//!    with the current expression + dwell time so Alex stays composed and human rather than
+//!    oscillating on every turn. Consciously returns `null` for dry JSON/code/terminal output.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use alex_agentd::alex_llm::{
+    AlexLlmClient, ChatMessage, RequestOverrides, StreamTurnOpts, ThinkingLevel, ToolDef,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -198,6 +204,129 @@ impl ExpressionUpdate {
     }
 }
 
+/// Outcome of a Layer 3 Shared-KV `[expression-tick]` check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpressionTickDecision {
+    /// Keep the settled expression unchanged (rolling inertia — stay composed and human).
+    Hold,
+    /// Consciously neutralize expression (`null`), e.g. for dry or neutral output.
+    Clear,
+    /// Transition to a new canonical emotional state.
+    Set(Expression),
+}
+
+/// Rolling expression state tracked on `ThreadState` and `LiveSessionState`.
+///
+/// Separates the settled conversational expression (`last_expression`, `last_expression_at`)
+/// from transient working states (`emitted_expression`, e.g. `focused` during `turn/started`)
+/// so holding naturally across turns preserves accurate dwell time without getting stuck on
+/// `focused` or bouncing like a cartoon every turn.
+#[derive(Debug, Clone, Default)]
+pub struct ExpressionInertia {
+    pub last_expression: Option<Expression>,
+    pub last_expression_at: Option<Instant>,
+    pub emitted_expression: Option<Expression>,
+}
+
+impl ExpressionInertia {
+    /// Snapshot `(last_expression, dwell_seconds)` for the next `[expression-tick]`.
+    pub fn snapshot(&self) -> (Option<Expression>, u64) {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub fn snapshot_at(&self, now: Instant) -> (Option<Expression>, u64) {
+        let dwell = self
+            .last_expression_at
+            .map(|t| now.saturating_duration_since(t).as_secs())
+            .unwrap_or(0);
+        (self.last_expression, dwell)
+    }
+
+    /// Record a transient lifecycle working state (e.g. `turn/started -> focused`) without
+    /// clobbering the settled conversational expression or resetting its dwell timer.
+    pub fn record_working(&mut self, expr: Expression) {
+        self.emitted_expression = Some(expr);
+    }
+
+    /// Record a settled expression from lifecycle terminal states, voice turns, or dry-null.
+    pub fn record_settled(&mut self, expr: Option<Expression>) {
+        self.record_settled_at(expr, Instant::now());
+    }
+
+    pub fn record_settled_at(&mut self, expr: Option<Expression>, now: Instant) {
+        if self.last_expression != expr || self.last_expression_at.is_none() {
+            self.last_expression = expr;
+            self.last_expression_at = Some(now);
+        }
+        self.emitted_expression = expr;
+    }
+
+    /// Apply a `[expression-tick]` decision and return the wire update to emit (if any).
+    ///
+    /// - `Hold` keeps `last_expression` and `last_expression_at` untouched; emits a restore frame
+    ///   (`reason: "hold"`) only if the wire was temporarily showing a working state like `focused`,
+    ///   and emits `None` (zero redundant wire frames) if already synchronized.
+    /// - `Set(e)` with `Some(e) == last_expression` behaves as a composed inertia hold (dwell
+    ///   timer preserved).
+    /// - `Set(e)` with a genuine shift updates `last_expression` + `last_expression_at`.
+    pub fn apply_tick(
+        &mut self,
+        decision: ExpressionTickDecision,
+        source: ExpressionSource,
+    ) -> Option<ExpressionUpdate> {
+        self.apply_tick_at(decision, source, Instant::now())
+    }
+
+    pub fn apply_tick_at(
+        &mut self,
+        decision: ExpressionTickDecision,
+        source: ExpressionSource,
+        now: Instant,
+    ) -> Option<ExpressionUpdate> {
+        match decision {
+            ExpressionTickDecision::Hold => {
+                if self.emitted_expression != self.last_expression {
+                    self.emitted_expression = self.last_expression;
+                    Some(match self.last_expression {
+                        Some(e) => ExpressionUpdate::some(e, None, source).with_reason("hold"),
+                        None => ExpressionUpdate::none(source, Some("hold".into())),
+                    })
+                } else {
+                    None
+                }
+            }
+            ExpressionTickDecision::Clear => {
+                if self.last_expression.is_some() || self.last_expression_at.is_none() {
+                    self.last_expression = None;
+                    self.last_expression_at = Some(now);
+                }
+                if self.emitted_expression.is_some() {
+                    self.emitted_expression = None;
+                    Some(ExpressionUpdate::none(source, None))
+                } else {
+                    None
+                }
+            }
+            ExpressionTickDecision::Set(e) => {
+                if self.last_expression == Some(e) {
+                    // Model named the same state we already hold — preserve dwell timer.
+                    if self.emitted_expression != Some(e) {
+                        self.emitted_expression = Some(e);
+                        Some(ExpressionUpdate::some(e, None, source).with_reason("hold"))
+                    } else {
+                        None
+                    }
+                } else {
+                    self.last_expression = Some(e);
+                    self.last_expression_at = Some(now);
+                    self.emitted_expression = Some(e);
+                    Some(ExpressionUpdate::some(e, None, source))
+                }
+            }
+        }
+    }
+}
+
 /// Apply a subtle Drama 3 inline tag prefix only when `text` does not already carry one.
 pub fn apply_drama3_expression_tag(text: &str, expression: Option<Expression>) -> String {
     let trimmed = text.trim();
@@ -249,38 +378,50 @@ pub fn looks_dry_technical_reply(reply: &str) -> bool {
     log_lines >= 2
 }
 
-const REPLY_CLASSIFIER_SYSTEM: &str = "\
-You choose an optional subtle emotional tone for an assistant reply.
-Respond with ONLY a compact JSON object: {\"expression\": <value>}
-Allowed values: \"calm\", \"pleased\", \"delighted\", \"focused\", \"curious\", \"sad\", or null.
-Use null for dry technical answers, code, JSON, numbers, status tables, or neutral factual statements. Never force emotion.";
-
-/// Build the minimal ~40ms side-pass `/chat/completions` payload (`enable_thinking: false`, `max_tokens: 24`).
-pub fn build_reply_classifier_payload(model: &str, user_prompt: &str, reply: &str) -> Value {
-    let prompt_snippet = clip_chars(user_prompt.trim(), 280);
-    let reply_snippet = clip_chars(reply.trim(), 480);
-    json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": REPLY_CLASSIFIER_SYSTEM },
-            { "role": "user", "content": format!("User: {prompt_snippet}\nAssistant: {reply_snippet}") },
-        ],
-        "temperature": 0.0,
-        "max_tokens": 24,
-        "stream": false,
-        "chat_template_kwargs": {
-            "enable_thinking": false,
-        },
-    })
+/// Format the compact trailing `[expression-tick]` prompt appended temporarily onto the live
+/// conversation prefix (never persisted back into `thread.messages`).
+pub fn format_expression_tick_prompt(last_expression: Option<Expression>, dwell_secs: u64) -> String {
+    let current = last_expression.map(Expression::as_str).unwrap_or("none");
+    format!(
+        "[expression-tick] Do NOT invoke any tools. Current expression: {current} (held {dwell_secs}s). \
+         Seeing the full conversation above, reply ONLY with JSON \
+         {{\"expression\": <state|null>, \"hold\": true|false}} where <state> is one of \
+         \"calm\", \"pleased\", \"delighted\", \"focused\", \"curious\", \"asleep\", \"sad\", or null. \
+         Default to hold/null unless the emotional beat genuinely shifted — stay composed and human, never overreact."
+    )
 }
 
-/// Strictly parse the classifier response into the closed enum (or `None` for `null`/invalid).
-pub fn parse_reply_classifier_output(raw: &str) -> Option<Expression> {
+/// Build the Shared-KV RadixAttention prefix-fork message list: byte-identical clone of
+/// `live_messages` (stripping any unpaired trailing `Assistant { tool_calls }`) plus ONE
+/// temporary trailing `[expression-tick]` user check message.
+pub fn build_expression_tick_messages(
+    live_messages: &[ChatMessage],
+    last_expression: Option<Expression>,
+    dwell_secs: u64,
+) -> Vec<ChatMessage> {
+    let mut fork_msgs = Vec::with_capacity(live_messages.len() + 1);
+    fork_msgs.extend(live_messages.iter().cloned());
+    while matches!(
+        fork_msgs.last(),
+        Some(ChatMessage::Assistant { tool_calls, .. }) if !tool_calls.is_empty()
+    ) {
+        fork_msgs.pop();
+    }
+    fork_msgs.push(ChatMessage::user_text(format_expression_tick_prompt(
+        last_expression,
+        dwell_secs,
+    )));
+    fork_msgs
+}
+
+/// Strictly parse `[expression-tick]` JSON output `{"expression": <state|null>, "hold": true|false}`.
+/// Fails closed to `ExpressionTickDecision::Hold` on malformed/invalid outputs so transient glitches
+/// never cause expression flicker.
+pub fn parse_expression_tick_output(raw: &str) -> ExpressionTickDecision {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return ExpressionTickDecision::Hold;
     }
-    // Strip optional ```json ... ``` fence and parse leading balanced JSON object.
     let candidate = trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))
@@ -288,65 +429,66 @@ pub fn parse_reply_classifier_output(raw: &str) -> Option<Expression> {
         .map(|s| s.strip_suffix("```").unwrap_or(s).trim())
         .unwrap_or(trimmed);
 
-    let start = candidate.find('{')?;
+    let Some(start) = candidate.find('{') else {
+        return ExpressionTickDecision::Hold;
+    };
     let slice = &candidate[start..];
     let mut de = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
-    let obj = de.next()?.ok()?;
-    let val = obj.get("expression")?;
-    if val.is_null() {
-        return None;
+    let Some(Ok(obj)) = de.next() else {
+        return ExpressionTickDecision::Hold;
+    };
+    if obj.get("hold").and_then(Value::as_bool) == Some(true) {
+        return ExpressionTickDecision::Hold;
     }
-    val.as_str().and_then(Expression::parse)
-}
-
-/// Execute the opt-in Layer 3 reply side-pass classifier. Never panics; fails closed to `None`.
-pub async fn classify_reply_expression(
-    base_url: &str,
-    model: &str,
-    api_key: Option<&str>,
-    user_prompt: &str,
-    reply: &str,
-) -> Option<Expression> {
-    if looks_dry_technical_reply(reply) {
-        return None;
-    }
-    let http = reqwest::Client::builder()
-        .pool_idle_timeout(Duration::from_secs(3))
-        .build()
-        .ok()?;
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let payload = build_reply_classifier_payload(model, user_prompt, reply);
-    let mut req = http
-        .post(&url)
-        .json(&payload)
-        .timeout(Duration::from_secs(5));
-    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(k);
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body: Value = resp.json().await.ok()?;
-    let content = body
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)?;
-    parse_reply_classifier_output(content)
-}
-
-fn clip_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            break;
+    match obj.get("expression") {
+        Some(Value::Null) => ExpressionTickDecision::Clear,
+        Some(Value::String(s)) => match Expression::parse(s) {
+            Some(expr) => ExpressionTickDecision::Set(expr),
+            None => ExpressionTickDecision::Hold,
+        },
+        None if obj.get("hold").and_then(Value::as_bool) == Some(false) => {
+            ExpressionTickDecision::Clear
         }
-        out.push(ch);
+        _ => ExpressionTickDecision::Hold,
     }
-    out
+}
+
+/// Execute the Layer 3 Shared-KV RadixAttention Prefix Fork `[expression-tick]`.
+///
+/// Keeps `live_messages`, `tools` (`disable_tools: false` -> `tool_choice: "auto"`), `model`,
+/// and `session_id` byte-identical to the live turn so SGLang RadixAttention serves the entire
+/// conversation prefix straight from KV cache (~99% hit rate, near-zero prefill).
+/// Never panics; fails closed to `ExpressionTickDecision::Hold` on timeout, error, or tool call.
+pub async fn classify_reply_expression_radix_fork(
+    client: &AlexLlmClient,
+    live_messages: &[ChatMessage],
+    tools: &[ToolDef],
+    session_id: &str,
+    last_expression: Option<Expression>,
+    dwell_secs: u64,
+) -> ExpressionTickDecision {
+    let fork_msgs = build_expression_tick_messages(live_messages, last_expression, dwell_secs);
+    let opts = StreamTurnOpts {
+        overrides: RequestOverrides {
+            thinking_override: Some(ThinkingLevel::Off),
+            temperature_override: Some(0.0),
+            max_tokens_override: Some(32),
+            disable_tools: false,
+        },
+        session_id: Some(session_id.to_string()),
+        alex_turn_kind: Some("expression_tick"),
+        replay_after_deltas: false,
+        max_transient_attempts: 1,
+        ..StreamTurnOpts::default()
+    };
+    let fut = client.stream_turn_with_opts(&fork_msgs, tools, opts, |_| {});
+    let Ok(Ok(turn)) = tokio::time::timeout(Duration::from_secs(5), fut).await else {
+        return ExpressionTickDecision::Hold;
+    };
+    if !turn.tool_calls.is_empty() {
+        return ExpressionTickDecision::Hold;
+    }
+    parse_expression_tick_output(&turn.content)
 }
 
 #[cfg(test)]
@@ -368,7 +510,10 @@ mod tests {
     #[test]
     fn drama3_prefix_tag_preserves_existing_tags_and_maps_subtle_defaults() {
         assert_eq!(
-            apply_drama3_expression_tag("Great news, everything passed!", Some(Expression::Delighted)),
+            apply_drama3_expression_tag(
+                "Great news, everything passed!",
+                Some(Expression::Delighted)
+            ),
             "(excited) Great news, everything passed!"
         );
         assert_eq!(
@@ -384,33 +529,112 @@ mod tests {
     #[test]
     fn dry_technical_filter_returns_null_for_json_code_and_tables() {
         assert!(looks_dry_technical_reply("{\"ok\":true,\"count\":4}"));
-        assert!(looks_dry_technical_reply("Here is the fix:\n```rust\nfn f() {}\n```"));
-        assert!(looks_dry_technical_reply("| A | B |\n|---|---|\n| 1 | 2 |"));
+        assert!(looks_dry_technical_reply(
+            "Here is the fix:\n```rust\nfn f() {}\n```"
+        ));
+        assert!(looks_dry_technical_reply(
+            "| A | B |\n|---|---|\n| 1 | 2 |"
+        ));
         assert!(!looks_dry_technical_reply(
             "Awesome — all 24 tests are green and ready to merge!"
         ));
     }
 
     #[test]
-    fn reply_classifier_payload_and_parser_enforce_contract() {
-        let payload = build_reply_classifier_payload("alex", "Did CI pass?", "Yes, all green!");
-        assert_eq!(payload["max_tokens"], 24);
-        assert_eq!(payload["temperature"], 0.0);
-        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+    fn expression_tick_prompt_fork_and_parser_enforce_shared_kv_inertia_contract() {
+        let history = vec![
+            ChatMessage::System("You are Alex.".into()),
+            ChatMessage::user_text("Did CI pass?"),
+            ChatMessage::Assistant {
+                content: Some("Yes, all green!".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ];
+        let fork = build_expression_tick_messages(&history, Some(Expression::Pleased), 42);
+        assert_eq!(fork.len(), history.len() + 1);
+        // Exact prefix preserved byte-for-byte for RadixAttention KV reuse.
+        assert_eq!(format!("{:?}", &fork[..history.len()]), format!("{:?}", &history));
+        let tail_dbg = format!("{:?}", fork.last().unwrap());
+        assert!(tail_dbg.contains("[expression-tick]"));
+        assert!(tail_dbg.contains("Current expression: pleased (held 42s)"));
+        assert!(tail_dbg.contains("Do NOT invoke any tools"));
 
         assert_eq!(
-            parse_reply_classifier_output("{\"expression\":\"pleased\"}"),
-            Some(Expression::Pleased)
+            parse_expression_tick_output("{\"expression\":\"pleased\",\"hold\":false}"),
+            ExpressionTickDecision::Set(Expression::Pleased)
         );
         assert_eq!(
-            parse_reply_classifier_output("```json\n{\"expression\": null}\n```"),
-            None
+            parse_expression_tick_output("{\"expression\":null,\"hold\":true}"),
+            ExpressionTickDecision::Hold
         );
         assert_eq!(
-            parse_reply_classifier_output("{\"expression\":\"ecstatic\"}"),
+            parse_expression_tick_output("{\"expression\":\"delighted\",\"hold\":true}"),
+            ExpressionTickDecision::Hold
+        );
+        assert_eq!(
+            parse_expression_tick_output("```json\n{\"expression\": null, \"hold\": false}\n```"),
+            ExpressionTickDecision::Clear
+        );
+        assert_eq!(
+            parse_expression_tick_output("{\"expression\":\"ecstatic\",\"hold\":false}"),
+            ExpressionTickDecision::Hold
+        );
+        assert_eq!(
+            parse_expression_tick_output("not json"),
+            ExpressionTickDecision::Hold
+        );
+    }
+
+    #[test]
+    fn expression_inertia_holds_dwell_across_working_turns_without_clown_oscillation() {
+        let t0 = Instant::now();
+        let mut inertia = ExpressionInertia::default();
+
+        // Turn 1 starts -> working focused (does not set settled expression).
+        inertia.record_working(Expression::Focused);
+        assert_eq!(inertia.snapshot_at(t0), (None, 0));
+
+        // Turn 1 settles -> delighted at t0 + 2s.
+        let t1 = t0 + Duration::from_secs(2);
+        let u1 = inertia
+            .apply_tick_at(
+                ExpressionTickDecision::Set(Expression::Delighted),
+                ExpressionSource::Reply,
+                t1,
+            )
+            .expect("genuine shift must emit");
+        assert_eq!(u1.expression, Some(Expression::Delighted));
+        assert_eq!(u1.reason, None);
+
+        // Continuous Hz-rate hold tick while already on delighted -> zero redundant wire events!
+        let t2 = t1 + Duration::from_secs(5);
+        assert_eq!(
+            inertia.apply_tick_at(ExpressionTickDecision::Hold, ExpressionSource::Reply, t2),
             None
         );
-        assert_eq!(parse_reply_classifier_output("not json"), None);
+        assert_eq!(inertia.snapshot_at(t2), (Some(Expression::Delighted), 5));
+
+        // Turn 2 starts -> transient focused; settled state & dwell remain delighted!
+        inertia.record_working(Expression::Focused);
+        let t3 = t1 + Duration::from_secs(18);
+        assert_eq!(inertia.snapshot_at(t3), (Some(Expression::Delighted), 18));
+
+        // Turn 2 completes with hold:true -> restores delighted cleanly & preserves 18s dwell!
+        let u3 = inertia
+            .apply_tick_at(ExpressionTickDecision::Hold, ExpressionSource::Reply, t3)
+            .expect("must restore held face after transient focused");
+        assert_eq!(u3.expression, Some(Expression::Delighted));
+        assert_eq!(u3.reason.as_deref(), Some("hold"));
+        assert_eq!(inertia.snapshot_at(t3), (Some(Expression::Delighted), 18));
+
+        // Clear settles to null.
+        let t4 = t3 + Duration::from_secs(4);
+        let u4 = inertia
+            .apply_tick_at(ExpressionTickDecision::Clear, ExpressionSource::Reply, t4)
+            .expect("clear from delighted must emit null");
+        assert_eq!(u4.expression, None);
+        assert_eq!(inertia.snapshot_at(t4), (None, 0));
     }
 
     #[test]

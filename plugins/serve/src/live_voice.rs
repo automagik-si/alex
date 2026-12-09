@@ -40,7 +40,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
 
 use crate::expression::{
-    Expression, ExpressionSource, ExpressionUpdate, apply_drama3_expression_tag,
+    Expression, ExpressionInertia, ExpressionSource, ExpressionUpdate,
+    apply_drama3_expression_tag,
 };
 
 /// Default Drama 3 speech endpoint on the self-hosted cluster (overridable via `ALEX_LIVE_TTS_URL`).
@@ -492,15 +493,34 @@ async fn decide_voice_action(
     cfg: &LiveVoiceConfig,
     instructions: &str,
     history: &[Value],
+    expression_state: (Option<Expression>, u64),
     allow_delegation: bool,
     api_key: Option<&str>,
 ) -> Result<VoiceBrainDecision, String> {
-    let mut messages = Vec::with_capacity(history.len() + 1);
+    let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
         "content": format!("{instructions}{CONSCIOUS_SPEECH_SYSTEM_ADDENDUM}"),
     }));
     messages.extend(history.iter().cloned());
+    // Append rolling expression inertia ONLY as a transient tail hint (never saved into
+    // `state.history` and never mutating the cached system prompt prefix).
+    if let (Some(curr_expr), dwell_secs) = expression_state {
+        let hint = format!(
+            "\n[expression-state: current={} (held {}s) — hold naturally unless tone shifted]",
+            curr_expr.as_str(),
+            dwell_secs
+        );
+        if let Some(last) = messages.last_mut()
+            && last.get("role").and_then(Value::as_str) == Some("user")
+            && let Some(content) = last.get("content").and_then(Value::as_str)
+        {
+            let updated = format!("{content}{hint}");
+            last["content"] = Value::String(updated);
+        } else {
+            messages.push(json!({ "role": "user", "content": hint.trim() }));
+        }
+    }
 
     let url = format!("{}/chat/completions", cfg.llm_base_url.trim_end_matches('/'));
     let payload = build_voice_decision_payload(cfg, messages, allow_delegation);
@@ -671,6 +691,7 @@ struct LiveSessionState {
     input_sample_rate: u32,
     output_sample_rate: u32,
     history: Arc<Mutex<Vec<Value>>>,
+    expression_inertia: Arc<Mutex<ExpressionInertia>>,
     vad: Vad,
     in_resampler: Resampler,
     speech_buf_16k: Vec<i16>,
@@ -691,6 +712,7 @@ impl LiveSessionState {
             input_sample_rate,
             output_sample_rate: cfg.output_sample_rate,
             history: Arc::new(Mutex::new(Vec::new())),
+            expression_inertia: Arc::new(Mutex::new(ExpressionInertia::default())),
             vad: Vad::new(VadConfig {
                 sample_rate: VAD_SAMPLE_RATE,
                 ..VadConfig::default()
@@ -827,6 +849,7 @@ fn spawn_voice_brain_turn(
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let instructions = state.instructions.clone();
     let history_shared = Arc::clone(&state.history);
+    let inertia_shared = Arc::clone(&state.expression_inertia);
     let allow_delegation = state.allow_delegation;
     let ack_filler = state.ack_filler;
     let voice_id = state.voice.clone();
@@ -835,11 +858,13 @@ fn spawn_voice_brain_turn(
     let handle = tokio::spawn(async move {
         let voice_ref = load_inline_voice_reference(cfg.voice_dir.as_deref(), &voice_id);
         let history_snap = history_shared.lock().await.clone();
+        let expr_snap = inertia_shared.lock().await.snapshot();
         let decision = match decide_voice_action(
             &http,
             &cfg,
             &instructions,
             &history_snap,
+            expr_snap,
             allow_delegation,
             api_key.as_deref(),
         )
@@ -861,6 +886,9 @@ fn spawn_voice_brain_turn(
                 expression,
                 intensity,
             } => {
+                if let Some(expr) = expression {
+                    inertia_shared.lock().await.record_settled(Some(expr));
+                }
                 speak_and_emit(
                     &http,
                     &cfg,
@@ -882,6 +910,7 @@ fn spawn_voice_brain_turn(
                     && let Some(ack_text) = ack.as_deref()
                     && !looks_unspeakable_raw_output(ack_text)
                 {
+                    inertia_shared.lock().await.record_working(Expression::Focused);
                     speak_and_emit(
                         &http,
                         &cfg,
