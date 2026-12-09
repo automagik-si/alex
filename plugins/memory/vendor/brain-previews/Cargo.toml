@@ -1,0 +1,7 @@
+[package]
+name = "brain-previews"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "UTF-16 snippet truncation and printable sample helpers (vendored from khal-os/brain@addd8d00efeda420125cafd811bfa78af6a486f6)"
+publish = false

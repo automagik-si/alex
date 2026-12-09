@@ -1,0 +1,11 @@
+[package]
+name = "brain-title-boost"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "UTF-16 title normalization and query tokenization helpers (vendored from khal-os/brain@addd8d00efeda420125cafd811bfa78af6a486f6)"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

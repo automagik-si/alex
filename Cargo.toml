@@ -19,6 +19,12 @@ members = [
     "plugins/tools-js",
     "plugins/plugin-creator",
     "plugins/rth-sim",
+    "plugins/memory",
+    "plugins/memory/vendor/brain-chunking",
+    "plugins/memory/vendor/brain-docid",
+    "plugins/memory/vendor/brain-ranking",
+    "plugins/memory/vendor/brain-title-boost",
+    "plugins/memory/vendor/brain-previews",
 ]
 resolver = "3"
 

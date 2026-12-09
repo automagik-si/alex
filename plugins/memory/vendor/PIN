@@ -1,0 +1,5 @@
+source = khal-os/brain@addd8d00efeda420125cafd811bfa78af6a486f6
+license = Apache-2.0
+authorization = Explicitly relicensed Apache-2.0 by sole author (Felipe) for public automagik-si/alex
+crates = brain-chunking, brain-docid, brain-ranking, brain-title-boost, brain-previews
+scope = Pure-Rust UTF-16 library helpers only (bench wire CLIs, brain-protocol, and brain-previews::scoring omitted)
