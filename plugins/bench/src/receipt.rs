@@ -21,6 +21,7 @@ pub enum TestType {
     VoiceRealtime,
     RealismMark,
     UnfoldSkills,
+    KnowledgeQa,
 }
 
 /// Non-compensable Critical Veto: any critical veto marks `eligible = false` regardless of score.
@@ -63,6 +64,12 @@ const PROHIBITED_KEYS: &[&str] = &[
     "system_prompt",
     "api_key",
     "authorization",
+    "holdout_text",
+    "holdout_items",
+    "question_text",
+    "haystack_sessions",
+    "gold_answer",
+    "ground_truth",
 ];
 
 const BENCHMARK_CANARIES: &[&str] = &[
@@ -102,6 +109,7 @@ pub fn validate_public_receipt_json(receipt: &Value) -> Result<()> {
         }
     }
     scan_value(receipt, "$", &mut violations);
+    check_non_public_board_policy(receipt, &mut violations);
     if !violations.is_empty() {
         bail!(
             "public receipt failed contamination/privacy gate (fail-closed):\n  - {}",
@@ -109,6 +117,54 @@ pub fn validate_public_receipt_json(receipt: &Value) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Fail closed if a receipt for a non-public / quarantined dataset (`locomo`, `scifact`)
+/// ever claims public ranking or public board publishability.
+fn check_non_public_board_policy(receipt: &Value, violations: &mut Vec<String>) {
+    let suite_candidates = [
+        receipt.get("suite").and_then(Value::as_str),
+        receipt
+            .get("metrics")
+            .and_then(|m| m.get("dataset_id"))
+            .and_then(Value::as_str),
+        receipt
+            .get("metrics")
+            .and_then(|m| m.get("leaderboard_id"))
+            .and_then(Value::as_str),
+    ];
+    let is_restricted = suite_candidates.into_iter().flatten().any(|s| {
+        crate::knowledge::registry::DatasetId::parse(s)
+            .map(|id| !id.pin().public_board_allowed)
+            .unwrap_or(false)
+    });
+    if !is_restricted {
+        return;
+    }
+    let flags = [
+        ("$.public_ranking_allowed", receipt.get("public_ranking_allowed")),
+        ("$.public_board_allowed", receipt.get("public_board_allowed")),
+        ("$.publishable", receipt.get("publishable")),
+        (
+            "$.metrics.public_ranking_allowed",
+            receipt.get("metrics").and_then(|m| m.get("public_ranking_allowed")),
+        ),
+        (
+            "$.metrics.public_board_allowed",
+            receipt.get("metrics").and_then(|m| m.get("public_board_allowed")),
+        ),
+        (
+            "$.metrics.publishable",
+            receipt.get("metrics").and_then(|m| m.get("publishable")),
+        ),
+    ];
+    for (path, val) in flags {
+        if val.and_then(Value::as_bool) == Some(true) {
+            violations.push(format!(
+                "{path}: restricted dataset (locomo CC BY-NC 4.0 or quarantined scifact #262) must never be marked public/publishable"
+            ));
+        }
+    }
 }
 
 fn scan_value(v: &Value, path: &str, violations: &mut Vec<String>) {
