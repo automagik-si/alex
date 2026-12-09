@@ -50,6 +50,7 @@ pub enum SigDomain {
     Manifest,
     Receipt,
     Checkpoint,
+    ExpertRelease,
 }
 
 impl SigDomain {
@@ -58,6 +59,7 @@ impl SigDomain {
             Self::Manifest => b"alex-vault.v1.manifest",
             Self::Receipt => b"alex-vault.v1.receipt",
             Self::Checkpoint => b"alex-vault.v1.checkpoint",
+            Self::ExpertRelease => b"alex-expert.v1.release",
         }
     }
 }
@@ -129,7 +131,7 @@ pub fn generate_strong_passphrase() -> Zeroizing<String> {
             if b >= REJECT_THRESHOLD {
                 continue;
             }
-            if count > 0 && count % 4 == 0 {
+            if count > 0 && count.is_multiple_of(4) {
                 out.push('-');
             }
             out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
@@ -1193,5 +1195,21 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn expert_release_sig_domain_is_cryptographically_isolated() {
+        let (pks, sks) = generate_pqc_signing_keypairs().expect("keygen");
+        let msg = b"alex-expert.v1.statement-domain-isolation-test";
+
+        let release_sig =
+            sign_dual_pqc(&sks, SigDomain::ExpertRelease, msg).expect("sign expert release");
+        assert!(verify_dual_pqc(&pks, SigDomain::ExpertRelease, msg, &release_sig).is_ok());
+        assert!(verify_dual_pqc(&pks, SigDomain::Manifest, msg, &release_sig).is_err());
+        assert!(verify_dual_pqc(&pks, SigDomain::Receipt, msg, &release_sig).is_err());
+        assert!(verify_dual_pqc(&pks, SigDomain::Checkpoint, msg, &release_sig).is_err());
+
+        let manifest_sig = sign_dual_pqc(&sks, SigDomain::Manifest, msg).expect("sign manifest");
+        assert!(verify_dual_pqc(&pks, SigDomain::ExpertRelease, msg, &manifest_sig).is_err());
     }
 }

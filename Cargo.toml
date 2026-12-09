@@ -15,6 +15,7 @@ members = [
     "plugins/dataguard",
     "plugins/simworld",
     "plugins/vault",
+    "plugins/expert",
     "plugins/tools-js",
     "plugins/plugin-creator",
 ]
