@@ -48,10 +48,125 @@ from harbor.models.trajectories import (
 from harbor.utils.trajectory_utils import format_trajectory_json
 
 DEFAULT_INSTALL_URL = "https://raw.githubusercontent.com/automagik-si/alex/dev/install.sh"
+DEFAULT_PLUGINS_RELEASE_BASE = "https://github.com/automagik-si/alex/releases/latest/download"
+REMOTE_ALEX_BIN = "/usr/local/bin/alex"
+REMOTE_ALEX_MCP_BIN = "/usr/local/bin/alex-mcp"
 REMOTE_REPORT_PATH = "/logs/agent/alex-report.json"
 REMOTE_SESSIONS_DIR = "/logs/agent/sessions"
 FALLBACK_REPORT_PATH = "/tmp/alex-harbor-report.json"
 FALLBACK_SESSIONS_DIR = "/tmp/alex-harbor-sessions"
+
+
+def normalize_alex_mcp_server_name(raw: str) -> str:
+    """Normalize an MCP server name identically to `plugins/mcp/src/registry.rs::normalize_server_name`."""
+    out: list[str] = []
+    for ch in raw.strip():
+        lower = ch.lower()
+        if lower.isascii() and (lower.isalnum() or lower in ("-", "_")):
+            out.append(lower)
+        elif (lower.isspace() or lower == ".") and (not out or out[-1] != "-"):
+            out.append("-")
+    return "".join(out).strip("-")
+
+
+def _parse_skill_frontmatter(raw: str, fallback_name: str) -> dict[str, str] | None:
+    """Parse Agent Skills `SKILL.md` YAML frontmatter (`name`, `description`) without external deps."""
+    cleaned = raw.lstrip("\ufeff").replace("\r\n", "\n")
+    if not cleaned.strip():
+        return None
+    lines = cleaned.splitlines()
+    frontmatter_lines: list[str] = []
+    body_lines = lines
+    if lines and lines[0].strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() in ("---", "..."):
+                frontmatter_lines = lines[1:idx]
+                body_lines = lines[idx + 1 :]
+                break
+
+    fields: dict[str, str] = {}
+    i = 0
+    while i < len(frontmatter_lines):
+        line = frontmatter_lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0] in (" ", "\t") or ":" not in line:
+            i += 1
+            continue
+        raw_key, raw_val = line.split(":", 1)
+        key = raw_key.strip().lower()
+        val = raw_val.strip()
+        if val in (">", ">-", ">+", "|", "|-", "|+"):
+            block: list[str] = []
+            i += 1
+            while i < len(frontmatter_lines):
+                nxt = frontmatter_lines[i]
+                if nxt.startswith((" ", "\t")):
+                    block.append(nxt.strip())
+                    i += 1
+                elif not nxt.strip():
+                    block.append("")
+                    i += 1
+                else:
+                    break
+            fields[key] = " ".join(" ".join(block).split())
+            continue
+        if not val:
+            cont: list[str] = []
+            i += 1
+            while i < len(frontmatter_lines):
+                nxt = frontmatter_lines[i]
+                if nxt.startswith((" ", "\t")):
+                    t = nxt.strip()
+                    if t and not t.startswith("-") and ": " not in t:
+                        cont.append(t)
+                    i += 1
+                else:
+                    break
+            if cont:
+                fields[key] = " ".join(" ".join(cont).split())
+            continue
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            parsed = val[1:-1].replace('\\"', '"').replace("\\\\", "\\").replace("\\n", " ")
+            i += 1
+        elif len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+            parsed = val[1:-1].replace("''", "'")
+            i += 1
+        else:
+            parts = [val]
+            i += 1
+            while i < len(frontmatter_lines):
+                nxt = frontmatter_lines[i]
+                if nxt.startswith((" ", "\t")):
+                    t = nxt.strip()
+                    if t:
+                        parts.append(t)
+                    i += 1
+                else:
+                    break
+            parsed = " ".join(" ".join(parts).split())
+        fields[key] = parsed
+
+    name = fields.get("name", "").strip() or fallback_name.strip()
+    if not name:
+        return None
+    desc = " ".join(fields.get("description", "").split())
+    if not desc:
+        heading_fallback = ""
+        for bline in body_lines:
+            t = bline.strip()
+            if not t or t.startswith("```"):
+                continue
+            if t.startswith("#"):
+                if not heading_fallback:
+                    heading_fallback = t.lstrip("#").strip()
+                continue
+            desc = " ".join(t.split())
+            break
+        if not desc:
+            desc = heading_fallback
+    if len(desc) > 300:
+        desc = desc[:300].rstrip() + "…"
+    return {"name": name, "description": desc}
 
 
 class AlexOptions(InstalledAgentOptions):
@@ -77,6 +192,10 @@ class AlexOptions(InstalledAgentOptions):
     local_bin: str | None = Field(
         default=None,
         description="Optional host path to a prebuilt static Linux `alex` binary to upload directly.",
+    )
+    local_mcp_bin: str | None = Field(
+        default=None,
+        description="Optional host path to a prebuilt static Linux `alex-mcp` plugin binary (auto-detected next to `local_bin` if omitted).",
     )
     install_channel: str | None = Field(
         default=None,
@@ -284,6 +403,9 @@ class AlexHarnessAgent(BaseInstalledAgent):
         base_url=True,
         reasoning_effort=True,
         atif=True,
+        skills=True,
+        mcp_servers=True,
+        mcp_http_headers=True,
     )
     MODEL_CONNECTION = ModelConnectionSpec(
         default_provider="openai",
@@ -319,21 +441,234 @@ class AlexHarnessAgent(BaseInstalledAgent):
     def remote_session_logs_dir(self) -> PurePosixPath | None:
         return PurePosixPath(REMOTE_SESSIONS_DIR)
 
-    def _install_channel_args(self) -> str:
-        channel = (
+    def _resolved_install_channel(self) -> str:
+        return (
             (self.options.install_channel if self.options else None)
             or self._version
             or os.environ.get("ALEX_HARBOR_VERSION", "")
             or "edge"
         ).strip()
+
+    def _install_channel_args(self) -> str:
+        channel = self._resolved_install_channel()
         if channel in ("", "edge", "latest"):
             return " -s -- --edge"
         if channel == "stable":
             return ""
         return f" -s -- --version {shlex.quote(channel)}"
 
+    def _plugins_release_base_url(self) -> str:
+        override_url = (self._get_env("ALEX_PLUGINS_BASE_URL") or "").strip()
+        if override_url:
+            return override_url
+        channel = self._resolved_install_channel()
+        if channel in ("", "edge", "latest"):
+            return "https://github.com/automagik-si/alex/releases/download/edge"
+        if channel == "stable":
+            return DEFAULT_PLUGINS_RELEASE_BASE
+        return f"https://github.com/automagik-si/alex/releases/download/{channel}"
+
+    def _resolve_local_mcp_bin(self) -> Path | None:
+        explicit = (
+            (self.options.local_mcp_bin if self.options else None)
+            or os.environ.get("ALEX_LOCAL_MCP_BIN", "")
+        ).strip()
+        if explicit:
+            src = Path(explicit)
+            if not src.is_file():
+                raise FileNotFoundError(f"ALEX_LOCAL_MCP_BIN / local_mcp_bin not found: {src}")
+            return src
+        local_bin = (
+            (self.options.local_bin if self.options else None)
+            or os.environ.get("ALEX_LOCAL_BIN", "")
+        ).strip()
+        if local_bin:
+            sibling = Path(local_bin).parent / "alex-mcp"
+            if sibling.is_file():
+                return sibling
+        return None
+
+    async def _ensure_mcp_plugin_installed(self, environment: BaseEnvironment) -> None:
+        """Install `alex-mcp` alongside `alex` ONLY when Harbor configured MCP servers."""
+        if not self.mcp_servers:
+            return
+        local_mcp = self._resolve_local_mcp_bin()
+        if local_mcp is not None:
+            await environment.upload_file(local_mcp, REMOTE_ALEX_MCP_BIN)
+            await self.exec_as_root(
+                environment,
+                command=f"chmod 0755 {shlex.quote(REMOTE_ALEX_MCP_BIN)} && {shlex.quote(REMOTE_ALEX_MCP_BIN)} --version",
+            )
+            return
+
+        base_url = self._plugins_release_base_url()
+        unlock_cmd = (
+            'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"; '
+            f'if ! command -v alex-mcp >/dev/null 2>&1 && [ ! -x {shlex.quote(REMOTE_ALEX_MCP_BIN)} ] '
+            '&& [ ! -x "$HOME/.alex/plugins/alex-mcp" ]; then '
+            f'  ALEX_PLUGINS_DIR=/usr/local/bin ALEX_PLUGINS_BASE_URL={shlex.quote(base_url)} '
+            f'  {shlex.quote(REMOTE_ALEX_BIN)} plugins unlock mcp && '
+            f'  chmod 0755 {shlex.quote(REMOTE_ALEX_MCP_BIN)}; '
+            'fi'
+        )
+        await self.exec_as_root(environment, command=unlock_cmd)
+
+    def _build_register_skills_command(self) -> str | None:
+        """Return a shell command staging Harbor `skills_dir` into `${ALEX_HOME:-$HOME/.alex}/skills/`."""
+        if not self.skills_dir:
+            return None
+        src_dir = shlex.quote(self.skills_dir)
+        src_contents = shlex.quote(f"{self.skills_dir.rstrip('/') or '/'}/.")
+        return (
+            f'if [ -d {src_dir} ]; then '
+            'SKILLS_DST="${ALEX_HOME:-$HOME/.alex}/skills"; '
+            'mkdir -p "$SKILLS_DST" && '
+            f'cp -r {src_contents} "$SKILLS_DST/" 2>/dev/null || true; '
+            'fi'
+        )
+
+    def _build_mcp_servers_config(self) -> dict[str, Any] | None:
+        """Compile Harbor `MCPServerConfig` entries into `alex-mcp`'s `~/.alex/mcp/servers.json` schema.
+
+        HTTP header credentials are referenced strictly by Harbor-generated env var names
+        (`env_headers`) so raw secrets are never written to disk inside the container.
+        """
+        if not self.mcp_servers:
+            return None
+        header_refs = self.mcp_header_env.refs
+        servers: dict[str, dict[str, Any]] = {}
+        for idx, server in enumerate(self.mcp_servers, start=1):
+            base_name = normalize_alex_mcp_server_name(server.name) or f"mcp-{idx}"
+            norm_name = base_name
+            suffix = 2
+            while norm_name in servers:
+                norm_name = f"{base_name}-{suffix}"
+                suffix += 1
+
+            if server.transport == "stdio":
+                transport: dict[str, Any] = {
+                    "type": "stdio",
+                    "command": server.command,
+                    "args": list(server.args),
+                }
+            elif server.transport == "sse":
+                transport = {
+                    "type": "sse",
+                    "url": server.url,
+                }
+                if server.name in header_refs:
+                    transport["env_headers"] = dict(header_refs[server.name])
+            else:
+                transport = {
+                    "type": "streamable_http",
+                    "url": server.url,
+                    "allow_stateless": True,
+                }
+                if server.name in header_refs:
+                    transport["env_headers"] = dict(header_refs[server.name])
+
+            servers[norm_name] = {
+                "name": norm_name,
+                "description": f"Harbor MCP server ({server.transport})",
+                "transport": transport,
+                "official": False,
+            }
+        return {"servers": servers}
+
+    def _build_register_mcp_servers_command(self) -> str | None:
+        """Return a shell command writing mode-0600 `${ALEX_MCP_DIR:-${ALEX_HOME:-$HOME/.alex}/mcp}/servers.json`."""
+        config = self._build_mcp_servers_config()
+        if not config:
+            return None
+        payload = json.dumps(config, indent=2) + "\n"
+        return (
+            'MCP_DIR="${ALEX_MCP_DIR:-${ALEX_HOME:-$HOME/.alex}/mcp}"; '
+            'mkdir -p "$MCP_DIR" && chmod 700 "$MCP_DIR" && '
+            f'(umask 077 && printf \'%s\' {shlex.quote(payload)} > "$MCP_DIR/servers.json")'
+        )
+
+    async def _supports_native_skills(self, environment: BaseEnvironment) -> bool:
+        """Check whether the container's `alex` binary natively discovers `ALEX_SKILLS_DIR`."""
+        cached = getattr(self, "_native_skills_supported", None)
+        if isinstance(cached, bool):
+            return cached
+        supported = False
+        try:
+            res = await environment.exec(
+                command='export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"; alex help run env 2>/dev/null || true',
+                timeout_sec=10,
+            )
+            stdout = getattr(res, "stdout", None) or ""
+            supported = "ALEX_SKILLS_DIR" in stdout
+        except Exception:
+            supported = False
+        self._native_skills_supported = supported
+        return supported
+
+    async def _build_fallback_skills_prompt_block(self, environment: BaseEnvironment) -> str | None:
+        """Discover Agent Skills in `self.skills_dir` for older `alex` binaries lacking `ALEX_SKILLS_DIR`."""
+        if not self.skills_dir:
+            return None
+        src = shlex.quote(self.skills_dir)
+        try:
+            find_res = await environment.exec(
+                command=(
+                    f'if [ -d {src} ]; then '
+                    f'(find -L {src} -mindepth 1 -maxdepth 2 \\( -name SKILL.md -o -name skill.md \\) -type f 2>/dev/null '
+                    f'|| find {src} -mindepth 1 -maxdepth 2 \\( -name SKILL.md -o -name skill.md \\) -type f 2>/dev/null) | sort -u; '
+                    'fi'
+                ),
+                timeout_sec=10,
+            )
+        except Exception:
+            return None
+        if getattr(find_res, "return_code", 1) != 0 or not (getattr(find_res, "stdout", None) or "").strip():
+            return None
+
+        entries: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for skill_md_path in (find_res.stdout or "").strip().splitlines():
+            skill_md_path = skill_md_path.strip()
+            if not skill_md_path:
+                continue
+            try:
+                cat_res = await environment.exec(
+                    command=f"head -c 8192 {shlex.quote(skill_md_path)}",
+                    timeout_sec=10,
+                )
+            except Exception:
+                continue
+            if getattr(cat_res, "return_code", 1) != 0 or not (getattr(cat_res, "stdout", None) or ""):
+                continue
+            fallback_name = PurePosixPath(skill_md_path).parent.name
+            parsed = _parse_skill_frontmatter(cat_res.stdout, fallback_name)
+            if not parsed:
+                continue
+            key = parsed["name"].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append((parsed["name"], parsed["description"], skill_md_path))
+
+        if not entries:
+            return None
+        lines = [
+            "<available_skills>",
+            "Task/workspace skills discovered on disk. Before acting on any matching domain, read the full skill instructions via `read` at the listed `SKILL.md` path:",
+        ]
+        for name, desc, location in entries:
+            if desc:
+                lines.append(f"- `{name}` (`{location}`): {desc}")
+            else:
+                lines.append(f"- `{name}` (`{location}`)")
+        lines.append("</available_skills>")
+        return "\n".join(lines)
+
     @override
     async def install(self, environment: BaseEnvironment) -> None:
+        # Fail fast on an invalid explicit local_mcp_bin before installing system deps or binaries.
+        if self.mcp_servers:
+            self._resolve_local_mcp_bin()
         local_bin = (
             (self.options.local_bin if self.options else None)
             or os.environ.get("ALEX_LOCAL_BIN", "")
@@ -342,11 +677,12 @@ class AlexHarnessAgent(BaseInstalledAgent):
             src = Path(local_bin)
             if not src.is_file():
                 raise FileNotFoundError(f"ALEX_LOCAL_BIN / local_bin not found: {src}")
-            await environment.upload_file(src, "/usr/local/bin/alex")
+            await environment.upload_file(src, REMOTE_ALEX_BIN)
             await self.exec_as_root(
                 environment,
-                command="chmod 0755 /usr/local/bin/alex && /usr/local/bin/alex --version",
+                command=f"chmod 0755 {shlex.quote(REMOTE_ALEX_BIN)} && {shlex.quote(REMOTE_ALEX_BIN)} --version",
             )
+            await self._ensure_mcp_plugin_installed(environment)
             return
 
         await self.ensure_system_dependencies(environment, ("curl", "ca_certificates"))
@@ -359,6 +695,18 @@ class AlexHarnessAgent(BaseInstalledAgent):
             "alex --version"
         )
         await self.exec_as_root(environment, command=cmd)
+        await self._ensure_mcp_plugin_installed(environment)
+
+    @override
+    async def configure(self, environment: BaseEnvironment) -> None:
+        if self._skip_install:
+            await self._ensure_mcp_plugin_installed(environment)
+        skills_cmd = self._build_register_skills_command()
+        if skills_cmd:
+            await self.exec_as_agent(environment, command=skills_cmd)
+        mcp_cmd = self._build_register_mcp_servers_command()
+        if mcp_cmd:
+            await self.exec_as_agent(environment, command=mcp_cmd)
 
     def _resolved_model(self) -> str:
         raw = (self.model_name or self._get_env("ALEX_MODEL") or "alex").strip()
@@ -421,14 +769,42 @@ class AlexHarnessAgent(BaseInstalledAgent):
         if api_key:
             run_env["ALEX_API_KEY"] = api_key
 
+        effective_instruction = instruction
+        pre_cmds: list[str] = []
+
+        if self.skills_dir:
+            run_env["ALEX_SKILLS_DIR"] = self.skills_dir
+            skills_cmd = self._build_register_skills_command()
+            if skills_cmd:
+                pre_cmds.append(skills_cmd)
+            if not await self._supports_native_skills(environment):
+                fallback_skills = await self._build_fallback_skills_prompt_block(environment)
+                if fallback_skills:
+                    effective_instruction = f"{fallback_skills}\n\n{instruction}"
+
+        if self.mcp_servers:
+            run_env.update(self.mcp_header_env.env)
+            mcp_cmd = self._build_register_mcp_servers_command()
+            if mcp_cmd:
+                pre_cmds.append(mcp_cmd)
+            pre_cmds.append(
+                'if command -v alex-mcp >/dev/null 2>&1; then '
+                '  alex-mcp refresh --json >/dev/null 2>&1 || true; '
+                'elif [ -x "$HOME/.alex/plugins/alex-mcp" ]; then '
+                '  "$HOME/.alex/plugins/alex-mcp" refresh --json >/dev/null 2>&1 || true; '
+                'fi'
+            )
+
         extra_flags = (self._get_env("ALEX_EXTRA_FLAGS") or "").strip()
         fast_flag = " --fast" if self._resolved_fast() else ""
         flag_suffix = f"{fast_flag} {extra_flags}" if extra_flags else fast_flag
+        pre_cmd_prefix = "".join(f"{step}; " for step in pre_cmds)
 
         # Prefer Harbor's bind-mounted `/logs/agent` so partial sessions survive mid-run timeouts;
         # fall back cleanly to `/tmp` on environments where `/logs/agent` is read-only or absent.
         cmd = (
             'export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"; '
+            f"{pre_cmd_prefix}"
             f'REPORT_PATH={shlex.quote(REMOTE_REPORT_PATH)}; '
             f'SESSIONS_DIR={shlex.quote(REMOTE_SESSIONS_DIR)}; '
             'if mkdir -p "$SESSIONS_DIR" 2>/dev/null && [ -w /logs/agent ]; then '
@@ -445,7 +821,7 @@ class AlexHarnessAgent(BaseInstalledAgent):
             f"--max-turns {max_turns} "
             '--output-json "$REPORT_PATH"'
             f"{flag_suffix} "
-            f"-p {shlex.quote(instruction)}"
+            f"-p {shlex.quote(effective_instruction)}"
         )
         await self.exec_as_agent(environment, command=cmd, env=run_env)
         await self._collect_artifacts_and_context(environment, context, instruction)

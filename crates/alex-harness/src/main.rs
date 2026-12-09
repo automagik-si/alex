@@ -189,6 +189,8 @@ fn render_help(topics: &[&str]) -> String {
               4. Embedded model-agnostic Core default\n\n\
             WORKSPACE CONTEXT & TASK PLUGINS (user-message prefix, KV-cache safe):\n  \
               <cwd>/AGENTS.md             repo instructions (skipped when ALEX_POLICY_LOCKED=1)\n  \
+              ~/.alex/skills/<name>/SKILL.md  global Agent Skills ($ALEX_SKILLS_DIR)\n  \
+              <cwd>/.alex/skills/<name>/SKILL.md  project Agent Skills (skipped when locked)\n  \
               ~/.alex/tasks/<name>.md     global flat-Markdown disposable `task` plugins\n  \
               <cwd>/.alex/tasks/<name>.md project flat-Markdown `task` plugins (overrides global)"
             .to_string(),
@@ -198,6 +200,7 @@ fn render_help(topics: &[&str]) -> String {
                credentials.json (0600)     silent fallback read of ~/.config/alex/credentials.json\n  \
                config.json                 preferences\n  \
                SYSTEM.md                   global system prompt override\n  \
+               skills/<name>/SKILL.md      global Agent Skills ($ALEX_SKILLS_DIR)\n  \
                tasks/<name>.md             global task plugins ($ALEX_TASKS_DIR)\n  \
                sessions/                   session JSONL transcripts ($ALEX_SESSIONS_DIR)\n  \
                runtime/                    local sockets & tokens ($ALEX_DATA_DIR)\n\n\

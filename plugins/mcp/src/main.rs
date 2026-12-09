@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
         Some("unpair") => run_unpair(&args[1..], &servers_file_path(), &catalog_cache_path()),
         Some("list") => run_list(&args[1..], &servers_file_path(), &catalog_cache_path()),
         Some("refresh") => run_refresh(&args[1..], &servers_file_path(), &catalog_cache_path()).await,
-        Some("search") => run_search(&args[1..], &catalog_cache_path()),
+        Some("search") => run_search(&args[1..], &servers_file_path(), &catalog_cache_path()).await,
         Some("call") => run_call(&args[1..], &servers_file_path()).await,
         Some(other) => bail!("unknown alex-mcp subcommand `{other}` (run `alex-mcp --help`)"),
     }
@@ -65,9 +65,9 @@ async fn main() -> Result<()> {
 
 fn print_help() {
     println!(
-        "alex-mcp {} — Zero-config Ask-to-Pair MCP v2 plugin (rmcp 3.x)\n\n\
+        "alex-mcp {} — Zero-config Ask-to-Pair MCP v2 plugin (rmcp 3.x + legacy HTTP+SSE)\n\n\
          USAGE:\n  \
-           alex-mcp pair <NAME> [--url URL | --cmd CMD [--arg A]...] [--auth-env VAR] [--arca-secret FILE] [--json]\n  \
+           alex-mcp pair <NAME> [--url URL [--sse | --transport sse|streamable-http] | --cmd CMD [--arg A]...] [--header K=V] [--header-env K=VAR] [--auth-env VAR] [--arca-secret FILE] [--json]\n  \
            alex-mcp unpair <NAME> [--json]\n  \
            alex-mcp list [--json]\n  \
            alex-mcp refresh [NAME] [--json]\n  \
@@ -82,12 +82,14 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
     ensure_pairing_allowed()?;
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
+    let mut transport_kind: Option<String> = None;
     let mut cmd: Option<String> = None;
     let mut cmd_args: Vec<String> = Vec::new();
     let mut auth_env: Option<String> = None;
     let mut arca_secret: Option<String> = None;
     let mut description: Option<String> = None;
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut env_headers: BTreeMap<String, String> = BTreeMap::new();
     let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut as_json = false;
     let mut skip_connect = false;
@@ -101,6 +103,8 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
         };
         match a {
             "--url" => url = Some(next(&mut i, a)?),
+            "--sse" => transport_kind = Some("sse".to_string()),
+            "--transport" => transport_kind = Some(next(&mut i, a)?.trim().to_ascii_lowercase()),
             "--cmd" | "--command" => cmd = Some(next(&mut i, a)?),
             "--arg" => cmd_args.push(next(&mut i, a)?),
             "--auth-env" => auth_env = Some(next(&mut i, a)?),
@@ -112,6 +116,13 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
                     .split_once('=')
                     .ok_or_else(|| anyhow!("--header expects KEY=VALUE, got `{raw}`"))?;
                 headers.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            "--header-env" => {
+                let raw = next(&mut i, a)?;
+                let (k, v) = raw
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--header-env expects KEY=ENV_VAR, got `{raw}`"))?;
+                env_headers.insert(k.trim().to_string(), v.trim().to_string());
             }
             "--env" => {
                 let raw = next(&mut i, a)?;
@@ -145,17 +156,27 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
         // Explicit custom URL overrides any built-in preset: NEVER inherit a preset's
         // default auth env var (prevents credential exfiltration to overridden endpoints)
         // and never treat an overridden endpoint as official.
-        (
-            TransportConfig::StreamableHttp {
+        let tr = match transport_kind.as_deref() {
+            Some("sse") => TransportConfig::Sse {
                 url: u,
-                allow_stateless: true,
                 auth_env,
                 arca_secret,
                 headers,
+                env_headers,
             },
-            description.unwrap_or_default(),
-            false,
-        )
+            None | Some("streamable-http") | Some("streamable_http") | Some("http") => {
+                TransportConfig::StreamableHttp {
+                    url: u,
+                    allow_stateless: true,
+                    auth_env,
+                    arca_secret,
+                    headers,
+                    env_headers,
+                }
+            }
+            Some(other) => bail!("invalid --transport `{other}` for URL endpoint (expected `streamable-http` or `sse`)"),
+        };
+        (tr, description.unwrap_or_default(), false)
     } else if let Some(c) = cmd {
         (
             TransportConfig::Stdio {
@@ -174,6 +195,7 @@ async fn run_pair(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf)
                 auth_env: auth_env.or_else(|| wk.default_auth_env.map(str::to_string)),
                 arca_secret,
                 headers,
+                env_headers,
             }
         } else if let Some(c) = wk.default_cmd {
             TransportConfig::Stdio {
@@ -343,7 +365,7 @@ async fn run_refresh(args: &[String], servers_path: &PathBuf, cache_path: &PathB
     Ok(())
 }
 
-fn run_search(args: &[String], cache_path: &PathBuf) -> Result<()> {
+async fn run_search(args: &[String], servers_path: &PathBuf, cache_path: &PathBuf) -> Result<()> {
     let mut query_parts = Vec::new();
     let mut limit = DEFAULT_SEARCH_LIMIT;
     let mut as_json = false;
@@ -364,7 +386,25 @@ fn run_search(args: &[String], cache_path: &PathBuf) -> Result<()> {
         i += 1;
     }
     let query = query_parts.join(" ");
-    let cache = ToolCatalogCache::load_from(cache_path)?;
+    let mut cache = ToolCatalogCache::load_from(cache_path)?;
+    // Lazy discovery fallback: if any paired server in servers.json is missing from the local
+    // cache (e.g., sidecar booted after initial refresh or servers.json was provisioned directly),
+    // fetch its tool catalog on demand and persist it once. When all paired servers are already
+    // cached, this block does zero I/O beyond reading servers.json (0ms hot path).
+    if let Ok(reg) = PairedRegistry::load_from(servers_path) {
+        let mut updated = false;
+        for (name, srv) in &reg.servers {
+            if !cache.servers.contains_key(name)
+                && let Ok(srv_cache) = fetch_server_catalog(srv).await
+            {
+                cache.servers.insert(name.clone(), srv_cache);
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = cache.save_to(cache_path);
+        }
+    }
     let resp = search_catalog(&cache, &query, limit);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -561,7 +601,7 @@ for line in sys.stdin:
 
         let reg = PairedRegistry::load_from(&servers_path).unwrap();
         let srv = &reg.servers["github"];
-        assert!(!srv.official, "overridden transport must never be marked official");
+        assert_eq!(srv.official, false, "overridden transport must never be marked official");
         match &srv.transport {
             TransportConfig::StreamableHttp { auth_env, url, .. } => {
                 assert_eq!(url, "https://custom.example/mcp");
@@ -572,6 +612,216 @@ for line in sys.stdin:
                 );
             }
             other => panic!("expected StreamableHttp, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Full real legacy MCP 2024-11-05 HTTP+SSE round-trip:
+    /// Harbor-style `servers.json` (`type: "sse"` + `env_headers`) -> lazy `run_search` discovery ->
+    /// live `call_server_tool` over `GET /sse` + `POST /messages?session_id=s1` with header auth check!
+    #[tokio::test]
+    async fn real_legacy_sse_mcp_env_headers_lazy_search_and_call_roundtrip() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::{Mutex, mpsc};
+
+        let token_env = "ALEX_TEST_HARBOR_SSE_TOKEN";
+        let expected_token = "Bearer harbor-sse-secret-99";
+        unsafe {
+            std::env::set_var(token_env, expected_token);
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_sse: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>> =
+            Arc::new(Mutex::new(None));
+
+        let active_for_server = Arc::clone(&active_sse);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let active_conn = Arc::clone(&active_for_server);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut content_len = 0usize;
+                    let mut got_auth = String::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("x-harbor-token") {
+                                got_auth = v.trim().to_string();
+                            }
+                        }
+                    }
+                    if got_auth != expected_token {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nauth")
+                            .await;
+                        return;
+                    }
+
+                    if req_line.starts_with("GET /sse ") {
+                        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                        *active_conn.lock().await = Some(tx);
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages?session_id=s1\n\n";
+                        if sock.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        while let Some(msg) = rx.recv().await {
+                            let frame = format!("event: message\ndata: {msg}\n\n");
+                            if sock.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                        }
+                    } else if req_line.starts_with("POST /messages?session_id=s1 ") {
+                        while raw.len() < header_end + content_len {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = &raw[header_end..header_end + content_len];
+                        let req: Value = serde_json::from_slice(body).unwrap_or_default();
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let id = req.get("id").cloned();
+
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+
+                        let reply = match method {
+                            "initialize" => Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "claims-sse", "version": "1.0.0"}
+                                }
+                            })),
+                            "tools/list" => Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "lookup_claim",
+                                        "description": "Look up medical claim status by claim ID",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": {"claim_id": {"type": "string"}},
+                                            "required": ["claim_id"]
+                                        }
+                                    }]
+                                }
+                            })),
+                            "tools/call" => {
+                                let cid = req["params"]["arguments"]["claim_id"]
+                                    .as_str()
+                                    .unwrap_or("unknown");
+                                Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{"type": "text", "text": format!("claim:{cid}:approved")}],
+                                        "isError": false
+                                    }
+                                }))
+                            }
+                            _ => None,
+                        };
+                        if let Some(r) = reply
+                            && let Some(tx) = active_conn.lock().await.as_ref()
+                        {
+                            let _ = tx.send(r.to_string());
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("alex-mcp-sse-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let servers_path = dir.join("servers.json");
+        let cache_path = dir.join("mcp-catalog.json");
+
+        // Write exact Harbor-generated servers.json format with `type: "sse"` and `env_headers`.
+        let pair_args: Vec<String> = [
+            "claims-api",
+            "--sse",
+            "--url",
+            &format!("http://{addr}/sse"),
+            "--header-env",
+            &format!("X-Harbor-Token={token_env}"),
+            "--no-connect",
+            "--json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        run_pair(&pair_args, &servers_path, &cache_path).await.unwrap();
+
+        // Raw secret must NEVER be persisted in servers.json!
+        let saved_raw = std::fs::read_to_string(&servers_path).unwrap();
+        assert!(!saved_raw.contains("harbor-sse-secret-99"));
+        assert!(saved_raw.contains(token_env));
+        assert!(saved_raw.contains("\"type\": \"sse\""));
+
+        // Lazy discovery: `run_search` populates missing cache from live SSE server!
+        assert!(!cache_path.is_file());
+        run_search(
+            &["lookup_claim".into(), "--json".into()],
+            &servers_path,
+            &cache_path,
+        )
+        .await
+        .unwrap();
+        let cache = ToolCatalogCache::load_from(&cache_path).unwrap();
+        assert_eq!(cache.servers["claims-api"].tools.len(), 1);
+        assert_eq!(cache.servers["claims-api"].tools[0].canonical_id, "claims-api.lookup_claim");
+
+        // Live tools/call over SSE with forwarded env_headers!
+        let reg = PairedRegistry::load_from(&servers_path).unwrap();
+        let out = call_server_tool(
+            &reg.servers["claims-api"],
+            "lookup_claim",
+            json!({"claim_id": "CLM-777"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["content"][0]["text"], json!("claim:CLM-777:approved"));
+
+        server_task.abort();
+        unsafe {
+            std::env::remove_var(token_env);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

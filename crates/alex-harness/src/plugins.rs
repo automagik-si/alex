@@ -163,6 +163,17 @@ pub fn mcp_catalog_cache_path() -> PathBuf {
         .join("mcp-catalog.json")
 }
 
+/// Path to the paired MCP server registry (`~/.alex/mcp/servers.json` or `$ALEX_MCP_DIR/servers.json`).
+pub fn mcp_servers_file_path() -> PathBuf {
+    if let Some(d) = std::env::var_os("ALEX_MCP_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(d).join("servers.json");
+    }
+    alex_home_dir()
+        .unwrap_or_else(|| PathBuf::from(".alex"))
+        .join("mcp")
+        .join("servers.json")
+}
+
 /// Resolve an installed plugin executable `alex-<name>`:
 /// 1. `~/.alex/plugins/alex-<name>`
 /// 2. Sibling executable next to the running `alex` binary (local dev builds / pre-baked Arca images)
@@ -316,6 +327,18 @@ struct CachedServerSummary {
     tools: Vec<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct PairedServersFile {
+    #[serde(default)]
+    servers: BTreeMap<String, PairedServerSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PairedServerSummary {
+    #[serde(default)]
+    description: String,
+}
+
 /// Build the compact ~100–150 token `<available_capabilities>` block for Turn-1 user context.
 ///
 /// Prefix-cache invariant:
@@ -327,11 +350,24 @@ pub fn format_available_capabilities_index(
     mcp_cache_path: &Path,
     plugins_locked: bool,
 ) -> Option<String> {
+    format_available_capabilities_index_with_servers(plugins_root, mcp_cache_path, None, plugins_locked)
+}
+
+/// Same as `format_available_capabilities_index`, also surfacing servers registered in
+/// `~/.alex/mcp/servers.json` whose catalog has not been cached yet (lazy discovery via `tool_search`).
+pub fn format_available_capabilities_index_with_servers(
+    plugins_root: &Path,
+    mcp_cache_path: &Path,
+    mcp_servers_path: Option<&Path>,
+    plugins_locked: bool,
+) -> Option<String> {
     let mut paired_lines = Vec::new();
+    let mut seen_servers = BTreeMap::<String, ()>::new();
     if let Ok(raw) = fs::read_to_string(mcp_cache_path)
         && let Ok(cat) = serde_json::from_str::<CachedCatalogFile>(&raw)
     {
         for (server, info) in cat.servers {
+            seen_servers.insert(server.clone(), ());
             let desc = info.description.trim();
             if desc.is_empty() {
                 paired_lines.push(format!("- `{server}` ({} tools — use `tool_search`)", info.tools.len()));
@@ -339,6 +375,25 @@ pub fn format_available_capabilities_index(
                 paired_lines.push(format!(
                     "- `{server}` ({} tools): {} (use `tool_search`)",
                     info.tools.len(),
+                    desc.chars().take(90).collect::<String>()
+                ));
+            }
+        }
+    }
+    if let Some(servers_path) = mcp_servers_path
+        && let Ok(raw) = fs::read_to_string(servers_path)
+        && let Ok(reg) = serde_json::from_str::<PairedServersFile>(&raw)
+    {
+        for (server, info) in reg.servers {
+            if seen_servers.contains_key(&server) {
+                continue;
+            }
+            let desc = info.description.trim();
+            if desc.is_empty() {
+                paired_lines.push(format!("- `{server}` (paired MCP server — use `tool_search`)"));
+            } else {
+                paired_lines.push(format!(
+                    "- `{server}`: {} (use `tool_search`)",
                     desc.chars().take(90).collect::<String>()
                 ));
             }
@@ -383,6 +438,20 @@ pub fn has_paired_mcp_tools(mcp_cache_path: &Path) -> bool {
         return false;
     };
     !cat.servers.is_empty()
+}
+
+/// True when either the MCP tool catalog cache OR `~/.alex/mcp/servers.json` contains a paired server.
+pub fn has_paired_mcp_servers(mcp_cache_path: &Path, mcp_servers_path: &Path) -> bool {
+    if has_paired_mcp_tools(mcp_cache_path) {
+        return true;
+    }
+    let Ok(raw) = fs::read_to_string(mcp_servers_path) else {
+        return false;
+    };
+    let Ok(reg) = serde_json::from_str::<PairedServersFile>(&raw) else {
+        return false;
+    };
+    !reg.servers.is_empty()
 }
 
 /// Verify an Ed25519 signature (`sig_bytes`, 64 bytes raw or 128-char hex) over `message`
@@ -809,6 +878,21 @@ mod tests {
         let locked_with_paired = format_available_capabilities_index(&dir, &cache, true).expect("paired");
         assert!(locked_with_paired.contains("`linear` (1 tools)"));
         assert!(!locked_with_paired.contains("Unlockable official plugins"));
+
+        // Paired server present only in servers.json (not yet cached in mcp-catalog.json) is still surfaced!
+        let servers = dir.join("servers.json");
+        fs::write(
+            &servers,
+            r#"{"servers":{"linear":{"description":"Duplicate"},"claims":{"description":"Harbor MCP server (sse)"}}}"#,
+        )
+        .unwrap();
+        assert!(has_paired_mcp_servers(&dir.join("missing-cache.json"), &servers));
+        let with_servers =
+            format_available_capabilities_index_with_servers(&dir, &cache, Some(&servers), true)
+                .expect("paired with servers");
+        assert!(with_servers.contains("`linear` (1 tools)"));
+        assert!(with_servers.contains("`claims`: Harbor MCP server (sse) (use `tool_search`)"));
+        assert_eq!(with_servers.matches("`linear`").count(), 1, "cached server must not duplicate");
 
         let _ = fs::remove_dir_all(&dir);
     }

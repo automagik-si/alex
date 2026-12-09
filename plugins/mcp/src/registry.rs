@@ -30,6 +30,22 @@ pub enum TransportConfig {
         arca_secret: Option<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
+        /// Optional map of HTTP header name -> environment variable holding the header value
+        /// (keeps raw credentials out of `~/.alex/mcp/servers.json`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env_headers: BTreeMap<String, String>,
+    },
+    /// Legacy MCP 2024-11-05 HTTP+SSE transport (`GET /sse` -> `event: endpoint` -> `POST`).
+    Sse {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arca_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env_headers: BTreeMap<String, String>,
     },
     Stdio {
         command: String,
@@ -217,4 +233,26 @@ pub fn resolve_bearer_token(auth_env: Option<&str>, arca_secret: Option<&str>) -
         return Some(val);
     }
     None
+}
+
+/// Merge literal HTTP headers with env-referenced headers (`env_headers: Header-Name -> ENV_VAR`).
+pub fn resolve_http_headers(
+    headers: &BTreeMap<String, String>,
+    env_headers: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    let mut resolved = headers.clone();
+    for (header_name, env_var) in env_headers {
+        let var = env_var.trim();
+        if var.is_empty() {
+            bail!("empty environment variable name for MCP HTTP header `{header_name}`");
+        }
+        let val = std::env::var(var).with_context(|| {
+            format!("missing environment variable `{var}` for MCP HTTP header `{header_name}`")
+        })?;
+        if val.contains('\r') || val.contains('\n') {
+            bail!("MCP HTTP header `{header_name}` resolved from `{var}` must not contain newlines");
+        }
+        resolved.insert(header_name.clone(), val);
+    }
+    Ok(resolved)
 }

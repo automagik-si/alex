@@ -60,4 +60,5 @@ harbor upload ./jobs/tb4-alex
 | `reasoning_effort` (alias `thinking`) | `high` | Thinking effort (`off`, `low`, `medium`, `high`, `xhigh`) |
 | `max_turns` | `400` | Maximum turns per task (`0` = flexible up to 1000) |
 | `local_bin` (or `ALEX_LOCAL_BIN`) | *(unset)* | Upload a local static Linux `alex` binary directly into the container |
+| `local_mcp_bin` (or `ALEX_LOCAL_MCP_BIN`) | *(auto sibling)* | Upload a local static Linux `alex-mcp` plugin binary when MCP servers are configured |
 | `install_channel` (or `ALEX_HARBOR_VERSION`) | `edge` | Release channel/tag for `install.sh` (`edge`, `stable`, `v0.5.0`) |
