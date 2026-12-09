@@ -1,0 +1,23 @@
+[package]
+name = "alex-plugin-creator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Operator-only Cordis creator-mode plugin for Alex: draft, offline shadow-verify (FixtureTransport, 4-fault CORE-008 + mutation kill, DataGuard canary scan, Arca tool_attest v1), and lock tools/*.js (NEVER loaded on customer turns)"
+
+[lib]
+name = "alex_plugin_creator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-plugin-creator"
+path = "src/main.rs"
+
+[dependencies]
+alex-tools-js = { path = "../tools-js" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["io-std", "process"] }
+toml = "0.8"

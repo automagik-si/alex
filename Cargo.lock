@@ -156,6 +156,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-plugin-creator"
+version = "0.5.0"
+dependencies = [
+ "alex-tools-js",
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "alex-protocol"
 version = "0.5.0"
 dependencies = [
@@ -219,6 +232,23 @@ dependencies = [
  "tokio",
  "toml",
  "uuid",
+]
+
+[[package]]
+name = "alex-tools-js"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "rquickjs",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "url",
 ]
 
 [[package]]
