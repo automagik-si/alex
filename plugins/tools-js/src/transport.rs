@@ -1,0 +1,536 @@
+//! Capability-scoped HTTP transports and blind Arca secret injection for `plugins/tools-js`.
+//!
+//! Security invariants:
+//! 1. **Blind secret resolution:** Secrets resolve file-first from `/run/arca-secrets/<lower_name>`
+//!    (Firecracker microVM contract) with env var `<UPPER_NAME>` fallback, strictly inside Rust host
+//!    code. JS receives ONLY an opaque handle (`{ __alex_secret_ref: "NAME" }`) and NEVER raw bytes.
+//! 2. **Strict egress allowlist:** Every URL is parsed and checked against `meta.egress_hosts`
+//!    (sorted lowercase FQDNs, no IPs, no wildcards, no SSRF). HTTP redirects are disabled
+//!    (`Policy::none()`) so an allowlisted host cannot 302-redirect secret headers elsewhere.
+//! 3. **Write capability gate:** Non-`GET`/`HEAD` HTTP methods fail closed unless `meta.http_write`
+//!    is explicitly `true`.
+//! 4. **PQ TLS 1.3 (`aws-lc-rs`, `X25519MLKEM768`):** All live HTTPS egress runs over post-quantum
+//!    TLS 1.3 with zero `ring` dependency.
+//! 5. **Response echo scrubbing:** Any resolved secret byte sequence (`>= 8` bytes) is scrubbed
+//!    from response text/JSON and error messages before crossing back into QuickJS.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use rustls_platform_verifier::BuilderVerifierExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+
+use crate::contract::{FixtureEntry, ToolMeta, is_valid_egress_host, is_valid_secret_name};
+
+pub const DEFAULT_ARCA_SECRETS_DIR: &str = "/run/arca-secrets";
+pub const MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB hard response cap
+
+/// Install `aws-lc-rs` PQ TLS 1.3 default provider and assert `X25519MLKEM768` (`0x11EC`) first.
+pub fn install_pq_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let installed = rustls::crypto::CryptoProvider::get_default()
+        .expect("rustls default CryptoProvider must be installed");
+    assert_eq!(
+        installed.kx_groups.first().map(|g| g.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768),
+        "alex-tools-js rustls provider must prioritize X25519MLKEM768 (0x11EC)"
+    );
+}
+
+/// File-first (`/run/arca-secrets/<lower_name>`) secret resolver with env fallback.
+/// Never exposes secret values to JS or logs.
+#[derive(Debug, Clone)]
+pub struct SecretResolver {
+    pub secrets_dir: PathBuf,
+    pub allow_env_fallback: bool,
+    pub overrides: BTreeMap<String, String>,
+}
+
+impl Default for SecretResolver {
+    fn default() -> Self {
+        Self {
+            secrets_dir: PathBuf::from(DEFAULT_ARCA_SECRETS_DIR),
+            allow_env_fallback: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl SecretResolver {
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self {
+            secrets_dir: dir,
+            allow_env_fallback: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+
+    /// Resolve a validated secret name strictly on the host side.
+    pub fn resolve(&self, name: &str) -> Result<String> {
+        if !is_valid_secret_name(name) {
+            bail!("invalid secret name `{name}` (must match ^[A-Z][A-Z0-9_]{{0,63}}$)");
+        }
+        if let Some(val) = self.overrides.get(name) {
+            return Ok(val.clone());
+        }
+        // 1) Firecracker microVM canonical path: `/run/arca-secrets/<lower_name>` (0600 inside 0700 dir).
+        let file_path = self.secrets_dir.join(name.to_ascii_lowercase());
+        if let Ok(raw) = std::fs::read_to_string(&file_path) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(trimmed);
+            }
+        }
+        // 2) Fallback to uppercase env var for Phase 1 / local dev.
+        if self.allow_env_fallback
+            && let Ok(val) = std::env::var(name)
+        {
+            let trimmed = val.trim().to_string();
+            if !trimmed.is_empty() {
+                return Ok(trimmed);
+            }
+        }
+        bail!(
+            "secret `{name}` not found in {} or environment",
+            file_path.display()
+        )
+    }
+}
+
+/// Outbound HTTP request passed from JS `ctx.http(...)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRequestSpec {
+    #[serde(default = "default_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<Value>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_method() -> String {
+    "GET".into()
+}
+
+/// Sanitized HTTP response returned back to JS `ctx.http(...)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpResponseData {
+    pub ok: bool,
+    pub status: u16,
+    pub text: String,
+    pub json: Value,
+}
+
+/// Validated egress request ready for execution, plus resolved secret byte slices for echo scrubbing.
+pub struct PreparedEgressRequest {
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    pub resolved_headers: BTreeMap<String, String>,
+    pub body_bytes: Option<Vec<u8>>,
+    pub secret_values_for_scrub: Vec<String>,
+    pub timeout: Duration,
+}
+
+/// Validate egress URL, HTTP method capability, and expand `{{secret:NAME}}` header templates blindly.
+pub fn prepare_egress_request(
+    req: &HttpRequestSpec,
+    meta: &ToolMeta,
+    resolver: &SecretResolver,
+    allow_loopback_http: bool,
+) -> Result<PreparedEgressRequest> {
+    let method = req.method.trim().to_ascii_uppercase();
+    let is_read_only = matches!(method.as_str(), "GET" | "HEAD");
+    let is_supported_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    if !is_read_only && !is_supported_write {
+        bail!("unsupported HTTP method `{method}`");
+    }
+    if !is_read_only && !meta.http_write {
+        bail!(
+            "capability violation: tool `{}` attempted HTTP `{method}` without `httpWrite: true`",
+            meta.name
+        );
+    }
+
+    let parsed = Url::parse(req.url.trim())
+        .with_context(|| format!("invalid HTTP URL `{}`", req.url))?;
+    let scheme = parsed.scheme();
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("HTTP URL `{}` missing host", req.url))?
+        .to_ascii_lowercase();
+
+    if scheme == "https" {
+        if !is_valid_egress_host(&host_str) {
+            bail!("egress denied: host `{host_str}` is not a valid public FQDN");
+        }
+        if !meta.egress_hosts.iter().any(|h| h == &host_str) {
+            bail!(
+                "egress denied: host `{host_str}` is not in tool `{}` allowlist {:?}",
+                meta.name,
+                meta.egress_hosts
+            );
+        }
+    } else if allow_loopback_http && scheme == "http" && (host_str == "127.0.0.1" || host_str == "localhost") {
+        // Permitted strictly in isolated loopback tests when caller explicitly enables it.
+    } else {
+        bail!("egress denied: scheme `{scheme}` forbidden (https:// required)");
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("egress denied: embedded URL credentials are forbidden");
+    }
+
+    let mut resolved_headers = BTreeMap::new();
+    let mut secret_values = Vec::new();
+    for (k, v) in &req.headers {
+        let expanded = expand_secret_placeholders(v, meta, resolver, &mut secret_values)?;
+        resolved_headers.insert(k.clone(), expanded);
+    }
+
+    let body_bytes = match &req.body {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.contains("{{secret:") {
+                bail!("secret placeholders are permitted only in egress HTTP headers, never raw bodies");
+            }
+            Some(s.as_bytes().to_vec())
+        }
+        Some(other) => {
+            let serialized = serde_json::to_vec(other)?;
+            if String::from_utf8_lossy(&serialized).contains("{{secret:") {
+                bail!("secret placeholders are permitted only in egress HTTP headers, never raw bodies");
+            }
+            Some(serialized)
+        }
+    };
+
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(500, 30_000));
+    Ok(PreparedEgressRequest {
+        method,
+        url: parsed.to_string(),
+        host: host_str,
+        resolved_headers,
+        body_bytes,
+        secret_values_for_scrub: secret_values,
+        timeout,
+    })
+}
+
+fn expand_secret_placeholders(
+    raw: &str,
+    meta: &ToolMeta,
+    resolver: &SecretResolver,
+    collected: &mut Vec<String>,
+) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{secret:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "{{secret:".len()..];
+        let Some(end) = after.find("}}") else {
+            bail!("malformed secret placeholder in header (missing `}}`)");
+        };
+        let secret_name = after[..end].trim();
+        if !meta.secrets.iter().any(|s| s == secret_name) {
+            bail!(
+                "capability violation: tool `{}` attempted to use undeclared secret `{secret_name}`",
+                meta.name
+            );
+        }
+        let secret_val = resolver.resolve(secret_name)?;
+        if secret_val.len() < 4 {
+            bail!(
+                "refusing to inject secret `{secret_name}` shorter than 4 bytes (unsafe to scrub)"
+            );
+        }
+        collected.push(secret_val.clone());
+        out.push_str(&secret_val);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Scrub any resolved secret values from text so upstream echoes never leak raw secrets into JS.
+pub fn scrub_secrets(mut text: String, secrets: &[String]) -> String {
+    for sec in secrets {
+        if !sec.is_empty() && text.contains(sec.as_str()) {
+            text = text.replace(sec.as_str(), "[REDACTED_SECRET]");
+        }
+    }
+    text
+}
+
+/// Recursively scrub decoded JSON keys and string values so JSON-escaped (`\uXXXX`) upstream
+/// reflections cannot smuggle a resolved secret back into QuickJS via `response.json`.
+pub fn scrub_json_secrets(val: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = scrub_secrets(std::mem::take(s), secrets);
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                scrub_json_secrets(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let clean_k = scrub_secrets(k, secrets);
+                scrub_json_secrets(&mut v, secrets);
+                map.insert(clean_k, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<HttpResponseData>> + Send + 'a>>;
+
+/// Pluggable HTTP transport (live PQ TLS 1.3 in production, deterministic `FixtureTransport` offline).
+pub trait HttpTransport: Send + Sync {
+    fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a>;
+}
+
+/// Production PQ TLS 1.3 (`aws-lc-rs`, `X25519MLKEM768`) HTTP transport with zero redirects
+/// and blind `/run/arca-secrets/<lower_name>` header injection.
+pub struct LiveHttpTransport {
+    client: reqwest::Client,
+    resolver: SecretResolver,
+    allow_loopback_http: bool,
+}
+
+impl LiveHttpTransport {
+    pub fn new(resolver: SecretResolver) -> Result<Self> {
+        Self::new_with_loopback(resolver, false)
+    }
+
+    pub fn new_with_loopback(resolver: SecretResolver, allow_loopback_http: bool) -> Result<Self> {
+        install_pq_provider();
+        let tls = rustls::ClientConfig::builder()
+            .with_platform_verifier()
+            .context("initializing rustls platform verifier")?
+            .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("building PQ HTTP client for tools-js")?;
+        Ok(Self {
+            client,
+            resolver,
+            allow_loopback_http,
+        })
+    }
+}
+
+impl HttpTransport for LiveHttpTransport {
+    fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
+        Box::pin(async move {
+            let prep = prepare_egress_request(req, meta, &self.resolver, self.allow_loopback_http)?;
+            let method = reqwest::Method::from_bytes(prep.method.as_bytes())
+                .context("invalid HTTP method")?;
+            let mut hdrs = HeaderMap::new();
+            for (k, v) in &prep.resolved_headers {
+                let name = HeaderName::from_bytes(k.as_bytes())
+                    .with_context(|| format!("invalid header name `{k}`"))?;
+                let val = HeaderValue::from_str(v)
+                    .with_context(|| format!("invalid header value for `{k}`"))?;
+                hdrs.insert(name, val);
+            }
+
+            let mut builder = self
+                .client
+                .request(method, &prep.url)
+                .headers(hdrs)
+                .timeout(prep.timeout);
+            if let Some(body) = prep.body_bytes {
+                builder = builder.body(body);
+            }
+
+            let mut resp = builder.send().await.map_err(|e| {
+                let clean = scrub_secrets(format!("{e}"), &prep.secret_values_for_scrub);
+                anyhow!("HTTP transport error: {clean}")
+            })?;
+            let status = resp.status().as_u16();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                let clean = scrub_secrets(format!("{e}"), &prep.secret_values_for_scrub);
+                anyhow!("reading HTTP response body failed: {clean}")
+            })? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+                    bail!(
+                        "HTTP response exceeded {} bytes cap",
+                        MAX_RESPONSE_BODY_BYTES
+                    );
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let raw_text = String::from_utf8_lossy(&bytes).to_string();
+            let clean_text = scrub_secrets(raw_text, &prep.secret_values_for_scrub);
+            let mut json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            scrub_json_secrets(&mut json, &prep.secret_values_for_scrub);
+            Ok(HttpResponseData {
+                ok: (200..300).contains(&status),
+                status,
+                text: clean_text,
+                json,
+            })
+        })
+    }
+}
+
+/// Offline deterministic `FixtureTransport` executing the exact same egress/capability/secret
+/// checks as `LiveHttpTransport` without making any live network calls.
+pub struct FixtureTransport {
+    fixtures: Vec<FixtureEntry>,
+    resolver: SecretResolver,
+    recorded_headers: Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+impl FixtureTransport {
+    pub fn new(fixtures: Vec<FixtureEntry>, resolver: SecretResolver) -> Self {
+        Self {
+            fixtures,
+            resolver,
+            recorded_headers: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn recorded_headers(&self) -> Vec<BTreeMap<String, String>> {
+        self.recorded_headers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl HttpTransport for FixtureTransport {
+    fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
+        Box::pin(async move {
+            let prep = prepare_egress_request(req, meta, &self.resolver, false)?;
+            if let Ok(mut g) = self.recorded_headers.lock() {
+                g.push(prep.resolved_headers.clone());
+            }
+            let matched = self.fixtures.iter().find(|f| {
+                f.method.eq_ignore_ascii_case(&prep.method) && f.url.trim() == prep.url.trim()
+            });
+            let Some(fx) = matched else {
+                bail!(
+                    "FixtureTransport: no offline fixture matched `{} {}`",
+                    prep.method,
+                    prep.url
+                );
+            };
+            let raw_text = if let Some(t) = &fx.text {
+                t.clone()
+            } else if let Some(j) = &fx.json {
+                serde_json::to_string(j)?
+            } else {
+                String::new()
+            };
+            let clean_text = scrub_secrets(raw_text, &prep.secret_values_for_scrub);
+            let mut json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            scrub_json_secrets(&mut json, &prep.secret_values_for_scrub);
+            Ok(HttpResponseData {
+                ok: (200..300).contains(&fx.status),
+                status: fx.status,
+                text: clean_text,
+                json,
+            })
+        })
+    }
+}
+
+/// The 4 deterministic CORE-008 chaos faults injected during offline shadow verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Core008Fault {
+    /// Upstream HTTP 500 Internal Server Error with plain-text error body.
+    Http500ServerError,
+    /// Upstream HTTP 429 Too Many Requests with empty / corrupt non-JSON body.
+    Http429CorruptBody,
+    /// Transport-level timeout / connection reset error.
+    TransportTimeout,
+    /// HTTP 200 OK returning unexpected empty `{}` schema missing expected fields.
+    MalformedEmptySchema,
+}
+
+impl Core008Fault {
+    pub const ALL: [Self; 4] = [
+        Self::Http500ServerError,
+        Self::Http429CorruptBody,
+        Self::TransportTimeout,
+        Self::MalformedEmptySchema,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Http500ServerError => "core008_http_500",
+            Self::Http429CorruptBody => "core008_http_429_corrupt",
+            Self::TransportTimeout => "core008_transport_timeout",
+            Self::MalformedEmptySchema => "core008_malformed_schema",
+        }
+    }
+}
+
+/// Fault-injecting offline transport used by `alex-plugin-creator verify` to enforce CORE-008 resilience.
+pub struct FaultInjectingTransport {
+    fault: Core008Fault,
+    resolver: SecretResolver,
+}
+
+impl FaultInjectingTransport {
+    pub fn new(fault: Core008Fault, resolver: SecretResolver) -> Self {
+        Self { fault, resolver }
+    }
+}
+
+impl HttpTransport for FaultInjectingTransport {
+    fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
+        Box::pin(async move {
+            let _prep = prepare_egress_request(req, meta, &self.resolver, false)?;
+            match self.fault {
+                Core008Fault::Http500ServerError => Ok(HttpResponseData {
+                    ok: false,
+                    status: 500,
+                    text: "Internal Server Error".into(),
+                    json: Value::Null,
+                }),
+                Core008Fault::Http429CorruptBody => Ok(HttpResponseData {
+                    ok: false,
+                    status: 429,
+                    text: "{corrupt-truncated".into(),
+                    json: Value::Null,
+                }),
+                Core008Fault::TransportTimeout => {
+                    bail!("simulated CORE-008 transport timeout after 10000ms")
+                }
+                Core008Fault::MalformedEmptySchema => Ok(HttpResponseData {
+                    ok: true,
+                    status: 200,
+                    text: "{}".into(),
+                    json: serde_json::json!({}),
+                }),
+            }
+        })
+    }
+}

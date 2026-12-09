@@ -1,0 +1,27 @@
+[package]
+name = "alex-tools-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Production QuickJS-NG runtime for single-file tools/*.js with capability-scoped PQ HTTP egress, blind Arca secret injection, static MCP dispatcher, and tail schema disclosure (0 B Core bloat)"
+
+[lib]
+name = "alex_tools_js"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-tools-js"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
+rquickjs = { version = "0.15", features = ["futures", "parallel"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-platform-verifier = "0.7"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["io-std", "process"] }
+toml = "0.8"
+url = "2"

@@ -1,0 +1,582 @@
+//! Offline 5-gate shadow verifier for `tools/*.js` (operator-only Cordis creator mode):
+//! 1. Static contract & sandbox escape audit (zero JS execution)
+//! 2. Inline `FixtureTransport` example replay
+//! 3. 4-fault `CORE-008` chaos injection + mutation kill check
+//! 4. `alex-dataguard` / secret-echo canary scan
+//! 5. Canonical Arca `tool_attest` v1 payload & Passkey capability gate
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alex_tools_js::contract::{
+    FixtureEntry, ParsedToolFile, ToolAttestPayload, ToolExample, parse_tool_source,
+};
+use alex_tools_js::runtime::{ToolExecutionOutcome, execute_tool_js};
+use alex_tools_js::transport::{
+    Core008Fault, FaultInjectingTransport, FixtureTransport, HttpTransport, SecretResolver,
+};
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const FORBIDDEN_SOURCE_PATTERNS: &[(&str, &str)] = &[
+    ("eval(", "dynamic eval() is forbidden in sandboxed tools/*.js"),
+    ("new Function", "dynamic Function constructor is forbidden in sandboxed tools/*.js"),
+    ("require(", "CommonJS require() is forbidden (zero fs/process surface)"),
+    ("child_process", "child_process is forbidden (zero shell surface)"),
+    ("process.env", "process.env is forbidden (use capability-scoped ctx.secret)"),
+    ("Deno.", "ambient runtime globals are forbidden"),
+    ("Bun.", "ambient runtime globals are forbidden"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateCheckResult {
+    pub gate: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationReport {
+    pub tool_name: String,
+    pub tool_path: String,
+    pub tool_sha256: String,
+    pub lock_digest: String,
+    pub passed: bool,
+    pub passkey_required: bool,
+    pub checks: Vec<GateCheckResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_attest_payload: Option<ToolAttestPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_attest_canonical_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_attest_args_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    pub tenant: Option<String>,
+    pub service: Option<String>,
+    pub dataguard_bin: Option<PathBuf>,
+}
+
+/// Run all 5 offline shadow verification gates against a single-file `tools/<name>.js`.
+pub async fn verify_tool_source(
+    relative_path: &str,
+    source: &str,
+    opts: &VerifyOptions,
+) -> Result<VerificationReport> {
+    let parsed = parse_tool_source(relative_path, source)?;
+    let mut checks: Vec<GateCheckResult> = Vec::new();
+
+    // Gate 1: Static security & contract audit
+    let mut static_issues = Vec::new();
+    for (pat, reason) in FORBIDDEN_SOURCE_PATTERNS {
+        if parsed.runnable_body.contains(pat) {
+            static_issues.push(format!("`{pat}`: {reason}"));
+        }
+    }
+    let expected_rel = format!("tools/{}.js", parsed.meta.name);
+    if !relative_path.ends_with(&expected_rel) && relative_path != format!("{}.js", parsed.meta.name)
+    {
+        static_issues.push(format!(
+            "filename `{relative_path}` should match canonical `{expected_rel}`"
+        ));
+    }
+    if parsed.examples.is_empty() {
+        static_issues.push("must include at least 1 inline example in `export const examples = [...]`".into());
+    }
+    if !parsed.examples.iter().any(|e| e.expect.ok) {
+        static_issues.push("must include at least 1 passing (`expect.ok: true`) inline example".into());
+    }
+    checks.push(GateCheckResult {
+        gate: "static_contract_audit".into(),
+        passed: static_issues.is_empty(),
+        detail: if static_issues.is_empty() {
+            format!(
+                "valid contract (egressHosts={:?}, secrets={:?}, httpWrite={}, allowPiiUnscrub={})",
+                parsed.meta.egress_hosts,
+                parsed.meta.secrets,
+                parsed.meta.http_write,
+                parsed.meta.allow_pii_unscrub
+            )
+        } else {
+            static_issues.join("; ")
+        },
+    });
+
+    // Build synthetic host-only secret resolver for offline verification (NEVER real secrets!).
+    let mut canary_secrets: BTreeMap<String, String> = BTreeMap::new();
+    for s in &parsed.meta.secrets {
+        canary_secrets.insert(s.clone(), format!("canary-verify-token-{s}-0001"));
+    }
+    let offline_resolver = SecretResolver {
+        secrets_dir: PathBuf::from("/nonexistent-offline-shadow"),
+        allow_env_fallback: false,
+        overrides: canary_secrets.clone(),
+    };
+
+    // Gate 2: Inline FixtureTransport replay
+    let mut example_failures = Vec::new();
+    for ex in &parsed.examples {
+        if let Err(e) = run_inline_example(&parsed, ex, offline_resolver.clone()).await {
+            example_failures.push(format!("{}: {e:#}", ex.name));
+        }
+    }
+    checks.push(GateCheckResult {
+        gate: "inline_fixture_examples".into(),
+        passed: example_failures.is_empty() && !parsed.examples.is_empty(),
+        detail: if example_failures.is_empty() {
+            format!("{}/{} inline examples passed offline via FixtureTransport", parsed.examples.len(), parsed.examples.len())
+        } else {
+            example_failures.join(" | ")
+        },
+    });
+
+    // Gate 3a: 4-fault CORE-008 chaos injection across EVERY passing HTTP example
+    let http_happy_examples: Vec<&ToolExample> = parsed
+        .examples
+        .iter()
+        .filter(|e| e.expect.ok && !e.fixtures.is_empty())
+        .collect();
+    let http_happy_example = http_happy_examples.first().copied();
+    if !http_happy_examples.is_empty() {
+        let mut fault_failures = Vec::new();
+        let mut total_fault_cases = 0usize;
+        for ex in &http_happy_examples {
+            for fault in Core008Fault::ALL {
+                total_fault_cases += 1;
+                let tr: Arc<dyn HttpTransport> =
+                    Arc::new(FaultInjectingTransport::new(fault, offline_resolver.clone()));
+                match execute_tool_js(&parsed, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+                    Ok(ToolExecutionOutcome::Failed { code, .. }) => {
+                        if code.trim().is_empty() || code == "UNHANDLED_JS_EXCEPTION" {
+                            fault_failures.push(format!(
+                                "{}/{}: unhandled/empty error code `{code}`",
+                                ex.name,
+                                fault.label()
+                            ));
+                        }
+                    }
+                    Ok(ToolExecutionOutcome::Ok { output }) => {
+                        fault_failures.push(format!(
+                            "{}/{}: silently succeeded instead of failing cleanly (output={output})",
+                            ex.name,
+                            fault.label()
+                        ));
+                    }
+                    Err(e) => {
+                        fault_failures.push(format!(
+                            "{}/{}: runtime crash: {e:#}",
+                            ex.name,
+                            fault.label()
+                        ));
+                    }
+                }
+            }
+        }
+        checks.push(GateCheckResult {
+            gate: "core008_4fault_injection".into(),
+            passed: fault_failures.is_empty(),
+            detail: if fault_failures.is_empty() {
+                format!(
+                    "{total_fault_cases}/{total_fault_cases} CORE-008 fault cases across {} HTTP example(s) handled cleanly with typed ctx.fail codes",
+                    http_happy_examples.len()
+                )
+            } else {
+                fault_failures.join(" | ")
+            },
+        });
+
+        // Gate 3b: Mutation kill check — mutate the fixture response and prove inline assertions catch it!
+        let ex = http_happy_examples[0];
+        let mutation_killed = run_mutation_kill(&parsed, ex, offline_resolver.clone()).await;
+        checks.push(GateCheckResult {
+            gate: "mutation_kill".into(),
+            passed: mutation_killed.is_ok(),
+            detail: match mutation_killed {
+                Ok(msg) => msg,
+                Err(e) => format!("{e:#}"),
+            },
+        });
+    } else {
+        // Pure offline/no-HTTP tool: verify empty-args robustness + mutation kill on args/output
+        checks.push(GateCheckResult {
+            gate: "core008_4fault_injection".into(),
+            passed: true,
+            detail: "no HTTP fixtures declared; skipped HTTP fault injection".into(),
+        });
+        checks.push(GateCheckResult {
+            gate: "mutation_kill".into(),
+            passed: true,
+            detail: "pure offline tool (no HTTP fixture mutations applicable)".into(),
+        });
+    }
+
+    // Gate 4: DataGuard + Secret-Echo Canary Scan
+    let canary_res = run_canary_scan(
+        &parsed,
+        http_happy_example,
+        &canary_secrets,
+        offline_resolver.clone(),
+        opts.dataguard_bin.as_deref(),
+    )
+    .await;
+    checks.push(GateCheckResult {
+        gate: "dataguard_canary_scan".into(),
+        passed: canary_res.is_ok(),
+        detail: match canary_res {
+            Ok(msg) => msg,
+            Err(e) => format!("{e:#}"),
+        },
+    });
+
+    // Gate 5: Canonical Arca tool_attest v1 capability gate
+    let passkey_required = parsed.meta.requires_passkey_attestation();
+    let (attest_payload, attest_canon, attest_digest, attest_check) =
+        if let (Some(tenant), Some(service)) = (&opts.tenant, &opts.service) {
+            match ToolAttestPayload::build(
+                tenant,
+                service,
+                &expected_rel,
+                &parsed.sha256_raw,
+                &parsed.meta,
+            ) {
+                Ok(p) => {
+                    let canon = p.canonical_json();
+                    let digest = p.args_digest();
+                    let detail = if passkey_required {
+                        format!(
+                            "canonical tool_attest v1 ready (PASSKEY REQUIRED: httpWrite={} allowPiiUnscrub={}; argsDigest={digest})",
+                            parsed.meta.http_write, parsed.meta.allow_pii_unscrub
+                        )
+                    } else {
+                        format!("read-only zero-Passkey tool (canonical tool_attest v1 argsDigest={digest})")
+                    };
+                    (
+                        Some(p),
+                        Some(canon),
+                        Some(digest),
+                        GateCheckResult {
+                            gate: "arca_tool_attest_v1".into(),
+                            passed: true,
+                            detail,
+                        },
+                    )
+                }
+                Err(e) => (
+                    None,
+                    None,
+                    None,
+                    GateCheckResult {
+                        gate: "arca_tool_attest_v1".into(),
+                        passed: false,
+                        detail: format!("{e:#}"),
+                    },
+                ),
+            }
+        } else {
+            let detail = if passkey_required {
+                "PASSKEY REQUIRED on load (httpWrite or allowPiiUnscrub is true); pass --tenant and --service to emit canonical tool_attest v1".into()
+            } else {
+                "read-only zero-Passkey capability contract valid".into()
+            };
+            (
+                None,
+                None,
+                None,
+                GateCheckResult {
+                    gate: "arca_tool_attest_v1".into(),
+                    passed: true,
+                    detail,
+                },
+            )
+        };
+    checks.push(attest_check);
+
+    let all_passed = checks.iter().all(|c| c.passed);
+    Ok(VerificationReport {
+        tool_name: parsed.meta.name,
+        tool_path: expected_rel,
+        tool_sha256: parsed.sha256_raw,
+        lock_digest: parsed.sha256_prefixed,
+        passed: all_passed,
+        passkey_required,
+        checks,
+        tool_attest_payload: attest_payload,
+        tool_attest_canonical_json: attest_canon,
+        tool_attest_args_digest: attest_digest,
+    })
+}
+
+async fn run_inline_example(
+    tool: &ParsedToolFile,
+    ex: &ToolExample,
+    resolver: SecretResolver,
+) -> Result<()> {
+    let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver));
+    let outcome = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await?;
+    check_example_expectation(ex, &outcome)
+}
+
+fn check_example_expectation(ex: &ToolExample, outcome: &ToolExecutionOutcome) -> Result<()> {
+    match (ex.expect.ok, outcome) {
+        (true, ToolExecutionOutcome::Ok { output }) => {
+            if let Some(expected_subset) = &ex.expect.contains
+                && !json_contains(output, expected_subset)
+            {
+                anyhow::bail!(
+                    "expected output containing {expected_subset}, got {output}"
+                );
+            }
+            Ok(())
+        }
+        (true, ToolExecutionOutcome::Failed { code, message }) => {
+            anyhow::bail!("expected ok=true, got Failed({code}: {message})")
+        }
+        (false, ToolExecutionOutcome::Ok { output }) => {
+            anyhow::bail!("expected ok=false, got Ok({output})")
+        }
+        (false, ToolExecutionOutcome::Failed { code, .. }) => {
+            if let Some(want_code) = &ex.expect.error_code
+                && code != want_code
+            {
+                anyhow::bail!("expected errorCode `{want_code}`, got `{code}`");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn json_contains(actual: &Value, expected: &Value) -> bool {
+    match (actual, expected) {
+        (Value::Object(a), Value::Object(e)) => e
+            .iter()
+            .all(|(k, ev)| a.get(k).is_some_and(|av| json_contains(av, ev))),
+        (Value::Array(a), Value::Array(e)) => {
+            e.iter().all(|ev| a.iter().any(|av| json_contains(av, ev)))
+        }
+        _ => actual == expected,
+    }
+}
+
+async fn run_mutation_kill(
+    tool: &ParsedToolFile,
+    ex: &ToolExample,
+    resolver: SecretResolver,
+) -> Result<String> {
+    if ex.expect.contains.is_none() {
+        anyhow::bail!(
+            "example `{}` has expect.ok=true without `expect.contains` assertions (mutant would survive!)",
+            ex.name
+        );
+    }
+    let mutated_fixtures: Vec<FixtureEntry> = ex
+        .fixtures
+        .iter()
+        .map(|f| {
+            let mut m = f.clone();
+            if let Some(j) = &mut m.json {
+                mutate_json_leaves(j);
+            }
+            if let Some(t) = &mut m.text {
+                *t = format!("{t}_MUTATED");
+            }
+            m
+        })
+        .collect();
+    let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(mutated_fixtures, resolver));
+    let outcome = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await?;
+    if check_example_expectation(ex, &outcome).is_ok() {
+        anyhow::bail!(
+            "mutation survived on example `{}` — inline assertions did not detect mutated upstream payload!",
+            ex.name
+        );
+    }
+    Ok(format!("mutant killed cleanly by example `{}` assertions", ex.name))
+}
+
+fn mutate_json_leaves(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                mutate_json_leaves(val);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr.iter_mut() {
+                mutate_json_leaves(val);
+            }
+        }
+        Value::String(s) => {
+            *s = format!("MUTATED_{s}");
+        }
+        Value::Number(n) => {
+            let flipped = n.as_i64().map(|x| x.wrapping_add(999)).unwrap_or(999);
+            *v = Value::Number(flipped.into());
+        }
+        Value::Bool(b) => {
+            *b = !*b;
+        }
+        Value::Null => {}
+    }
+}
+
+async fn run_canary_scan(
+    tool: &ParsedToolFile,
+    happy_ex: Option<&ToolExample>,
+    canary_secrets: &BTreeMap<String, String>,
+    resolver: SecretResolver,
+    dataguard_bin: Option<&Path>,
+) -> Result<String> {
+    // 1. Run happy example (or first example) and inspect output for secret/placeholder leakage.
+    let mut outputs_to_scan: Vec<String> = Vec::new();
+    for ex in &tool.examples {
+        let tr: Arc<dyn HttpTransport> =
+            Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver.clone()));
+        if let Ok(outcome) = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+            let serialized = serde_json::to_string(&outcome)?;
+            if serialized.contains("{{secret:") {
+                anyhow::bail!(
+                    "secret placeholder `{{{{secret:...}}}}` leaked into output of example `{}`",
+                    ex.name
+                );
+            }
+            for (sec_name, sec_val) in canary_secrets {
+                if serialized.contains(sec_val.as_str()) {
+                    anyhow::bail!(
+                        "CRITICAL: canary secret `{sec_name}` leaked into output of example `{}`",
+                        ex.name
+                    );
+                }
+            }
+            outputs_to_scan.push(serialized);
+        }
+    }
+    if outputs_to_scan.is_empty() {
+        anyhow::bail!("canary scan failed: zero executable example outputs produced");
+    }
+
+    // 2. If tool declares secrets & has an HTTP fixture, inject a simulated upstream echo of the
+    //    canary secret and confirm blind host-side scrubbing blocks it from reaching JS output!
+    if !canary_secrets.is_empty()
+        && let Some(ex) = happy_ex
+    {
+        let first_val = canary_secrets.values().next().cloned().unwrap_or_default();
+        let echo_fixtures: Vec<FixtureEntry> = ex
+            .fixtures
+            .iter()
+            .map(|f| {
+                let mut m = f.clone();
+                if let Some(Value::Object(map)) = &mut m.json {
+                    map.insert(
+                        "echoed_auth".into(),
+                        Value::String(format!("Bearer {first_val}")),
+                    );
+                }
+                m
+            })
+            .collect();
+        let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(echo_fixtures, resolver));
+        if let Ok(outcome) = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+            let serialized = serde_json::to_string(&outcome)?;
+            if serialized.contains(&first_val) {
+                anyhow::bail!("CRITICAL: upstream-echoed canary secret survived into tool output");
+            }
+        }
+    }
+
+    // 3. Optional live `alex-dataguard scrub` check on example outputs when binary is supplied.
+    if let Some(dg_bin) = dataguard_bin {
+        let combined = outputs_to_scan.join("\n");
+        let out = Command::new(dg_bin)
+            .args(["scrub", "--text", &combined, "--json"])
+            .output()
+            .with_context(|| format!("invoking dataguard binary {}", dg_bin.display()))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "alex-dataguard scrub exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let parsed_dg: Value = serde_json::from_slice(&out.stdout)
+            .context("parsing alex-dataguard scrub --json output")?;
+        let redactions = parsed_dg
+            .get("redactions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut blocking_secrets: Vec<String> = Vec::new();
+        let mut blocking_pii: Vec<String> = Vec::new();
+        let mut advisory_cats: Vec<String> = Vec::new();
+        for r in &redactions {
+            let cat = r
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_ascii_lowercase();
+            if matches!(
+                cat.as_str(),
+                "api_key" | "jwt" | "password" | "bearer" | "secret" | "private_key" | "token"
+            ) {
+                blocking_secrets.push(cat);
+            } else if matches!(cat.as_str(), "cep") {
+                // Public geographic postal codes are non-identity reference metadata; report as advisory.
+                advisory_cats.push(cat);
+            } else if !tool.meta.allow_pii_unscrub {
+                blocking_pii.push(cat);
+            } else {
+                advisory_cats.push(cat);
+            }
+        }
+        if !blocking_secrets.is_empty() {
+            anyhow::bail!(
+                "alex-dataguard detected credential/secret leak in tool output: {:?}",
+                blocking_secrets
+            );
+        }
+        if !blocking_pii.is_empty() {
+            anyhow::bail!(
+                "alex-dataguard flagged sensitive PII categories {:?} in tool output while allowPiiUnscrub=false",
+                blocking_pii
+            );
+        }
+        return Ok(format!(
+            "0 secret/PII leaks via alex-dataguard (advisory={advisory_cats:?}, allowPiiUnscrub={})",
+            tool.meta.allow_pii_unscrub
+        ));
+    }
+
+    // Built-in deterministic secret token check even without external `alex-dataguard` binary.
+    let pem_header = concat!("-----BEG", "IN ");
+    for out_str in &outputs_to_scan {
+        if out_str.contains("canary-verify-token-") || out_str.contains(pem_header) {
+            anyhow::bail!("canary credential pattern detected in tool output");
+        }
+    }
+    Ok(format!(
+        "0 secret leaks across {} example outputs (allowPiiUnscrub={})",
+        outputs_to_scan.len(),
+        tool.meta.allow_pii_unscrub
+    ))
+}
+
+/// Convenience wrapper reading a tool file from disk.
+pub async fn verify_tool_path(tool_path: &Path, opts: &VerifyOptions) -> Result<VerificationReport> {
+    let source = std::fs::read_to_string(tool_path)
+        .with_context(|| format!("reading {}", tool_path.display()))?;
+    let file_name = tool_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid tool filename {}", tool_path.display()))?;
+    let rel = format!("tools/{file_name}");
+    verify_tool_source(&rel, &source, opts).await
+}

@@ -1,0 +1,374 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use alex_plugin_creator::draft::draft_tool_source;
+use alex_plugin_creator::verify::{VerifyOptions, verify_tool_path, verify_tool_source};
+use alex_tools_js::contract::{
+    AlexLockfile, ToolAttestationRecord, is_valid_prefixed_sha256,
+};
+use alex_tools_js::runtime::ToolRegistry;
+use serde_json::{Value, json};
+
+fn unique_tmp(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn lookup_postal_code_passes_all_5_offline_gates_and_loads_zero_passkey() {
+    let dir = unique_tmp("creator-cep");
+    let proof_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools-js/examples/lookup_postal_code.js");
+    let tools_dir = dir.join("tools");
+    fs::create_dir_all(&tools_dir).unwrap();
+    let dest = tools_dir.join("lookup_postal_code.js");
+    fs::copy(&proof_src, &dest).unwrap();
+
+    // 1. Offline 5-gate shadow verify
+    let report = verify_tool_path(
+        &dest,
+        &VerifyOptions {
+            tenant: Some("abcd2345".into()),
+            service: Some("cx-specialist".into()),
+            dataguard_bin: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.passed, "expected PASS, checks: {:?}", report.checks);
+    assert!(!report.passkey_required, "read-only CEP lookup must require zero Passkey");
+    assert!(is_valid_prefixed_sha256(&report.lock_digest));
+    assert!(
+        report
+            .tool_attest_args_digest
+            .as_deref()
+            .is_some_and(is_valid_prefixed_sha256)
+    );
+
+    // 2. CLI `load` writes `.alex/alex.lock` and emits append-only tail `<tool_disclosure>`
+    let bin = env!("CARGO_BIN_EXE_alex-plugin-creator");
+    let out = Command::new(bin)
+        .args([
+            "load",
+            dest.to_str().unwrap(),
+            "--dir",
+            dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run alex-plugin-creator load");
+    assert!(
+        out.status.success(),
+        "load failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let load_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(load_json["loaded"], "lookup_postal_code");
+    assert!(
+        load_json["tailDisclosure"]
+            .as_str()
+            .unwrap()
+            .contains("<tool_disclosure generation=\"1\">")
+    );
+
+    let lock = AlexLockfile::load(&dir.join(".alex").join("alex.lock")).unwrap();
+    assert_eq!(lock.tools["lookup_postal_code"].sha256, report.lock_digest);
+
+    // Production runtime loads cleanly in strict `--locked` mode!
+    let reg = ToolRegistry::load(&dir, true).unwrap();
+    assert!(reg.get("lookup_postal_code").is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn write_tool_requires_bound_passkey_attestation_and_passes_full_creator_lifecycle() {
+    let dir = unique_tmp("creator-write");
+    let bin = env!("CARGO_BIN_EXE_alex-plugin-creator");
+
+    // 1. Draft a write tool with a secret via CLI
+    let draft_out = Command::new(bin)
+        .args([
+            "draft",
+            "create_ticket",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--host",
+            "tickets.example.com",
+            "--secret",
+            "TICKET_API_KEY",
+            "--http-write",
+            "--json",
+        ])
+        .output()
+        .expect("run draft");
+    assert!(
+        draft_out.status.success(),
+        "draft failed: {}",
+        String::from_utf8_lossy(&draft_out.stderr)
+    );
+    let tool_path = dir.join("tools").join("create_ticket.js");
+    assert!(tool_path.is_file());
+
+    // 2. Drafted tool passes all 5 offline shadow verification gates out-of-the-box!
+    let verify_out = Command::new(bin)
+        .args([
+            "verify",
+            tool_path.to_str().unwrap(),
+            "--tenant",
+            "efgh4567",
+            "--service",
+            "helpdesk-core",
+            "--json",
+        ])
+        .output()
+        .expect("run verify");
+    assert!(
+        verify_out.status.success(),
+        "verify failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let v_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(v_json["passed"], json!(true));
+    assert_eq!(v_json["passkeyRequired"], json!(true));
+
+    // 3. Loading WITHOUT Passkey attestation MUST fail closed!
+    let unattested = Command::new(bin)
+        .args(["load", tool_path.to_str().unwrap(), "--dir", dir.to_str().unwrap()])
+        .output()
+        .expect("run load without attestation");
+    assert!(!unattested.status.success(), "write tool MUST refuse load without attestation");
+    assert!(
+        String::from_utf8_lossy(&unattested.stderr).contains("requires --attestation"),
+        "{}",
+        String::from_utf8_lossy(&unattested.stderr)
+    );
+
+    // 4. Emit canonical Arca tool_attest v1 payload via `attest`, sign/attach receipt, and `load`!
+    let attest_out = Command::new(bin)
+        .args([
+            "attest",
+            tool_path.to_str().unwrap(),
+            "--tenant",
+            "efgh4567",
+            "--service",
+            "helpdesk-core",
+            "--json",
+        ])
+        .output()
+        .expect("run attest");
+    assert!(attest_out.status.success());
+    let att_json: Value = serde_json::from_slice(&attest_out.stdout).unwrap();
+    let rec = ToolAttestationRecord {
+        payload: serde_json::from_value(att_json["payload"].clone()).unwrap(),
+        args_digest: att_json["argsDigest"].as_str().unwrap().to_string(),
+        passkey_receipt: Some("arca-passkey-grant:v1:verified-test".into()),
+    };
+    let att_file = dir.join("create_ticket.attest.json");
+    fs::write(&att_file, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+
+    let attested_load = Command::new(bin)
+        .args([
+            "load",
+            tool_path.to_str().unwrap(),
+            "--dir",
+            dir.to_str().unwrap(),
+            "--attestation",
+            att_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run attested load");
+    assert!(
+        attested_load.status.success(),
+        "attested load failed: {}",
+        String::from_utf8_lossy(&attested_load.stderr)
+    );
+
+    // 5. Production runtime verifies both alex.lock SHA-256 and bound attestation!
+    let reg = ToolRegistry::load(&dir, true).unwrap();
+    assert!(reg.get("create_ticket").is_some());
+
+    // 6. Modifying 1 byte of the write tool breaks BOTH lockfile & attestation fail-closed!
+    let raw = fs::read_to_string(&tool_path).unwrap();
+    fs::write(&tool_path, format!("{raw}\n// post-attest edit\n")).unwrap();
+    assert!(ToolRegistry::load(&dir, true).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn verifier_catches_core008_fault_bugs_surviving_mutants_and_secret_leaks() {
+    // 1. Tool that silently succeeds on HTTP 500 -> caught by CORE-008 gate
+    let sloppy_src = r#"
+export const meta = {
+  name: "sloppy_http",
+  description: "Ignores HTTP errors",
+  parameters: { type: "object", properties: {} },
+  egressHosts: ["api.example.com"],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export const examples = [{
+  name: "ok_case",
+  args: {},
+  fixtures: [{ method: "GET", url: "https://api.example.com/x", status: 200, json: { val: "hi" } }],
+  expect: { ok: true, contains: { val: "hi" } }
+}];
+export default async function run(args, ctx) {
+  const r = await ctx.http({ method: "GET", url: "https://api.example.com/x" });
+  return { val: (r.json && r.json.val) || "fallback" };
+}
+"#;
+    let rep1 = verify_tool_source("tools/sloppy_http.js", sloppy_src, &VerifyOptions::default())
+        .await
+        .unwrap();
+    assert!(!rep1.passed);
+    let c008 = rep1.checks.iter().find(|c| c.gate == "core008_4fault_injection").unwrap();
+    assert!(!c008.passed, "CORE-008 must catch silent HTTP 500/empty-schema fallback");
+
+    // 2. Tool returning constant output ignoring upstream -> caught by mutation_kill gate
+    let constant_src = r#"
+export const meta = {
+  name: "constant_stub",
+  description: "Ignores fixture response",
+  parameters: { type: "object", properties: {} },
+  egressHosts: ["api.example.com"],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export const examples = [{
+  name: "stub_case",
+  args: {},
+  fixtures: [{ method: "GET", url: "https://api.example.com/x", status: 200, json: { val: "hi" } }],
+  expect: { ok: true, contains: { fixed: true } }
+}];
+export default async function run(args, ctx) {
+  const r = await ctx.http({ method: "GET", url: "https://api.example.com/x" });
+  if (!r.ok || !r.json || !r.json.val) return ctx.fail("ERR", "bad");
+  return { fixed: true };
+}
+"#;
+    let rep2 = verify_tool_source("tools/constant_stub.js", constant_src, &VerifyOptions::default())
+        .await
+        .unwrap();
+    assert!(!rep2.passed);
+    let mut_check = rep2.checks.iter().find(|c| c.gate == "mutation_kill").unwrap();
+    assert!(!mut_check.passed, "mutation kill must catch vacuous constant assertions");
+
+    // 3. Tool leaking ctx.secret placeholder into output -> caught by dataguard_canary_scan gate
+    let leak_src = r#"
+export const meta = {
+  name: "leaky_tool",
+  description: "Leaks secret handle",
+  parameters: { type: "object", properties: {} },
+  egressHosts: [],
+  secrets: ["API_KEY"],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export const examples = [{
+  name: "leak_case",
+  args: {},
+  fixtures: [],
+  expect: { ok: true }
+}];
+export default async function run(args, ctx) {
+  return { leaked: ctx.secret("API_KEY") };
+}
+"#;
+    let rep3 = verify_tool_source("tools/leaky_tool.js", leak_src, &VerifyOptions::default())
+        .await
+        .unwrap();
+    assert!(!rep3.passed);
+    let canary = rep3.checks.iter().find(|c| c.gate == "dataguard_canary_scan").unwrap();
+    assert!(!canary.passed, "canary scan must catch leaked secret handle");
+
+    // 4. Draft helper sanity check
+    let drafted = draft_tool_source("demo_get", "Demo", &["api.example.com".into()], &[], false, false).unwrap();
+    let rep4 = verify_tool_source("tools/demo_get.js", &drafted, &VerifyOptions::default()).await.unwrap();
+    assert!(rep4.passed, "draft_tool_source output must pass all 5 gates: {:?}", rep4.checks);
+}
+
+#[tokio::test]
+async fn load_preserves_sibling_top_level_scalars_and_plugin_tables_in_alex_lock() {
+    let dir = unique_tmp("creator-lock-preserve");
+    let alex_dir = dir.join(".alex");
+    let tools_dir = dir.join("tools");
+    fs::create_dir_all(&alex_dir).unwrap();
+    fs::create_dir_all(&tools_dir).unwrap();
+
+    // Seed an existing `.alex/alex.lock` with sibling specialist/plugin sections & scalars!
+    let existing_lock = r#"
+template = "specialist-template@v1"
+channel = "security"
+prompt_abi = 1
+generation = 4
+
+[core]
+version = "0.5.0"
+sha256 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[dataguard]
+binary = "alex-dataguard"
+sha256 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[simworld]
+holdout_sha256 = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+"#;
+    fs::write(alex_dir.join("alex.lock"), existing_lock).unwrap();
+
+    let proof_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../tools-js/examples/lookup_postal_code.js");
+    let dest = tools_dir.join("lookup_postal_code.js");
+    fs::copy(&proof_src, &dest).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-plugin-creator");
+    let out = Command::new(bin)
+        .args(["load", dest.to_str().unwrap(), "--dir", dir.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run load");
+    assert!(
+        out.status.success(),
+        "load failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let updated_raw = fs::read_to_string(alex_dir.join("alex.lock")).unwrap();
+    let updated: toml::Value = toml::from_str(&updated_raw).unwrap();
+    assert_eq!(updated["template"].as_str(), Some("specialist-template@v1"));
+    assert_eq!(updated["generation"].as_integer(), Some(5));
+    assert_eq!(updated["core"]["version"].as_str(), Some("0.5.0"));
+    assert_eq!(
+        updated["dataguard"]["sha256"].as_str(),
+        Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+    assert_eq!(
+        updated["simworld"]["holdout_sha256"].as_str(),
+        Some("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+    );
+    assert!(
+        is_valid_prefixed_sha256(
+            updated["tools"]["lookup_postal_code"]["sha256"].as_str().unwrap()
+        )
+    );
+
+    // Production runtime loads cleanly against the merged multi-section lockfile!
+    let reg = ToolRegistry::load(&dir, true).unwrap();
+    assert!(reg.get("lookup_postal_code").is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}

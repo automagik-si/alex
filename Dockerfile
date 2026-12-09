@@ -24,9 +24,10 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
     if [ -d plugins/workflow ]; then BUILD_ARGS="$BUILD_ARGS -p alex-workflow --bin alex-workflow"; fi; \
     if [ -d plugins/dataguard ]; then BUILD_ARGS="$BUILD_ARGS -p alex-dataguard --bin alex-dataguard"; fi; \
     if [ -d plugins/vault ]; then BUILD_ARGS="$BUILD_ARGS -p alex-vault --bin alex-vault"; fi; \
+    if [ -d plugins/tools-js ]; then BUILD_ARGS="$BUILD_ARGS -p alex-tools-js --bin alex-tools-js"; fi; \
     cargo build --release $BUILD_ARGS; \
     mkdir -p /out; \
-    for bin in alex alex-serve alex-mcp alex-sandbox alex-bridges alex-simworld alex-workflow alex-dataguard alex-vault alex-agentd; do \
+    for bin in alex alex-serve alex-mcp alex-sandbox alex-bridges alex-simworld alex-workflow alex-dataguard alex-vault alex-tools-js alex-agentd; do \
       if [ -f "target/release/$bin" ]; then \
         cp "target/release/$bin" "/out/$bin"; \
       fi; \
