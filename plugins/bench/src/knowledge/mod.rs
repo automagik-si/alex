@@ -2103,32 +2103,56 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
+        // Always verify lossless encoding & raw byte preservation on ALL Unix targets (incl. macOS APFS).
+        let enc_ff = scoring::encode_os_component_lossless(OsStr::from_bytes(b"entry-\xff")).unwrap();
+        let enc_fe = scoring::encode_os_component_lossless(OsStr::from_bytes(b"entry-\xfe")).unwrap();
+        let enc_lit = scoring::encode_os_component_lossless(OsStr::new("entry-%ff")).unwrap();
+        assert_ne!(enc_ff, enc_fe, "distinct non-UTF-8 bytes must encode distinctly");
+        assert_ne!(
+            enc_ff, enc_lit,
+            "raw byte 0xff must never collide with literal ASCII '%ff'"
+        );
+        assert_ne!(
+            scoring::os_str_raw_bytes(OsStr::from_bytes(b"/target-\xff")).unwrap(),
+            scoring::os_str_raw_bytes(OsStr::from_bytes(b"/target-\xfe")).unwrap()
+        );
+
         let root = unique_temp_dir("non-utf8-seal");
         let name_a = root.join(OsStr::from_bytes(b"entry-\xff"));
         let name_b = root.join(OsStr::from_bytes(b"entry-\xfe"));
-        std::fs::write(&name_a, b"same-content").unwrap();
+        // Linux ext4/tmpfs MUST allow non-UTF-8 filenames; macOS APFS rejects them with EILSEQ (92).
+        match std::fs::write(&name_a, b"same-content") {
+            Ok(()) => {
+                let snap = FileTreeSnapshot::capture(&root).unwrap();
+                assert!(snap.verify_unmodified(&root).unwrap().is_clean());
 
-        let snap = FileTreeSnapshot::capture(&root).unwrap();
-        assert!(snap.verify_unmodified(&root).unwrap().is_clean());
+                // Renaming to a different invalid-UTF-8 byte sequence MUST break the seal!
+                std::fs::rename(&name_a, &name_b).unwrap();
+                assert!(
+                    snap.verify_unmodified(&root).is_err(),
+                    "distinct non-UTF-8 filenames must never collide in FileTreeSnapshot"
+                );
+                let _ = std::fs::remove_file(&name_b);
+            }
+            Err(err) if cfg!(target_os = "macos") && err.raw_os_error() == Some(92) => {}
+            Err(err) => panic!("unexpected fs::write error for non-UTF-8 filename: {err}"),
+        }
 
-        // Renaming to a different invalid-UTF-8 byte sequence MUST break the seal!
-        std::fs::rename(&name_a, &name_b).unwrap();
-        assert!(
-            snap.verify_unmodified(&root).is_err(),
-            "distinct non-UTF-8 filenames must never collide in FileTreeSnapshot"
-        );
-
-        // Distinct invalid-UTF-8 symlink targets MUST break the seal!
-        let _ = std::fs::remove_file(&name_b);
+        // Distinct invalid-UTF-8 symlink targets MUST break the seal whenever the FS allows creating them.
         let link = root.join("sym");
-        std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xff"), &link).unwrap();
-        let sym_snap = FileTreeSnapshot::capture(&root).unwrap();
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xfe"), &link).unwrap();
-        assert!(
-            sym_snap.verify_unmodified(&root).is_err(),
-            "distinct non-UTF-8 symlink targets must never collide in FileTreeSnapshot"
-        );
+        match std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xff"), &link) {
+            Ok(()) => {
+                let sym_snap = FileTreeSnapshot::capture(&root).unwrap();
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(OsStr::from_bytes(b"/target-\xfe"), &link).unwrap();
+                assert!(
+                    sym_snap.verify_unmodified(&root).is_err(),
+                    "distinct non-UTF-8 symlink targets must never collide in FileTreeSnapshot"
+                );
+            }
+            Err(err) if cfg!(target_os = "macos") && err.raw_os_error() == Some(92) => {}
+            Err(err) => panic!("unexpected symlink error for non-UTF-8 target: {err}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

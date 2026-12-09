@@ -1047,7 +1047,7 @@ fn extract_permissions_mode(meta: &std::fs::Metadata) -> u32 {
 
 /// Lossless, injective encoding of a native OS path component so distinct non-UTF-8 byte
 /// sequences never collide while ordinary ASCII/UTF-8 paths stay readable.
-fn encode_os_component_lossless(component: &OsStr) -> Result<String> {
+pub(crate) fn encode_os_component_lossless(component: &OsStr) -> Result<String> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1075,7 +1075,7 @@ fn encode_raw_bytes_lossless(bytes: &[u8]) -> String {
     out
 }
 
-fn os_str_raw_bytes(os: &OsStr) -> Result<Vec<u8>> {
+pub(crate) fn os_str_raw_bytes(os: &OsStr) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
