@@ -406,8 +406,8 @@ pub struct ResolvedConfig {
     pub dataguard: DataGuardConfig,
     pub models: ModelsConfig,
     pub pipeline: PipelineConfig,
-    /// Preloaded prompt markdown contents keyed by block id.
-    pub block_prompts: BTreeMap<String, String>,
+    /// Preloaded prompt markdown contents keyed by `(direction, block_id)` (`"inbound" | "outbound" | "tool"`).
+    pub block_prompts: BTreeMap<(String, String), String>,
     /// Preloaded atomic rule cards from `.alex/prompts/system1/cards/*.md` or `.alex/skills/*/SKILL.md`.
     pub rule_cards: BTreeMap<String, String>,
     /// Optional `GuardPolicyPack` definitions loaded from `.alex/guards/*.toml` / `guards/*.toml`.
@@ -430,6 +430,13 @@ impl ResolvedConfig {
 
     pub fn fail_closed(&self) -> bool {
         self.dataguard.fail_closed || self.pipeline.fail_closed
+    }
+
+    /// Look up the preloaded prompt markdown for a block scoped by `(direction, block_id)`.
+    pub fn block_prompt(&self, direction: &str, block_id: &str) -> Option<&str> {
+        self.block_prompts
+            .get(&(direction.to_string(), block_id.to_string()))
+            .map(String::as_str)
     }
 
     /// Explicitly configured enforcement mode (if set via `dataguard.toml` or loaded guard packs).
@@ -760,41 +767,41 @@ impl ResolvedConfig {
             };
         }
 
-        // 3. Validate all model aliases & preload prompt files
+        // 3. Validate all model aliases & preload prompt files scoped by `(direction, block_id)`
         let mut block_prompts = BTreeMap::new();
-        for wave in pipeline
-            .inbound
-            .wave
-            .iter()
-            .chain(pipeline.outbound.wave.iter())
-            .chain(pipeline.tool.wave.iter())
-        {
-            for blk in &wave.blocks {
-                if blk.kind != BlockKind::Oracle {
-                    let alias = blk.model.as_deref().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "pipeline block `{}` (kind={:?}) must specify a `model` alias from models.toml",
-                            blk.id,
-                            blk.kind
-                        )
-                    })?;
-                    if !models.models.contains_key(alias) {
-                        bail!(
-                            "pipeline block `{}` references unknown model alias `{alias}` (not defined in .alex/models.toml)",
-                            blk.id
-                        );
+        for (direction, waves) in [
+            ("inbound", &pipeline.inbound.wave),
+            ("outbound", &pipeline.outbound.wave),
+            ("tool", &pipeline.tool.wave),
+        ] {
+            for wave in waves {
+                for blk in &wave.blocks {
+                    if blk.kind != BlockKind::Oracle {
+                        let alias = blk.model.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "pipeline block `{}` (kind={:?}) must specify a `model` alias from models.toml",
+                                blk.id,
+                                blk.kind
+                            )
+                        })?;
+                        if !models.models.contains_key(alias) {
+                            bail!(
+                                "pipeline block `{}` references unknown model alias `{alias}` (not defined in .alex/models.toml)",
+                                blk.id
+                            );
+                        }
                     }
-                }
-                if let Some(pf) = &blk.prompt_file {
-                    let resolved_path = resolve_prompt_path(project_root, global_alex_dir, pf)?;
-                    let content = fs::read_to_string(&resolved_path).with_context(|| {
-                        format!(
-                            "failed reading prompt_file `{}` for block `{}`",
-                            resolved_path.display(),
-                            blk.id
-                        )
-                    })?;
-                    block_prompts.insert(blk.id.clone(), content);
+                    if let Some(pf) = &blk.prompt_file {
+                        let resolved_path = resolve_prompt_path(project_root, global_alex_dir, pf)?;
+                        let content = fs::read_to_string(&resolved_path).with_context(|| {
+                            format!(
+                                "failed reading prompt_file `{}` for block `{}`",
+                                resolved_path.display(),
+                                blk.id
+                            )
+                        })?;
+                        block_prompts.insert((direction.to_string(), blk.id.clone()), content);
+                    }
                 }
             }
         }
@@ -1096,5 +1103,61 @@ mod tests {
         let d_res = cfg.privacy_diagnostics();
         assert_eq!(d_res.errors.len(), 1);
         assert!(d_res.errors[0].contains("messages"));
+    }
+
+    #[test]
+    fn block_prompts_are_scoped_by_direction_and_block_id() {
+        let tmp = std::env::temp_dir().join(format!("alex-cfg-prompts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".alex/prompts/system1")).unwrap();
+        fs::write(tmp.join(".alex/prompts/system1/in.md"), "INBOUND PROMPT").unwrap();
+        fs::write(tmp.join(".alex/prompts/system1/out.md"), "OUTBOUND PROMPT").unwrap();
+        fs::write(tmp.join(".alex/prompts/system1/tool.md"), "TOOL PROMPT").unwrap();
+        fs::write(
+            tmp.join(".alex/models.toml"),
+            r#"
+[models.local_m]
+provider = "local_cmd"
+command = "true"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join(".alex/pipeline.toml"),
+            r#"
+enabled = true
+
+[[inbound.wave]]
+name = "w_in"
+[[inbound.wave.blocks]]
+id = "shared-guard"
+kind = "decide"
+model = "local_m"
+prompt_file = "in.md"
+
+[[outbound.wave]]
+name = "w_out"
+[[outbound.wave.blocks]]
+id = "shared-guard"
+kind = "decide"
+model = "local_m"
+prompt_file = "out.md"
+
+[[tool.wave]]
+name = "w_tool"
+[[tool.wave.blocks]]
+id = "shared-guard"
+kind = "decide"
+model = "local_m"
+prompt_file = "tool.md"
+"#,
+        )
+        .unwrap();
+
+        let cfg = ResolvedConfig::load(&tmp, None).unwrap();
+        assert_eq!(cfg.block_prompt("inbound", "shared-guard"), Some("INBOUND PROMPT"));
+        assert_eq!(cfg.block_prompt("outbound", "shared-guard"), Some("OUTBOUND PROMPT"));
+        assert_eq!(cfg.block_prompt("tool", "shared-guard"), Some("TOOL PROMPT"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

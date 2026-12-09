@@ -802,13 +802,10 @@ async fn run_guard_eval(args: &[String]) -> Result<()> {
         cfg.guard_packs.push(pack);
     }
     if let Some(m) = mode_override {
+        // Honor runtime ceiling semantics consistently: set global enforcement ceiling
+        // WITHOUT rewriting individual pack rule actions (so a Block rule downgrades under
+        // `--mode flag` and an explicit Flag rule stays observational under `--mode block`).
         cfg.dataguard.enforcement = Some(m);
-        for pack in &mut cfg.guard_packs {
-            pack.guard.mode = m;
-            for r in &mut pack.rules {
-                r.action = Some(m);
-            }
-        }
     }
 
     let engine = PipelineEngine::new(cfg)?;

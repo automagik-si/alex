@@ -482,6 +482,8 @@ fn guard_manifest_validate_eval_canary_and_tool_guard_rpc_e2e() {
     let tmp = std::env::temp_dir().join(format!("alex-guard-cli-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("guards")).unwrap();
+    let empty_home = tmp.join("empty_home");
+    fs::create_dir_all(&empty_home).unwrap();
 
     // 1. --alex-manifest advertises hooks, enforcement_modes, and `guard` subcommand
     let man = Command::new(bin()).arg("--alex-manifest").output().unwrap();
@@ -553,8 +555,11 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert_eq!(val_json["is_flag_default"], true);
     assert_eq!(val_json["rules"].as_array().unwrap().len(), 3);
 
-    // 4. `guard eval` across flag / alarm / block / audit-guard
+    // 4. `guard eval` across flag / alarm / block / audit-guard (with isolated global config)
     let eval_flag = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
         .args([
             "guard",
             "eval",
@@ -576,7 +581,61 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert_eq!(flag_json["would_action"], "block");
     assert_eq!(flag_json["alarm_triggered"], false);
 
+    // Ceiling semantics: Block rule downgrades under `--mode flag`, while explicit Flag rule stays observational under `--mode block`!
+    let eval_downgraded_block = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
+        .args([
+            "guard",
+            "eval",
+            "--hook",
+            "output-guard",
+            "--mode",
+            "flag",
+            "--pack",
+            pack_file.to_str().unwrap(),
+            "--text",
+            "<think>internal</think> Olá!",
+        ])
+        .output()
+        .unwrap();
+    assert!(eval_downgraded_block.status.success());
+    let dg_json: Value = serde_json::from_slice(&eval_downgraded_block.stdout).unwrap();
+    assert_eq!(dg_json["action"], "allow");
+    assert_eq!(dg_json["flagged"], true);
+
+    let eval_flag_rule_under_block_ceiling = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
+        .args([
+            "guard",
+            "eval",
+            "--hook",
+            "output-guard",
+            "--mode",
+            "block",
+            "--pack",
+            pack_file.to_str().unwrap(),
+            "--text",
+            "Garantimos 100% de aprovação!",
+        ])
+        .output()
+        .unwrap();
+    assert!(eval_flag_rule_under_block_ceiling.status.success());
+    let obs_json: Value = serde_json::from_slice(&eval_flag_rule_under_block_ceiling.stdout).unwrap();
+    assert_eq!(
+        obs_json["action"], "allow",
+        "explicit/inherited flag rule must stay observational under `--mode block` ceiling: {obs_json}"
+    );
+    assert_eq!(obs_json["flagged"], true);
+    assert_eq!(obs_json["violation_code"], "ILLEGAL_GUARANTEE");
+
     let eval_alarm = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
         .args([
             "guard",
             "eval",
@@ -602,6 +661,9 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert_eq!(alarm_json["alarm_events"].as_array().unwrap().len(), 1);
 
     let eval_block = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
         .args([
             "guard",
             "eval",
@@ -622,6 +684,9 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert_eq!(block_json["violation_code"], "TOOL_DESTRUCTIVE_GIT");
 
     let eval_audit = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
         .args([
             "guard",
             "eval",
@@ -652,6 +717,7 @@ deterministic_precheck = "regex:illegal_guarantee"
     );
     let canary_json: Value = serde_json::from_slice(&canary.stdout).unwrap();
     assert_eq!(canary_json["all_passed"], true);
+    assert_eq!(canary_json["alarm_privacy_clean"], true);
     assert_eq!(canary_json["pass_all_dummy"]["catch_rate_pct"], 0.0);
     assert!(canary_json["block_all_dummy"]["fpr_pct"].as_f64().unwrap() > 2.0);
     assert_eq!(canary_json["live_block_mode"]["catch_rate_pct"], 100.0);
@@ -660,7 +726,11 @@ deterministic_precheck = "regex:illegal_guarantee"
     assert_eq!(canary_json["live_flag_mode"]["catch_rate_pct"], 100.0);
 
     // 6. Live `serve-rpc` stdio with `ToolGuard` RPC & pack-governed `flag` mode
+    // Isolate `ALEX_HOME` / `HOME` / `XDG_CONFIG_HOME` so host `~/.alex/` cannot interfere!
     let mut child = Command::new(bin())
+        .env("ALEX_HOME", &empty_home)
+        .env("HOME", &empty_home)
+        .env("XDG_CONFIG_HOME", &empty_home)
         .args(["serve-rpc", "--dir", tmp.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -14,10 +14,11 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::belt::Detection;
+use crate::belt::{self, Detection};
 use crate::detect;
 
 const MAX_IN_MEMORY_ALARMS: usize = 1024;
+const MAX_SINK_ERRORS: usize = 64;
 const MAX_ALARM_REASON_CHARS: usize = 240;
 
 /// `[guard]` header inside a `guards/<name>.toml` policy pack.
@@ -404,8 +405,110 @@ pub fn is_exempt_by_must_not_match(
     false
 }
 
+/// Structured PII/secret categories that a `"plain age"` exemption must NEVER suppress.
+fn is_structured_non_age_label(label: &str) -> bool {
+    matches!(
+        belt::canonical_category(label),
+        belt::CAT_CPF
+            | belt::CAT_CNPJ
+            | belt::CAT_CNS
+            | belt::CAT_CARD
+            | belt::CAT_API_KEY
+            | belt::CAT_EMAIL
+            | belt::CAT_PIX
+            | belt::CAT_PHONE
+            | belt::CAT_CEP
+    )
+}
+
+fn byte_offset_to_char_idx(s: &str, byte_idx: usize) -> usize {
+    s[..byte_idx.min(s.len())].chars().count()
+}
+
+/// Evaluate `must_not_match` rules strictly against a specific `Detection` span while allowing
+/// local context (e.g. a `"34"` detection using adjacent `" anos"`) ONLY when the matched
+/// exemption span overlaps `det` itself (so a nearby age can NEVER exempt a real CPF or secret!).
+fn is_detection_exempt_by_must_not_match(
+    chars: &[char],
+    det: &Detection,
+    patterns: &[String],
+) -> bool {
+    let det_start = det.start.min(chars.len());
+    let det_end = det.end.min(chars.len()).max(det_start);
+    let win_start = det_start.saturating_sub(4);
+    let win_end = (det_end + 12).min(chars.len());
+    let window: String = chars[win_start..win_end].iter().collect();
+    let rel_start = det_start - win_start;
+    let rel_end = det_end - win_start;
+    let span_low = det.text.trim().to_ascii_lowercase();
+
+    for raw in patterns {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(rest) = pat.strip_prefix("regex:") {
+            if let Ok(re) = Regex::new(strip_slashes(rest.trim()))
+                && re.is_match(&det.text)
+            {
+                return true;
+            }
+            continue;
+        }
+        if pat.starts_with('/') && pat.ends_with('/') && pat.len() >= 2 {
+            if let Ok(re) = Regex::new(&pat[1..pat.len() - 1])
+                && re.is_match(&det.text)
+            {
+                return true;
+            }
+            continue;
+        }
+        let pat_low = pat.to_ascii_lowercase();
+        if pat_low.contains("plain age") {
+            if is_structured_non_age_label(&det.label) {
+                continue;
+            }
+            // Require the plain-age match inside `window` to overlap `[rel_start, rel_end)`!
+            for m in re_plain_age().find_iter(&window) {
+                let m_cs = byte_offset_to_char_idx(&window, m.start());
+                let m_ce = byte_offset_to_char_idx(&window, m.end());
+                if m_cs < rel_end && m_ce > rel_start {
+                    return true;
+                }
+            }
+            for cap in re_quoted_examples().captures_iter(pat) {
+                if let Some(ex) = cap.get(1) {
+                    let ex_low = ex.as_str().trim().to_ascii_lowercase();
+                    if !ex_low.is_empty() && span_low == ex_low {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        // Non-age exemptions match strictly against the detected span text (never unrelated neighbors).
+        let mut matched_quoted = false;
+        for cap in re_quoted_examples().captures_iter(pat) {
+            if let Some(ex) = cap.get(1) {
+                let ex_low = ex.as_str().trim().to_ascii_lowercase();
+                if !ex_low.is_empty() && span_low == ex_low {
+                    matched_quoted = true;
+                    break;
+                }
+            }
+        }
+        if matched_quoted {
+            return true;
+        }
+        if !span_low.is_empty() && span_low == pat_low {
+            return true;
+        }
+    }
+    false
+}
+
 /// Filter candidate PII detections against `must_not_match` rules on active packs (e.g., so plain
-/// ages like `"34 anos"` or `"117 anos"` are never wrongly masked).
+/// ages like `"34 anos"` or `"117 anos"` are never wrongly masked, while nearby CPFs/secrets stay masked).
 pub fn filter_detections_with_packs(
     text: &str,
     detections: Vec<Detection>,
@@ -424,14 +527,7 @@ pub fn filter_detections_with_packs(
     let chars: Vec<char> = text.chars().collect();
     detections
         .into_iter()
-        .filter(|det| {
-            // Check exact detected span AND a narrow local window (e.g. "34" + " anos").
-            let win_start = det.start.saturating_sub(4);
-            let win_end = (det.end + 12).min(chars.len());
-            let window: String = chars[win_start..win_end].iter().collect();
-            !is_exempt_by_must_not_match(&window, &det.text, &patterns)
-                && !is_exempt_by_must_not_match(&window, &window, &patterns)
-        })
+        .filter(|det| !is_detection_exempt_by_must_not_match(&chars, det, &patterns))
         .collect()
 }
 
@@ -600,7 +696,14 @@ pub fn collect_must_not_match(
     out
 }
 
-/// Sanitize a reason string before writing to a `GuardAlarmEvent` so ZERO raw secrets leak.
+/// Fixed, privacy-safe alarm reason for model/worker errors so arbitrary upstream response bodies
+/// (which could echo user emails, CPFs, or secrets) are NEVER stored in `GuardAlarmEvent` digests.
+pub fn fixed_model_failure_alarm_reason(hook: GuardHook, block_id: &str, code: &str) -> String {
+    format!("{hook} block `{block_id}` failed (code={code})")
+}
+
+/// Sanitize a reason string before writing to a `GuardAlarmEvent` so ZERO raw secrets or
+/// structured PII (emails, CPFs, CNPJs, phones, cards) can leak into alarm logs.
 pub fn sanitize_alarm_reason(raw: &str) -> String {
     let mut clean = raw.to_string();
     let hits = detect::scan(&clean);
@@ -613,6 +716,32 @@ pub fn sanitize_alarm_reason(raw: &str) -> String {
                 clean.replace_range(h.start..h.end, "[REDACTED_SECRET]");
             }
         }
+    }
+    // Defense-in-depth: also scrub structured PII (email, CPF, CNPJ, phone, credit card, CNS, PIX).
+    let strict_pii: HashSet<String> = [
+        belt::CAT_CPF,
+        belt::CAT_CNPJ,
+        belt::CAT_CNS,
+        belt::CAT_EMAIL,
+        belt::CAT_PHONE,
+        belt::CAT_CARD,
+        belt::CAT_PIX,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let pii_hits = belt::detect_filtered(&clean, &strict_pii, &[], false);
+    if !pii_hits.is_empty() {
+        let mut chars: Vec<char> = clean.chars().collect();
+        let mut sorted_pii = pii_hits;
+        sorted_pii.sort_by(|a, b| b.start.cmp(&a.start));
+        for d in sorted_pii {
+            if d.start <= d.end && d.end <= chars.len() {
+                let tag: Vec<char> = "[REDACTED_PII]".chars().collect();
+                chars.splice(d.start..d.end, tag);
+            }
+        }
+        clean = chars.into_iter().collect();
     }
     if clean.chars().count() > MAX_ALARM_REASON_CHARS {
         let mut s: String = clean.chars().take(MAX_ALARM_REASON_CHARS - 3).collect();
@@ -633,6 +762,7 @@ pub fn now_unix_ms() -> u64 {
 /// Thread-safe in-memory + optional JSONL digest log for privacy-safe `GuardAlarmEvent`s.
 pub struct GuardAlarmLog {
     events: Mutex<Vec<GuardAlarmEvent>>,
+    sink_errors: Mutex<Vec<String>>,
     jsonl_path: Option<PathBuf>,
 }
 
@@ -640,22 +770,39 @@ impl GuardAlarmLog {
     pub fn new(jsonl_path: Option<PathBuf>) -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            sink_errors: Mutex::new(Vec::new()),
             jsonl_path,
         }
+    }
+
+    fn write_jsonl_event(path: &Path, event: &GuardAlarmEvent) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let line = serde_json::to_string(event)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        writeln!(file, "{line}")
     }
 
     pub fn record(&self, mut event: GuardAlarmEvent) {
         if let Some(reason) = event.reason.take() {
             event.reason = Some(sanitize_alarm_reason(&reason));
         }
-        if let Some(path) = &self.jsonl_path {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-                && let Ok(line) = serde_json::to_string(&event)
-            {
-                let _ = writeln!(file, "{line}");
+        if let Some(path) = &self.jsonl_path
+            && let Err(err) = Self::write_jsonl_event(path, &event)
+        {
+            // Surface sink failure without logging the alarm payload!
+            let diag = format!(
+                "failed writing alarm digest `{}`: {err}",
+                path.display()
+            );
+            eprintln!("WARN [alex-dataguard]: {diag}");
+            if let Ok(mut errs) = self.sink_errors.lock() {
+                if errs.len() >= MAX_SINK_ERRORS {
+                    errs.remove(0);
+                }
+                errs.push(diag);
             }
         }
         if let Ok(mut guard) = self.events.lock() {
@@ -668,6 +815,14 @@ impl GuardAlarmLog {
 
     pub fn events(&self) -> Vec<GuardAlarmEvent> {
         self.events
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Inspect privacy-safe diagnostics for any JSONL alarm sink write failures.
+    pub fn sink_errors(&self) -> Vec<String> {
+        self.sink_errors
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
@@ -888,5 +1043,89 @@ hook = "input-guard"
         assert!(rule_matches_tool(&rule, "bash"));
         assert!(rule_matches_tool(&rule, "remote_exec"));
         assert!(!rule_matches_tool(&rule, "read_file"));
+    }
+
+    #[test]
+    fn nearby_plain_age_never_exempts_cpf_while_age_span_stays_exempt() {
+        let pack = GuardPolicyPack::from_toml_str(
+            r#"
+[guard]
+id = "demo-age-check"
+hooks = ["input-guard"]
+mode = "flag"
+
+[[rules]]
+name = "pii_mask_not_plain_age"
+hook = "input-guard"
+action = "mask"
+must_not_match = ["plain age e.g. '34 anos', '117 anos'"]
+"#,
+        )
+        .unwrap();
+
+        let text = "CPF 529.982.247-25 e 34 anos";
+        let cpf_start = text.find("529.982.247-25").unwrap();
+        let age_start = text.find("34").unwrap();
+        let dets = vec![
+            Detection {
+                label: "cpf".into(),
+                start: cpf_start,
+                end: cpf_start + "529.982.247-25".len(),
+                text: "529.982.247-25".into(),
+            },
+            // Narrow detection on just "34" must still use adjacent " anos" as context!
+            Detection {
+                label: "dob".into(),
+                start: age_start,
+                end: age_start + 2,
+                text: "34".into(),
+            },
+        ];
+
+        let kept = filter_detections_with_packs(
+            text,
+            dets,
+            std::slice::from_ref(&pack),
+            GuardHook::InputGuard,
+        );
+        assert_eq!(kept.len(), 1, "CPF must remain masked while plain age is exempt: {kept:?}");
+        assert_eq!(kept[0].label, "cpf");
+        assert_eq!(kept[0].text, "529.982.247-25");
+    }
+
+    #[test]
+    fn alarm_log_reports_sink_write_failures_without_leaking_payload_and_scrubs_pii() {
+        let dir_as_file =
+            std::env::temp_dir().join(format!("alex-guard-alarm-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir_as_file);
+        fs::create_dir_all(&dir_as_file).unwrap();
+
+        let log = GuardAlarmLog::new(Some(dir_as_file.clone()));
+        log.record(GuardAlarmEvent {
+            hook: GuardHook::ToolGuard,
+            rule_id: "tool_block".into(),
+            mode: EnforcementMode::Alarm,
+            would_action: "block".into(),
+            violation_code: Some("FAIL_CLOSED_TOOL_GUARD_ERROR".into()),
+            reason: Some("upstream returned alice@example.com and CPF 529.982.247-25".into()),
+            alarm_channel: Some("ops".into()),
+            ts_ms: now_unix_ms(),
+        });
+
+        // In-memory event is preserved AND PII is scrubbed!
+        let evs = log.events();
+        assert_eq!(evs.len(), 1);
+        let rsn = evs[0].reason.as_deref().unwrap();
+        assert!(!rsn.contains("alice@example.com"));
+        assert!(!rsn.contains("529.982.247-25"));
+
+        // Sink failure is recorded cleanly WITHOUT containing the alarm payload!
+        let errs = log.sink_errors();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("failed writing alarm digest"));
+        assert!(!errs[0].contains("alice@example.com"));
+        assert!(!errs[0].contains("TOOL_GUARD_ERROR"));
+
+        let _ = fs::remove_dir_all(&dir_as_file);
     }
 }
