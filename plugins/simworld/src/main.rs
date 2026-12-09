@@ -95,9 +95,11 @@ fn print_help() {
            alex-simworld evolution init-gen --state-dir DIR --gen-id gen-NNNN --repo-commit SHA --alex-bin FILE\n                                   \
                                             [--parent-gen gen-NNNN] [--dataguard-bin FILE] [--workflow-bin FILE]\n                                   \
                                             [--simworld-bin FILE] [--expert-cartridge FILE] [--ple-ngram-patch FILE]\n                                   \
-                                            [--system1 ALIAS=PATH_OR_SHA ...] [--replay-report FILE]\n  \
+                                            [--system1 ALIAS=PATH_OR_SHA ...] [--replay-report FILE]\n                                   \
+                                            [--business-metrics FILE]\n  \
            alex-simworld evolution promote --state-dir DIR --to-gen gen-NNNN [--by operator|tier0_auto|tier1_approved]\n                                  \
-                                           [--canary-pct 100] [--lease-ttl-s 300] [--bench-receipt sha256:...]\n  \
+                                           [--canary-pct 100] [--lease-ttl-s 300] [--bench-receipt sha256:...]\n                                  \
+                                           [--require-business-ratchet]\n  \
            alex-simworld evolution verify --state-dir DIR",
         env!("CARGO_PKG_VERSION")
     );
@@ -440,6 +442,7 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
             let mut ple_ngram_patch: Option<PathBuf> = None;
             let mut system1_models = BTreeMap::new();
             let mut replay_report: Option<PathBuf> = None;
+            let mut business_metrics: Option<PathBuf> = None;
 
             let mut i = 1;
             while i < args.len() {
@@ -496,6 +499,10 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                         i += 1;
                         replay_report = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--replay-report needs a path"))?));
                     }
+                    "--business-metrics" => {
+                        i += 1;
+                        business_metrics = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--business-metrics needs a path"))?));
+                    }
                     other => bail!("unknown flag `{other}`"),
                 }
                 i += 1;
@@ -514,6 +521,7 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                 ple_ngram_patch: ple_ngram_patch.as_deref(),
                 system1_models: &system1_models,
                 replay_report: replay_report.as_deref(),
+                business_metrics: business_metrics.as_deref(),
             })?;
             println!(
                 "{}",
@@ -531,6 +539,7 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
             let mut canary_pct: u8 = 100;
             let mut lease_ttl_s: u64 = 300;
             let mut bench_receipt: Option<String> = None;
+            let mut require_business_ratchet = false;
 
             let mut i = 1;
             while i < args.len() {
@@ -572,6 +581,9 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                             args.get(i).ok_or_else(|| anyhow!("--bench-receipt needs sha256:..."))?.clone(),
                         );
                     }
+                    "--require-business-ratchet" => {
+                        require_business_ratchet = true;
+                    }
                     other => bail!("unknown flag `{other}`"),
                 }
                 i += 1;
@@ -584,6 +596,7 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                 canary_pct,
                 lease_ttl_s,
                 bench_receipt,
+                require_business_ratchet,
             )?;
             println!(
                 "{}",

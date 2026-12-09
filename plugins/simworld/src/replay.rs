@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use alex_protocol::evolution::{
-    DoctorBundle, EVOLUTION_ACTIVE_SCHEMA_V1, EVOLUTION_GEN_SCHEMA_V1,
+    BusinessMetricsRatchet, DoctorBundle, EVOLUTION_ACTIVE_SCHEMA_V1, EVOLUTION_GEN_SCHEMA_V1,
     EVOLUTION_TRANSITION_SCHEMA_V1, EvolutionActive, EvolutionGeneration, EvolutionTransition,
     FailureTaxonomyCode, GenerationArtifacts, HealthzReport, PromotedBy, ShadowProof,
     TransitionState, is_valid_gen_id, is_valid_sha256_ref,
@@ -451,6 +451,7 @@ fn compute_shadow_proof(
         compliance_regressions,
         anchor_canary_drop_pp,
         kv_hit_rate,
+        business_metrics: None,
     }
 }
 
@@ -573,6 +574,7 @@ pub struct InitGenArgs<'a> {
     pub ple_ngram_patch: Option<&'a Path>,
     pub system1_models: &'a BTreeMap<String, String>,
     pub replay_report: Option<&'a Path>,
+    pub business_metrics: Option<&'a Path>,
 }
 
 /// Write an immutable `gen-NNNN.json` (`alex.evolution.gen.v1`) and return `(path, gen_sha256)`.
@@ -589,7 +591,7 @@ pub fn evolution_init_gen(args: InitGenArgs<'_>) -> Result<(std::path::PathBuf, 
         );
     }
 
-    let shadow_proof = if let Some(rep_path) = args.replay_report {
+    let mut shadow_proof = if let Some(rep_path) = args.replay_report {
         let raw = fs::read_to_string(rep_path)
             .with_context(|| format!("failed reading replay report `{}`", rep_path.display()))?;
         let rep: ShadowReplayReport = serde_json::from_str(&raw)
@@ -602,8 +604,25 @@ pub fn evolution_init_gen(args: InitGenArgs<'_>) -> Result<(std::path::PathBuf, 
             compliance_regressions: 0,
             anchor_canary_drop_pp: 0.0,
             kv_hit_rate: 0.99,
+            business_metrics: None,
         }
     };
+
+    if let Some(bm_path) = args.business_metrics {
+        let bm_bytes = fs::read(bm_path).with_context(|| {
+            format!("failed reading business metrics `{}`", bm_path.display())
+        })?;
+        let mut bm: BusinessMetricsRatchet = serde_json::from_slice(&bm_bytes).with_context(|| {
+            format!("failed parsing business metrics `{}`", bm_path.display())
+        })?;
+        if bm.bench_receipt_sha256.is_none() {
+            bm.bench_receipt_sha256 = Some(sha256_bytes_ref(&bm_bytes));
+        }
+        if let Err(errs) = bm.validate() {
+            bail!("invalid business metrics `{}`: {}", bm_path.display(), errs.join("; "));
+        }
+        shadow_proof.business_metrics = Some(bm);
+    }
 
     let mut sys1 = BTreeMap::new();
     for (alias, val) in args.system1_models {
@@ -645,7 +664,8 @@ pub fn evolution_init_gen(args: InitGenArgs<'_>) -> Result<(std::path::PathBuf, 
 }
 
 /// Atomically promote an existing verified `gen-NNNN.json` by writing `transition.json` (with
-/// lease TTL & `bench_receipt_sha256` rule enforcement) and atomically swapping `active.json`.
+/// lease TTL, `bench_receipt_sha256`, and business-funnel non-regression ratchet enforcement)
+/// and atomically swapping `active.json`.
 pub fn evolution_promote(
     state_dir: &Path,
     to_gen: &str,
@@ -653,6 +673,7 @@ pub fn evolution_promote(
     canary_pct: u8,
     lease_ttl_secs: u64,
     bench_receipt_sha256: Option<String>,
+    require_business_ratchet: bool,
 ) -> Result<(EvolutionActive, EvolutionTransition)> {
     let evo_dir = state_dir.join("evolution");
     let gen_path = evo_dir.join(format!("{to_gen}.json"));
@@ -670,6 +691,23 @@ pub fn evolution_promote(
             gen_bundle.shadow_proof.compliance_regressions
         );
     }
+    let effective_bench_receipt = match &gen_bundle.shadow_proof.business_metrics {
+        Some(bm) => {
+            if let Err(reasons) = bm.check_non_regression() {
+                bail!(
+                    "cannot promote `{to_gen}`: business-metrics non-regression ratchet failed: {}",
+                    reasons.join("; ")
+                );
+            }
+            bench_receipt_sha256.or_else(|| bm.bench_receipt_sha256.clone())
+        }
+        None if require_business_ratchet => {
+            bail!(
+                "cannot promote `{to_gen}`: --require-business-ratchet is set but shadow_proof.business_metrics is missing"
+            );
+        }
+        None => bench_receipt_sha256,
+    };
 
     let active_path = evo_dir.join("active.json");
     let prev_gen = if active_path.is_file() {
@@ -696,7 +734,7 @@ pub fn evolution_promote(
         started_at: now.clone(),
         expires_at,
         promoted_by,
-        bench_receipt_sha256,
+        bench_receipt_sha256: effective_bench_receipt,
         failure_code: FailureTaxonomyCode::None,
     };
     if let Err(errs) = transition.validate() {

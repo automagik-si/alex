@@ -739,3 +739,221 @@ fn external_rpc_world_model_proxy_forwards_five_methods_and_enforces_local_oracl
     assert!(child.wait().unwrap().success());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
+    let root = temp_dir("biz-ratchet");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let fake_bin = root.join("alex");
+    fs::write(&fake_bin, b"fake-alex-binary").unwrap();
+
+    // 1. Legacy gen without business_metrics: allowed normally, rejected under --require-business-ratchet.
+    let init_legacy = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0001",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_legacy.status.success(),
+        "init-gen legacy failed: {}",
+        String::from_utf8_lossy(&init_legacy.stderr)
+    );
+
+    let promote_req_fail = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0001",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !promote_req_fail.status.success(),
+        "promote with --require-business-ratchet must fail when business_metrics is absent"
+    );
+
+    // 2. Regressed business_metrics (no_sell_regression=false, conversion drop) MUST block promote!
+    let bad_bm_path = root.join("bad_business_metrics.json");
+    fs::write(
+        &bad_bm_path,
+        serde_json::to_string_pretty(&json!({
+            "conversion_delta_pp": -1.2,
+            "no_sell_regression": false,
+            "funnel_metrics": {
+                "conversion_rate": { "baseline": 0.150, "candidate": 0.138, "direction": "higher_is_better", "max_regression": 0.0 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let init_bad = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0002",
+            "--parent-gen",
+            "gen-0001",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+            "--business-metrics",
+            bad_bm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_bad.status.success(),
+        "init-gen should record honest regressed bundle for audit: {}",
+        String::from_utf8_lossy(&init_bad.stderr)
+    );
+
+    let promote_bad = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0002",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !promote_bad.status.success(),
+        "promote must fail closed when business_metrics regressed"
+    );
+    let stderr_bad = String::from_utf8_lossy(&promote_bad.stderr);
+    assert!(
+        stderr_bad.contains("business-metrics non-regression ratchet failed"),
+        "unexpected stderr: {stderr_bad}"
+    );
+
+    // 3. Dishonest business_metrics (no_sell_regression=true while quote_rate dropped) rejected at init-gen!
+    let dishonest_bm_path = root.join("dishonest_bm.json");
+    fs::write(
+        &dishonest_bm_path,
+        serde_json::to_string_pretty(&json!({
+            "conversion_delta_pp": 0.5,
+            "no_sell_regression": true,
+            "funnel_metrics": {
+                "quote_rate": { "baseline": 0.42, "candidate": 0.39, "direction": "higher_is_better", "max_regression": 0.0 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let init_dishonest = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0003",
+            "--parent-gen",
+            "gen-0001",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+            "--business-metrics",
+            dishonest_bm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !init_dishonest.status.success(),
+        "dishonest no_sell_regression=true with regressed metric must be rejected"
+    );
+
+    // 4. Clean non-regressing business_metrics promotes cleanly under --by tier0_auto --require-business-ratchet
+    //    and auto-binds bench_receipt_sha256 from the metrics file!
+    let good_bm_path = root.join("good_business_metrics.json");
+    fs::write(
+        &good_bm_path,
+        serde_json::to_string_pretty(&json!({
+            "conversion_delta_pp": 2.4,
+            "no_sell_regression": true,
+            "funnel_metrics": {
+                "conversion_rate": { "baseline": 0.142, "candidate": 0.166, "direction": "higher_is_better", "max_regression": 0.0 },
+                "quote_rate":      { "baseline": 0.410, "candidate": 0.435, "direction": "higher_is_better", "max_regression": 0.0 },
+                "p95_latency_ms":  { "baseline": 1600.0, "candidate": 1370.0, "direction": "lower_is_better", "max_regression": 50.0 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let init_good = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "init-gen",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--gen-id",
+            "gen-0004",
+            "--parent-gen",
+            "gen-0001",
+            "--repo-commit",
+            "3463e4f",
+            "--alex-bin",
+            fake_bin.to_str().unwrap(),
+            "--business-metrics",
+            good_bm_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_good.status.success(),
+        "init-gen good failed: {}",
+        String::from_utf8_lossy(&init_good.stderr)
+    );
+
+    let promote_good = Command::new(simworld_bin())
+        .args([
+            "evolution",
+            "promote",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--to-gen",
+            "gen-0004",
+            "--by",
+            "tier0_auto",
+            "--require-business-ratchet",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        promote_good.status.success(),
+        "promote good failed: {}",
+        String::from_utf8_lossy(&promote_good.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&promote_good.stdout).unwrap();
+    assert_eq!(out["active"]["gen_id"], "gen-0004");
+    assert!(
+        out["transition"]["bench_receipt_sha256"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("sha256:")),
+        "transition must inherit bench_receipt_sha256 from business_metrics"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
