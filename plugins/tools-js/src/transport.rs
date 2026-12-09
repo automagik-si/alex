@@ -252,9 +252,12 @@ fn expand_secret_placeholders(
             );
         }
         let secret_val = resolver.resolve(secret_name)?;
-        if secret_val.len() >= 6 {
-            collected.push(secret_val.clone());
+        if secret_val.len() < 4 {
+            bail!(
+                "refusing to inject secret `{secret_name}` shorter than 4 bytes (unsafe to scrub)"
+            );
         }
+        collected.push(secret_val.clone());
         out.push_str(&secret_val);
         rest = &after[end + 2..];
     }
@@ -270,6 +273,33 @@ pub fn scrub_secrets(mut text: String, secrets: &[String]) -> String {
         }
     }
     text
+}
+
+/// Recursively scrub decoded JSON keys and string values so JSON-escaped (`\uXXXX`) upstream
+/// reflections cannot smuggle a resolved secret back into QuickJS via `response.json`.
+pub fn scrub_json_secrets(val: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            *s = scrub_secrets(std::mem::take(s), secrets);
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                scrub_json_secrets(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut v) in old {
+                let clean_k = scrub_secrets(k, secrets);
+                scrub_json_secrets(&mut v, secrets);
+                map.insert(clean_k, v);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<HttpResponseData>> + Send + 'a>>;
@@ -336,24 +366,28 @@ impl HttpTransport for LiveHttpTransport {
                 builder = builder.body(body);
             }
 
-            let resp = builder.send().await.map_err(|e| {
+            let mut resp = builder.send().await.map_err(|e| {
                 let clean = scrub_secrets(format!("{e}"), &prep.secret_values_for_scrub);
                 anyhow!("HTTP transport error: {clean}")
             })?;
             let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
                 let clean = scrub_secrets(format!("{e}"), &prep.secret_values_for_scrub);
                 anyhow!("reading HTTP response body failed: {clean}")
-            })?;
-            if bytes.len() > MAX_RESPONSE_BODY_BYTES {
-                bail!(
-                    "HTTP response exceeded {} bytes cap",
-                    MAX_RESPONSE_BODY_BYTES
-                );
+            })? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+                    bail!(
+                        "HTTP response exceeded {} bytes cap",
+                        MAX_RESPONSE_BODY_BYTES
+                    );
+                }
+                bytes.extend_from_slice(&chunk);
             }
             let raw_text = String::from_utf8_lossy(&bytes).to_string();
             let clean_text = scrub_secrets(raw_text, &prep.secret_values_for_scrub);
-            let json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            let mut json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            scrub_json_secrets(&mut json, &prep.secret_values_for_scrub);
             Ok(HttpResponseData {
                 ok: (200..300).contains(&status),
                 status,
@@ -414,7 +448,8 @@ impl HttpTransport for FixtureTransport {
                 String::new()
             };
             let clean_text = scrub_secrets(raw_text, &prep.secret_values_for_scrub);
-            let json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            let mut json = serde_json::from_str::<Value>(&clean_text).unwrap_or(Value::Null);
+            scrub_json_secrets(&mut json, &prep.secret_values_for_scrub);
             Ok(HttpResponseData {
                 ok: (200..300).contains(&fx.status),
                 status: fx.status,

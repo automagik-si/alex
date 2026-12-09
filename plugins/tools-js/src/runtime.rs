@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rquickjs::function::{Async, Func};
@@ -122,10 +122,14 @@ pub async fn execute_tool_js(
     let runnable = tool.runnable_body.clone();
     let meta_cloned = tool.meta.clone();
 
+    let deadline = Instant::now() + timeout;
     let exec_fut = async move {
         let rt = AsyncRuntime::new().context("initializing QuickJS-NG AsyncRuntime")?;
         rt.set_memory_limit(JS_MEMORY_LIMIT_BYTES).await;
         rt.set_max_stack_size(JS_STACK_LIMIT_BYTES).await;
+        // Enforce deadline INSIDE QuickJS so synchronous `while (true) {}` loops abort promptly!
+        rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
+            .await;
         let ctx = AsyncContext::full(&rt)
             .await
             .context("initializing QuickJS-NG AsyncContext")?;
@@ -342,18 +346,29 @@ impl ToolRegistry {
         };
 
         let mut next_tools = BTreeMap::new();
-        if tools_dir.is_dir() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&tools_dir)
-                .with_context(|| format!("reading {}", tools_dir.display()))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-                })
-                .collect();
-            entries.sort();
+        match fs::metadata(&tools_dir) {
+            Ok(md) if md.is_dir() => {
+                let mut entries: Vec<PathBuf> = Vec::new();
+                for entry_res in fs::read_dir(&tools_dir)
+                    .with_context(|| format!("reading {}", tools_dir.display()))?
+                {
+                    let entry = entry_res
+                        .with_context(|| format!("iterating {}", tools_dir.display()))?;
+                    let path = entry.path();
+                    let ft = entry
+                        .file_type()
+                        .with_context(|| format!("stat {}", path.display()))?;
+                    if ft.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+                    {
+                        entries.push(path);
+                    }
+                }
+                entries.sort();
 
-            for path in entries {
+                for path in entries {
                 let file_name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -421,6 +436,10 @@ impl ToolRegistry {
 
                 next_tools.insert(parsed.meta.name.clone(), parsed);
             }
+            }
+            Ok(_) => bail!("{} exists but is not a directory", tools_dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("accessing {}", tools_dir.display())),
         }
 
         let mut added_or_updated = Vec::new();

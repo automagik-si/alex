@@ -630,19 +630,19 @@ pub fn locate_export_const_literal(
             }
             continue;
         }
-        if source[i..].starts_with("export") {
+        if bytes[i..].starts_with(b"export") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let after_export = i + 6;
             let next_ok = after_export < n && bytes[after_export].is_ascii_whitespace();
             if prev_ok && next_ok {
                 let stmt_start = i;
                 let mut p = skip_ws(bytes, after_export);
-                if source[p..].starts_with("const")
+                if bytes[p..].starts_with(b"const")
                     && p + 5 < n
                     && bytes[p + 5].is_ascii_whitespace()
                 {
                     p = skip_ws(bytes, p + 5);
-                    if source[p..].starts_with(ident) {
+                    if bytes[p..].starts_with(ident.as_bytes()) {
                         let after_ident = p + ident.len();
                         let ident_end_ok = after_ident < n
                             && !(bytes[after_ident].is_ascii_alphanumeric()
@@ -942,7 +942,7 @@ fn find_top_level_export_default(src: &str) -> Option<usize> {
             }
             continue;
         }
-        if src[i..].starts_with("export default") {
+        if bytes[i..].starts_with(b"export default") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let after = i + "export default".len();
             let next_ok = after < n && bytes[after].is_ascii_whitespace();

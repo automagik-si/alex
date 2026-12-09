@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use alex_plugin_creator::draft::{CREATOR_PLAYBOOK_MD, draft_tool_source};
-use alex_plugin_creator::verify::{VerifyOptions, verify_tool_path};
+use alex_plugin_creator::verify::{VerifyOptions, verify_tool_path, verify_tool_source};
 use alex_tools_js::contract::{
     AlexLockfile, LockedToolEntry, ToolAttestPayload, ToolAttestationRecord, parse_tool_source,
     render_tail_tool_disclosure,
@@ -331,9 +331,16 @@ async fn run_load(args: &[String]) -> Result<()> {
             .unwrap_or_else(|| PathBuf::from("."))
     });
 
-    // 1. Run all 5 offline shadow verification gates fail-closed.
-    let report = verify_tool_path(
-        &path,
+    // 1. Snapshot exact source bytes ONCE before verification so TOCTOU edits cannot bypass gates.
+    let source = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid tool filename {}", path.display()))?;
+    let rel_path = format!("tools/{fname}");
+    let report = verify_tool_source(
+        &rel_path,
+        &source,
         &VerifyOptions {
             tenant: None,
             service: None,
@@ -349,7 +356,6 @@ async fn run_load(args: &[String]) -> Result<()> {
         );
     }
 
-    let source = fs::read_to_string(&path)?;
     let parsed = parse_tool_source(&report.tool_path, &source)?;
 
     // 2. Enforce capability-based Arca Passkey attestation for write or unscrubbed PII tools.

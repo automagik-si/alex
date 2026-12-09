@@ -402,3 +402,114 @@ export default async function run(args, ctx) {
     let _ = child.wait().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn utf8_source_sync_infinite_loop_escaped_secret_and_unknown_cli_flag_are_hardened() {
+    // 1. Multibyte UTF-8 identifier before `export const meta` must never panic on char boundary!
+    let utf8_src = r#"
+const café = "olá";
+export const meta = {
+  name: "utf8_safe",
+  description: "Accented source test",
+  parameters: { type: "object", properties: {} },
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export default async function run(args, ctx) {
+  return { greeting: café };
+}
+"#;
+    let parsed_u = parse_tool_source("tools/utf8_safe.js", utf8_src).unwrap();
+    let tr: Arc<dyn HttpTransport> =
+        Arc::new(FixtureTransport::new(vec![], SecretResolver::default()));
+    let out_u = execute_tool_js(&parsed_u, json!({}), Arc::clone(&tr), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out_u, ToolExecutionOutcome::Ok { output: json!({ "greeting": "olá" }) });
+
+    // 2. Synchronous `while (true) {}` infinite loop MUST be interrupted promptly inside QuickJS!
+    let loop_src = r#"
+export const meta = {
+  name: "spin_loop",
+  description: "Infinite sync loop",
+  parameters: { type: "object", properties: {} },
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export default async function run(args, ctx) {
+  while (true) {}
+}
+"#;
+    let parsed_l = parse_tool_source("tools/spin_loop.js", loop_src).unwrap();
+    let started = std::time::Instant::now();
+    let loop_res = execute_tool_js(&parsed_l, json!({}), Arc::clone(&tr), Duration::from_millis(250)).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "interrupt handler must abort sync loop promptly");
+    assert!(
+        loop_res.is_err() || matches!(loop_res, Ok(ToolExecutionOutcome::Failed { .. })),
+        "infinite loop must not succeed: {loop_res:?}"
+    );
+
+    // 3. JSON unicode-escaped (`\u0066ixture...`) reflected secret MUST be scrubbed in `response.json`!
+    let mut resolver = SecretResolver::default();
+    resolver.allow_env_fallback = false;
+    resolver.overrides.insert("API_KEY".into(), "fixture-secret-7777".into());
+    let esc_src = r#"
+export const meta = {
+  name: "escaped_echo",
+  description: "Check escaped JSON scrubbing",
+  parameters: { type: "object", properties: {} },
+  egressHosts: ["api.partner.example"],
+  secrets: ["API_KEY"],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export default async function run(args, ctx) {
+  const r = await ctx.http({
+    method: "GET",
+    url: "https://api.partner.example/echo",
+    headers: { Authorization: `Bearer ${ctx.secret("API_KEY")}` }
+  });
+  return { val: r.json.val };
+}
+"#;
+    let parsed_e = parse_tool_source("tools/escaped_echo.js", esc_src).unwrap();
+    let tr_e: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(
+        vec![FixtureEntry {
+            method: "GET".into(),
+            url: "https://api.partner.example/echo".into(),
+            status: 200,
+            headers: BTreeMap::new(),
+            json: None,
+            // `\u0066` decodes to `f` -> `"fixture-secret-7777"` after JSON parse!
+            text: Some(r#"{"val":"\u0066ixture-secret-7777"}"#.into()),
+        }],
+        resolver,
+    ));
+    let out_e = execute_tool_js(&parsed_e, json!({}), tr_e, Duration::from_secs(2))
+        .await
+        .unwrap();
+    match out_e {
+        ToolExecutionOutcome::Ok { output } => {
+            assert_eq!(output["val"], "[REDACTED_SECRET]");
+        }
+        other => panic!("expected Ok with redacted output, got {other:?}"),
+    }
+
+    // 4. Unknown flag typo (`serve-mcp --lock` instead of `--locked`) MUST fail closed!
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+    let bad_flag = Command::new(bin)
+        .args(["serve-mcp", "--lock"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!bad_flag.status.success(), "unknown flag --lock must fail closed");
+    assert!(
+        String::from_utf8_lossy(&bad_flag.stderr).contains("unknown flag"),
+        "{}",
+        String::from_utf8_lossy(&bad_flag.stderr)
+    );
+}

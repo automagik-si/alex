@@ -88,6 +88,9 @@ fn parse_common_flags(args: &[String]) -> Result<(PathBuf, bool, bool, Vec<Strin
             }
             "--locked" => locked = true,
             "--json" => json_out = true,
+            other if other.starts_with('-') => {
+                bail!("unknown flag `{other}` (expected: --dir | --locked | --json)")
+            }
             other => rest.push(other.to_string()),
         }
         i += 1;
@@ -96,7 +99,10 @@ fn parse_common_flags(args: &[String]) -> Result<(PathBuf, bool, bool, Vec<Strin
 }
 
 fn run_list(args: &[String]) -> Result<()> {
-    let (dir, locked, json_out, _) = parse_common_flags(args)?;
+    let (dir, locked, json_out, rest) = parse_common_flags(args)?;
+    if !rest.is_empty() {
+        bail!("unexpected positional arguments for `list`: {:?}", rest);
+    }
     let reg = ToolRegistry::load(&dir, locked)?;
     let items: Vec<Value> = reg
         .list()
@@ -162,7 +168,10 @@ fn run_schema(args: &[String]) -> Result<()> {
 }
 
 fn run_disclose(args: &[String]) -> Result<()> {
-    let (dir, locked, json_out, _) = parse_common_flags(args)?;
+    let (dir, locked, json_out, rest) = parse_common_flags(args)?;
+    if !rest.is_empty() {
+        bail!("unexpected positional arguments for `disclose`: {:?}", rest);
+    }
     let reg = ToolRegistry::load(&dir, locked)?;
     let metas: Vec<_> = reg.list().into_iter().map(|t| &t.meta).collect();
     let disclosure = render_tail_tool_disclosure(reg.generation(), &metas);
@@ -265,7 +274,10 @@ async fn run_call(args: &[String]) -> Result<()> {
 /// Static MCP JSON-RPC 2.0 stdio server (`initialize`, `tools/list`, `tools/call`).
 /// Block 0 `tools/list` ALWAYS returns the 4 static dispatcher tools — NEVER mutating on hot-load!
 async fn run_serve_mcp(args: &[String]) -> Result<()> {
-    let (dir, locked, _, _) = parse_common_flags(args)?;
+    let (dir, locked, _, rest) = parse_common_flags(args)?;
+    if !rest.is_empty() {
+        bail!("unexpected positional arguments for `serve-mcp`: {:?}", rest);
+    }
     let mut reg = ToolRegistry::load(&dir, locked)?;
     let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new(SecretResolver::default())?);
 

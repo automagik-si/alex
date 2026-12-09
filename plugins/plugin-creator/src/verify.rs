@@ -140,33 +140,45 @@ pub async fn verify_tool_source(
         },
     });
 
-    // Gate 3a: 4-fault CORE-008 chaos injection
-    let http_happy_example = parsed
+    // Gate 3a: 4-fault CORE-008 chaos injection across EVERY passing HTTP example
+    let http_happy_examples: Vec<&ToolExample> = parsed
         .examples
         .iter()
-        .find(|e| e.expect.ok && !e.fixtures.is_empty());
-    if let Some(ex) = http_happy_example {
+        .filter(|e| e.expect.ok && !e.fixtures.is_empty())
+        .collect();
+    let http_happy_example = http_happy_examples.first().copied();
+    if !http_happy_examples.is_empty() {
         let mut fault_failures = Vec::new();
-        for fault in Core008Fault::ALL {
-            let tr: Arc<dyn HttpTransport> =
-                Arc::new(FaultInjectingTransport::new(fault, offline_resolver.clone()));
-            match execute_tool_js(&parsed, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
-                Ok(ToolExecutionOutcome::Failed { code, .. }) => {
-                    if code.trim().is_empty() || code == "UNHANDLED_JS_EXCEPTION" {
+        let mut total_fault_cases = 0usize;
+        for ex in &http_happy_examples {
+            for fault in Core008Fault::ALL {
+                total_fault_cases += 1;
+                let tr: Arc<dyn HttpTransport> =
+                    Arc::new(FaultInjectingTransport::new(fault, offline_resolver.clone()));
+                match execute_tool_js(&parsed, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+                    Ok(ToolExecutionOutcome::Failed { code, .. }) => {
+                        if code.trim().is_empty() || code == "UNHANDLED_JS_EXCEPTION" {
+                            fault_failures.push(format!(
+                                "{}/{}: unhandled/empty error code `{code}`",
+                                ex.name,
+                                fault.label()
+                            ));
+                        }
+                    }
+                    Ok(ToolExecutionOutcome::Ok { output }) => {
                         fault_failures.push(format!(
-                            "{} caused unhandled/empty error code `{code}`",
+                            "{}/{}: silently succeeded instead of failing cleanly (output={output})",
+                            ex.name,
                             fault.label()
                         ));
                     }
-                }
-                Ok(ToolExecutionOutcome::Ok { output }) => {
-                    fault_failures.push(format!(
-                        "{} silently succeeded instead of failing cleanly (output={output})",
-                        fault.label()
-                    ));
-                }
-                Err(e) => {
-                    fault_failures.push(format!("{} runtime crash: {e:#}", fault.label()));
+                    Err(e) => {
+                        fault_failures.push(format!(
+                            "{}/{}: runtime crash: {e:#}",
+                            ex.name,
+                            fault.label()
+                        ));
+                    }
                 }
             }
         }
@@ -174,13 +186,17 @@ pub async fn verify_tool_source(
             gate: "core008_4fault_injection".into(),
             passed: fault_failures.is_empty(),
             detail: if fault_failures.is_empty() {
-                "4/4 CORE-008 faults handled cleanly with typed ctx.fail codes".into()
+                format!(
+                    "{total_fault_cases}/{total_fault_cases} CORE-008 fault cases across {} HTTP example(s) handled cleanly with typed ctx.fail codes",
+                    http_happy_examples.len()
+                )
             } else {
                 fault_failures.join(" | ")
             },
         });
 
         // Gate 3b: Mutation kill check — mutate the fixture response and prove inline assertions catch it!
+        let ex = http_happy_examples[0];
         let mutation_killed = run_mutation_kill(&parsed, ex, offline_resolver.clone()).await;
         checks.push(GateCheckResult {
             gate: "mutation_kill".into(),
