@@ -1700,22 +1700,31 @@ fn validate_vault_id(vault_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn ensure_anchor_outside_vault_dir(vault_dir: &Path, anchor_path: &Path) -> Result<(), VaultError> {
-    if anchor_path.starts_with(vault_dir) {
-        return Err(VaultError::InvalidRef(
-            "counter anchor path must reside outside the vault directory (B4)".into(),
-        ));
+/// Verify `target_path` resides outside `vault_dir` (lexical + canonical parent check).
+pub fn ensure_path_outside_vault_dir(
+    vault_dir: &Path,
+    target_path: &Path,
+    label: &str,
+) -> Result<(), VaultError> {
+    if target_path.starts_with(vault_dir) {
+        return Err(VaultError::InvalidRef(format!(
+            "{label} path must reside outside the vault directory"
+        )));
     }
-    if let (Ok(canon_vault), Some(anchor_parent)) =
-        (std::fs::canonicalize(vault_dir), anchor_path.parent())
-        && let Ok(canon_parent) = std::fs::canonicalize(anchor_parent)
+    if let (Ok(canon_vault), Some(target_parent)) =
+        (std::fs::canonicalize(vault_dir), target_path.parent())
+        && let Ok(canon_parent) = std::fs::canonicalize(target_parent)
         && canon_parent.starts_with(&canon_vault)
     {
-        return Err(VaultError::InvalidRef(
-            "counter anchor path must reside outside the vault directory (B4)".into(),
-        ));
+        return Err(VaultError::InvalidRef(format!(
+            "{label} path must reside outside the vault directory"
+        )));
     }
     Ok(())
+}
+
+fn ensure_anchor_outside_vault_dir(vault_dir: &Path, anchor_path: &Path) -> Result<(), VaultError> {
+    ensure_path_outside_vault_dir(vault_dir, anchor_path, "counter anchor (B4)")
 }
 
 /// Read the external monotonic counter anchor.
@@ -2129,10 +2138,13 @@ mod tests {
         f.manifest_sig = sign_dual_pqc(&ask, SigDomain::Manifest, &manifest_signing_bytes(&f)).unwrap();
         std::fs::write(&p, serde_json::to_vec_pretty(&f).unwrap()).unwrap();
 
-        // Owner path MUST reject (master_identity_box AAD binds authentic signing_pks_hash)!
+        // Owner path MUST reject with AEAD Decrypt error (master_identity_box AAD binds authentic signing_pks_hash)!
         assert!(
-            UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path)).is_err(),
-            "B1 CRITICAL: owner open() MUST reject forged signing_pks!"
+            matches!(
+                UnlockedVault::open_with_options(&dir, &pass, None, opts_for(&anchor_path)),
+                Err(VaultError::Crypto(CryptoError::Decrypt))
+            ),
+            "B1 CRITICAL: owner open() MUST reject forged signing_pks with AEAD Decrypt error!"
         );
         // Box path MUST reject (TrustAnchor pins authentic signing_pks_hash)!
         assert!(

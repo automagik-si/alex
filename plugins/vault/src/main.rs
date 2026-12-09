@@ -7,7 +7,8 @@ use alex_vault::crypto::{
 use alex_vault::default_vault_dir;
 use alex_vault::detect;
 use alex_vault::store::{
-    RekeyPassphrase, ResolveOutcome, UnlockedVault, VaultOpenOptions, write_private_atomic,
+    RekeyPassphrase, ResolveOutcome, UnlockedVault, VaultOpenOptions,
+    ensure_path_outside_vault_dir, write_private_atomic,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -91,9 +92,9 @@ fn print_help() {
          USAGE:\n  \
            alex-vault keygen-passphrase                                       Generate unbiased ~184-bit OsRng passphrase\n  \
            alex-vault verify-pqc                                              Run live FIPS 203/204/205/197/202 + SP 800-56C self-test\n  \
-           alex-vault init [--dir PATH] [--out-passphrase-file PATH] [--fast-kdf]\n  \
-                                                                              Init new PQ vault (generates ~184-bit passphrase by default;\n  \
-                                                                              user-supplied passphrase requires an external device factor)\n  \
+           alex-vault init [--dir PATH] --out-passphrase-file PATH [--fast-kdf]\n  \
+                                                                              Init new PQ vault (generates ~184-bit passphrase to 0600 file;\n  \
+                                                                              never prints passphrase to stdout/stderr; user-supplied requires device factor)\n  \
            alex-vault status [--dir PATH]                                     Inspect vault suite, epoch, counter, recipients & count\n  \
            alex-vault trust-anchor [--dir PATH] [--out PATH]                  Export box TrustAnchor (vault_id, signing_pks_hash, min_counter)\n  \
            alex-vault set <ns>/<key> [--group G] [--dest HOST]                Seal secret from stdin (or --value-env VAR)\n  \
@@ -106,7 +107,8 @@ fn print_help() {
            alex-vault keygen-recipient <LABEL> [--out-pub P] [--out-sec P]    Generate box Hybrid KEM identity (groups granted by owner)\n  \
            alex-vault add-recipient <PUBKEY_JSON> --groups <g1,g2>            Owner-grant least-privilege groups to recipient (no `*`)\n  \
            alex-vault remove-recipient <KEY_ID>                               Remove recipient from future writes (run `rekey` to revoke DEKs)\n  \
-           alex-vault rekey [--keep-passphrase] [--keep-signing-keys]         Rotate KEM, signing keys, passphrase & all readable DEKs (L3/B5)\n  \
+           alex-vault rekey --out-passphrase-file PATH [--keep-passphrase] [--keep-signing-keys]\n  \
+                                                                              Rotate KEM, signing keys, passphrase (0600 file) & readable DEKs (L3/B5)\n  \
            alex-vault audit-verify [--checkpoint]                             Verify SHA3-512 + ML-DSA-87 chain across signing rotations\n\n\
          AUTH & ROLLBACK ANCHOR:\n  \
            Passphrase: $ALEX_VAULT_PASSPHRASE or --passphrase-file <PATH>.\n  \
@@ -224,6 +226,18 @@ fn cmd_init(args: &[String]) -> Result<()> {
     let calibrate = !has_flag(args, "--fast-kdf");
     let anchor_override = resolve_anchor_override(args);
 
+    // S1: When generating a passphrase, --out-passphrase-file is REQUIRED (outside vault dir,
+    // atomic 0600 write; NEVER print generated_passphrase to stdout or stderr!).
+    let out_pass_file = if user_pass.is_none() {
+        let p = flag_val(args, "--out-passphrase-file").context(
+            "--out-passphrase-file <PATH> is required when init generates a passphrase (passphrases are written atomically 0600 and never printed to stdout/stderr)",
+        )?;
+        ensure_path_outside_vault_dir(&dir, std::path::Path::new(&p), "passphrase output file")?;
+        Some(p)
+    } else {
+        None
+    };
+
     let (vault, generated_pass) = if let Some(pass) = user_pass {
         // B3: User-supplied passphrase requires a mandatory external device factor!
         let v = UnlockedVault::init_with_user_passphrase(
@@ -258,15 +272,15 @@ fn cmd_init(args: &[String]) -> Result<()> {
         "recipients": vault.recipients().len(),
         "trust_anchor": vault.trust_anchor(),
     });
-    if let Some(gen_pass) = generated_pass {
-        if let Some(out_file) = flag_val(args, "--out-passphrase-file") {
-            let mut payload = Zeroizing::new(gen_pass.as_bytes().to_vec());
-            payload.push(b'\n');
-            write_private_atomic(std::path::Path::new(&out_file), &payload)?;
-            out["passphrase_file"] = json!(out_file);
-        } else {
-            out["generated_passphrase"] = json!(gen_pass.as_str());
+    if let (Some(gen_pass), Some(out_file)) = (generated_pass, out_pass_file) {
+        let out_path = std::path::Path::new(&out_file);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
         }
+        let mut payload = Zeroizing::new(gen_pass.as_bytes().to_vec());
+        payload.push(b'\n');
+        write_private_atomic(out_path, &payload)?;
+        out["passphrase_file"] = json!(out_file);
     }
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
@@ -538,6 +552,18 @@ fn cmd_rekey(args: &[String]) -> Result<()> {
         bail!("cannot combine --keep-passphrase with --new-passphrase-file / ALEX_VAULT_NEW_PASSPHRASE");
     }
 
+    // S1: When rekey generates a new passphrase, --out-passphrase-file is REQUIRED BEFORE mutating
+    // the vault (outside vault dir, atomic 0600 write; NEVER print passphrase to stdout/stderr!).
+    let out_pass_file = if !keep_pass && explicit_new_pass.is_none() {
+        let p = flag_val(args, "--out-passphrase-file").context(
+            "--out-passphrase-file <PATH> is required when rekey generates a new passphrase (pass --keep-passphrase to retain current passphrase; passphrases are never printed to stdout/stderr)",
+        )?;
+        ensure_path_outside_vault_dir(&dir, std::path::Path::new(&p), "passphrase output file")?;
+        Some(p)
+    } else {
+        None
+    };
+
     let new_df = if has_flag(args, "--clear-device-factor") {
         None
     } else if let Some(p) = flag_val(args, "--new-device-key-file") {
@@ -585,15 +611,15 @@ fn cmd_rekey(args: &[String]) -> Result<()> {
         "kdf": kdf,
         "trust_anchor": vault.trust_anchor(),
     });
-    if let Some(gen_pass) = generated_pass {
-        if let Some(out_file) = flag_val(args, "--out-passphrase-file") {
-            let mut payload = Zeroizing::new(gen_pass.as_bytes().to_vec());
-            payload.push(b'\n');
-            write_private_atomic(std::path::Path::new(&out_file), &payload)?;
-            out["passphrase_file"] = json!(out_file);
-        } else {
-            out["generated_passphrase"] = json!(gen_pass.as_str());
+    if let (Some(gen_pass), Some(out_file)) = (generated_pass, out_pass_file) {
+        let out_path = std::path::Path::new(&out_file);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
         }
+        let mut payload = Zeroizing::new(gen_pass.as_bytes().to_vec());
+        payload.push(b'\n');
+        write_private_atomic(out_path, &payload)?;
+        out["passphrase_file"] = json!(out_file);
     }
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
