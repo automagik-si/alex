@@ -229,7 +229,7 @@ impl ArcaMicroVmClient {
         }
         let body = serde_json::to_vec(req)?;
         let (code, resp_bytes) = self
-            .request_json("POST", "/v1/microvms/spawn", Some(&body))
+            .request_json("POST", "/v1/microvms/spawn", None, Some(&body))
             .await?;
         if code != 200 && code != 201 {
             bail!(
@@ -245,10 +245,17 @@ impl ArcaMicroVmClient {
         Ok(parsed)
     }
 
-    pub async fn touch(&self, vm_id: &str, idle_ttl_s: u64) -> Result<MicroVmTouchResponse> {
+    pub async fn touch(
+        &self,
+        vm_id: &str,
+        idle_ttl_s: u64,
+        session_handle: Option<&str>,
+    ) -> Result<MicroVmTouchResponse> {
         let body = serde_json::to_vec(&MicroVmTouchRequest { idle_ttl_s })?;
         let path = format!("/v1/microvms/{vm_id}/touch");
-        let (code, resp_bytes) = self.request_json("POST", &path, Some(&body)).await?;
+        let (code, resp_bytes) = self
+            .request_json("POST", &path, session_handle, Some(&body))
+            .await?;
         if code != 200 {
             bail!(
                 "Arca POST {path} failed (HTTP {code}): {}",
@@ -259,9 +266,11 @@ impl ArcaMicroVmClient {
             .with_context(|| format!("invalid JSON from Arca POST {path}"))
     }
 
-    pub async fn destroy(&self, vm_id: &str) -> Result<()> {
+    pub async fn destroy(&self, vm_id: &str, session_handle: Option<&str>) -> Result<()> {
         let path = format!("/v1/microvms/{vm_id}");
-        let (code, resp_bytes) = self.request_json("DELETE", &path, None).await?;
+        let (code, resp_bytes) = self
+            .request_json("DELETE", &path, session_handle, None)
+            .await?;
         if code != 200 && code != 204 && code != 404 {
             bail!(
                 "Arca DELETE {path} failed (HTTP {code}): {}",
@@ -368,8 +377,14 @@ impl ArcaMicroVmClient {
         &self,
         method: &str,
         path: &str,
+        session_handle: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>)> {
+        if let Some(handle) = session_handle
+            && (handle.contains('\r') || handle.contains('\n'))
+        {
+            bail!("invalid {CX_SESSION_HANDLE_HEADER}: must not contain CR/LF");
+        }
         match &self.transport {
             ArcaTransport::Unix(sock) => {
                 let stream = tokio::time::timeout(self.timeout, UnixStream::connect(sock))
@@ -382,6 +397,7 @@ impl ArcaMicroVmClient {
                     method,
                     path,
                     &self.token,
+                    session_handle,
                     body,
                     self.timeout,
                 )
@@ -405,6 +421,7 @@ impl ArcaMicroVmClient {
                     method,
                     &full_path,
                     &self.token,
+                    session_handle,
                     body,
                     self.timeout,
                 )
@@ -421,6 +438,9 @@ impl ArcaMicroVmClient {
                     .request(req_method, &url)
                     .bearer_auth(&self.token)
                     .header("Accept", "application/json");
+                if let Some(handle) = session_handle {
+                    req = req.header(CX_SESSION_HANDLE_HEADER, handle);
+                }
                 if let Some(b) = body {
                     req = req
                         .header("Content-Type", "application/json")
@@ -642,7 +662,11 @@ impl FractalCxDispatcher {
             {
                 match self
                     .client
-                    .touch(&vm.vm_id, self.cfg.resources.idle_ttl_s)
+                    .touch(
+                        &vm.vm_id,
+                        self.cfg.resources.idle_ttl_s,
+                        vm.session_handle.as_deref(),
+                    )
                     .await
                 {
                     Ok(touched) => {
@@ -672,7 +696,10 @@ impl FractalCxDispatcher {
                 }
             } else {
                 // Operator promoted a newer generation -> retire stale VM before spawning new gen.
-                let _ = self.client.destroy(&vm.vm_id).await;
+                let _ = self
+                    .client
+                    .destroy(&vm.vm_id, vm.session_handle.as_deref())
+                    .await;
                 self.sessions.write().await.remove(&person_hmac);
             }
         }
@@ -777,7 +804,9 @@ impl FractalCxDispatcher {
         let person_hmac = self.normalize_person_key(raw_or_hmac_person);
         let removed = self.sessions.write().await.remove(&person_hmac);
         if let Some(vm) = removed {
-            self.client.destroy(&vm.vm_id).await?;
+            self.client
+                .destroy(&vm.vm_id, vm.session_handle.as_deref())
+                .await?;
             Ok(true)
         } else {
             Ok(false)
@@ -862,12 +891,14 @@ fn build_tls_client(timeout: Duration, pq_only: bool) -> Result<reqwest::Client>
         .context("building Arca HTTPS client")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn raw_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     host: &str,
     method: &str,
     path: &str,
     bearer_token: &str,
+    session_handle: Option<&str>,
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>)> {
@@ -877,7 +908,7 @@ async fn raw_http_request<S: AsyncRead + AsyncWrite + Unpin>(
         method,
         path,
         bearer_token,
-        None,
+        session_handle,
         body,
         timeout,
     )
@@ -901,6 +932,9 @@ async fn raw_http_request_with_ct<S: AsyncRead + AsyncWrite + Unpin>(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer_token}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\n"
     );
     if let Some(handle) = session_handle {
+        if handle.contains('\r') || handle.contains('\n') {
+            bail!("invalid {CX_SESSION_HANDLE_HEADER}: must not contain CR/LF");
+        }
         req.push_str(&format!("{CX_SESSION_HANDLE_HEADER}: {handle}\r\n"));
     }
     if !body_bytes.is_empty() {
@@ -1173,8 +1207,9 @@ mod tests {
         #[derive(Default)]
         struct MockArcaState {
             spawns: Vec<MicroVmSpawnRequest>,
-            touches: Vec<String>,
-            destroys: Vec<String>,
+            issued_handles: BTreeMap<String, String>,
+            touches: Vec<(String, Option<String>)>,
+            destroys: Vec<(String, Option<String>)>,
             next_vm_seq: u64,
         }
         let mock_state = Arc::new(Mutex::new(MockArcaState::default()));
@@ -1212,6 +1247,7 @@ mod tests {
                     let mut auth_ok = false;
                     let mut has_origin = false;
                     let mut content_len = 0usize;
+                    let mut req_session_handle: Option<String> = None;
                     for l in lines {
                         if let Some((k, v)) = l.split_once(':') {
                             if k.eq_ignore_ascii_case("authorization")
@@ -1222,6 +1258,8 @@ mod tests {
                                 has_origin = true;
                             } else if k.eq_ignore_ascii_case("content-length") {
                                 content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case(CX_SESSION_HANDLE_HEADER) {
+                                req_session_handle = Some(v.trim().to_string());
                             }
                         }
                     }
@@ -1264,6 +1302,8 @@ mod tests {
                         let mut g = st.lock().await;
                         g.next_vm_seq += 1;
                         let vm_id = format!("fc-vm-{}", g.next_vm_seq);
+                        let handle = format!("cx1.eyJub2RlSWQiOiJnOSJ9.sig{}", g.next_vm_seq);
+                        g.issued_handles.insert(vm_id.clone(), handle.clone());
                         g.spawns.push(req);
                         (
                             201u16,
@@ -1273,7 +1313,7 @@ mod tests {
                                 "state": "ready",
                                 "endpoint": vm_ep,
                                 "daemon_token": vm_token,
-                                "session_handle": format!("cx1.eyJub2RlSWQiOiJnOSJ9.sig{}", g.next_vm_seq),
+                                "session_handle": handle,
                                 "expires_at": "2026-12-08T15:00:00Z",
                                 "boot_ms": 115
                             }),
@@ -1283,18 +1323,30 @@ mod tests {
                             .trim_start_matches("/v1/microvms/")
                             .trim_end_matches("/touch")
                             .to_string();
-                        st.lock().await.touches.push(vm_id.clone());
-                        (
-                            200u16,
-                            json!({
-                                "vm_id": vm_id,
-                                "expires_at": "2026-12-08T15:10:00Z"
-                            }),
-                        )
+                        let mut g = st.lock().await;
+                        let expected = g.issued_handles.get(&vm_id).cloned();
+                        g.touches.push((vm_id.clone(), req_session_handle.clone()));
+                        if expected.is_some() && req_session_handle != expected {
+                            (503u16, json!({"error": "session_lost"}))
+                        } else {
+                            (
+                                200u16,
+                                json!({
+                                    "vm_id": vm_id,
+                                    "expires_at": "2026-12-08T15:10:00Z"
+                                }),
+                            )
+                        }
                     } else if method == "DELETE" && path.starts_with("/v1/microvms/") {
                         let vm_id = path.trim_start_matches("/v1/microvms/").to_string();
-                        st.lock().await.destroys.push(vm_id);
-                        (200u16, json!({"ok": true}))
+                        let mut g = st.lock().await;
+                        let expected = g.issued_handles.get(&vm_id).cloned();
+                        g.destroys.push((vm_id, req_session_handle.clone()));
+                        if expected.is_some() && req_session_handle != expected {
+                            (503u16, json!({"error": "session_lost"}))
+                        } else {
+                            (200u16, json!({"ok": true}))
+                        }
                     } else {
                         (404u16, json!({"error": "not_found"}))
                     };
@@ -1349,11 +1401,13 @@ mod tests {
         assert!(r_a1.person_key_hmac.starts_with("hmac:"));
         assert!(!r_a1.person_key_hmac.contains("person-raw-phone"));
 
-        // Verify zero raw PII in Arca spawn calls AND warm touch fired for second Person A turn!
+        // Verify zero raw PII in Arca spawn calls AND warm touch fired with signed handle for second Person A turn!
         {
             let st = mock_state.lock().await;
             assert_eq!(st.spawns.len(), 2);
             assert_eq!(st.touches.len(), 1);
+            let expected_a_handle = st.issued_handles.get(&r_a1.vm_id).cloned();
+            assert_eq!(st.touches[0], (r_a1.vm_id.clone(), expected_a_handle));
             assert_eq!(st.spawns[0].gen_id, "gen-0001");
             assert_eq!(st.spawns[0].gen_sha256, gen1_sha);
             assert!(st.spawns.iter().all(|s| s.person_key_hmac.starts_with("hmac:")));
@@ -1396,14 +1450,28 @@ mod tests {
         assert!(body_val["data"].is_array());
         {
             let st = mock_state.lock().await;
-            assert!(st.destroys.contains(&r_b1.vm_id));
+            let expected_b1_handle = st.issued_handles.get(&r_b1.vm_id).cloned();
+            assert!(
+                st.destroys
+                    .contains(&(r_b1.vm_id.clone(), expected_b1_handle)),
+                "gen-swap DELETE must forward X-Arca-Session-Handle"
+            );
             let last_spawn = st.spawns.last().unwrap();
             assert_eq!(last_spawn.gen_id, "gen-0002");
             assert_eq!(last_spawn.gen_sha256, gen2_sha);
         }
 
-        // 8. Explicit destroy tears down Person B's gen-0002 VM cleanly.
+        // 8. Explicit destroy tears down Person B's gen-0002 VM cleanly with X-Arca-Session-Handle.
         assert!(disp.destroy_person("person-raw-phone-B").await.unwrap());
+        {
+            let st = mock_state.lock().await;
+            let expected_b2_handle = st.issued_handles.get(&r_b2.vm_id).cloned();
+            assert!(
+                st.destroys
+                    .contains(&(r_b2.vm_id.clone(), expected_b2_handle)),
+                "destroy_person DELETE must forward X-Arca-Session-Handle"
+            );
+        }
         assert!(disp.list_sessions().await.is_empty());
 
         let _ = sse_stop_tx.send(true);
@@ -1464,6 +1532,7 @@ mod tests {
         #[derive(Default)]
         struct State {
             spawns: Vec<MicroVmSpawnRequest>,
+            touch_handles: Vec<Option<String>>,
             fail_touch_503: bool,
             next_seq: u64,
         }
@@ -1498,11 +1567,14 @@ mod tests {
                     let method = parts.next().unwrap_or("");
                     let path = parts.next().unwrap_or("");
                     let mut content_len = 0usize;
+                    let mut req_session_handle: Option<String> = None;
                     for l in lines {
-                        if let Some((k, v)) = l.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
+                        if let Some((k, v)) = l.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case(CX_SESSION_HANDLE_HEADER) {
+                                req_session_handle = Some(v.trim().to_string());
+                            }
                         }
                     }
                     let mut body = buf[header_end + 4..total].to_vec();
@@ -1552,9 +1624,13 @@ mod tests {
                             }),
                         )
                     } else if method == "POST" && path.ends_with("/touch") {
-                        let fail = st.lock().await.fail_touch_503;
+                        let fail = {
+                            let mut g = st.lock().await;
+                            g.touch_handles.push(req_session_handle);
+                            g.fail_touch_503
+                        };
                         if fail {
-                            (503u16, json!({"error": "node_unreachable"}))
+                            (503u16, json!({"error": "session_lost"}))
                         } else {
                             let vm_id = path
                                 .trim_start_matches("/v1/microvms/")
@@ -1625,6 +1701,11 @@ mod tests {
             state.lock().await.spawns.len(),
             1,
             "must NOT silently re-place duplicate VM on unreachable signed-handle node"
+        );
+        assert_eq!(
+            state.lock().await.touch_handles.as_slice(),
+            &[Some("cx1.eyJub2RlSWQiOiJnOSJ9.sig1".to_string())],
+            "touch MUST forward X-Arca-Session-Handle to Arca for §5.6 fencing"
         );
 
         // Turn 3: after recovery/fresh session, spawn fc-vm-2, then evict it via §5.8 `event: instance.lifecycle` `draining`.
