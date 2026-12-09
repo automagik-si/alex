@@ -764,8 +764,15 @@ async fn run_openai_martelo_code(
     })
 }
 
-fn strip_markdown_fence(raw: &str) -> &str {
-    let trimmed = raw.trim();
+fn strip_think_and_markdown_fence(raw: &str) -> &str {
+    // Strip any leaked `<think>...</think>` or raw reasoning preamble ending at `</think>`
+    // (defensive belt-and-suspenders when an upstream proxy drops `enable_thinking=false` or lacks a reasoning parser).
+    let without_think = if let Some(idx) = raw.rfind("</think>") {
+        &raw[idx + "</think>".len()..]
+    } else {
+        raw
+    };
+    let trimmed = without_think.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = rest
             .split_once('\n')
@@ -908,7 +915,7 @@ pub fn parse_block_text_output(
     label_map: &BTreeMap<String, String>,
     has_images: bool,
 ) -> Result<BlockOutcome> {
-    let trimmed = strip_markdown_fence(content);
+    let trimmed = strip_think_and_markdown_fence(content);
 
     match kind {
         BlockKind::Extract => {
@@ -2029,5 +2036,38 @@ mod tests {
             }
             other => panic!("expected visual PII Block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn strips_leaked_think_blocks_before_parsing_verdicts() {
+        let guard: HashSet<String> = ["person_name"].into_iter().map(String::from).collect();
+        let out = parse_block_text_output(
+            BlockKind::Extract,
+            "<think>checking span...</think>\nMASK\nperson_name: Marina Costa",
+            "Oi, sou Marina Costa.",
+            &guard,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match out {
+            BlockOutcome::Extract { detections, .. } => {
+                assert_eq!(detections.len(), 1);
+                assert_eq!(detections[0].text, "Marina Costa");
+            }
+            other => panic!("expected Extract, got {other:?}"),
+        }
+
+        // Also handles raw preamble ending with `</think>` when server omits opening tag!
+        let rw = parse_block_text_output(
+            BlockKind::Rewrite,
+            "reasoning preamble...\n</think>\nOK",
+            "clean draft",
+            &guard,
+            &BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(rw, BlockOutcome::Rewrite { rewritten: false, .. }));
     }
 }
