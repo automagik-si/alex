@@ -112,6 +112,13 @@ pub const OFFICIAL_PLUGINS: &[OfficialPluginSpec] = &[
         subcommands: &["simworld"],
         builtin_transition: false,
     },
+    OfficialPluginSpec {
+        name: "vault",
+        binary: "alex-vault",
+        summary: "Sovereign Post-Quantum secret vault & agent broker (alex-pqc-v1: FIPS 203/204/205, AES-256-GCM-SIV Merkle manifest)",
+        subcommands: &["vault"],
+        builtin_transition: false,
+    },
 ];
 
 pub fn lookup_official_plugin(name_or_cmd: &str) -> Option<&'static OfficialPluginSpec> {
