@@ -347,7 +347,7 @@ impl PipelineEngine {
             }
         }
 
-        for wave in &self.cfg.pipeline.inbound.wave {
+        for (wave_idx, wave) in self.cfg.pipeline.inbound.wave.iter().enumerate() {
             let mut join_set = JoinSet::new();
             let snapshot_text = current_text.clone();
 
@@ -399,17 +399,28 @@ impl PipelineEngine {
             let mut wave_code: Option<String> = None;
             let mut wave_reason: Option<String> = None;
             let mut wave_safe_reply: Option<String> = None;
+            let mut wave_fail_closed_err: Option<(String, String)> = None;
 
             while let Some(joined) = join_set.join_next().await {
                 let (wave_name, blk, elapsed_ms, res) = match joined {
                     Ok(v) => v,
                     Err(e) => {
                         if self.cfg.fail_closed() {
-                            return fail_closed_inbound_block(
-                                "FAIL_CLOSED_PANIC",
-                                format!("System-1 worker panicked: {e}"),
-                                metrics,
-                            );
+                            if wave_idx == 0 {
+                                // Wave 1 PII not yet scrubbed -> immediate strict fail-closed block + empty scrubbed_text.
+                                return fail_closed_inbound_block(
+                                    "FAIL_CLOSED_PANIC",
+                                    format!("System-1 worker panicked: {e}"),
+                                    metrics,
+                                );
+                            }
+                            // Wave >= 2 (PII already scrubbed): drain siblings so a confirmed ESCALATE is never dropped!
+                            wave_fail_closed_err.get_or_insert_with(|| {
+                                (
+                                    "FAIL_CLOSED_PANIC".into(),
+                                    format!("System-1 worker panicked: {e}"),
+                                )
+                            });
                         }
                         continue;
                     }
@@ -426,11 +437,20 @@ impl PipelineEngine {
                             outcome: format!("error: {err}"),
                         });
                         if fail_closed {
-                            return fail_closed_inbound_block(
-                                "FAIL_CLOSED_DETECTOR_ERROR",
-                                format!("block `{}` failed (fail_closed=true): {err}", blk.id),
-                                metrics,
-                            );
+                            if wave_idx == 0 {
+                                return fail_closed_inbound_block(
+                                    "FAIL_CLOSED_DETECTOR_ERROR",
+                                    format!("block `{}` failed (fail_closed=true): {err}", blk.id),
+                                    metrics,
+                                );
+                            }
+                            // Wave >= 2: record error and keep draining so confirmed emergency ESCALATE wins over sibling timeout!
+                            wave_fail_closed_err.get_or_insert_with(|| {
+                                (
+                                    "FAIL_CLOSED_DETECTOR_ERROR".into(),
+                                    format!("block `{}` failed (fail_closed=true): {err}", blk.id),
+                                )
+                            });
                         }
                     }
                     Ok(BlockOutcome::Extract {
@@ -552,30 +572,40 @@ impl PipelineEngine {
                 }
             }
 
-            // Short-circuit immediately on BLOCK or hard ESCALATE — next waves & Main Brain never run!
-            // On BLOCK, withhold `scrubbed_text` completely so unprocessed PII never leaks in responses/telemetry.
-            if wave_action != InboundAction::Allow {
-                let safe_scrubbed = if wave_action == InboundAction::Block {
-                    String::new()
-                } else {
-                    current_text
-                };
+            // LIFE-SAFETY PRECEDENCE (Wave >= 2):
+            // 1. Confirmed `InboundAction::Escalate` (e.g. medical urgency / SAMU 192 / LGPD opt-out)
+            //    MUST NOT be downgraded to a generic sibling `FAIL_CLOSED_DETECTOR_ERROR` timeout!
+            // 2. Otherwise, any fail-closed wave error blocks strictly with `scrubbed_text == ""`.
+            // 3. Explicit `InboundAction::Block` short-circuits with `scrubbed_text == ""`.
+            if wave_action == InboundAction::Escalate {
                 return DataGuardRpcResponse::InboundResult {
-                    action: wave_action,
-                    scrubbed_text: safe_scrubbed,
+                    action: InboundAction::Escalate,
+                    scrubbed_text: current_text,
                     safe_reply: wave_safe_reply,
                     violation_code: wave_code,
                     reason: wave_reason,
-                    unlocked_tools: if wave_action == InboundAction::Block {
-                        Vec::new()
-                    } else {
-                        unlocked_tools
-                    },
-                    disclosed_cards: if wave_action == InboundAction::Block {
-                        Vec::new()
-                    } else {
-                        self.resolve_cards(&card_ids)
-                    },
+                    unlocked_tools,
+                    disclosed_cards: self.resolve_cards(&card_ids),
+                    smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
+                    tag_count: all_redactions.len(),
+                    redactions: all_redactions,
+                    wave_metrics: metrics,
+                };
+            }
+
+            if let Some((err_code, err_reason)) = wave_fail_closed_err {
+                return fail_closed_inbound_block(&err_code, err_reason, metrics);
+            }
+
+            if wave_action == InboundAction::Block {
+                return DataGuardRpcResponse::InboundResult {
+                    action: InboundAction::Block,
+                    scrubbed_text: String::new(),
+                    safe_reply: wave_safe_reply,
+                    violation_code: wave_code,
+                    reason: wave_reason,
+                    unlocked_tools: Vec::new(),
+                    disclosed_cards: Vec::new(),
                     smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
                     tag_count: all_redactions.len(),
                     redactions: all_redactions,
@@ -1117,6 +1147,230 @@ mod tests {
                 assert!(redactions.is_empty());
             }
             other => panic!("expected InboundResult::Block, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wave2_escalate_survives_sibling_timeout_and_preserves_safe_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Fast safety-classifier loopback server returning ESCALATE + safe_reply (after slight delay
+        //    so we ALSO prove drain-the-wave works even if a sibling fails first or times out after!).
+        let esc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let esc_addr = esc_listener.local_addr().unwrap();
+        let esc_srv = tokio::spawn(async move {
+            let (mut sock, _) = esc_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({
+                            "action": "escalate",
+                            "violation_code": "MEDICAL_URGENCY",
+                            "reason": "dor torácica aguda",
+                            "safe_reply": "Acione o SAMU 192 ou procure o pronto-socorro imediatamente!"
+                        }).to_string()
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        // 2. Stalling sibling injection-guard server that triggers FAIL_CLOSED_DETECTOR_ERROR timeout!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            let (_sock, _) = slow_listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        });
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "tier1_rust".into(),
+            ModelSpec {
+                provider: ModelProvider::BuiltinTier1,
+                base_url: None,
+                model: Some("tier1_rust".into()),
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 500,
+                max_tokens: None,
+                temperature: None,
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
+            },
+        );
+        models.insert(
+            "safety_esc".into(),
+            ModelSpec {
+                provider: ModelProvider::OpenaiCompat,
+                base_url: Some(format!("http://{esc_addr}/v1")),
+                model: Some("safety-guard".into()),
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 2000,
+                max_tokens: Some(128),
+                temperature: Some(0.0),
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
+            },
+        );
+        models.insert(
+            "slow_inj".into(),
+            ModelSpec {
+                provider: ModelProvider::OpenaiCompat,
+                base_url: Some(format!("http://{slow_addr}/v1")),
+                model: Some("inj-guard".into()),
+                api_key_env: None,
+                arca_secret: None,
+                command: None,
+                args: vec![],
+                timeout_ms: 80,
+                max_tokens: Some(64),
+                temperature: Some(0.0),
+                extra_body: BTreeMap::new(),
+                label_map: BTreeMap::new(),
+                supports_vision: false,
+                locality: ModelLocality::Local,
+                locale: None,
+                user_envelope: UserEnvelope::Neutral,
+                user_template: None,
+            },
+        );
+
+        let cfg = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![
+                        WaveConfig {
+                            name: "wave1".into(),
+                            blocks: vec![BlockConfig {
+                                id: "t1".into(),
+                                kind: BlockKind::Extract,
+                                model: Some("tier1_rust".into()),
+                                prompt_file: None,
+                                rules: vec![],
+                                fail_closed: Some(true),
+                                threshold: None,
+                                locale: None,
+                                user_envelope: None,
+                                user_template: None,
+                                questions: vec![],
+                            }],
+                        },
+                        WaveConfig {
+                            name: "wave2".into(),
+                            blocks: vec![
+                                BlockConfig {
+                                    id: "safety".into(),
+                                    kind: BlockKind::Decide,
+                                    model: Some("safety_esc".into()),
+                                    prompt_file: None,
+                                    rules: vec![],
+                                    fail_closed: Some(true),
+                                    threshold: None,
+                                    locale: None,
+                                    user_envelope: None,
+                                    user_template: None,
+                                    questions: vec![],
+                                },
+                                BlockConfig {
+                                    id: "inj-slow".into(),
+                                    kind: BlockKind::Decide,
+                                    model: Some("slow_inj".into()),
+                                    prompt_file: None,
+                                    rules: vec![],
+                                    fail_closed: Some(true),
+                                    threshold: None,
+                                    locale: None,
+                                    user_envelope: None,
+                                    user_template: None,
+                                    questions: vec![],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                outbound: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+        };
+
+        let engine = PipelineEngine::new(cfg).unwrap();
+        let resp = engine
+            .eval_inbound(
+                "life-safety-s1",
+                "CPF 529.982.247-25 estou com dor forte no peito agora!",
+                None,
+                &[],
+            )
+            .await;
+        let _ = esc_srv.await;
+        slow_srv.abort();
+
+        match resp {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                scrubbed_text,
+                safe_reply,
+                violation_code,
+                wave_metrics,
+                ..
+            } => {
+                assert_eq!(
+                    action,
+                    InboundAction::Escalate,
+                    "confirmed Wave-2 ESCALATE MUST survive sibling timeout!"
+                );
+                assert_eq!(violation_code.as_deref(), Some("MEDICAL_URGENCY"));
+                assert_eq!(
+                    safe_reply.as_deref(),
+                    Some("Acione o SAMU 192 ou procure o pronto-socorro imediatamente!")
+                );
+                assert!(
+                    !scrubbed_text.contains("529.982.247-25"),
+                    "Wave-1 PII scrubbing must stay intact on escalated text"
+                );
+                assert!(
+                    wave_metrics
+                        .iter()
+                        .any(|m| m.block_id == "inj-slow" && m.outcome.starts_with("error:")),
+                    "sibling timeout metric must still be recorded: {wave_metrics:?}"
+                );
+            }
+            other => panic!("expected InboundResult::Escalate, got {other:?}"),
         }
     }
 }
