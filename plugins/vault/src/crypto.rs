@@ -164,8 +164,14 @@ pub enum KdfAlgorithm {
 
 impl KdfParams {
     pub const MIN_MEMORY_KIB: u32 = 65_536;
+    /// S2 DoS cap: 1 GiB (1_048_576 KiB) prevents OOM from tampered manifests.
+    pub const MAX_MEMORY_KIB: u32 = 1_048_576;
     pub const MIN_ITERATIONS: u32 = 3;
+    /// S2 DoS cap: bounds Argon2id time cost to prevent CPU-spin DoS.
+    pub const MAX_ITERATIONS: u32 = 16;
     pub const MIN_PARALLELISM: u32 = 4;
+    /// S2 DoS cap: bounds Argon2id parallelism lanes.
+    pub const MAX_PARALLELISM: u32 = 16;
 
     pub fn floor() -> Self {
         Self {
@@ -239,7 +245,35 @@ impl KdfParams {
             || self.iterations < Self::MIN_ITERATIONS
             || self.parallelism < 1
         {
-            return Err(CryptoError::Kdf("KDF parameters below minimum security floor".into()));
+            return Err(CryptoError::Kdf(format!(
+                "KDF parameters below minimum security floor (memory_kib={}, iterations={}, parallelism={}; minimum: memory_kib>={}, iterations>={}, parallelism>=1)",
+                self.memory_kib,
+                self.iterations,
+                self.parallelism,
+                Self::MIN_MEMORY_KIB,
+                Self::MIN_ITERATIONS,
+            )));
+        }
+        if self.memory_kib > Self::MAX_MEMORY_KIB {
+            return Err(CryptoError::Kdf(format!(
+                "KDF memory_kib {} exceeds maximum allowed cap {} KiB (S2 DoS protection)",
+                self.memory_kib,
+                Self::MAX_MEMORY_KIB,
+            )));
+        }
+        if self.iterations > Self::MAX_ITERATIONS {
+            return Err(CryptoError::Kdf(format!(
+                "KDF iterations {} exceeds maximum allowed cap {} (S2 DoS protection)",
+                self.iterations,
+                Self::MAX_ITERATIONS,
+            )));
+        }
+        if self.parallelism > Self::MAX_PARALLELISM {
+            return Err(CryptoError::Kdf(format!(
+                "KDF parallelism {} exceeds maximum allowed cap {} (S2 DoS protection)",
+                self.parallelism,
+                Self::MAX_PARALLELISM,
+            )));
         }
         Ok(())
     }
@@ -1103,5 +1137,61 @@ mod tests {
         let dek = random_bytes_32();
         let wrapped = hybrid_wrap_dek(&pk_a, &dek, "grp", 1, b"aad").unwrap();
         assert!(hybrid_unwrap_dek(&wrapped, &pk_b, &sk_b, "grp", 1, b"aad").is_err());
+    }
+
+    #[test] // S2: Out-of-range Argon2id KDF parameters fail instantaneously before Argon2 runs!
+    fn s2_kdf_params_enforce_upper_and_lower_bounds_before_argon2() {
+        use std::time::Duration;
+        let salt = [0x11u8; 32];
+
+        let bad_cases = [
+            // Above upper DoS caps
+            KdfParams { memory_kib: u32::MAX, ..KdfParams::floor() },
+            KdfParams { memory_kib: KdfParams::MAX_MEMORY_KIB + 1, ..KdfParams::floor() },
+            KdfParams { iterations: 1_000_000, ..KdfParams::floor() },
+            KdfParams { iterations: KdfParams::MAX_ITERATIONS + 1, ..KdfParams::floor() },
+            KdfParams { parallelism: 1_000_000, ..KdfParams::floor() },
+            KdfParams { parallelism: KdfParams::MAX_PARALLELISM + 1, ..KdfParams::floor() },
+            // Below minimum security floor
+            KdfParams { memory_kib: KdfParams::MIN_MEMORY_KIB - 1, ..KdfParams::floor() },
+            KdfParams { iterations: 0, ..KdfParams::floor() },
+            KdfParams { iterations: KdfParams::MIN_ITERATIONS - 1, ..KdfParams::floor() },
+            KdfParams { parallelism: 0, ..KdfParams::floor() },
+        ];
+
+        for bad in bad_cases {
+            let t0 = Instant::now();
+            let err = derive_owner_kek(b"passphrase", &salt, bad, "avq_s2test", None)
+                .expect_err("out-of-range KDF params must fail closed before Argon2id runs");
+            let elapsed = t0.elapsed();
+            assert!(
+                matches!(err, CryptoError::Kdf(_)),
+                "expected CryptoError::Kdf for {bad:?}, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "S2 DoS rejection for {bad:?} took {elapsed:?} (expected <50ms)"
+            );
+        }
+
+        // Exact boundary values within bounds pass validate()
+        assert!(KdfParams {
+            algorithm: KdfAlgorithm::Argon2id,
+            memory_kib: KdfParams::MAX_MEMORY_KIB,
+            iterations: KdfParams::MAX_ITERATIONS,
+            parallelism: KdfParams::MAX_PARALLELISM,
+            calibrated_ms: 0,
+        }
+        .validate()
+        .is_ok());
+        assert!(KdfParams {
+            algorithm: KdfAlgorithm::Argon2id,
+            memory_kib: KdfParams::MIN_MEMORY_KIB,
+            iterations: KdfParams::MIN_ITERATIONS,
+            parallelism: 1,
+            calibrated_ms: 0,
+        }
+        .validate()
+        .is_ok());
     }
 }
