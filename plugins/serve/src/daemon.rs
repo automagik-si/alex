@@ -59,6 +59,7 @@ use crate::anthropic_bridge::{
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
+use crate::live_voice::{LiveVoiceConfig, serve_live_voice_websocket};
 use alex_harness::compaction::{
     RadixCompactOpts, RadixCompactionInput, compact_messages_radix_async,
     compact_messages_tiered_async, decide_radix_compaction,
@@ -1628,7 +1629,11 @@ where
         }
     };
 
-    // Codex `app-server` JSON-RPC 2.0 WebSocket upgrade (`codex --remote ws://...` / `unix://...`).
+    let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+
+    // WebSocket upgrades:
+    // - `/v1/live` -> Native FramelessBidi realtime voice engine (`live_voice.rs`)
+    // - everything else -> Codex `app-server` JSON-RPC 2.0 (`codex --remote ws://...`)
     if req.upgrade.as_deref().is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
         && let Some(ws_key) = req.sec_websocket_key.as_deref()
     {
@@ -1648,11 +1653,18 @@ where
                 return;
             }
         }
+        if path == "/v1/live" {
+            let live_cfg = LiveVoiceConfig::from_env_with_base(
+                &daemon.cfg.base_url,
+                daemon.cfg.api_key_env.clone(),
+                daemon.cfg.allow_unauthenticated,
+            );
+            serve_live_voice_websocket(live_cfg, stream, ws_key).await;
+            return;
+        }
         serve_upgraded_websocket(Arc::clone(&daemon.codex_rpc), stream, ws_key).await;
         return;
     }
-
-    let path = req.path.split('?').next().unwrap_or(req.path.as_str());
 
     // Frozen Arca v1 liveness probe (`GET /_alex/healthz`, `alex.healthz.v1`):
     // MUST remain unauthenticated with zero secrets/PII, returning 200 OK or 503 Degraded (no redirects).

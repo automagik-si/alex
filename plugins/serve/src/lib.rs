@@ -12,6 +12,7 @@ pub mod anthropic_bridge;
 pub mod codex_rpc;
 pub mod daemon;
 pub mod fractal_cx;
+pub mod live_voice;
 pub mod tls_doctor;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.

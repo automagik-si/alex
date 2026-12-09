@@ -37,6 +37,7 @@ use alex_harness::compaction::{
 };
 use alex_harness::multimodal::{load_local_media_part, parse_codex_user_inputs};
 use alex_harness::tools::{ToolContext, tool_definitions};
+use crate::live_voice::{LiveVoiceConfig, is_safe_voice_id, run_live_voice_session};
 
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 
@@ -790,19 +791,307 @@ impl CodexRpcServer {
         json!({
             "voices": [
                 {
+                    "id": "alex-en",
+                    "name": "Alex (EN)",
+                    "language": "en-US",
+                    "description": "Alex assistant voice (English; Built with Fish Audio)",
+                },
+                {
+                    "id": "alex-en-deep",
+                    "name": "Alex Deep (EN)",
+                    "language": "en-US",
+                    "description": "Alex calm deeper voice (English; Built with Fish Audio)",
+                },
+                {
+                    "id": "alex-en-bright",
+                    "name": "Alex Bright (EN)",
+                    "language": "en-US",
+                    "description": "Alex warm brighter voice (English; Built with Fish Audio)",
+                },
+                {
                     "id": "alex-ptbr",
                     "name": "Alex (PT-BR)",
                     "language": "pt-BR",
                     "description": "Alex assistant voice (Portuguese - Brazil; Built with Fish Audio)",
                 },
                 {
-                    "id": "alex-en",
-                    "name": "Alex (EN)",
-                    "language": "en-US",
-                    "description": "Alex assistant voice (English; Built with Fish Audio)",
+                    "id": "alex-es",
+                    "name": "Alex (ES)",
+                    "language": "es-ES",
+                    "description": "Alex assistant voice (Spanish; Built with Fish Audio)",
                 }
             ]
         })
+    }
+
+    async fn handle_frameless_bidi_event(
+        self: &Arc<Self>,
+        tid_bg: &str,
+        sid_bg: &str,
+        thread_bg: &Arc<Mutex<ThreadState>>,
+        out_tx_delegation: &mpsc::UnboundedSender<Value>,
+        announced_started: &mut bool,
+        ev: Value,
+    ) {
+        let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "session.started" | "session.updated" => {
+                if !*announced_started {
+                    *announced_started = true;
+                    let remote_sid = ev
+                        .get("session")
+                        .and_then(|s| s.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(sid_bg);
+                    self.emit(
+                        "thread/realtime/started",
+                        json!({
+                            "threadId": tid_bg,
+                            "realtimeSessionId": remote_sid,
+                            "version": "v3",
+                        }),
+                    );
+                }
+            }
+            "input_transcript.added" => {
+                let delta = ev
+                    .get("item")
+                    .and_then(|i| i.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !delta.is_empty() {
+                    self.emit(
+                        "thread/realtime/transcript/delta",
+                        json!({
+                            "threadId": tid_bg,
+                            "role": "user",
+                            "delta": delta,
+                        }),
+                    );
+                }
+            }
+            "output_transcript.added" => {
+                let delta = ev
+                    .get("item")
+                    .and_then(|i| i.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !delta.is_empty() {
+                    self.emit(
+                        "thread/realtime/transcript/delta",
+                        json!({
+                            "threadId": tid_bg,
+                            "role": "assistant",
+                            "delta": delta,
+                        }),
+                    );
+                }
+            }
+            "output_audio.delta" => {
+                if let Some(audio_b64) = ev.get("audio").and_then(Value::as_str) {
+                    let sample_rate = ev
+                        .get("sample_rate")
+                        .or_else(|| ev.get("sampleRate"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(24_000);
+                    self.emit(
+                        "thread/realtime/outputAudio/delta",
+                        json!({
+                            "threadId": tid_bg,
+                            "audio": {
+                                "data": audio_b64,
+                                "sampleRate": sample_rate,
+                                "numChannels": 1,
+                                "samplesPerChannel": Value::Null,
+                                "itemId": Value::Null,
+                            }
+                        }),
+                    );
+                }
+            }
+            "output_audio.cleared" => {
+                self.emit(
+                    "thread/realtime/outputAudio/cleared",
+                    json!({ "threadId": tid_bg }),
+                );
+            }
+            "turn.done" => {
+                let role = ev
+                    .get("turn")
+                    .and_then(|t| t.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("assistant");
+                let text = ev
+                    .get("turn")
+                    .and_then(|t| t.get("transcript"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.emit(
+                    "thread/realtime/transcript/done",
+                    json!({
+                        "threadId": tid_bg,
+                        "role": role,
+                        "text": text,
+                    }),
+                );
+                let record = json!({
+                    "id": self.next_item_id(),
+                    "type": "transcript",
+                    "role": role,
+                    "text": text,
+                    "timestampMs": utc_ms() as i64,
+                });
+                {
+                    let mut g = thread_bg.lock().await;
+                    if let Some(rt) = g.realtime.as_mut() {
+                        rt.timeline.push(record.clone());
+                    }
+                    g.realtime_history.push(record.clone());
+                }
+                self.emit(
+                    "thread/realtime/itemAdded",
+                    json!({ "threadId": tid_bg, "item": record }),
+                );
+            }
+            "delegation.created" => {
+                let item = ev.get("item").cloned().unwrap_or_else(|| json!({}));
+                let del_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.next_item_id());
+                let prompt = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                self.emit(
+                    "thread/realtime/item/started",
+                    json!({ "threadId": tid_bg, "item": item }),
+                );
+                if !prompt.trim().is_empty() {
+                    let srv_del = Arc::clone(self);
+                    let tid_del = tid_bg.to_string();
+                    let tx_del = out_tx_delegation.clone();
+                    let del_id_c = del_id.clone();
+                    tokio::spawn(async move {
+                        let mut sub = srv_del.subscribe();
+                        let _ = tx_del.send(json!({
+                            "type": "delegation.context.append",
+                            "delegation_item_id": del_id_c,
+                            "channel": "commentary",
+                            "content": [{ "type": "input_text", "text": "Alex agent started the delegated task." }],
+                        }));
+                        let start_res = srv_del
+                            .handle_turn_start(&json!({
+                                "threadId": tid_del,
+                                "input": [{ "type": "text", "text": prompt }],
+                            }))
+                            .await;
+                        match start_res {
+                            Err((_, msg)) => {
+                                let _ = tx_del.send(json!({
+                                    "type": "delegation.context.append",
+                                    "delegation_item_id": del_id_c,
+                                    "channel": "speakable",
+                                    "content": [{ "type": "input_text", "text": format!("Could not start delegated turn: {msg}") }],
+                                }));
+                            }
+                            Ok(started_val) => {
+                                let turn_id = started_val
+                                    .get("turn")
+                                    .and_then(|t| t.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                // Await completion of the delegated turn and report the concise result back.
+                                let deadline = Instant::now() + Duration::from_secs(300);
+                                let mut completed_summary: Option<String> = None;
+                                while Instant::now() < deadline && !tx_del.is_closed() {
+                                    let rem = deadline
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Duration::from_secs(2));
+                                    match tokio::time::timeout(rem, sub.recv()).await {
+                                        Ok(Ok(note)) => {
+                                            if note.get("method").and_then(Value::as_str) != Some("turn/completed") {
+                                                continue;
+                                            }
+                                            let p = &note["params"];
+                                            if p.get("threadId").and_then(Value::as_str) != Some(tid_del.as_str()) {
+                                                continue;
+                                            }
+                                            let t = &p["turn"];
+                                            if !turn_id.is_empty()
+                                                && t.get("id").and_then(Value::as_str) != Some(turn_id.as_str())
+                                            {
+                                                continue;
+                                            }
+                                            let status = t.get("status").and_then(Value::as_str).unwrap_or("completed");
+                                            let final_txt = t
+                                                .get("items")
+                                                .and_then(Value::as_array)
+                                                .map(|items| {
+                                                    items
+                                                        .iter()
+                                                        .filter(|it| {
+                                                            it.get("type").and_then(Value::as_str)
+                                                                == Some("agentMessage")
+                                                        })
+                                                        .filter_map(|it| it.get("text").and_then(Value::as_str))
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n")
+                                                })
+                                                .unwrap_or_default();
+                                            if status == "completed" && !final_txt.trim().is_empty() {
+                                                completed_summary = Some(final_txt.trim().to_string());
+                                            } else if let Some(err_m) = t
+                                                .get("error")
+                                                .and_then(|e| e.get("message"))
+                                                .and_then(Value::as_str)
+                                            {
+                                                completed_summary = Some(format!("Delegated task stopped: {err_m}"));
+                                            } else {
+                                                completed_summary = Some(format!("Delegated task finished with status: {status}."));
+                                            }
+                                            break;
+                                        }
+                                        Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                                        Err(_) => continue, // periodic wake to check tx_del.is_closed()
+                                        Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                                    }
+                                }
+                                if let Some(summary) = completed_summary {
+                                    for piece in chunk_utf8_max_bytes(&summary, 480) {
+                                        let _ = tx_del.send(json!({
+                                            "type": "delegation.context.append",
+                                            "delegation_item_id": del_id_c,
+                                            "channel": "speakable",
+                                            "content": [{ "type": "input_text", "text": piece }],
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            "error" => {
+                let msg = ev
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("realtime pipeline error");
+                self.emit(
+                    "thread/realtime/error",
+                    json!({ "threadId": tid_bg, "message": msg }),
+                );
+            }
+            _ => {}
+        }
     }
 
     async fn handle_realtime_start(
@@ -826,7 +1115,23 @@ impl CodexRpcServer {
         let instructions = params
             .get("prompt")
             .and_then(Value::as_str)
-            .unwrap_or("You are Alex, a concise voice-first coding assistant.");
+            .unwrap_or("You are Alex, a warm, concise voice-first assistant.");
+        let voice = params
+            .get("voice")
+            .and_then(Value::as_str)
+            .filter(|v| is_safe_voice_id(v))
+            .unwrap_or("alex-en");
+        let sample_rate = params
+            .get("sampleRate")
+            .or_else(|| params.get("sample_rate"))
+            .and_then(Value::as_u64)
+            .filter(|r| (8_000..=48_000).contains(r))
+            .unwrap_or(24_000);
+        let input_sample_rate = params
+            .get("inputSampleRate")
+            .or_else(|| params.get("input_sample_rate"))
+            .and_then(Value::as_u64)
+            .filter(|r| (8_000..=48_000).contains(r));
         let ack_filler = params
             .get("delegationAckFiller")
             .and_then(Value::as_bool)
@@ -848,14 +1153,20 @@ impl CodexRpcServer {
             });
         }
 
-        // Send initial FramelessBidi `session.update` frame once connected.
+        // Send initial FramelessBidi `session.update` frame once connected (forwarding voice & sampleRate).
+        let mut session_obj = json!({
+            "instructions": instructions,
+            "voice": voice,
+            "sample_rate": sample_rate,
+            "delegation": { "type": "client", "ack_filler": ack_filler },
+            "initial_items": initial_items,
+        });
+        if let Some(isr) = input_sample_rate {
+            session_obj["input_sample_rate"] = json!(isr);
+        }
         let _ = out_tx.send(json!({
             "type": "session.update",
-            "session": {
-                "instructions": instructions,
-                "delegation": { "type": "client", "ack_filler": ack_filler },
-                "initial_items": initial_items,
-            }
+            "session": session_obj,
         }));
 
         if let Some(url) = live_url {
@@ -911,177 +1222,15 @@ impl CodexRpcServer {
                         continue;
                     };
                     let Ok(ev) = serde_json::from_str::<Value>(&txt) else { continue };
-                    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-                    match ev_type {
-                        "session.started" | "session.updated" => {
-                            if !announced_started {
-                                announced_started = true;
-                                let remote_sid = ev
-                                    .get("session")
-                                    .and_then(|s| s.get("id"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(&sid_bg);
-                                srv.emit(
-                                    "thread/realtime/started",
-                                    json!({
-                                        "threadId": tid_bg,
-                                        "realtimeSessionId": remote_sid,
-                                        "version": "v3",
-                                    }),
-                                );
-                            }
-                        }
-                        "input_transcript.added" => {
-                            let delta = ev
-                                .get("item")
-                                .and_then(|i| i.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if !delta.is_empty() {
-                                srv.emit(
-                                    "thread/realtime/transcript/delta",
-                                    json!({
-                                        "threadId": tid_bg,
-                                        "role": "user",
-                                        "delta": delta,
-                                    }),
-                                );
-                            }
-                        }
-                        "output_transcript.added" => {
-                            let delta = ev
-                                .get("item")
-                                .and_then(|i| i.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if !delta.is_empty() {
-                                srv.emit(
-                                    "thread/realtime/transcript/delta",
-                                    json!({
-                                        "threadId": tid_bg,
-                                        "role": "assistant",
-                                        "delta": delta,
-                                    }),
-                                );
-                            }
-                        }
-                        "output_audio.delta" => {
-                            if let Some(audio_b64) = ev.get("audio").and_then(Value::as_str) {
-                                srv.emit(
-                                    "thread/realtime/outputAudio/delta",
-                                    json!({
-                                        "threadId": tid_bg,
-                                        "audio": {
-                                            "data": audio_b64,
-                                            "sampleRate": 24000,
-                                            "numChannels": 1,
-                                            "samplesPerChannel": Value::Null,
-                                            "itemId": Value::Null,
-                                        }
-                                    }),
-                                );
-                            }
-                        }
-                        "turn.done" => {
-                            let role = ev
-                                .get("turn")
-                                .and_then(|t| t.get("role"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("assistant");
-                            let text = ev
-                                .get("turn")
-                                .and_then(|t| t.get("transcript"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            srv.emit(
-                                "thread/realtime/transcript/done",
-                                json!({
-                                    "threadId": tid_bg,
-                                    "role": role,
-                                    "text": text,
-                                }),
-                            );
-                            let record = json!({
-                                "id": srv.next_item_id(),
-                                "type": "transcript",
-                                "role": role,
-                                "text": text,
-                                "timestampMs": utc_ms() as i64,
-                            });
-                            {
-                                let mut g = thread_bg.lock().await;
-                                if let Some(rt) = g.realtime.as_mut() {
-                                    rt.timeline.push(record.clone());
-                                }
-                                g.realtime_history.push(record.clone());
-                            }
-                            srv.emit(
-                                "thread/realtime/itemAdded",
-                                json!({ "threadId": tid_bg, "item": record }),
-                            );
-                        }
-                        "delegation.created" => {
-                            let item = ev.get("item").cloned().unwrap_or_else(|| json!({}));
-                            let del_id = item
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| srv.next_item_id());
-                            let prompt = item
-                                .get("content")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                })
-                                .unwrap_or_default();
-                            srv.emit(
-                                "thread/realtime/item/started",
-                                json!({ "threadId": tid_bg, "item": item }),
-                            );
-                            if !prompt.trim().is_empty() {
-                                let srv_del = Arc::clone(&srv);
-                                let tid_del = tid_bg.clone();
-                                let tx_del = out_tx_delegation.clone();
-                                let del_id_c = del_id.clone();
-                                tokio::spawn(async move {
-                                    let _ = tx_del.send(json!({
-                                        "type": "delegation.context.append",
-                                        "delegation_item_id": del_id_c,
-                                        "channel": "commentary",
-                                        "content": [{ "type": "input_text", "text": "Alex coding agent started the delegated task." }],
-                                    }));
-                                    let start_res = srv_del
-                                        .handle_turn_start(&json!({
-                                            "threadId": tid_del,
-                                            "input": [{ "type": "text", "text": prompt }],
-                                        }))
-                                        .await;
-                                    if let Err((_, msg)) = start_res {
-                                        let _ = tx_del.send(json!({
-                                            "type": "delegation.context.append",
-                                            "delegation_item_id": del_id_c,
-                                            "channel": "speakable",
-                                            "content": [{ "type": "input_text", "text": format!("Could not start delegated turn: {msg}") }],
-                                        }));
-                                    }
-                                });
-                            }
-                        }
-                        "error" => {
-                            let msg = ev
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("realtime pipeline error");
-                            srv.emit(
-                                "thread/realtime/error",
-                                json!({ "threadId": tid_bg, "message": msg }),
-                            );
-                        }
-                        _ => {}
-                    }
+                    srv.handle_frameless_bidi_event(
+                        &tid_bg,
+                        &sid_bg,
+                        &thread_bg,
+                        &out_tx_delegation,
+                        &mut announced_started,
+                        ev,
+                    )
+                    .await;
                 }
 
                 writer.abort();
@@ -1092,15 +1241,44 @@ impl CodexRpcServer {
                 );
             });
         } else {
-            // No upstream `/v1/live` configured: emit local ready notification cleanly.
-            self.emit(
-                "thread/realtime/started",
-                json!({
-                    "threadId": tid,
-                    "realtimeSessionId": session_id,
-                    "version": "v3",
-                }),
-            );
+            // Native in-process FramelessBidi `/v1/live` realtime engine (works on ws://, unix://, and --stdio).
+            let live_cfg = {
+                let cfg_g = self.cfg.lock().await;
+                let mut lc = LiveVoiceConfig::from_env_with_base(
+                    &cfg_g.base_url,
+                    cfg_g.api_key_env.clone(),
+                    cfg_g.allow_unauthenticated,
+                );
+                lc.output_sample_rate = sample_rate as u32;
+                lc
+            };
+            let srv = Arc::clone(self);
+            let tid_bg = tid.clone();
+            let sid_bg = session_id.clone();
+            let thread_bg = Arc::clone(&thread);
+            let out_tx_delegation = out_tx.clone();
+            tokio::spawn(async move {
+                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Value>();
+                let engine = tokio::spawn(run_live_voice_session(live_cfg, out_rx, ev_tx));
+                let mut announced_started = false;
+                while let Some(ev) = ev_rx.recv().await {
+                    srv.handle_frameless_bidi_event(
+                        &tid_bg,
+                        &sid_bg,
+                        &thread_bg,
+                        &out_tx_delegation,
+                        &mut announced_started,
+                        ev,
+                    )
+                    .await;
+                }
+                let _ = engine.await;
+                thread_bg.lock().await.realtime = None;
+                srv.emit(
+                    "thread/realtime/closed",
+                    json!({ "threadId": tid_bg, "reason": "closed" }),
+                );
+            });
         }
 
         Ok(json!({
@@ -1141,9 +1319,9 @@ impl CodexRpcServer {
             .realtime
             .as_ref()
             .ok_or_else(|| (-32009, "no active realtime voice session on thread".into()))?;
-        // FramelessBidi chunks context appends cleanly (<= 500 bytes per frame).
-        for chunk in text.as_bytes().chunks(480) {
-            let piece = String::from_utf8_lossy(chunk);
+        // FramelessBidi chunks context appends cleanly (<= 480 bytes per frame)
+        // strictly on UTF-8 char boundaries so accented scripts (PT-BR/ES) never split mid-scalar!
+        for piece in chunk_utf8_max_bytes(text, 480) {
             let _ = rt.outbound_tx.send(json!({
                 "type": "session.context.append",
                 "channel": channel,
@@ -2429,6 +2607,34 @@ pub async fn serve_stdio(rpc: Arc<CodexRpcServer>) -> Result<()> {
     Ok(())
 }
 
+/// Split a UTF-8 string into contiguous slices of at most `max_bytes` each without ever
+/// splitting a multi-byte UTF-8 scalar (prevents U+FFFD corruption on PT-BR / ES text).
+fn chunk_utf8_max_bytes(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_bytes.max(4);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + cap).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Single char wider than `cap` (impossible when cap >= 4, defensive guard).
+            end = text[start..]
+                .chars()
+                .next()
+                .map(|c| start + c.len_utf8())
+                .unwrap_or(text.len());
+        }
+        out.push(&text[start..end]);
+        start = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2629,6 +2835,163 @@ mod tests {
             .await
             .unwrap();
         let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codex_realtime_forwards_voice_sample_rate_delegation_result_and_utf8_chunks() {
+        // 1. UTF-8 multi-byte boundary safety on PT-BR accented prose (> 480 bytes).
+        let ptbr = "Ação coração proteção atenção solução — ".repeat(24);
+        let chunks = chunk_utf8_max_bytes(&ptbr, 480);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.len() <= 480);
+            assert!(!c.contains('\u{FFFD}'));
+        }
+        assert_eq!(chunks.concat(), ptbr);
+
+        // 2. Mock upstream SSE LLM for delegated turn completion.
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = llm_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"All 22 checks are green.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // 3. Mock `/v1/live` server asserting forwarded `voice`, `sample_rate`, and delegation callback!
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let got_delegation_reply = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let got_del_srv = Arc::clone(&got_delegation_reply);
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            // Expect session.update carrying voice=alex-ptbr & sample_rate=44100.
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(v["type"], "session.update");
+            assert_eq!(v["session"]["voice"], "alex-ptbr");
+            assert_eq!(v["session"]["sample_rate"], 44100);
+            ws.send(WsMessage::Text(
+                json!({ "type": "session.started", "session": { "id": "live_s2" } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Emit 44.1 kHz audio delta + trigger delegation.created.
+            ws.send(WsMessage::Text(
+                json!({ "type": "output_audio.delta", "audio": "CCCC", "sample_rate": 44100 })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "delegation.created",
+                    "item": {
+                        "id": "del_99",
+                        "type": "delegation",
+                        "content": [{ "type": "input_text", "text": "Check test status" }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for speakable delegation.context.append containing the completed turn answer!
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let Ok(Some(Ok(WsMessage::Text(t)))) =
+                    tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+                else {
+                    break;
+                };
+                let ev: Value = serde_json::from_str(&t).unwrap_or_else(|_| json!({}));
+                if ev["type"] == "delegation.context.append" && ev["channel"] == "speakable" {
+                    let txt = ev["content"][0]["text"].as_str().unwrap_or("");
+                    *got_del_srv.lock().await = txt.to_string();
+                    break;
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("acr-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: dir.clone(),
+            data_dir: dir.join("data"),
+            base_url: format!("http://{llm_addr}/v1"),
+            model: "alex".into(),
+            thinking: ThinkingLevel::Off,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: None,
+            max_turns: 2,
+            enable_tools: false,
+            allow_unauthenticated: true,
+        });
+        let mut rx = rpc.subscribe();
+
+        let thr = rpc
+            .handle_message(json!({ "id": 1, "method": "thread/start", "params": {} }))
+            .await
+            .unwrap();
+        let tid = thr["result"]["thread"]["id"].as_str().unwrap().to_string();
+
+        let _ = rpc
+            .handle_message(json!({
+                "id": 2,
+                "method": "thread/realtime/start",
+                "params": {
+                    "threadId": tid,
+                    "voice": "alex-ptbr",
+                    "sampleRate": 44100,
+                    "liveUrl": format!("ws://{ws_addr}/v1/live"),
+                }
+            }))
+            .await
+            .unwrap();
+
+        let mut saw_44k = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_44k {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+                && ev["method"] == "thread/realtime/outputAudio/delta"
+            {
+                assert_eq!(ev["params"]["audio"]["sampleRate"], 44100);
+                saw_44k = true;
+            }
+        }
+        assert!(saw_44k, "expected upstream sampleRate=44100 preserved on outputAudio/delta");
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+        let reply = got_delegation_reply.lock().await.clone();
+        assert!(
+            reply.contains("All 22 checks are green."),
+            "expected delegation.context.append(speakable) to deliver completed turn text, got: {reply:?}"
+        );
+
+        let _ = rpc
+            .handle_message(json!({ "id": 3, "method": "thread/realtime/stop", "params": { "threadId": tid } }))
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
