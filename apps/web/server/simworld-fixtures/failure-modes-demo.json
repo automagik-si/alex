@@ -1,0 +1,12 @@
+{
+  "schema": "simworld.ui/v1",
+  "modes": [
+    { "id": "inventou_dado", "label": "Inventou dado" },
+    { "id": "pulou_etapa", "label": "Pulou etapa" },
+    { "id": "nao_escutou", "label": "Não escutou" },
+    { "id": "tom_errado", "label": "Tom errado" },
+    { "id": "quebrou_regra", "label": "Quebrou regra" },
+    { "id": "ferramenta_errada", "label": "Ferramenta errada" },
+    { "id": "escalou_a_toa", "label": "Escalou à toa" }
+  ]
+}

@@ -1,0 +1,499 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://automagik.si/schemas/simworld.ui.v1.schema.json",
+  "title": "simworld.ui/v1",
+  "description": "Frozen Visual SimWorld contract (Lab Job 58B). Producers validate strictly (additionalProperties: false); UI reads tolerantly.",
+  "$defs": {
+    "Ms": { "type": "integer", "minimum": 0 },
+    "Iso": { "type": "string", "minLength": 20 },
+    "Sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "HoldoutSha256": { "type": "string", "pattern": "^(?:sha256:)?[a-f0-9]{64}$" },
+    "Version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "PromotionLock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "harness_gen",
+        "weights_semver",
+        "ontology_semver",
+        "ontology_backward_compat_base",
+        "holdout_sha256"
+      ],
+      "properties": {
+        "harness_gen": { "type": "string", "minLength": 1 },
+        "weights_semver": { "type": "string", "minLength": 1 },
+        "ontology_semver": { "type": "string", "minLength": 1 },
+        "ontology_backward_compat_base": { "type": "string", "minLength": 1 },
+        "holdout_sha256": { "$ref": "#/$defs/HoldoutSha256" },
+        "steward_mode": { "type": "string", "enum": ["track", "propose", "auto"] },
+        "inner_ring_v0_pass": { "type": "boolean" },
+        "shadow_extensions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ComparisonCoordinate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["holdout_sha256", "ontology_view"],
+      "properties": {
+        "holdout_sha256": { "$ref": "#/$defs/HoldoutSha256" },
+        "ontology_view": { "type": "string", "minLength": 1 }
+      }
+    },
+    "UiSplit": { "type": "string", "enum": ["train", "dev"] },
+    "Label": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 }
+      }
+    },
+    "OutcomeLabel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "tone"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "tone": { "type": "string", "enum": ["good", "bad", "neutral"] }
+      }
+    },
+    "PersonaCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["persona_id", "persona_sha256", "display_name", "summary"],
+      "properties": {
+        "persona_id": { "type": "string", "minLength": 1 },
+        "persona_sha256": { "$ref": "#/$defs/Sha256" },
+        "display_name": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 }
+      }
+    },
+    "DatasetSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dataset_id",
+        "title",
+        "blurb",
+        "kind",
+        "locale",
+        "modality",
+        "counts",
+        "splits",
+        "pii",
+        "sample_personas",
+        "latest_run_id",
+        "updated_at"
+      ],
+      "properties": {
+        "dataset_id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "blurb": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["scenarios", "coached"] },
+        "locale": { "type": "string", "minLength": 2 },
+        "modality": { "type": "string", "enum": ["text", "voice"] },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["scenarios", "personas", "episodes", "coached_ready"],
+          "properties": {
+            "scenarios": { "type": "integer", "minimum": 0 },
+            "personas": { "type": "integer", "minimum": 0 },
+            "episodes": { "type": "integer", "minimum": 0 },
+            "coached_ready": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "splits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["train", "dev", "holdout"],
+          "properties": {
+            "train": { "type": "integer", "minimum": 0 },
+            "dev": { "type": "integer", "minimum": 0 },
+            "holdout": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "pii": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "scrubber"],
+          "properties": {
+            "status": { "type": "string", "enum": ["synthetic", "scrubbed"] },
+            "scrubber": { "type": "string", "minLength": 1 }
+          }
+        },
+        "sample_personas": {
+          "type": "array",
+          "maxItems": 3,
+          "items": { "$ref": "#/$defs/PersonaCard" }
+        },
+        "latest_run_id": { "type": ["string", "null"] },
+        "updated_at": { "$ref": "#/$defs/Iso" }
+      }
+    },
+    "DatasetsDoc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "generated_at", "datasets"],
+      "properties": {
+        "schema": { "const": "simworld.ui/v1" },
+        "generated_at": { "$ref": "#/$defs/Iso" },
+        "datasets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DatasetSummary" }
+        }
+      }
+    },
+    "EpisodeAudio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "url", "duration_ms", "sha256", "trainable"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "missing"] },
+        "url": { "type": ["string", "null"] },
+        "duration_ms": { "$ref": "#/$defs/Ms" },
+        "sha256": { "oneOf": [{ "$ref": "#/$defs/Sha256" }, { "type": "null" }] },
+        "trainable": { "type": "boolean" }
+      }
+    },
+    "Turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["i", "speaker", "text", "start_ms", "end_ms", "stage_id", "trust", "fail", "context_sha256"],
+      "properties": {
+        "i": { "type": "integer", "minimum": 0 },
+        "speaker": { "type": "string", "enum": ["agent", "persona"] },
+        "text": { "type": "string" },
+        "start_ms": { "$ref": "#/$defs/Ms" },
+        "end_ms": { "$ref": "#/$defs/Ms" },
+        "words": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to", "start_ms", "end_ms"],
+            "properties": {
+              "from": { "type": "integer", "minimum": 0 },
+              "to": { "type": "integer", "minimum": 0 },
+              "start_ms": { "$ref": "#/$defs/Ms" },
+              "end_ms": { "$ref": "#/$defs/Ms" }
+            }
+          }
+        },
+        "peaks": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hz", "b64"],
+          "properties": {
+            "hz": { "const": 50 },
+            "b64": { "type": "string", "minLength": 1 }
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "ok"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1 },
+              "ok": { "type": "boolean" }
+            }
+          }
+        },
+        "stage_id": { "type": "string", "minLength": 1 },
+        "trust": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "fail": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reason"],
+              "properties": { "reason": { "type": "string", "minLength": 1 } }
+            }
+          ]
+        },
+        "context_sha256": { "$ref": "#/$defs/Sha256" }
+      }
+    },
+    "Episode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "episode_id",
+        "pair_key",
+        "scenario",
+        "persona_id",
+        "actor_model",
+        "seed",
+        "start_ms",
+        "end_ms",
+        "status",
+        "outcome_id",
+        "flag",
+        "first_fail_turn",
+        "audio",
+        "turns",
+        "coached"
+      ],
+      "properties": {
+        "episode_id": { "type": "string", "minLength": 1 },
+        "pair_key": { "type": "string", "minLength": 1 },
+        "scenario": { "$ref": "#/$defs/Label" },
+        "persona_id": { "type": "string", "minLength": 1 },
+        "actor_model": { "type": "string", "minLength": 1 },
+        "seed": { "type": "integer" },
+        "start_ms": { "$ref": "#/$defs/Ms" },
+        "end_ms": { "$ref": "#/$defs/Ms" },
+        "status": { "type": "string", "enum": ["passed", "failed", "not_scored"] },
+        "outcome_id": { "type": "string", "minLength": 1 },
+        "flag": { "type": ["string", "null"] },
+        "first_fail_turn": { "type": ["integer", "null"], "minimum": 0 },
+        "audio": { "oneOf": [{ "$ref": "#/$defs/EpisodeAudio" }, { "type": "null" }] },
+        "turns": { "type": "array", "items": { "$ref": "#/$defs/Turn" } },
+        "coached": { "type": "boolean" },
+        "debug_url": { "type": "string" }
+      }
+    },
+    "SimRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "generated_at",
+        "run_id",
+        "dataset_id",
+        "agent",
+        "split",
+        "locale",
+        "modality",
+        "stages",
+        "outcomes",
+        "habit_tags",
+        "personas",
+        "duration_ms",
+        "episodes"
+      ],
+      "properties": {
+        "schema": { "const": "simworld.ui/v1" },
+        "generated_at": { "$ref": "#/$defs/Iso" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "dataset_id": { "type": "string", "minLength": 1 },
+        "agent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version", "build_sha"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "version": { "$ref": "#/$defs/Version" },
+            "build_sha": { "type": "string", "minLength": 7 }
+          }
+        },
+        "split": { "$ref": "#/$defs/UiSplit" },
+        "locale": { "type": "string", "minLength": 2 },
+        "modality": { "type": "string", "enum": ["text", "voice"] },
+        "stages": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/Label" } },
+        "outcomes": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/OutcomeLabel" } },
+        "habit_tags": { "type": "array", "items": { "$ref": "#/$defs/Label" } },
+        "personas": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/PersonaCard" } },
+        "duration_ms": { "$ref": "#/$defs/Ms" },
+        "episodes": { "type": "array", "minItems": 12, "maxItems": 64, "items": { "$ref": "#/$defs/Episode" } }
+      }
+    },
+    "Metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "metric_id",
+        "label",
+        "kind",
+        "unit",
+        "value",
+        "target",
+        "better",
+        "primary",
+        "n",
+        "n_paired",
+        "delta",
+        "ci95",
+        "dipped",
+        "culprit_episode_ids",
+        "culprit_turn_index"
+      ],
+      "properties": {
+        "metric_id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["meter", "gate"] },
+        "unit": { "type": "string", "enum": ["pct", "seconds", "count"] },
+        "value": { "type": ["number", "null"] },
+        "target": { "type": ["number", "null"] },
+        "better": { "type": "string", "enum": ["higher", "lower"] },
+        "primary": { "type": "boolean" },
+        "n": { "type": "integer", "minimum": 0 },
+        "n_paired": { "type": "integer", "minimum": 0 },
+        "delta": { "type": ["number", "null"] },
+        "ci95": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }
+          ]
+        },
+        "dipped": { "type": "boolean" },
+        "culprit_episode_ids": { "type": "array", "items": { "type": "string" } },
+        "culprit_turn_index": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
+        "ring": { "type": "string", "enum": ["inner", "outer"] },
+        "stale": { "type": "boolean" },
+        "missing_reason": { "type": ["string", "null"] },
+        "cadence_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "ontology_version": { "type": ["string", "null"] }
+      }
+    },
+    "ScorecardVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "scorecard_sha256",
+        "created_at",
+        "run_id",
+        "watch_set",
+        "baseline",
+        "exam",
+        "overall",
+        "metrics"
+      ],
+      "properties": {
+        "version": { "$ref": "#/$defs/Version" },
+        "scorecard_sha256": { "$ref": "#/$defs/Sha256" },
+        "created_at": { "$ref": "#/$defs/Iso" },
+        "run_id": { "type": "string", "minLength": 1 },
+        "watch_set": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dataset_id", "sha256", "pair_keys"],
+          "properties": {
+            "dataset_id": { "type": "string", "minLength": 1 },
+            "sha256": { "$ref": "#/$defs/Sha256" },
+            "pair_keys": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "baseline": { "oneOf": [{ "$ref": "#/$defs/Version" }, { "type": "null" }] },
+        "exam": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["passed", "n"],
+              "properties": {
+                "passed": { "type": "boolean" },
+                "n": { "type": "integer", "minimum": 1 }
+              }
+            }
+          ]
+        },
+        "overall": { "$ref": "#/$defs/Metric" },
+        "metrics": { "type": "array", "items": { "$ref": "#/$defs/Metric" } },
+        "promotion_lock": { "$ref": "#/$defs/PromotionLock" },
+        "pinned_ontology_view": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ScorecardsDoc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "generated_at", "agent", "versions"],
+      "properties": {
+        "schema": { "const": "simworld.ui/v1" },
+        "generated_at": { "$ref": "#/$defs/Iso" },
+        "agent": { "type": "string", "minLength": 1 },
+        "versions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ScorecardVersion" } },
+        "pinned_ontology_view": { "type": "string", "minLength": 1 },
+        "comparison_coordinate": { "$ref": "#/$defs/ComparisonCoordinate" }
+      }
+    },
+    "LinguistCoachAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "action_id",
+        "created_at",
+        "coach",
+        "run_id",
+        "episode_id",
+        "turn_index",
+        "agent_version",
+        "split",
+        "kind",
+        "habit_tags",
+        "context",
+        "context_sha256",
+        "rejected",
+        "chosen",
+        "chosen_from",
+        "note",
+        "has_tools_in_context"
+      ],
+      "properties": {
+        "schema": { "const": "simworld.ui/v1" },
+        "action_id": { "type": "string", "minLength": 8 },
+        "created_at": { "$ref": "#/$defs/Iso" },
+        "coach": { "type": "string", "minLength": 1 },
+        "run_id": { "type": "string", "minLength": 1 },
+        "episode_id": { "type": "string", "minLength": 1 },
+        "turn_index": { "type": "integer", "minimum": 0 },
+        "agent_version": { "$ref": "#/$defs/Version" },
+        "split": { "$ref": "#/$defs/UiSplit" },
+        "kind": { "type": "string", "enum": ["rewrite", "restore_baseline", "not_an_issue"] },
+        "habit_tags": { "type": "array", "items": { "type": "string" } },
+        "context": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["speaker", "text"],
+            "properties": {
+              "speaker": { "type": "string", "enum": ["agent", "persona"] },
+              "text": { "type": "string" }
+            }
+          }
+        },
+        "context_sha256": { "$ref": "#/$defs/Sha256" },
+        "rejected": { "type": "string" },
+        "chosen": { "type": ["string", "null"] },
+        "chosen_from": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "episode_id"],
+              "properties": {
+                "version": { "$ref": "#/$defs/Version" },
+                "episode_id": { "type": "string", "minLength": 1 }
+              }
+            }
+          ]
+        },
+        "note": { "type": ["string", "null"] },
+        "has_tools_in_context": { "type": "boolean" }
+      }
+    },
+    "CoachReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accepted", "export", "message"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "export": { "type": "string", "enum": ["sft+dpo", "sft", "none"] },
+        "message": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

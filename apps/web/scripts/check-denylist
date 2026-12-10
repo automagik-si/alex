@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Gate #6 (SHAKA-JOB60B §4): Customer-string leak gate that never leaks its own terms.
+# Reads forbidden terms line-by-line from the file named by $ALEX_PRIVATE_DENYLIST
+# (living outside this public repo). Any case-insensitive hit in tracked files fails.
+set -euo pipefail
+
+if [[ -z "${ALEX_PRIVATE_DENYLIST:-}" ]]; then
+  if [[ -n "${CI:-}" ]]; then
+    echo "FAIL: ALEX_PRIVATE_DENYLIST is required in CI" >&2
+    exit 1
+  fi
+  echo "SKIP: ALEX_PRIVATE_DENYLIST not set locally (set path to private denylist file to run Gate #6)" >&2
+  exit 0
+fi
+
+if [[ ! -r "${ALEX_PRIVATE_DENYLIST}" ]]; then
+  echo "FAIL: ALEX_PRIVATE_DENYLIST file not readable: ${ALEX_PRIVATE_DENYLIST}" >&2
+  exit 1
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+TERMS_FILE="$(mktemp)"
+trap 'rm -f "${TERMS_FILE}"' EXIT
+
+grep -v '^[[:space:]]*$' "${ALEX_PRIVATE_DENYLIST}" | grep -v '^[[:space:]]*#' > "${TERMS_FILE}" || true
+if [[ ! -s "${TERMS_FILE}" ]]; then
+  echo "FAIL: ALEX_PRIVATE_DENYLIST contains no terms" >&2
+  exit 1
+fi
+
+HITS=0
+while IFS= read -r relpath; do
+  [[ -f "${REPO_ROOT}/${relpath}" ]] || continue
+  if grep -I -i -n -F -w -f "${TERMS_FILE}" "${REPO_ROOT}/${relpath}" >/dev/null 2>&1; then
+    echo "DENYLIST HIT in ${relpath} (details redacted to avoid echoing private terms)" >&2
+    HITS=$((HITS + 1))
+  fi
+done < <(git -C "${REPO_ROOT}" ls-files --cached --others --exclude-standard -- apps/web/src apps/web/server apps/web/scripts apps/web/schemas)
+
+if [[ "${HITS}" -gt 0 ]]; then
+  echo "FAIL: ${HITS} file(s) matched ALEX_PRIVATE_DENYLIST" >&2
+  exit 1
+fi
+
+echo "PASS: check-denylist (0 hits across tracked web files)"

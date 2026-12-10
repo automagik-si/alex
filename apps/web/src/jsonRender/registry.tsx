@@ -1,0 +1,210 @@
+import { defineRegistry } from '@json-render/react';
+import { ConnectWizardView, SourceTileView, type WizardOutcome } from '../components/ConnectWizard';
+import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
+import { ExploreTaskCardView } from '../components/ExploreTaskCard';
+import { ExtractProgressCardView } from '../components/ExtractProgressCard';
+import { ArrowIcon } from '../components/icons';
+import { Mark } from '../components/Mark';
+import { SshStartCardView } from '../components/SshStartCard';
+import { ToolCallCardView } from '../components/ToolCallCard';
+import { VaultSealCardView } from '../components/VaultSealCard';
+import type { PurposeId } from '../data/purposes';
+import type { SourceId } from '../data/sources';
+import { catalog } from './catalog';
+
+/** What the host app does when a streamed element emits an action. */
+export interface AlexActions {
+  choosePurpose: (params: { purpose: PurposeId }) => void;
+  chooseOrigin: (params: { turn: string; purpose: PurposeId; origin: string }) => void;
+  startOver: () => void;
+  openConnect: (params: { from: string }) => void;
+  runExplore: (params?: { target?: string; depth?: 'standard' | 'deep'; turn?: string }) => void;
+  finishConnect: (params: { turn: string } & WizardOutcome) => void;
+  tunePlugins: (params: { turn: string; sources: SourceId[] }) => Promise<void>;
+  /** Beat 1 -> Beat 2: start SSH connect + delegated Explore from SshStartCard. */
+  startSshExplore: (params: { turn: string; target: string }) => void;
+  /** Beat 3 -> Beat 4: user picked discovered services -> unlock plugins + reveal VaultSealCard. */
+  confirmDiscovered: (params: { turn: string; services: SourceId[] }) => void;
+  /** Beat 4: explicit user consent on VaultSealCard -> seal selected services into alex-vault. */
+  sealIntoVault: (params: { turn: string; services: SourceId[] }) => void;
+  /** Fallback to slidy manual ConnectWizard (all or remaining services). */
+  openManualWizard: (params: { turn?: string; origin?: string; preselected?: SourceId[] }) => void;
+  /** Skip progressive Connect card cleanly. */
+  skipConnectCard: (params: { turn: string }) => void;
+}
+
+const Tick = () => (
+  <svg className="tick" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M2.5 6.9l2.6 2.6 5.4-5.9" />
+  </svg>
+);
+
+/**
+ * The React side of the catalog. Elements are keyed by the renderer: an `add`
+ * patch mounts a component once and later `replace` patches update that same
+ * instance, so CSS transitions (the fold, the receipt) run on live nodes.
+ * Stateful elements return a real component, so their hooks belong to it.
+ */
+export function createAlexRegistry(actions: AlexActions) {
+  return defineRegistry(catalog, {
+    components: {
+      Stack: ({ children }) => <div className="jr-stack">{children}</div>,
+
+      OriginPicker: ({ props, children }) => (
+        <div className={props.folded ? 'fold is-closed' : 'fold'} inert={props.folded}>
+          <div className="fold-in">
+            <div className="fold-pad">
+              <section className="picker" aria-label="Onde começar">{children}</section>
+            </div>
+          </div>
+        </div>
+      ),
+
+      Kicker: ({ props }) => <p className={props.tone === 'soon' ? 'kicker is-soon jr-in' : 'kicker jr-in'}>{props.label}</p>,
+
+      TileRow: ({ props, children }) => <div className={props.locked ? 'tiles is-locked' : 'tiles'}>{children}</div>,
+
+      OriginTile: ({ props, emit }) => (
+        <button type="button" className={props.chosen ? 'tile is-chosen jr-in' : 'tile jr-in'} aria-pressed={props.chosen} onClick={() => emit('press')}>
+          <Mark id={props.mark} />
+          <span className="tile-name">{props.name}</span>
+          <ArrowIcon />
+        </button>
+      ),
+
+      SoonRow: ({ children }) => <ul className="soon">{children}</ul>,
+
+      SoonMark: ({ props }) => (
+        <li className="jr-in" title={`${props.name} · em breve`}>
+          <Mark id={props.mark} />
+          <span>{props.name}</span>
+        </li>
+      ),
+
+      RuntimeReceipt: ({ props }) => (
+        <p className={props.open ? 'receipt is-open' : 'receipt'}>
+          <span>
+            <Tick />
+            {props.label}
+            <i className="sep" aria-hidden="true">·</i>
+            {props.mark ? <Mark id={props.mark} /> : null}
+            <b>{props.value}</b>
+          </span>
+        </p>
+      ),
+
+      NextStepHint: ({ props, emit }) => (
+        <div className={props.cta ? 'next is-invite jr-in' : 'next jr-in'}>
+          <span className="next-n">{props.numeral}</span>
+          <span className="next-t">{props.title}</span>
+          {props.cta ? (
+            <button type="button" className="next-go" onClick={() => emit('press')}>
+              <span>{props.cta}</span>
+              <ArrowIcon />
+            </button>
+          ) : (
+            <span className="next-s"><i aria-hidden="true" />{props.status}</span>
+          )}
+          {props.note && <span className="next-note">{props.note}</span>}
+        </div>
+      ),
+
+      ActionRow: ({ children }) => <div className="jr-row jr-in">{children}</div>,
+
+      LinkAction: ({ props, emit }) => (
+        <button type="button" className="link" onClick={() => emit('press')}>{props.label}</button>
+      ),
+
+      PurposeChoices: ({ children }) => <div className="choices" role="group" aria-label="Escolha um propósito">{children}</div>,
+
+      PurposeChip: ({ props, emit }) => (
+        <button type="button" className="chip jr-in" onClick={() => emit('press')}>
+          <i className="seed" aria-hidden="true" />
+          <span>{props.label}</span>
+          <ArrowIcon />
+        </button>
+      ),
+
+      ActionChip: ({ props, emit }) => (
+        <button type="button" className={props.done ? 'chip jr-in is-done' : 'chip jr-in'} disabled={props.done} onClick={() => emit('press')}>
+          <i className="seed" aria-hidden="true" />
+          <span>{props.label}</span>
+          <ArrowIcon />
+        </button>
+      ),
+
+      ConnectWizard: ({ props, children }) => (
+        <ConnectWizardView
+          origin={props.origin}
+          purpose={props.purpose}
+          folded={props.folded}
+          settled={props.settled}
+          onBegin={(sources) => actions.tunePlugins({ turn: props.turn, sources })}
+          onFinish={(outcome) => actions.finishConnect({ turn: props.turn, ...outcome })}
+        >
+          {children}
+        </ConnectWizardView>
+      ),
+
+      SourceTile: ({ props }) => <SourceTileView id={props.source} />,
+
+      ToolCallCard: ({ props }) => <ToolCallCardView {...props} />,
+
+      SshStartCard: ({ props }) => (
+        <SshStartCardView
+          turn={props.turn}
+          origin={props.origin}
+          folded={props.folded}
+          onExplore={(target) => actions.startSshExplore({ turn: props.turn, target })}
+          onManual={() => actions.openManualWizard({ turn: props.turn, origin: props.origin })}
+          onSkip={() => actions.skipConnectCard({ turn: props.turn })}
+        />
+      ),
+
+      ExploreTaskCard: ({ props }) => (
+        <ExploreTaskCardView
+          {...props}
+          onDigDeeper={() => actions.runExplore({ target: props.target, depth: 'deep', turn: props.turn })}
+        />
+      ),
+
+      DiscoveredSelectCard: ({ props }) => (
+        <DiscoveredSelectCardView
+          turn={props.turn}
+          hostname={props.hostname}
+          preselected={props.preselected}
+          folded={props.folded}
+          settled={props.settled}
+          onContinue={(services) => actions.confirmDiscovered({ turn: props.turn, services })}
+          onReExplore={() => actions.runExplore({ depth: 'standard' })}
+          onAddManual={() => actions.openManualWizard({ turn: props.turn })}
+          onSkip={() => actions.skipConnectCard({ turn: props.turn })}
+        />
+      ),
+
+      VaultSealCard: ({ props }) => (
+        <VaultSealCardView
+          turn={props.turn}
+          hostname={props.hostname}
+          services={props.services}
+          status={props.status}
+          sealed={props.sealed}
+          needsManual={props.needsManual}
+          error={props.error}
+          folded={props.folded}
+          onSeal={() => actions.sealIntoVault({ turn: props.turn, services: props.services })}
+          onManual={(services) => actions.openManualWizard({ turn: props.turn, preselected: services })}
+        />
+      ),
+
+      ExtractProgressCard: ({ props }) => <ExtractProgressCardView {...props} />,
+    },
+    actions: {
+      choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },
+      chooseOrigin: async (params) => { if (params) actions.chooseOrigin(params); },
+      startOver: async () => { actions.startOver(); },
+      openConnect: async (params) => { actions.openConnect({ from: params?.from ?? '' }); },
+      runExplore: async () => { actions.runExplore({ depth: 'standard' }); },
+    },
+  });
+}

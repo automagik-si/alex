@@ -1,0 +1,30 @@
+{
+  "schema": "simworld.ui/v1",
+  "agent": "atendimento",
+  "suites": [
+    {
+      "suite_id": "conversas-reais",
+      "label": "Conversas reais",
+      "epoch": 3,
+      "sha256": "a4c1d7e2f8093b56c4d8e2a1f904b7c3e6d1a8f5b2c9e0d3a7f4b8c1e5d2a9f0",
+      "approved": true,
+      "focus": "all"
+    },
+    {
+      "suite_id": "casos-dificeis",
+      "label": "Casos difíceis",
+      "epoch": 2,
+      "sha256": "b7e2f904c1a8d5e3b6f0c9a2d4e8f1b5c3a7e9d0f2b4c8a6e1d3f5b9c0a2e4d8",
+      "approved": true,
+      "focus": "hard"
+    },
+    {
+      "suite_id": "regras-e-limites",
+      "label": "Regras e limites",
+      "epoch": 4,
+      "sha256": "c9f3a1b5d7e0c2f4a8b6d1e3f5c7a9b0d2e4f6c8a1b3d5e7f9c0a2b4d6e8f1c3",
+      "approved": true,
+      "focus": "rules"
+    }
+  ]
+}

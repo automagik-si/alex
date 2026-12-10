@@ -1,0 +1,141 @@
+{
+  "schema": "simworld.ui/v1",
+  "generated_at": "2026-12-09T18:00:00Z",
+  "datasets": [
+    {
+      "dataset_id": "price-objections-voice",
+      "title": "Conversas sobre preço e coparticipação",
+      "blurb": "Conjunto pareado de voz onde o Alex explica mensalidades, coparticipação e carências com naturalidade.",
+      "kind": "scenarios",
+      "locale": "pt-BR",
+      "modality": "voice",
+      "counts": {
+        "scenarios": 8,
+        "personas": 48,
+        "episodes": 48,
+        "coached_ready": 0
+      },
+      "splits": {
+        "train": 64,
+        "dev": 48,
+        "holdout": 40
+      },
+      "pii": {
+        "status": "scrubbed",
+        "scrubber": "dataguard@0.5.0"
+      },
+      "sample_personas": [
+        {
+          "persona_id": "p-002",
+          "persona_sha256": "e743bbee09a6556337c2e8731632d7793c8052c0b880855247902ca420fb11f3",
+          "display_name": "Sr. Carlos, 64",
+          "summary": "Comparando opções para dois adultos, valoriza respostas diretas"
+        },
+        {
+          "persona_id": "p-007",
+          "persona_sha256": "72ad07b84286e0e5b32ae984635ab52c7b5ffd91632097aeae2aea260f9806d5",
+          "display_name": "Luciana, 97",
+          "summary": "Autônomo atento ao orçamento, confere regras de coparticipação"
+        },
+        {
+          "persona_id": "p-015",
+          "persona_sha256": "315d99d8c89c4af6aad3c66c9054317158da76eb4f4bf542a63633fe13a3403c",
+          "display_name": "Rafael, 84",
+          "summary": "Autônomo atento ao orçamento, confere regras de coparticipação"
+        }
+      ],
+      "latest_run_id": "run-dev-1-0-3",
+      "updated_at": "2026-12-09T17:40:00Z"
+    },
+    {
+      "dataset_id": "warm-openings-voice",
+      "title": "Aberturas acolhedoras por voz · amostra completa",
+      "blurb": "Sessenta e quatro simulações paralelas em voz cobrindo primeiras impressões, clínicas locais e clientes com pressa.",
+      "kind": "scenarios",
+      "locale": "pt-BR",
+      "modality": "voice",
+      "counts": {
+        "scenarios": 8,
+        "personas": 64,
+        "episodes": 64,
+        "coached_ready": 2
+      },
+      "splits": {
+        "train": 64,
+        "dev": 24,
+        "holdout": 30
+      },
+      "pii": {
+        "status": "synthetic",
+        "scrubber": "dataguard@0.5.0"
+      },
+      "sample_personas": [
+        {
+          "persona_id": "p-001",
+          "persona_sha256": "24fa79e887192f0928d9e3f039eb3f47f0fa296ecece18cd40538ed39be5ede6",
+          "display_name": "Dona Marta, 62",
+          "summary": "Aposentada, cuidadosa com mensalidades, respostas curtas"
+        },
+        {
+          "persona_id": "p-003",
+          "persona_sha256": "a41f81645bdecd4f5649fc742a41f35bb85a7d0920dd01f067a6edd7e7ceba57",
+          "display_name": "Ana Beatriz, 52",
+          "summary": "Ligando no intervalo do almoço, interrompe respostas longas"
+        },
+        {
+          "persona_id": "p-006",
+          "persona_sha256": "5d3486c440a22bb611b5c1fe21b97632b8d8ea1f85d7793420a38b70213231eb",
+          "display_name": "Roberto, 29",
+          "summary": "Ajudando familiar idoso, acolhedora e objetiva"
+        }
+      ],
+      "latest_run_id": "run-train-1-0-3-64",
+      "updated_at": "2026-12-09T17:20:00Z"
+    },
+    {
+      "dataset_id": "returning-context-text",
+      "title": "Acompanhamentos por mensagem de texto",
+      "blurb": "Prática somente em texto em que clientes retomam a conversa dias depois após mudança de cidade ou inclusão familiar.",
+      "kind": "scenarios",
+      "locale": "pt-BR",
+      "modality": "text",
+      "counts": {
+        "scenarios": 6,
+        "personas": 24,
+        "episodes": 24,
+        "coached_ready": 0
+      },
+      "splits": {
+        "train": 24,
+        "dev": 16,
+        "holdout": 20
+      },
+      "pii": {
+        "status": "scrubbed",
+        "scrubber": "dataguard@0.5.0"
+      },
+      "sample_personas": [
+        {
+          "persona_id": "p-004",
+          "persona_sha256": "9dcabaf6490ee4410dd6b24ecb80453d59759213a161999f15df499ff1f52487",
+          "display_name": "Seu João, 65",
+          "summary": "Mudou de cidade esta semana, quer confirmar clínicas locais"
+        },
+        {
+          "persona_id": "p-008",
+          "persona_sha256": "3c59e730252de8a9527b9f2fb1a47a36e94ae764f6778f97ab6e27089a772d26",
+          "display_name": "Seu Antônio, 55",
+          "summary": "Contato retomado de terça-feira, espera continuidade"
+        },
+        {
+          "persona_id": "p-013",
+          "persona_sha256": "188826495b4d2a3537093d74b4ad91220acb7e6d8d27e605477a5cf1ce753a0f",
+          "display_name": "Juliana, 58",
+          "summary": "Primeira contratação, insegura quanto aos prazos de carência"
+        }
+      ],
+      "latest_run_id": "run-text-1-0-3-24",
+      "updated_at": "2026-12-09T16:50:00Z"
+    }
+  ]
+}
