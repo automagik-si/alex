@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
                     "init", "validate", "eval", "canary", "digest", "promote", "bench"
                 ],
                 "pii_subcommands": [
-                    "init", "register-viewer", "scrub", "reveal", "purge-expired", "audit-verify"
+                    "init", "register-viewer", "revoke-viewer", "scrub", "reveal", "purge-expired", "audit-verify"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
@@ -123,11 +123,12 @@ fn print_help() {
            alex-dataguard guard promote <PACK.toml> --to flag|alarm|mask|block|escalate [--rule NAME] [--dry-run] [--yes] [--json]\n  \
            alex-dataguard guard canary [--json]\n  \
            alex-dataguard guard bench [--arena all|1|2] [--json]\n  \
-           alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
-           alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] [--json]\n  \
-           alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--json]\n  \
-           alex-dataguard pii reveal --store DIR --request FILE [--json]\n  \
-           alex-dataguard pii purge-expired --store DIR --tenant ID [--json]\n  \
+           alex-dataguard pii init --store DIR --tenant ID (--key-file EXTERNAL_PATH | --passphrase-env VAR) [--device-key-file EXTERNAL_PATH] [--json]\n  \
+           alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+           alex-dataguard pii revoke-viewer --store DIR --fingerprint AID1 (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+           alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+           alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+           alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) [--json]\n  \
            alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
@@ -1254,11 +1255,12 @@ async fn run_guard_bench(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `alex-dataguard pii <init|register-viewer|scrub|reveal|purge-expired|audit-verify>` (RFC 0005).
+/// `alex-dataguard pii <init|register-viewer|revoke-viewer|scrub|reveal|purge-expired|audit-verify>` (RFC 0005).
 fn run_pii(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("init") => run_pii_init(&args[1..]),
         Some("register-viewer") => run_pii_register_viewer(&args[1..]),
+        Some("revoke-viewer") => run_pii_revoke_viewer(&args[1..]),
         Some("scrub") => run_pii_scrub(&args[1..]),
         Some("reveal") => run_pii_reveal(&args[1..]),
         Some("purge-expired") => run_pii_purge_expired(&args[1..]),
@@ -1266,17 +1268,18 @@ fn run_pii(args: &[String]) -> Result<()> {
         None | Some("-h") | Some("--help") | Some("help") => {
             println!(
                 "USAGE:\n  \
-                 alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--device-key-file PATH] [--json]\n  \
-                 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
-                 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
-                 alex-dataguard pii reveal --store DIR --request FILE [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
-                 alex-dataguard pii purge-expired --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+                 alex-dataguard pii init --store DIR --tenant ID (--key-file EXTERNAL_PATH | --passphrase-env VAR) [--device-key-file EXTERNAL_PATH] [--json]\n  \
+                 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+                 alex-dataguard pii revoke-viewer --store DIR --fingerprint AID1 (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+                 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+                 alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+                 alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) [--json]\n  \
                  alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]"
             );
             Ok(())
         }
         Some(other) => bail!(
-            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `scrub`, `reveal`, `purge-expired`, or `audit-verify`)"
+            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `revoke-viewer`, `scrub`, `reveal`, `purge-expired`, or `audit-verify`)"
         ),
     }
 }
@@ -1295,9 +1298,13 @@ fn open_pii_store_cli(
                 format!("passphrase environment variable `{env_var}` is not set")
             })?);
             let df = match device_key_file {
-                Some(p) => Some(zeroize::Zeroizing::new(
-                    fs::read(p).with_context(|| format!("failed reading device key {}", p.display()))?,
-                )),
+                Some(p) => {
+                    pii_store::ensure_key_file_outside_store_dir(store_dir, p)?;
+                    Some(zeroize::Zeroizing::new(
+                        fs::read(p)
+                            .with_context(|| format!("failed reading device key {}", p.display()))?,
+                    ))
+                }
                 None => None,
             };
             pii_store::PiiStore::open_with_passphrase(
@@ -1311,10 +1318,11 @@ fn open_pii_store_cli(
             if device_key_file.is_some() {
                 bail!("--device-key-file is only valid for passphrase KDF stores");
             }
-            let kf = key_file
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| pii_store::default_key_file_path(store_dir));
-            let key = pii_store::read_master_key_file(&kf)?;
+            let kf = key_file.ok_or_else(|| {
+                anyhow!("--key-file PATH (outside --store) is required for key-file stores")
+            })?;
+            pii_store::ensure_key_file_outside_store_dir(store_dir, kf)?;
+            let key = pii_store::read_master_key_file(kf)?;
             pii_store::PiiStore::open_with_master_key(store_dir, key).map_err(|e| anyhow!("{e}"))
         }
     }
@@ -1394,9 +1402,13 @@ fn run_pii_init(args: &[String]) -> Result<()> {
             format!("passphrase environment variable `{env_var}` is not set")
         })?);
         let df = match device_key_file.as_deref() {
-            Some(p) => Some(zeroize::Zeroizing::new(
-                fs::read(p).with_context(|| format!("failed reading device key {}", p.display()))?,
-            )),
+            Some(p) => {
+                pii_store::ensure_key_file_outside_store_dir(&store_dir, p)?;
+                Some(zeroize::Zeroizing::new(
+                    fs::read(p)
+                        .with_context(|| format!("failed reading device key {}", p.display()))?,
+                ))
+            }
             None => None,
         };
         let s = pii_store::PiiStore::init_with_passphrase(
@@ -1407,7 +1419,12 @@ fn run_pii_init(args: &[String]) -> Result<()> {
         )?;
         (s, true, None)
     } else {
-        let kf = key_file.unwrap_or_else(|| pii_store::default_key_file_path(&store_dir));
+        let kf = key_file.ok_or_else(|| {
+            anyhow!(
+                "initializing a new store requires either --key-file PATH (outside --store) or --passphrase-env VAR"
+            )
+        })?;
+        pii_store::ensure_key_file_outside_store_dir(&store_dir, &kf)?;
         let master_key = if kf.exists() {
             pii_store::read_master_key_file(&kf)?
         } else {
@@ -1584,6 +1601,81 @@ fn run_pii_register_viewer(args: &[String]) -> Result<()> {
             viewer.key_alg.as_str(),
             viewer.allowed_tenants.join(", "),
             viewer.max_ttl_secs,
+        );
+    }
+    Ok(())
+}
+
+fn run_pii_revoke_viewer(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut fingerprint: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--fingerprint" => {
+                i += 1;
+                fingerprint = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--fingerprint needs an aid1:... fingerprint"))?
+                        .clone(),
+                );
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let fingerprint = fingerprint.ok_or_else(|| anyhow!("--fingerprint AID1 is required"))?;
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+    )?;
+    let report = store.revoke_viewer_at(pii_store::now_unix(), &fingerprint)?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Revoked viewer `{}` ({}) — receipt_seq={}, receipt_hash={}",
+            report.automagik_sub,
+            report.viewer_fingerprint,
+            report.receipt_seq,
+            report.receipt_hash,
         );
     }
     Ok(())

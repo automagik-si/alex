@@ -74,6 +74,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
     let store_dir = tmp.join("store");
+    let external_key_file = tmp.join("external_master.key");
     let conv = "conv_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
 
     // 0. Manifest advertises `pii` and its subcommands
@@ -86,6 +87,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     for expected in [
         "init",
         "register-viewer",
+        "revoke-viewer",
         "scrub",
         "reveal",
         "purge-expired",
@@ -94,7 +96,42 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         assert!(pii_subs.iter().any(|v| v == expected));
     }
 
-    // 1. pii init
+    // 0b. P1-1: init MUST fail without external --key-file or --passphrase-env, and MUST refuse a
+    //     key file placed inside --store.
+    let no_key_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !no_key_init.status.success(),
+        "pii init without --key-file or --passphrase-env MUST fail"
+    );
+    let inside_key_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+            "--key-file",
+            store_dir.join("store.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !inside_key_init.status.success(),
+        "pii init with --key-file inside --store MUST fail"
+    );
+
+    // 1. pii init with explicit external --key-file outside store_dir
     let init = Command::new(bin())
         .args([
             "pii",
@@ -103,6 +140,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             store_dir.to_str().unwrap(),
             "--tenant",
             "tenant-cli",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -143,6 +182,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "tenant-cli",
             "--max-ttl",
             "90",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -171,6 +212,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "CPF 529.982.247-25 email cli.user@example.org",
             "--policy-version",
             "v1.0",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -214,6 +257,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             store_dir.to_str().unwrap(),
             "--request",
             req_file.to_str().unwrap(),
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -242,6 +287,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             store_dir.to_str().unwrap(),
             "--request",
             req_file.to_str().unwrap(),
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -257,6 +304,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             store_dir.to_str().unwrap(),
             "--tenant",
             "tenant-cli",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -265,6 +314,27 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         purge.status.success(),
         "purge-expired failed: {}",
         String::from_utf8_lossy(&purge.stderr)
+    );
+
+    // 6b. P1-2: pii revoke-viewer logs signed `pii.viewer_revoke` receipt and revokes access
+    let revoke = Command::new(bin())
+        .args([
+            "pii",
+            "revoke-viewer",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--fingerprint",
+            &viewer_fp,
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        revoke.status.success(),
+        "revoke-viewer failed: {}",
+        String::from_utf8_lossy(&revoke.stderr)
     );
 
     // 7. pii audit-verify with explicit external --pubkey-file succeeds (exit 0)
@@ -291,6 +361,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     assert_eq!(v_json["reveal_events"], 1);
     assert_eq!(v_json["denied_events"], 1);
     assert_eq!(v_json["purge_events"], 1);
+    assert_eq!(v_json["viewer_register_events"], 1);
+    assert_eq!(v_json["viewer_revoke_events"], 1);
     assert_eq!(v_json["pii_leak_findings"], 0);
     assert_eq!(v_json["head_anchor_verified"], true);
     let verified_head = v_json["head_hash"].as_str().unwrap().to_string();
@@ -346,6 +418,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "tenant-cli",
             "--categories",
             ",",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
