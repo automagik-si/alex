@@ -94,6 +94,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "purge-expired",
         "audit-verify",
         "rebaseline-hwm",
+        "serve-reveal",
     ] {
         assert!(pii_subs.iter().any(|v| v == expected));
     }

@@ -20,6 +20,7 @@ mod guard_pack;
 mod oracles;
 mod pii_store;
 mod pipeline;
+mod reveal_http;
 mod tag;
 mod templates;
 mod tool_guard;
@@ -75,7 +76,7 @@ async fn main() -> Result<()> {
                     "init", "validate", "eval", "canary", "digest", "promote", "bench"
                 ],
                 "pii_subcommands": [
-                    "init", "register-viewer", "revoke-viewer", "scrub", "reveal", "purge-expired", "audit-verify", "rebaseline-hwm"
+                    "init", "register-viewer", "revoke-viewer", "scrub", "reveal", "purge-expired", "audit-verify", "rebaseline-hwm", "serve-reveal"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
@@ -97,7 +98,7 @@ async fn main() -> Result<()> {
         Some("eval-inbound") => run_eval_inbound(&args[1..]).await,
         Some("eval-outbound") => run_eval_outbound(&args[1..]).await,
         Some("guard") => run_guard(&args[1..]).await,
-        Some("pii") => run_pii(&args[1..]),
+        Some("pii") => run_pii(&args[1..]).await,
         Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
         Some(other) => bail!("unknown alex-dataguard subcommand `{other}` (run `alex-dataguard --help`)"),
     }
@@ -1255,8 +1256,8 @@ async fn run_guard_bench(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// `alex-dataguard pii <init|register-viewer|revoke-viewer|scrub|reveal|purge-expired|audit-verify>` (RFC 0005).
-fn run_pii(args: &[String]) -> Result<()> {
+/// `alex-dataguard pii <init|register-viewer|revoke-viewer|scrub|reveal|purge-expired|audit-verify|rebaseline-hwm|serve-reveal>` (RFC 0005).
+async fn run_pii(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("init") => run_pii_init(&args[1..]),
         Some("register-viewer") => run_pii_register_viewer(&args[1..]),
@@ -1266,6 +1267,7 @@ fn run_pii(args: &[String]) -> Result<()> {
         Some("purge-expired") => run_pii_purge_expired(&args[1..]),
         Some("audit-verify") => run_pii_audit_verify(&args[1..]),
         Some("rebaseline-hwm") => run_pii_rebaseline_hwm(&args[1..]),
+        Some("serve-reveal") => run_pii_serve_reveal(&args[1..]).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             println!(
                 "USAGE:\n  \
@@ -1276,12 +1278,13 @@ fn run_pii(args: &[String]) -> Result<()> {
                  alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
                  alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
                  alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--json]\n  \
-                 alex-dataguard pii rebaseline-hwm --store DIR --high-water-file EXTERNAL_PATH --reason TEXT (--key-file PATH | --passphrase-env VAR) [--json]"
+                 alex-dataguard pii rebaseline-hwm --store DIR --high-water-file EXTERNAL_PATH --reason TEXT (--key-file PATH | --passphrase-env VAR) [--json]\n  \
+                 alex-dataguard pii serve-reveal --store DIR (--key-file EXTERNAL_PATH | --passphrase-env VAR) --high-water-file EXTERNAL_PATH [--bind 127.0.0.1:8443] (--tls-cert PEM --tls-key PEM [--tls-client-ca PEM] | --allow-insecure-loopback-http) [--enable-reveal-endpoint] [--rate-limit-max N] [--rate-limit-window SECS] [--max-tracked-clients N]"
             );
             Ok(())
         }
         Some(other) => bail!(
-            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `revoke-viewer`, `scrub`, `reveal`, `purge-expired`, `audit-verify`, or `rebaseline-hwm`)"
+            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `revoke-viewer`, `scrub`, `reveal`, `purge-expired`, `audit-verify`, `rebaseline-hwm`, or `serve-reveal`)"
         ),
     }
 }
@@ -2330,6 +2333,161 @@ fn run_pii_rebaseline_hwm(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn run_pii_serve_reveal(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut bind_addr = reveal_http::DEFAULT_REVEAL_BIND;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut tls_client_ca: Option<PathBuf> = None;
+    let mut allow_insecure_loopback_http = false;
+    let mut endpoint = pii_store::RevealEndpointConfig::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--bind" => {
+                i += 1;
+                bind_addr = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--bind needs an IP:PORT address"))?
+                    .parse()
+                    .context("--bind must be a valid IP:PORT socket address")?;
+            }
+            "--tls-cert" => {
+                i += 1;
+                tls_cert = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--tls-cert needs a PEM path"))?,
+                ));
+            }
+            "--tls-key" => {
+                i += 1;
+                tls_key = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--tls-key needs a PEM path"))?,
+                ));
+            }
+            "--tls-client-ca" => {
+                i += 1;
+                tls_client_ca = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--tls-client-ca needs a PEM path"))?,
+                ));
+            }
+            "--allow-insecure-loopback-http" => allow_insecure_loopback_http = true,
+            "--enable-reveal-endpoint" => endpoint.enabled = true,
+            "--rate-limit-max" => {
+                i += 1;
+                endpoint.rate_limit_max_requests = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--rate-limit-max needs an integer"))?
+                    .parse()
+                    .context("--rate-limit-max must be a positive integer")?;
+            }
+            "--rate-limit-window" => {
+                i += 1;
+                endpoint.rate_limit_window_secs = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--rate-limit-window needs seconds"))?
+                    .parse()
+                    .context("--rate-limit-window must be a positive integer")?;
+            }
+            "--max-tracked-clients" => {
+                i += 1;
+                endpoint.max_tracked_clients = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--max-tracked-clients needs an integer"))?
+                    .parse()
+                    .context("--max-tracked-clients must be a positive integer")?;
+            }
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let high_water_file = resolve_cli_hwm_path(high_water_file).ok_or_else(|| {
+        anyhow!("`pii serve-reveal` requires --high-water-file EXTERNAL_PATH or ALEX_DATAGUARD_PII_HWM_FILE")
+    })?;
+    let tls = match (tls_cert, tls_key) {
+        (Some(cert_pem_path), Some(key_pem_path)) => Some(reveal_http::RevealTlsConfig {
+            cert_pem_path,
+            key_pem_path,
+            client_ca_pem_path: tls_client_ca,
+        }),
+        (None, None) => {
+            if tls_client_ca.is_some() {
+                bail!("--tls-client-ca requires --tls-cert and --tls-key");
+            }
+            None
+        }
+        _ => bail!("--tls-cert and --tls-key must be provided together"),
+    };
+
+    let transport_cfg = reveal_http::RevealTransportConfig {
+        bind_addr,
+        tls,
+        allow_insecure_loopback_http,
+        endpoint: endpoint.clone(),
+        ..Default::default()
+    };
+    let store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+        Some(&high_water_file),
+    )?;
+    let svc = pii_store::PiiRevealService::new(store, high_water_file, endpoint)?;
+    let server = reveal_http::RevealHttpServer::bind(&store_dir, svc, &transport_cfg).await?;
+    let bound = server.local_addr()?;
+    eprintln!(
+        "alex-dataguard pii serve-reveal listening on {} (route={}, transport={}, enabled={})",
+        bound,
+        reveal_http::REVEAL_ROUTE_PATH,
+        server.tls_mode(),
+        transport_cfg.endpoint.enabled,
+    );
+    server
+        .serve_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
 }
 
 /// Newline-delimited JSON-RPC stdio server holding ephemeral in-RAM per-session vaults.
