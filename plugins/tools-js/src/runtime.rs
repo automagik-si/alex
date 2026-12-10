@@ -6,6 +6,7 @@
 //!   * `ctx.http({ method, url, headers?, body?, timeoutMs? })` -> async PQ TLS 1.3 / Fixture transport
 //!   * `ctx.secret(name)` -> opaque placeholder handle (`{{secret:NAME}}`, validated against `meta.secrets`, ZERO raw secret bytes in JS!)
 //!   * `ctx.fail(code, message)` -> structured typed failure (`ToolExecutionOutcome::Failed`)
+//!   * `ctx.sessionPhone` / `ctx.session` -> deeply frozen, host-injected authenticated session identity (NEVER overridable by model `args`)
 //! - Between-turn hot reload (`ToolRegistry::reload`) returning newly added or modified tools for
 //!   append-only tail `<tool_disclosure>` without mutating Block 0.
 
@@ -23,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::contract::{
-    AlexLockfile, ParsedToolFile, ToolAttestationRecord, ToolMeta, parse_tool_source,
-    render_tail_tool_disclosure,
+    AlexLockfile, HostSessionContext, ParsedToolFile, ToolAttestationRecord, ToolMeta,
+    parse_tool_source, render_tail_tool_disclosure,
 };
 use crate::transport::{HttpRequestSpec, HttpTransport};
 
@@ -65,9 +66,28 @@ class __AlexToolFail extends Error {
   }
 }
 
-function __makeCtx(allowedSecrets) {
+function __cleanSessionString(val) {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function __makeCtx(allowedSecrets, rawHostCtx) {
   const secretSet = new Set(Array.isArray(allowedSecrets) ? allowedSecrets : []);
+  const hostObj = rawHostCtx && typeof rawHostCtx === 'object' && !Array.isArray(rawHostCtx) ? rawHostCtx : {};
+  const sessionId = __cleanSessionString(hostObj.sessionId);
+  const principal = __cleanSessionString(hostObj.principal);
+  const channel = __cleanSessionString(hostObj.channel);
+  const sessionPhone = __cleanSessionString(hostObj.sessionPhone);
+  const session = Object.freeze({
+    id: sessionId,
+    principal,
+    channel,
+    phone: sessionPhone,
+  });
   return Object.freeze({
+    sessionPhone,
+    session,
     secret(name) {
       const key = String(name ?? '').trim();
       if (!secretSet.has(key)) {
@@ -109,16 +129,38 @@ function __makeCtx(allowedSecrets) {
 }
 "#;
 
-/// Execute a parsed `tools/*.js` module inside a fresh isolated QuickJS-NG sandbox.
+/// Execute a parsed `tools/*.js` module inside a fresh isolated QuickJS-NG sandbox with an empty
+/// host session context.
 pub async fn execute_tool_js(
     tool: &ParsedToolFile,
     args: Value,
     transport: Arc<dyn HttpTransport>,
     timeout: Duration,
 ) -> Result<ToolExecutionOutcome> {
+    execute_tool_js_with_context(
+        tool,
+        args,
+        &HostSessionContext::default(),
+        transport,
+        timeout,
+    )
+    .await
+}
+
+/// Execute a parsed `tools/*.js` module inside a fresh isolated QuickJS-NG sandbox with a trusted,
+/// host-injected [`HostSessionContext`] supplied outside LLM tool arguments.
+pub async fn execute_tool_js_with_context(
+    tool: &ParsedToolFile,
+    args: Value,
+    host_ctx: &HostSessionContext,
+    transport: Arc<dyn HttpTransport>,
+    timeout: Duration,
+) -> Result<ToolExecutionOutcome> {
     let args_json = serde_json::to_string(&args).context("serializing tool args")?;
     let secrets_json =
         serde_json::to_string(&tool.meta.secrets).context("serializing declared secrets")?;
+    let host_ctx_json = serde_json::to_string(&host_ctx.normalized())
+        .context("serializing host session context")?;
     let runnable = tool.runnable_body.clone();
     let meta_cloned = tool.meta.clone();
 
@@ -218,6 +260,10 @@ pub async fn execute_tool_js(
                     .set("__tool_secrets_json", secrets_json)
                     .catch(&ctx)
                     .map_err(|e| anyhow!("storing __tool_secrets_json: {e}"))?;
+                globals
+                    .set("__tool_host_ctx_json", host_ctx_json)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("storing __tool_host_ctx_json: {e}"))?;
 
                 let promise: Promise = ctx
                     .eval(
@@ -233,7 +279,16 @@ pub async fn execute_tool_js(
                               });
                             }
                             const args = __deepFreeze(JSON.parse(__tool_args_json));
-                            const ctxObj = __makeCtx(JSON.parse(__tool_secrets_json));
+                            const ctxObj = __makeCtx(
+                              JSON.parse(__tool_secrets_json),
+                              JSON.parse(__tool_host_ctx_json)
+                            );
+                            try {
+                              delete globalThis.__tool_factory;
+                              delete globalThis.__tool_args_json;
+                              delete globalThis.__tool_secrets_json;
+                              delete globalThis.__tool_host_ctx_json;
+                            } catch {}
                             const out = await runFn(args, ctxObj);
                             return JSON.stringify({
                               status: 'ok',

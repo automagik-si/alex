@@ -372,3 +372,80 @@ holdout_sha256 = "sha256:ccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn verify_passes_session_bound_tool_using_example_host_context() {
+    let dir = unique_tmp("creator-host-ctx");
+    let tool_path = dir.join("session_lookup.js");
+    let src = r#"
+export const meta = {
+  name: "session_lookup",
+  description: "Session-bound read-only lookup verified offline with hostContext.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["phone"],
+    properties: { phone: { type: "string" } }
+  },
+  egressHosts: ["api.quotes.example"],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+function norm(s) {
+  if (typeof s !== "string" || !/^[+\d\s().-]+$/.test(s)) return null;
+  let d = s.replace(/\D+/g, "");
+  if (/^55\d{10,11}$/.test(d)) d = d.slice(2);
+  return /^\d{2}9\d{8}$/.test(d) ? d : null;
+}
+export default async function run(args, ctx) {
+  const expected = norm(ctx.sessionPhone);
+  if (!expected || norm(args && args.phone) !== expected) {
+    return ctx.fail("invalid_input", "phone does not match session");
+  }
+  let resp;
+  try {
+    resp = await ctx.http({ method: "GET", url: `https://api.quotes.example/q/${expected}` });
+  } catch {
+    return ctx.fail("backend_unavailable", "upstream failed");
+  }
+  if (!resp || resp.status !== 200 || !resp.json || typeof resp.json.status !== "string") {
+    return ctx.fail("backend_unavailable", "invalid upstream payload");
+  }
+  return { ok: true, status: resp.json.status };
+}
+export const examples = [
+  {
+    name: "matching_session",
+    args: { phone: "(85) 99999-0000" },
+    hostContext: { sessionPhone: "+55 85 99999-0000" },
+    fixtures: [{ method: "GET", url: "https://api.quotes.example/q/85999990000", status: 200, json: { status: "open" } }],
+    expect: { ok: true, contains: { status: "open" } }
+  },
+  {
+    name: "missing_session",
+    args: { phone: "(85) 99999-0000" },
+    fixtures: [],
+    expect: { ok: false, errorCode: "invalid_input" }
+  },
+  {
+    name: "mismatched_session",
+    args: { phone: "85912345678", sessionPhone: "85912345678" },
+    hostContext: { sessionPhone: "+55 85 99999-0000" },
+    fixtures: [],
+    expect: { ok: false, errorCode: "invalid_input" }
+  }
+];
+"#;
+    fs::write(&tool_path, src).unwrap();
+
+    let report = verify_tool_path(&tool_path, &VerifyOptions::default())
+        .await
+        .expect("verify_tool_path");
+    assert!(
+        report.passed,
+        "expected session-bound tool to pass all offline gates, got: {:?}",
+        report.checks
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

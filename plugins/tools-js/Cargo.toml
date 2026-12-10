@@ -25,3 +25,6 @@ sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["io-std", "process"] }
 toml = "0.8"
 url = "2"
+
+[dev-dependencies]
+alex-protocol.workspace = true

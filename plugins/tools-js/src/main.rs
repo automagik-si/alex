@@ -12,9 +12,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alex_tools_js::contract::{render_tail_tool_disclosure, static_dispatcher_tools};
+use alex_tools_js::contract::{
+    HostSessionContext, render_tail_tool_disclosure, static_dispatcher_tools,
+};
 use alex_tools_js::runtime::{
-    DEFAULT_TOOL_TIMEOUT_MS, ToolExecutionOutcome, ToolRegistry, execute_tool_js,
+    DEFAULT_TOOL_TIMEOUT_MS, ToolExecutionOutcome, ToolRegistry, execute_tool_js_with_context,
 };
 use alex_tools_js::transport::{
     FixtureTransport, HttpTransport, LiveHttpTransport, SecretResolver, install_pq_provider,
@@ -68,8 +70,8 @@ fn print_help() {
            alex-tools-js list [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js schema <TOOL> [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js disclose [--dir PATH] [--locked] [--json]\n  \
-           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--json]\n  \
-           alex-tools-js serve-mcp [--dir PATH] [--locked]",
+           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--json]\n  \
+           alex-tools-js serve-mcp [--dir PATH] [--locked] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -190,6 +192,22 @@ fn run_disclose(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn host_session_from_env() -> HostSessionContext {
+    HostSessionContext {
+        session_id: std::env::var("ALEX_HOST_SESSION_ID").ok(),
+        principal: std::env::var("ALEX_HOST_PRINCIPAL").ok(),
+        channel: std::env::var("ALEX_HOST_CHANNEL").ok(),
+        session_phone: std::env::var("ALEX_HOST_SESSION_PHONE").ok(),
+    }
+    .normalized()
+}
+
+fn parse_host_context_flag(raw: &str) -> Result<HostSessionContext> {
+    let parsed: HostSessionContext =
+        serde_json::from_str(raw).context("parsing --host-context JSON")?;
+    Ok(parsed.normalized())
+}
+
 async fn run_call(args: &[String]) -> Result<()> {
     let mut dir = std::env::current_dir().context("current dir")?;
     let mut locked = false;
@@ -198,6 +216,7 @@ async fn run_call(args: &[String]) -> Result<()> {
     let mut secrets_dir: Option<PathBuf> = None;
     let mut timeout_ms = DEFAULT_TOOL_TIMEOUT_MS;
     let mut tool_name: Option<String> = None;
+    let mut cli_host_ctx = HostSessionContext::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -228,6 +247,33 @@ async fn run_call(args: &[String]) -> Result<()> {
                     .context("--timeout-ms requires a number")?
                     .parse::<u64>()?;
             }
+            "--session-phone" => {
+                i += 1;
+                cli_host_ctx.session_phone =
+                    Some(args.get(i).context("--session-phone requires a value")?.clone());
+            }
+            "--session-id" => {
+                i += 1;
+                cli_host_ctx.session_id =
+                    Some(args.get(i).context("--session-id requires a value")?.clone());
+            }
+            "--principal" => {
+                i += 1;
+                cli_host_ctx.principal =
+                    Some(args.get(i).context("--principal requires a value")?.clone());
+            }
+            "--channel" => {
+                i += 1;
+                cli_host_ctx.channel =
+                    Some(args.get(i).context("--channel requires a value")?.clone());
+            }
+            "--host-context" => {
+                i += 1;
+                let parsed = parse_host_context_flag(
+                    args.get(i).context("--host-context requires JSON")?,
+                )?;
+                cli_host_ctx = cli_host_ctx.with_overrides(&parsed);
+            }
             "--json" => {}
             other if other.starts_with('-') => bail!("unknown flag `{other}`"),
             other => {
@@ -252,18 +298,33 @@ async fn run_call(args: &[String]) -> Result<()> {
         None => SecretResolver::default(),
     };
 
-    let transport: Arc<dyn HttpTransport> = if let Some(ex_name) = fixture_example {
-        let ex = tool
-            .examples
-            .iter()
-            .find(|e| e.name == ex_name)
-            .ok_or_else(|| anyhow!("tool `{name}` has no inline example `{ex_name}`"))?;
-        Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver))
-    } else {
-        Arc::new(LiveHttpTransport::new(resolver)?)
-    };
+    let (transport, example_host_ctx): (Arc<dyn HttpTransport>, HostSessionContext) =
+        if let Some(ex_name) = fixture_example {
+            let ex = tool
+                .examples
+                .iter()
+                .find(|e| e.name == ex_name)
+                .ok_or_else(|| anyhow!("tool `{name}` has no inline example `{ex_name}`"))?;
+            (
+                Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver)),
+                ex.host_context.clone().unwrap_or_default(),
+            )
+        } else {
+            (
+                Arc::new(LiveHttpTransport::new(resolver)?),
+                host_session_from_env(),
+            )
+        };
+    let effective_host_ctx = example_host_ctx.with_overrides(&cli_host_ctx);
 
-    let outcome = execute_tool_js(tool, input_args, transport, Duration::from_millis(timeout_ms)).await?;
+    let outcome = execute_tool_js_with_context(
+        tool,
+        input_args,
+        &effective_host_ctx,
+        transport,
+        Duration::from_millis(timeout_ms),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     if matches!(outcome, ToolExecutionOutcome::Failed { .. }) {
         std::process::exit(1);
@@ -274,10 +335,53 @@ async fn run_call(args: &[String]) -> Result<()> {
 /// Static MCP JSON-RPC 2.0 stdio server (`initialize`, `tools/list`, `tools/call`).
 /// Block 0 `tools/list` ALWAYS returns the 4 static dispatcher tools — NEVER mutating on hot-load!
 async fn run_serve_mcp(args: &[String]) -> Result<()> {
-    let (dir, locked, _, rest) = parse_common_flags(args)?;
-    if !rest.is_empty() {
-        bail!("unexpected positional arguments for `serve-mcp`: {:?}", rest);
+    let mut dir = std::env::current_dir().context("current dir")?;
+    let mut locked = false;
+    let mut cli_host_ctx = HostSessionContext::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = PathBuf::from(args.get(i).context("--dir requires a path")?);
+            }
+            "--locked" => locked = true,
+            "--session-phone" => {
+                i += 1;
+                cli_host_ctx.session_phone =
+                    Some(args.get(i).context("--session-phone requires a value")?.clone());
+            }
+            "--session-id" => {
+                i += 1;
+                cli_host_ctx.session_id =
+                    Some(args.get(i).context("--session-id requires a value")?.clone());
+            }
+            "--principal" => {
+                i += 1;
+                cli_host_ctx.principal =
+                    Some(args.get(i).context("--principal requires a value")?.clone());
+            }
+            "--channel" => {
+                i += 1;
+                cli_host_ctx.channel =
+                    Some(args.get(i).context("--channel requires a value")?.clone());
+            }
+            "--host-context" => {
+                i += 1;
+                let parsed = parse_host_context_flag(
+                    args.get(i).context("--host-context requires JSON")?,
+                )?;
+                cli_host_ctx = cli_host_ctx.with_overrides(&parsed);
+            }
+            "--json" => {}
+            other if other.starts_with('-') => {
+                bail!("unknown flag `{other}` (expected: --dir | --locked | --session-phone | --session-id | --principal | --channel | --host-context)")
+            }
+            other => bail!("unexpected positional argument for `serve-mcp`: `{other}`"),
+        }
+        i += 1;
     }
+    let pinned_host_ctx = host_session_from_env().with_overrides(&cli_host_ctx);
     let mut reg = ToolRegistry::load(&dir, locked)?;
     let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new(SecretResolver::default())?);
 
@@ -329,23 +433,41 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
             "tools/call" => {
                 let call_name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let call_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let call_result =
-                    handle_dispatcher_call(&mut reg, Arc::clone(&transport), call_name, call_args)
-                        .await;
-                match call_result {
-                    Ok((payload, is_error)) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": serde_json::to_string(&payload)? }],
-                            "isError": is_error
-                        }
-                    }),
+                let effective_host_ctx = HostSessionContext::from_mcp_meta(params.get("_meta"))
+                    .and_then(|meta_ctx| {
+                        HostSessionContext::merge_with_pinned(&pinned_host_ctx, &meta_ctx)
+                    });
+                match effective_host_ctx {
                     Err(e) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32603, "message": format!("{e:#}") }
+                        "error": { "code": -32602, "message": format!("invalid host session metadata: {e:#}") }
                     }),
+                    Ok(host_ctx) => {
+                        let call_result = handle_dispatcher_call(
+                            &mut reg,
+                            Arc::clone(&transport),
+                            call_name,
+                            call_args,
+                            &host_ctx,
+                        )
+                        .await;
+                        match call_result {
+                            Ok((payload, is_error)) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": serde_json::to_string(&payload)? }],
+                                    "isError": is_error
+                                }
+                            }),
+                            Err(e) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32603, "message": format!("{e:#}") }
+                            }),
+                        }
+                    }
                 }
             }
             _ => json!({
@@ -364,6 +486,7 @@ async fn handle_dispatcher_call(
     transport: Arc<dyn HttpTransport>,
     call_name: &str,
     call_args: Value,
+    host_ctx: &HostSessionContext,
 ) -> Result<(Value, bool)> {
     match call_name {
         "tools_js_list" => {
@@ -414,9 +537,10 @@ async fn handle_dispatcher_call(
             let tool = reg
                 .get(name)
                 .ok_or_else(|| anyhow!("unknown tool `{name}`"))?;
-            let outcome = execute_tool_js(
+            let outcome = execute_tool_js_with_context(
                 tool,
                 args,
+                host_ctx,
                 transport,
                 Duration::from_millis(DEFAULT_TOOL_TIMEOUT_MS),
             )
