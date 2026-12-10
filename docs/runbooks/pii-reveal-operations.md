@@ -58,11 +58,15 @@ In `alex-pii-reveal.service` (running directly as `User=alex-pii-custody`), set 
 Rules:
 1. **Never point two services or operators at different HWM files** for the same store (until signed `hwm_id` pinning lands in issue #92, writing to a second HWM path advances the wrong file without advancing the reveal daemon's mark).
 2. **Never pass `--no-high-water-mark` in production.** Once `hwm_bound = true` is signed in `ledger.head.json`, `alex-dataguard` refuses every write and reveal without an attached HWM even if `--no-high-water-mark` is passed.
-3. **Record every governance head and recovery event off-host (fail-closed on blind ingest, R8-4):**
+3. **Record every governance head and recovery event off-host (fail-closed on blind ingest and governance writes, R8-4 / R9-1 / R9-2):**
    - After every `init`, `register-viewer`, `revoke-viewer`, `scrub --blind`, or `rebaseline-hwm`, append to an **off-host append-only audit log / ticketing system**:
-     - The resulting `(seq, head_hash)` (capture `seq` and `head_hash` from `--json` output or `audit-verify --json`).
+     - The resulting `(N, H)` = `(seq, head_hash)` extracted using the exact `--json` field mapping below:
+       - `pii scrub --json` and `pii revoke-viewer --json`: `.receipt_seq` and `.receipt_hash`
+       - `pii rebaseline-hwm --json`: `.seq` and `.head_hash`
+       - `pii audit-verify --json`: `.entries` and `.head_hash`
+       - `pii init --json` and `pii register-viewer --json`: print neither field directly — immediately run `pii audit-verify --expected-signing-pks-hash <PINNED> --json` and record `.entries` and `.head_hash` (plus `.signing_pks_hash` from `init` and `.viewer_fingerprint` from `register-viewer`).
      - Every revoked viewer `aid1:...` fingerprint and every `(tenant_id, conversation_hmac)` marked `--blind` (`pii.scrub` receipts do not carry a blind flag, so the off-host log is authoritative for blind replay in Section 4).
-   - The ingest wrapper invoking `pii scrub --blind` **MUST** write that off-host log entry for every `scrub --blind` call and **fail the ingest job if the off-host log write fails**, so no blind marking is ever absent from the Section 4 recovery record.
+   - **Fail-closed wrappers (R8-4 / R9-1 / R9-2):** Both the ingest wrapper invoking `pii scrub --blind` AND the governance wrapper invoking `pii register-viewer` / `pii revoke-viewer` **MUST** reject an empty or `null` `N` or `H` (never silently log `null`) and **fail the job / command if the off-host log write fails**. A viewer revocation is **NOT complete** until its `(N, H)` and `aid1:...` fingerprint are durably recorded off-host (otherwise a later restore landing between the previous off-host record and the unlogged revoke would pass Case A and rebaseline over the lost revoke).
 
 ---
 
@@ -186,7 +190,7 @@ Follow this exact sequence (**stop services -> ancestry check -> Case A or Case 
 ## 5. Pre-Flight Checklist Before Enabling `--enable-reveal-endpoint`
 
 - [ ] One dedicated custody UID (`alex-pii-custody`) owns `/etc/alex-dataguard/custody/`, `/etc/alex-dataguard/reveal-tls/`, and `/var/lib/alex-dataguard/pii-store/` (`0700`/`0600`), every account granted `sudo -u alex-pii-custody` is tracked as a full custody key holder, backup agents use separate mount snapshots or a fixed no-arg export command with zero `custody/` access, and auditors read only a read-only replica.
-- [ ] `custody/reveal.hwm.json` is excluded from backup/restore sets that include `pii-store/`, systemd units are prevented from auto-starting on restore images, and the off-host log records `(seq, head_hash)` plus every revocation and `scrub --blind` (with fail-closed ingest wrapper logging).
+- [ ] `custody/reveal.hwm.json` is excluded from backup/restore sets that include `pii-store/`, systemd units are prevented from auto-starting on restore images, and the off-host log records non-null `(N, H)` (via the Section 2 `--json` field mapping) plus every revocation and `scrub --blind` (with fail-closed ingest and governance wrapper logging).
 - [ ] The canonical HWM path `/etc/alex-dataguard/custody/reveal.hwm.json` is configured identically in `alex-pii-reveal.service` (`ALEX_DATAGUARD_PII_HWM_FILE`) and passed explicitly via `--high-water-file` on every `sudo -u alex-pii-custody` command.
 - [ ] Dedicated mTLS client CA (`--tls-client-ca`) is configured with no shared TLS-terminating proxy; startup prints `transport=mtls`.
 - [ ] Out-of-band pinned `signing_pks_hash` (or `ledger_mldsa87.pk`) is recorded in auditor storage, and the two-part ancestry check passes (`pii audit-verify --expected-signing-pks-hash <HASH>` returns `"valid": true`, and `jq -r --argjson n <N> 'select(.seq == $n) | .event_hash' pii_receipts.jsonl` prints exactly `<H>`).
