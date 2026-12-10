@@ -565,6 +565,35 @@ struct SimWorldPersonasDoc {
     personas: Vec<SimWorldPersonaSeed>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleScopedTerms {
+    pub any: Vec<String>,
+    pub assistant_only: Vec<String>,
+    pub user_only: Vec<String>,
+}
+
+impl RoleScopedTerms {
+    fn push(&mut self, scope: crate::schema::RoleScope, term: String) {
+        match scope {
+            crate::schema::RoleScope::Any => self.any.push(term),
+            crate::schema::RoleScope::AssistantOnly => self.assistant_only.push(term),
+            crate::schema::RoleScope::UserOnly => self.user_only.push(term),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompiledGuardPolicyDoc {
+    pub schema: String,
+    pub ontology_version: String,
+    pub agent_id: String,
+    pub preserve_by_role: RoleScopedTerms,
+    pub ground_from_tool_by_role: RoleScopedTerms,
+    pub redact_by_role: RoleScopedTerms,
+    pub policy_checks_by_role: RoleScopedTerms,
+    pub rules: Vec<crate::schema::GuardRuleSpec>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompiledTargetsReport {
     pub ontology_semver: String,
@@ -575,11 +604,13 @@ pub struct CompiledTargetsReport {
     pub benchmark_cases_count: usize,
     pub rlvr_cells_count: usize,
     pub simworld_personas_count: usize,
+    pub guard_rules_exported: usize,
     pub episodes_path: PathBuf,
     pub training_sft_path: PathBuf,
     pub benchmark_cases_path: PathBuf,
     pub rlvr_weights_path: PathBuf,
     pub simworld_personas_path: PathBuf,
+    pub guard_policy_path: PathBuf,
 }
 
 /// Compiles the 4 file-based downstream targets under `out_dir`:
@@ -612,6 +643,7 @@ pub fn compile_targets(
     let benchmark_cases_path = views_dir.join("benchmark_cases.jsonl");
     let rlvr_weights_path = dist_dir.join(format!("rlvr_weights_v{ver_str}.json"));
     let simworld_personas_path = personas_dir.join(format!("generated_v{ver_str}.toml"));
+    let guard_policy_path = dist_dir.join(format!("guard_policy_v{ver_str}.json"));
 
     let mut ep_writer = BufWriter::new(File::create(&episodes_path)?);
     let mut sft_writer = BufWriter::new(File::create(&training_sft_path)?);
@@ -810,6 +842,40 @@ pub fn compile_targets(
         toml::to_string_pretty(&personas_doc)?,
     )?;
 
+    // 5. Machine-enforced role-scoped Guard Policy export (`dist/ontology/guard_policy_v<M.m.p>.json`).
+    let mut preserve_by_role = RoleScopedTerms::default();
+    let mut ground_from_tool_by_role = RoleScopedTerms::default();
+    let mut redact_by_role = RoleScopedTerms::default();
+    let mut policy_checks_by_role = RoleScopedTerms::default();
+    for rule in &schema.guard_rules {
+        let term = rule.term.trim().to_string();
+        match rule.kind {
+            crate::schema::GuardRuleKind::Preserve => preserve_by_role.push(rule.role_scope, term),
+            crate::schema::GuardRuleKind::GroundFromTool => {
+                ground_from_tool_by_role.push(rule.role_scope, term)
+            }
+            crate::schema::GuardRuleKind::Redact => redact_by_role.push(rule.role_scope, term),
+            crate::schema::GuardRuleKind::PolicyChecks => {
+                policy_checks_by_role.push(rule.role_scope, term)
+            }
+        }
+    }
+    let guard_rules_exported = schema.guard_rules.len();
+    let guard_policy_doc = CompiledGuardPolicyDoc {
+        schema: "alex.ontology.guard_policy.v1".to_string(),
+        ontology_version: ont_tag.clone(),
+        agent_id: effective_agent.clone(),
+        preserve_by_role,
+        ground_from_tool_by_role,
+        redact_by_role,
+        policy_checks_by_role,
+        rules: schema.guard_rules.clone(),
+    };
+    fs::write(
+        &guard_policy_path,
+        serde_json::to_vec_pretty(&guard_policy_doc)?,
+    )?;
+
     Ok(CompiledTargetsReport {
         ontology_semver: ont_tag,
         agent_id: effective_agent,
@@ -819,11 +885,13 @@ pub fn compile_targets(
         benchmark_cases_count,
         rlvr_cells_count,
         simworld_personas_count,
+        guard_rules_exported,
         episodes_path,
         training_sft_path,
         benchmark_cases_path,
         rlvr_weights_path,
         simworld_personas_path,
+        guard_policy_path,
     })
 }
 
@@ -1456,7 +1524,7 @@ mod tests {
 
     #[test]
     fn compile_targets_slots_ungrounded_tool_values_in_training_sft() {
-        use crate::schema::{GuardRuleKind, GuardRuleSource, GuardRuleSpec};
+        use crate::schema::{GuardRuleKind, GuardRuleSource, GuardRuleSpec, RoleScope};
         use crate::spine::RawToolCall;
 
         let mut schema = sample_schema();
@@ -1467,10 +1535,21 @@ mod tests {
             human_label: "Mensalidade da Ferramenta".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::AssistantOnly,
+            since: None,
+        });
+        schema.guard_rules.push(GuardRuleSpec {
+            id: "guard_preserve_persona".to_string(),
+            kind: GuardRuleKind::Preserve,
+            term: "Clara".to_string(),
+            human_label: "Persona Name".to_string(),
+            description: "Assistant self-introduction only".to_string(),
+            source: GuardRuleSource::Manual,
+            role_scope: RoleScope::AssistantOnly,
             since: None,
         });
 
-        let line = r#"{"chat_key":"aaaa2222bbbb3333cccc","privacy_firewall":{"canary_passed":true,"stage1_dataguard":true,"stage2_semantic_scrub":true},"turns":[{"role":"user","text":"Qual a mensalidade?"},{"role":"assistant","text":"A mensalidade confirmada é R$ 228,03 e o extra R$ 999,99."}]}"#;
+        let line = r#"{"chat_key":"aaaa2222bbbb3333cccc","privacy_firewall":{"canary_passed":true,"stage1_dataguard":true,"stage2_semantic_scrub":true},"turns":[{"role":"user","text":"Qual a mensalidade para R$ 300,00?"},{"role":"assistant","text":"A mensalidade confirmada é R$ 228,03 e o extra R$ 999,99."}]}"#;
         let mut spine = ingest_scrubbed_jsonl_line(
             line,
             &IngestOptions {
@@ -1501,8 +1580,24 @@ mod tests {
         .unwrap();
 
         let sft_raw = fs::read_to_string(&report.training_sft_path).unwrap();
+        // Assistant turn: verified 228,03 kept, ungrounded 999,99 slotted.
         assert!(sft_raw.contains("228,03"));
         assert!(!sft_raw.contains("999,99"));
         assert!(sft_raw.contains("[SLOT_MENSALIDADE]"));
+        // User turn: assistant_only ground_from_tool rule MUST NOT touch user's budget number.
+        assert!(sft_raw.contains("300,00"));
+
+        // Compiled guard_policy artifact exports explicit role_scope partitions!
+        assert_eq!(report.guard_rules_exported, 2);
+        let policy_doc: CompiledGuardPolicyDoc =
+            serde_json::from_str(&fs::read_to_string(&report.guard_policy_path).unwrap()).unwrap();
+        assert_eq!(policy_doc.schema, "alex.ontology.guard_policy.v1");
+        assert_eq!(policy_doc.preserve_by_role.assistant_only, vec!["Clara"]);
+        assert!(policy_doc.preserve_by_role.any.is_empty());
+        assert!(policy_doc.preserve_by_role.user_only.is_empty());
+        assert_eq!(
+            policy_doc.ground_from_tool_by_role.assistant_only,
+            vec!["mensalidade"]
+        );
     }
 }

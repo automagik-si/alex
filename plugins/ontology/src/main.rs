@@ -3,8 +3,8 @@
 use alex_ontology::{
     CanarySuite, ContinuityLockContext, GuardRuleKind, GuardRuleSource, GuardRuleSpec,
     GuardRuleStatus, HoldoutGuard, IngestOptions, MinerConfig, OntologyError, OntologySchema,
-    RawEventSpine, RunSpinesInput, StewardAction, StewardMode, StewardStore, check_continuity,
-    compile_targets, discover_candidates, evaluate_shadow,
+    RawEventSpine, RoleScope, RunSpinesInput, StewardAction, StewardMode, StewardStore,
+    check_continuity, compile_targets, discover_candidates, evaluate_shadow,
     ingest_scrubbed_jsonl_line, load_coach_actions_jsonl, load_episodes_guarded,
     parse_guard_rule_ptbr, reproject_runs, run_canaries, validate_guard_rules_policy,
     write_verbatim_zst,
@@ -112,7 +112,7 @@ fn print_help() {
            alex-ontology discover --schema <PATH> --episodes <DIR_OR_JSONL> [--coach-log <JSONL>] [--holdout-paths <CSV>] [--state-dir <DIR>] [--out-cards <JSON>] [--now-unix <U64>] [--json]\n  \
            alex-ontology evaluate-shadow --schema <PATH> [--candidate-schema <PATH>] --baseline <DIR_OR_ZST> --candidate <DIR_OR_ZST> [--holdout-paths <CSV>] [--now-unix <U64>] [--json]\n  \
            alex-ontology steward (list | endorse | discuss | dismiss | apply | set-mode) --state-dir <DIR> [--card-id <ID>] [--note <TEXT>] [--reason <TEXT>] [--schema <PATH>] [--spines <DIR>] [--holdout-paths <CSV>] [--mode track|propose|auto] [--json]\n  \
-           alex-ontology guard (list | parse-ptbr | add | import-csv | set-status) --state-dir <DIR> [--text <PTBR>] [--kind preserve|ground_from_tool|redact|policy_checks] [--term <TEXT>] [--label <TEXT>] [--source auto_suggested|natural_language_pt_br|manual|csv_batch] [--input <CSV_PATH>] [--id <RULE_ID>] [--status active|proposed|dismissed] [--commit] [--json]\n  \
+           alex-ontology guard (list | parse-ptbr | add | import-csv | set-status) --state-dir <DIR> [--text <PTBR>] [--kind preserve|ground_from_tool|redact|policy_checks] [--term <TEXT>] [--label <TEXT>] [--role-scope any|assistant_only|user_only] [--source auto_suggested|natural_language_pt_br|manual|csv_batch] [--input <CSV_PATH>] [--id <RULE_ID>] [--status active|proposed|dismissed] [--commit] [--json]\n  \
            alex-ontology check --base <V1.toml> --candidate <V2.toml> [--spines <DIR>] [--holdout-paths <CSV>] [--harness-gen <GEN>] [--weights-semver <VER>] [--holdout-sha256 <SHA>] [--receipt-out <JSON>] [--json]\n  \
            alex-ontology canary [--suite all|c1|c2|c3] [--json]\n  \
            alex-ontology reproject --schema <PATH> --runs <DIR> --out <SCORECARDS.json> [--pinned-view <SEMVER>] [--agent <ID>] [--now-unix <U64>] [--json]",
@@ -699,6 +699,7 @@ fn cmd_guard(args: &[String]) -> Result<(), OntologyError> {
     let mut kind = GuardRuleKind::Preserve;
     let mut term: Option<String> = None;
     let mut label: Option<String> = None;
+    let mut role_scope = RoleScope::Any;
     let mut source = GuardRuleSource::Manual;
     let mut input_path: Option<PathBuf> = None;
     let mut rule_id: Option<String> = None;
@@ -724,6 +725,14 @@ fn cmd_guard(args: &[String]) -> Result<(), OntologyError> {
                 term = Some(require_arg(args, &mut i, "--term")?)
             }
             "--label" => label = Some(require_arg(args, &mut i, "--label")?),
+            "--role-scope" => {
+                let raw = require_arg(args, &mut i, "--role-scope")?;
+                role_scope = RoleScope::parse(&raw).ok_or_else(|| {
+                    OntologyError::Validation(format!(
+                        "invalid role_scope `{raw}`: expected any|assistant_only|user_only"
+                    ))
+                })?;
+            }
             "--source" => source = parse_guard_source(&require_arg(args, &mut i, "--source")?)?,
             "--input" => input_path = Some(PathBuf::from(require_arg(args, &mut i, "--input")?)),
             "--id" => rule_id = Some(require_arg(args, &mut i, "--id")?),
@@ -818,6 +827,7 @@ fn cmd_guard(args: &[String]) -> Result<(), OntologyError> {
                 human_label,
                 description: raw_term,
                 source,
+                role_scope,
                 since: Some(since),
             };
             let updated_store = store.add_guard_rule(spec.clone(), status)?;

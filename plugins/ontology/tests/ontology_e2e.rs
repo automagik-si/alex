@@ -7,12 +7,12 @@ use alex_ontology::{
     EntitySpec, GuardRuleKind, GuardRuleSource, GuardRuleSpec, HoldoutGuard, IngestOptions,
     LinguistInboxCard, MetricDirection, MetricKind, MetricObjectiveSpec, MinerConfig,
     OntologyError, OntologySchema, Projector, ProvenanceKind, RawEventSpine, RawToolCall,
-    RawTurn, ReadIntent, RingKind, RlvrWeightsDoc, RunSpinesInput, ScorecardsDoc, StewardAction,
-    StewardMode, StewardState, StewardStore, TaxonomySpec, TaxonomyVariant, check_continuity,
-    compile_targets, discover_candidates, evaluate_shadow, extract_embedding_text,
-    ingest_scrubbed_jsonl_line, parse_ptbr_guard_rule_prompt, project::RLVR_MAX_WEIGHT_CAP,
-    read_verbatim_zst, reproject_runs, validate_guard_rules_policy,
-    verify_or_slot_tool_grounded_turn, write_verbatim_zst,
+    RawTurn, ReadIntent, RingKind, RlvrWeightsDoc, RoleScope, RunSpinesInput, ScorecardsDoc,
+    StewardAction, StewardMode, StewardState, StewardStore, TaxonomySpec, TaxonomyVariant,
+    check_continuity, compile_targets, discover_candidates, evaluate_shadow,
+    extract_embedding_text, ingest_scrubbed_jsonl_line, parse_ptbr_guard_rule_prompt,
+    project::RLVR_MAX_WEIGHT_CAP, read_verbatim_zst, reproject_runs, should_preserve_term_for_role,
+    validate_guard_rules_policy, verify_or_slot_tool_grounded_turn, write_verbatim_zst,
 };
 use serde_json::Value;
 use std::fs;
@@ -403,6 +403,7 @@ fn test_3_five_target_compilation_scorecards_and_tool_grounding() {
         human_label: "Valor da mensalidade".to_string(),
         description: String::new(),
         source: GuardRuleSource::Manual,
+        role_scope: RoleScope::Any,
         since: Some("1.0.0".to_string()),
     });
 
@@ -551,6 +552,7 @@ fn test_3_five_target_compilation_scorecards_and_tool_grounding() {
         human_label: "Valor da mensalidade".to_string(),
         description: String::new(),
         source: GuardRuleSource::Manual,
+        role_scope: RoleScope::Any,
         since: Some("1.0.0".to_string()),
     };
     let tool_call = RawToolCall {
@@ -855,6 +857,7 @@ fn test_4_anti_sprawl_shadow_steward_circuit_breaker_and_guardiao_policy() {
             human_label: "Bad".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: Some("1.0.0".to_string()),
         };
         assert!(
@@ -876,6 +879,7 @@ fn test_4_anti_sprawl_shadow_steward_circuit_breaker_and_guardiao_policy() {
         human_label: "Preservar Cartão Nacional".to_string(),
         description: String::new(),
         source: GuardRuleSource::Manual,
+        role_scope: RoleScope::Any,
         since: None,
     };
     let deny = GuardRuleSpec {
@@ -885,6 +889,7 @@ fn test_4_anti_sprawl_shadow_steward_circuit_breaker_and_guardiao_policy() {
         human_label: "Ocultar Cartão Nacional".to_string(),
         description: String::new(),
         source: GuardRuleSource::Manual,
+        role_scope: RoleScope::Any,
         since: None,
     };
     assert!(matches!(
@@ -896,6 +901,29 @@ fn test_4_anti_sprawl_shadow_steward_circuit_breaker_and_guardiao_policy() {
     assert!(matches!(
         conflict_schema.validate(),
         Err(OntologyError::Validation(_))
+    ));
+
+    // Machine-enforced `role_scope`: an assistant-only preserve rule for an agent's own name
+    // preserves it on assistant turns while NEVER suppressing PII redaction on user turns!
+    let bot_persona = GuardRuleSpec {
+        id: "guard_preserve_persona_name".to_string(),
+        kind: GuardRuleKind::Preserve,
+        term: "Clara".to_string(),
+        human_label: "Agent Persona Self-Name".to_string(),
+        description: String::new(),
+        source: GuardRuleSource::Manual,
+        role_scope: RoleScope::AssistantOnly,
+        since: Some("1.0.0".to_string()),
+    };
+    assert!(should_preserve_term_for_role(
+        "Clara",
+        "assistant",
+        std::slice::from_ref(&bot_persona)
+    ));
+    assert!(!should_preserve_term_for_role(
+        "Clara",
+        "user",
+        std::slice::from_ref(&bot_persona)
     ));
 
     // Negation PT-BR prompt: "não mascarar 'COPAY'" must classify as Preserve.

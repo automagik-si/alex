@@ -7,8 +7,8 @@ use crate::continuity::{ContinuityLockContext, PromotionLock4Tuple, Verified, ch
 use crate::mine::{HoldoutGuard, LinguistInboxCard, fold_ptbr_diacritics};
 use crate::project::MIN_PAIRED_FOR_STATS;
 use crate::schema::{
-    GuardRuleKind, GuardRuleSource, GuardRuleSpec, OntologyError, OntologySchema, TaxonomySpec,
-    TaxonomyVariant, parse_guard_rules_csv, parse_ptbr_guard_rule_prompt,
+    GuardRuleKind, GuardRuleSource, GuardRuleSpec, OntologyError, OntologySchema, RoleScope,
+    TaxonomySpec, TaxonomyVariant, parse_guard_rules_csv, parse_ptbr_guard_rule_prompt,
 };
 use crate::spine::{RawEventSpine, RawToolCall, RawTurn};
 use regex::Regex;
@@ -170,6 +170,8 @@ pub struct GuardRuleRecord {
     #[serde(default = "default_guard_source", deserialize_with = "deserialize_guard_source")]
     pub source: GuardRuleSource,
     #[serde(default)]
+    pub role_scope: RoleScope,
+    #[serde(default)]
     pub status: GuardRuleStatus,
     #[serde(default, skip_serializing)]
     pub active: Option<bool>,
@@ -189,6 +191,7 @@ impl GuardRuleRecord {
             title: None,
             description: spec.description,
             source: spec.source,
+            role_scope: spec.role_scope,
             status,
             active: None,
             since: spec.since,
@@ -242,6 +245,7 @@ impl GuardRuleRecord {
             human_label: self.human_label.clone(),
             description: self.description.clone(),
             source: self.source,
+            role_scope: self.role_scope,
             since: self.since.clone(),
         }
     }
@@ -395,12 +399,12 @@ pub fn validate_guard_rules_policy(rules: &[GuardRuleSpec]) -> Result<(), Ontolo
     validate_guard_records_policy(&records)
 }
 
-/// Enforces Zero-Wildcard 3-Class Field Policy and `allow ∩ deny == ∅` on [`GuardRuleRecord`] slices.
+/// Enforces Zero-Wildcard 3-Class Field Policy and role-scoped `allow ∩ deny == ∅` on [`GuardRuleRecord`] slices.
 pub fn validate_guard_records_policy(records: &[GuardRuleRecord]) -> Result<(), OntologyError> {
     let mut seen_ids = BTreeSet::new();
-    let mut allow_terms: BTreeMap<String, String> = BTreeMap::new();
-    let mut deny_terms: BTreeMap<String, (GuardRuleKind, String)> = BTreeMap::new();
-    let mut tool_terms: BTreeMap<String, String> = BTreeMap::new();
+    let mut allow_terms: BTreeMap<String, Vec<(String, RoleScope)>> = BTreeMap::new();
+    let mut deny_terms: BTreeMap<String, Vec<(GuardRuleKind, String, RoleScope)>> = BTreeMap::new();
+    let mut tool_terms: BTreeMap<String, Vec<(String, RoleScope)>> = BTreeMap::new();
 
     for raw in records {
         let mut rec = raw.clone();
@@ -452,42 +456,99 @@ pub fn validate_guard_records_policy(records: &[GuardRuleRecord]) -> Result<(), 
 
         match rec.kind {
             GuardRuleKind::Preserve => {
-                allow_terms.insert(norm, rec.id.clone());
+                allow_terms
+                    .entry(norm)
+                    .or_default()
+                    .push((rec.id.clone(), rec.role_scope));
             }
             GuardRuleKind::Redact | GuardRuleKind::PolicyChecks => {
-                deny_terms.insert(norm, (rec.kind, rec.id.clone()));
+                deny_terms
+                    .entry(norm)
+                    .or_default()
+                    .push((rec.kind, rec.id.clone(), rec.role_scope));
             }
             GuardRuleKind::GroundFromTool => {
-                tool_terms.insert(norm, rec.id.clone());
+                tool_terms
+                    .entry(norm)
+                    .or_default()
+                    .push((rec.id.clone(), rec.role_scope));
             }
         }
     }
 
-    for (norm_term, allow_id) in &allow_terms {
-        if let Some((deny_kind, deny_id)) = deny_terms.get(norm_term) {
-            return Err(OntologyError::Validation(format!(
-                "allowlist/denylist conflict (`allow ∩ deny != ∅`): term `{norm_term}` in preserve rule `{allow_id}` overlaps {} rule `{deny_id}`",
-                deny_kind.as_str()
-            )));
+    for (norm_term, allow_entries) in &allow_terms {
+        if let Some(deny_entries) = deny_terms.get(norm_term) {
+            for (allow_id, allow_scope) in allow_entries {
+                for (deny_kind, deny_id, deny_scope) in deny_entries {
+                    if allow_scope.overlaps(*deny_scope) {
+                        return Err(OntologyError::Validation(format!(
+                            "allowlist/denylist conflict (`allow ∩ deny != ∅`): term `{norm_term}` in preserve rule `{allow_id}` (role_scope={}) overlaps {} rule `{deny_id}` (role_scope={})",
+                            allow_scope.as_str(),
+                            deny_kind.as_str(),
+                            deny_scope.as_str(),
+                        )));
+                    }
+                }
+            }
         }
-        if let Some(tool_id) = tool_terms.get(norm_term) {
-            return Err(OntologyError::Validation(format!(
-                "field policy conflict: term `{norm_term}` cannot be both preserve (`{allow_id}`) and ground_from_tool (`{tool_id}`)"
-            )));
+        if let Some(tool_entries) = tool_terms.get(norm_term) {
+            for (allow_id, allow_scope) in allow_entries {
+                for (tool_id, tool_scope) in tool_entries {
+                    if allow_scope.overlaps(*tool_scope) {
+                        return Err(OntologyError::Validation(format!(
+                            "field policy conflict: term `{norm_term}` cannot be both preserve (`{allow_id}`, role_scope={}) and ground_from_tool (`{tool_id}`, role_scope={})",
+                            allow_scope.as_str(),
+                            tool_scope.as_str(),
+                        )));
+                    }
+                }
+            }
         }
     }
 
-    for (norm_term, tool_id) in &tool_terms {
-        if let Some((deny_kind, deny_id)) = deny_terms.get(norm_term)
-            && *deny_kind == GuardRuleKind::Redact
-        {
-            return Err(OntologyError::Validation(format!(
-                "field policy conflict: term `{norm_term}` cannot be both ground_from_tool (`{tool_id}`) and redact (`{deny_id}`)"
-            )));
+    for (norm_term, tool_entries) in &tool_terms {
+        if let Some(deny_entries) = deny_terms.get(norm_term) {
+            for (tool_id, tool_scope) in tool_entries {
+                for (deny_kind, deny_id, deny_scope) in deny_entries {
+                    if *deny_kind == GuardRuleKind::Redact && tool_scope.overlaps(*deny_scope) {
+                        return Err(OntologyError::Validation(format!(
+                            "field policy conflict: term `{norm_term}` cannot be both ground_from_tool (`{tool_id}`, role_scope={}) and redact (`{deny_id}`, role_scope={})",
+                            tool_scope.as_str(),
+                            deny_scope.as_str(),
+                        )));
+                    }
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Returns only the [`GuardRuleSpec`] entries whose `role_scope` applies to `role`.
+pub fn active_guard_rules_for_role<'a>(
+    role: &str,
+    rules: &'a [GuardRuleSpec],
+) -> Vec<&'a GuardRuleSpec> {
+    rules
+        .iter()
+        .filter(|r| r.role_scope.matches_role(role))
+        .collect()
+}
+
+/// Machine-enforced preservation check: returns `true` ONLY if a `Preserve` rule matches `term`
+/// AND its `role_scope` applies to `role` (so an `assistant_only` persona-name preserve rule
+/// NEVER suppresses PII redaction on a `user` turn!).
+pub fn should_preserve_term_for_role(term: &str, role: &str, rules: &[GuardRuleSpec]) -> bool {
+    let needle = normalize_policy_term(term);
+    if needle.is_empty() {
+        return false;
+    }
+    rules.iter().any(|r| {
+        r.kind == GuardRuleKind::Preserve
+            && r.role_scope.matches_role(role)
+            && normalize_policy_term(&r.term) == needle
+    })
 }
 
 /// Derives a clean uppercase ASCII slot token name `[SLOT_<KEY>]` from a `GroundFromTool` term.
@@ -576,7 +637,7 @@ pub fn verify_or_slot_tool_grounded_turn(
 ) -> GroundedTurnResult {
     let tool_rules: Vec<&GuardRuleSpec> = rules
         .iter()
-        .filter(|r| r.kind == GuardRuleKind::GroundFromTool)
+        .filter(|r| r.kind == GuardRuleKind::GroundFromTool && r.role_scope.matches_role(&turn.role))
         .collect();
 
     if tool_rules.is_empty() || turn.role.eq_ignore_ascii_case("tool") {
@@ -1279,6 +1340,7 @@ mod tests {
             human_label: "Hospital Wildcard".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: Some("1.0.0".to_string()),
         };
         assert!(matches!(
@@ -1293,6 +1355,7 @@ mod tests {
             human_label: "Bracket Glob".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: Some("1.0.0".to_string()),
         };
         assert!(matches!(
@@ -1307,6 +1370,7 @@ mod tests {
             human_label: "Preserve CPF".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         };
         let deny_term = GuardRuleSpec {
@@ -1316,6 +1380,7 @@ mod tests {
             human_label: "Redact CPF".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         };
         assert!(matches!(
@@ -1330,6 +1395,7 @@ mod tests {
             human_label: "Preserve Mensalidade".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         };
         let tool_price = GuardRuleSpec {
@@ -1339,12 +1405,62 @@ mod tests {
             human_label: "Tool Mensalidade".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::Any,
             since: None,
         };
         assert!(matches!(
             validate_guard_rules_policy(&[allow_price, tool_price]),
             Err(OntologyError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn assistant_only_preserve_never_suppresses_user_turn_redaction() {
+        let bot_name_rule = GuardRuleSpec {
+            id: "guard_preserve_bot_persona".to_string(),
+            kind: GuardRuleKind::Preserve,
+            term: "Clara".to_string(),
+            human_label: "Bot Self Persona".to_string(),
+            description: "Preserve agent persona name in assistant turns only".to_string(),
+            source: GuardRuleSource::Manual,
+            role_scope: RoleScope::AssistantOnly,
+            since: Some("1.0.0".to_string()),
+        };
+        let user_redact_rule = GuardRuleSpec {
+            id: "guard_redact_customer_clara".to_string(),
+            kind: GuardRuleKind::Redact,
+            term: "Clara".to_string(),
+            human_label: "Customer Name Redaction".to_string(),
+            description: "Always redact customer first name in user turns".to_string(),
+            source: GuardRuleSource::Manual,
+            role_scope: RoleScope::UserOnly,
+            since: Some("1.0.0".to_string()),
+        };
+        // Disjoint role scopes validate cleanly.
+        assert!(validate_guard_rules_policy(&[bot_name_rule.clone(), user_redact_rule]).is_ok());
+
+        // Assistant turn preserves bot self-name, while user turn MUST NOT preserve it!
+        assert!(should_preserve_term_for_role(
+            "Clara",
+            "assistant",
+            std::slice::from_ref(&bot_name_rule)
+        ));
+        assert!(
+            !should_preserve_term_for_role(
+                "Clara",
+                "user",
+                std::slice::from_ref(&bot_name_rule)
+            ),
+            "assistant_only preserve rule must NEVER apply to a customer user turn"
+        );
+        assert_eq!(
+            active_guard_rules_for_role("user", std::slice::from_ref(&bot_name_rule)).len(),
+            0
+        );
+        assert_eq!(
+            active_guard_rules_for_role("assistant", std::slice::from_ref(&bot_name_rule)).len(),
+            1
+        );
     }
 
     #[test]
@@ -1356,6 +1472,7 @@ mod tests {
             human_label: "Valor da mensalidade".to_string(),
             description: String::new(),
             source: GuardRuleSource::Manual,
+            role_scope: RoleScope::AssistantOnly,
             since: None,
         };
         let grounded_turn = RawTurn {

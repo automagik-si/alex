@@ -36,16 +36,18 @@ pub use mine::{
     tokenize_preserving_acronyms,
 };
 pub use project::{
-    CompiledTargetsReport, DeterministicProjector, ExtractedEntityRecord, MetricObservation,
-    Projector, RlvrCellWeight, RlvrWeightsDoc, RunSpinesInput, ScorecardMetric, ScorecardVersion,
-    ScorecardsDoc, TypedEpisodeView, compile_targets, reproject_runs, sanitize_ui_label,
+    CompiledGuardPolicyDoc, CompiledTargetsReport, DeterministicProjector, ExtractedEntityRecord,
+    MetricObservation, Projector, RlvrCellWeight, RlvrWeightsDoc, RoleScopedTerms, RunSpinesInput,
+    ScorecardMetric, ScorecardVersion, ScorecardsDoc, TypedEpisodeView, compile_targets,
+    reproject_runs, sanitize_ui_label,
 };
 pub use schema::{
     CANONICAL_CORE_KPIS, CANONICAL_V0_VETOES, EntityFieldSpec, EntitySpec, GuardRuleKind,
     GuardRuleSource, GuardRuleSpec, InnerRingSpec, MetricDirection, MetricKind,
     MetricObjectiveSpec, ONTOLOGY_SCHEMA_VERSION_PREFIX, OntologyError, OntologyMeta,
-    OntologySchema, ProvenanceKind, ReadIntent, RingKind, SemVer, TaxonomySpec, TaxonomyVariant,
-    extract_embedding_text, is_valid_slug, parse_guard_rules_csv, parse_ptbr_guard_rule_prompt,
+    OntologySchema, ProvenanceKind, ReadIntent, RingKind, RoleScope, SemVer, TaxonomySpec,
+    TaxonomyVariant, extract_embedding_text, is_valid_slug, parse_guard_rules_csv,
+    parse_ptbr_guard_rule_prompt,
 };
 pub use spine::{
     BusinessGroundTruth, IngestOptions, MAX_VERBATIM_DECOMPRESSED_BYTES, PrivacyFirewallMeta,
@@ -57,7 +59,8 @@ pub use steward::{
     CIRCUIT_BREAKER_REJECTION_LIMIT, GraduateApplyResult, GroundedTurnResult, GuardRuleRecord,
     GuardRuleStatus, GuardRulesStore, OntologyInboxStore, OntologyStateDoc, StewardAction,
     StewardAuditEntry, StewardMode, StewardState, StewardStore, TelescopeGuardPreview,
-    atomic_write_0600, import_guard_rules_csv, normalize_policy_term, parse_guard_rule_ptbr,
-    preview_guard_rule_impact, slot_token_for_term, validate_guard_records_policy,
-    validate_guard_rules_policy, verify_or_slot_tool_grounded_turn,
+    active_guard_rules_for_role, atomic_write_0600, import_guard_rules_csv, normalize_policy_term,
+    parse_guard_rule_ptbr, preview_guard_rule_impact, should_preserve_term_for_role,
+    slot_token_for_term, validate_guard_records_policy, validate_guard_rules_policy,
+    verify_or_slot_tool_grounded_turn,
 };
