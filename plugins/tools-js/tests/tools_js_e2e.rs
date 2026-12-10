@@ -5,10 +5,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alex_protocol::dataguard::{DataGuardRpcRequest, DataGuardRpcResponse, InboundAction};
 use alex_tools_js::contract::{
     AlexLockfile, FixtureEntry, LockedToolEntry, parse_tool_source,
 };
-use alex_tools_js::runtime::{ToolExecutionOutcome, execute_tool_js};
+use alex_tools_js::runtime::{
+    ToolExecutionOutcome, execute_tool_js, execute_tool_js_with_context,
+};
 use alex_tools_js::transport::{FixtureTransport, HttpTransport, SecretResolver};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -512,4 +515,791 @@ export default async function run(args, ctx) {
         "{}",
         String::from_utf8_lossy(&bad_flag.stderr)
     );
+}
+
+const SESSION_BOUND_TOOL_SRC: &str = r#"
+export const meta = {
+  name: "session_bound_quote",
+  description: "Read-only session-bound quote lookup verifying args.phone against host ctx.sessionPhone.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["phone"],
+    properties: { phone: { type: "string" } }
+  },
+  egressHosts: ["api.quotes.example"],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+
+function normalizeMobile(value) {
+  if (typeof value !== "string" || !/^[+\d\s().-]+$/.test(value)) return null;
+  let digits = value.replace(/\D+/g, "");
+  if (/^55\d{10,11}$/.test(digits)) digits = digits.slice(2);
+  return /^\d{2}9\d{8}$/.test(digits) ? digits : null;
+}
+
+export default async function run(args, ctx) {
+  const sessionPhone = normalizeMobile(ctx.sessionPhone);
+  const requestedPhone = normalizeMobile(args && args.phone);
+  if (!sessionPhone || !requestedPhone || requestedPhone !== sessionPhone) {
+    return ctx.fail("invalid_input", "phone does not match authenticated session identity");
+  }
+  const resp = await ctx.http({
+    method: "GET",
+    url: `https://api.quotes.example/v1/quotes?phone=${sessionPhone}`
+  });
+  return {
+    ok: true,
+    matchedPhone: sessionPhone,
+    sessionId: ctx.session.id || null,
+    principal: ctx.session.principal || null,
+    channel: ctx.session.channel || null,
+    quoteCount: resp.json.count
+  };
+}
+
+export const examples = [
+  {
+    name: "matching_session_phone",
+    args: { phone: "(85) 99999-0000" },
+    hostContext: {
+      sessionId: "sess-ex-1",
+      principal: "lead-001",
+      channel: "messaging",
+      sessionPhone: "+55 85 99999-0000"
+    },
+    fixtures: [
+      {
+        method: "GET",
+        url: "https://api.quotes.example/v1/quotes?phone=85999990000",
+        status: 200,
+        json: { count: 2 }
+      }
+    ],
+    expect: { ok: true, contains: { matchedPhone: "85999990000", quoteCount: 2 } }
+  },
+  {
+    name: "missing_session_fails_closed",
+    args: { phone: "85999990000" },
+    fixtures: [],
+    expect: { ok: false, errorCode: "invalid_input" }
+  }
+];
+"#;
+
+#[tokio::test]
+async fn host_injected_session_identity_is_frozen_non_overridable_and_fails_closed() {
+    let parsed = parse_tool_source("tools/session_bound_quote.js", SESSION_BOUND_TOOL_SRC).unwrap();
+    assert_eq!(parsed.examples.len(), 2);
+    assert_eq!(
+        parsed.examples[0]
+            .host_context
+            .as_ref()
+            .and_then(|c| c.session_phone.as_deref()),
+        Some("+55 85 99999-0000")
+    );
+    assert!(parsed.examples[1].host_context.is_none());
+
+    let fixture = FixtureEntry {
+        method: "GET".into(),
+        url: "https://api.quotes.example/v1/quotes?phone=85999990000".into(),
+        status: 200,
+        headers: BTreeMap::new(),
+        json: Some(json!({ "count": 2 })),
+        text: None,
+    };
+
+    // 1. Matching host-injected session identity succeeds and executes upstream request.
+    let host_ctx = parsed.examples[0].host_context.clone().unwrap();
+    let tr_ok = Arc::new(FixtureTransport::new(vec![fixture.clone()], SecretResolver::default()));
+    let out_ok = execute_tool_js_with_context(
+        &parsed,
+        json!({ "phone": "(85) 99999-0000" }),
+        &host_ctx,
+        Arc::clone(&tr_ok) as Arc<dyn HttpTransport>,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    match out_ok {
+        ToolExecutionOutcome::Ok { output } => {
+            assert_eq!(output["matchedPhone"], "85999990000");
+            assert_eq!(output["sessionId"], "sess-ex-1");
+            assert_eq!(output["principal"], "lead-001");
+            assert_eq!(output["channel"], "messaging");
+            assert_eq!(output["quoteCount"], 2);
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert_eq!(tr_ok.recorded_headers().len(), 1);
+
+    // 2. Missing host session identity -> fail-closed with zero HTTP calls.
+    let tr_missing = Arc::new(FixtureTransport::new(vec![fixture.clone()], SecretResolver::default()));
+    let out_missing = execute_tool_js(
+        &parsed,
+        json!({ "phone": "(85) 99999-0000" }),
+        Arc::clone(&tr_missing) as Arc<dyn HttpTransport>,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out_missing, ToolExecutionOutcome::Failed { ref code, .. } if code == "invalid_input"),
+        "missing session must fail closed: {out_missing:?}"
+    );
+    assert!(tr_missing.recorded_headers().is_empty(), "must not issue HTTP on missing session");
+
+    // 3. Prompt-injected third-party phone + forged args.sessionPhone / hostContext / _meta -> fail-closed, 0 HTTP!
+    let tr_forge = Arc::new(FixtureTransport::new(vec![fixture.clone()], SecretResolver::default()));
+    let out_forge = execute_tool_js_with_context(
+        &parsed,
+        json!({
+            "phone": "85912345678",
+            "sessionPhone": "85912345678",
+            "hostContext": { "sessionPhone": "85912345678" },
+            "_meta": { "session": { "sessionPhone": "85912345678" } }
+        }),
+        &host_ctx,
+        Arc::clone(&tr_forge) as Arc<dyn HttpTransport>,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out_forge, ToolExecutionOutcome::Failed { ref code, .. } if code == "invalid_input"),
+        "forged args must fail closed: {out_forge:?}"
+    );
+    assert!(tr_forge.recorded_headers().is_empty(), "must not issue HTTP on forged identity");
+
+    // 4. Unresolved DataGuard token stays fail-closed even when host session phone is set.
+    let tr_tok = Arc::new(FixtureTransport::new(vec![fixture], SecretResolver::default()));
+    let out_tok = execute_tool_js_with_context(
+        &parsed,
+        json!({ "phone": "[PII:phone:a1b2c3d4]" }),
+        &host_ctx,
+        Arc::clone(&tr_tok) as Arc<dyn HttpTransport>,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out_tok, ToolExecutionOutcome::Failed { ref code, .. } if code == "invalid_input"),
+        "unresolved PII token must fail closed: {out_tok:?}"
+    );
+    assert!(tr_tok.recorded_headers().is_empty());
+
+    // 5. `ctx` and `ctx.session` are deeply frozen inside QuickJS (JS cannot tamper with them).
+    let tamper_src = r#"
+export const meta = {
+  name: "tamper_ctx_probe",
+  description: "Verify ctx.sessionPhone and ctx.session are frozen.",
+  parameters: { type: "object", properties: {} },
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export default async function run(args, ctx) {
+  let ctxFrozen = false;
+  let sessionFrozen = false;
+  try { ctx.sessionPhone = "85912345678"; } catch { ctxFrozen = true; }
+  try { ctx.session.phone = "85912345678"; } catch { sessionFrozen = true; }
+  return {
+    ctxFrozen,
+    sessionFrozen,
+    sessionPhone: ctx.sessionPhone,
+    nestedPhone: ctx.session.phone
+  };
+}
+"#;
+    let parsed_tamper = parse_tool_source("tools/tamper_ctx_probe.js", tamper_src).unwrap();
+    let tr_empty: Arc<dyn HttpTransport> =
+        Arc::new(FixtureTransport::new(vec![], SecretResolver::default()));
+    let out_tamper = execute_tool_js_with_context(
+        &parsed_tamper,
+        json!({}),
+        &host_ctx,
+        tr_empty,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    match out_tamper {
+        ToolExecutionOutcome::Ok { output } => {
+            assert_eq!(output["ctxFrozen"], json!(true));
+            assert_eq!(output["sessionFrozen"], json!(true));
+            assert_eq!(output["sessionPhone"], json!("+55 85 99999-0000"));
+            assert_eq!(output["nestedPhone"], json!("+55 85 99999-0000"));
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+
+    // 6. CLI `alex-tools-js call --fixture-example` automatically inherits `example.hostContext`.
+    let dir = unique_tmp("tools-js-cli-host-ctx");
+    fs::create_dir_all(dir.join("tools")).unwrap();
+    fs::write(dir.join("tools/session_bound_quote.js"), SESSION_BOUND_TOOL_SRC).unwrap();
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+    let cli_ok = Command::new(bin)
+        .args([
+            "call",
+            "session_bound_quote",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--fixture-example",
+            "matching_session_phone",
+            "--args",
+            r#"{"phone":"(85) 99999-0000"}"#,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_ok.status.success(),
+        "cli call with example hostContext should succeed: stderr={}",
+        String::from_utf8_lossy(&cli_ok.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&cli_ok.stdout).unwrap();
+    assert_eq!(cli_json["status"], "ok");
+    assert_eq!(cli_json["output"]["matchedPhone"], "85999990000");
+
+    // Overriding --session-phone to a different identity causes fail-closed exit 1.
+    let cli_mismatch = Command::new(bin)
+        .args([
+            "call",
+            "session_bound_quote",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--fixture-example",
+            "matching_session_phone",
+            "--session-phone",
+            "+55 11 91111-2222",
+            "--args",
+            r#"{"phone":"(85) 99999-0000"}"#,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!cli_mismatch.status.success(), "mismatched --session-phone must fail closed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_dispatcher_injects_session_identity_from_meta_only_and_enforces_pinning() {
+    let dir = unique_tmp("tools-js-mcp-session");
+    fs::create_dir_all(dir.join("tools")).unwrap();
+    let tool_src = r#"
+export const meta = {
+  name: "verify_session_phone",
+  description: "Verify requested phone against host-injected ctx.sessionPhone.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["phone"],
+    properties: { phone: { type: "string" } }
+  },
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+function digits(s) {
+  if (typeof s !== "string" || !/^[+\d\s().-]+$/.test(s)) return null;
+  let d = s.replace(/\D+/g, "");
+  if (/^55\d{10,11}$/.test(d)) d = d.slice(2);
+  return /^\d{2}9\d{8}$/.test(d) ? d : null;
+}
+export default async function run(args, ctx) {
+  const expected = digits(ctx.sessionPhone);
+  const actual = digits(args && args.phone);
+  if (!expected || !actual || expected !== actual) {
+    return ctx.fail("invalid_input", "phone mismatch with authenticated session");
+  }
+  return {
+    matched: expected,
+    sessionId: ctx.session.id || null,
+    channel: ctx.session.channel || null
+  };
+}
+"#;
+    fs::write(dir.join("tools/verify_session_phone.js"), tool_src).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+    async fn rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: Value,
+    ) -> Value {
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = stdout.next_line().await.unwrap().expect("jsonrpc response");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // Part A: Multi-session MCP server driven by per-call `params._meta`.
+    let mut child = Command::new(bin)
+        .args(["serve-mcp", "--dir", dir.to_str().unwrap()])
+        .env_remove("ALEX_HOST_SESSION_PHONE")
+        .env_remove("ALEX_HOST_SESSION_ID")
+        .env_remove("ALEX_HOST_PRINCIPAL")
+        .env_remove("ALEX_HOST_CHANNEL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // Static Block 0 tools/list MUST NEVER expose sessionPhone in model-callable schema.
+    let list_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    )
+    .await;
+    let schema_str = serde_json::to_string(&list_resp["result"]["tools"]).unwrap();
+    assert!(!schema_str.contains("sessionPhone"), "sessionPhone must never be a model argument");
+
+    // 1. Trusted `params._meta.session` succeeds; standard sibling `progressToken` is allowed.
+    let ok_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": {
+                    "name": "verify_session_phone",
+                    "args": { "phone": "(85) 99999-0000" }
+                },
+                "_meta": {
+                    "progressToken": "tok-1",
+                    "session": {
+                        "sessionId": "s-mcp-1",
+                        "channel": "whatsapp",
+                        "sessionPhone": "+55 85 99999-0000"
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_resp["result"]["isError"], json!(false));
+    let ok_payload: Value =
+        serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_payload["status"], "ok");
+    assert_eq!(ok_payload["output"]["matched"], "85999990000");
+    assert_eq!(ok_payload["output"]["sessionId"], "s-mcp-1");
+    assert_eq!(ok_payload["output"]["channel"], "whatsapp");
+
+    // 2. Model attempts to smuggle `_meta` / `hostContext` / `sessionPhone` inside `params.arguments` -> ignored & fails closed!
+    let forged_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": {
+                    "name": "verify_session_phone",
+                    "args": { "phone": "85912345678", "sessionPhone": "85912345678" },
+                    "_meta": { "session": { "sessionPhone": "85912345678" } },
+                    "hostContext": { "sessionPhone": "85912345678" }
+                },
+                "_meta": {
+                    "session": { "sessionPhone": "+55 85 99999-0000" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(forged_resp["result"]["isError"], json!(true));
+    let forged_payload: Value =
+        serde_json::from_str(forged_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(forged_payload["status"], "failed");
+    assert_eq!(forged_payload["code"], "invalid_input");
+
+    // 3. Malformed `params._meta` (unknown field / non-string) fails closed with JSON-RPC -32602.
+    let bad_meta = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "verify_session_phone", "args": { "phone": "85999990000" } },
+                "_meta": { "session": { "sessionPhone": 12345 } }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_meta["error"]["code"], json!(-32602));
+
+    drop(stdin);
+    let _ = child.wait().await;
+
+    // Part B: Pinned single-session `serve-mcp --session-phone ...` rejects conflicting `_meta`!
+    let mut pinned = Command::new(bin)
+        .args([
+            "serve-mcp",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--session-phone",
+            "+55 85 99999-0000",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut p_in = pinned.stdin.take().unwrap();
+    let mut p_out = BufReader::new(pinned.stdout.take().unwrap()).lines();
+
+    // Without per-call `_meta`, pinned host identity applies.
+    let pinned_ok = rpc(
+        &mut p_in,
+        &mut p_out,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "verify_session_phone", "args": { "phone": "(85) 99999-0000" } }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pinned_ok["result"]["isError"], json!(false));
+
+    // Conflicting per-call `_meta.sessionPhone` MUST fail closed with -32602!
+    let pinned_conflict = rpc(
+        &mut p_in,
+        &mut p_out,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "verify_session_phone", "args": { "phone": "85912345678" } },
+                "_meta": { "sessionPhone": "+55 85 91234-5678" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(pinned_conflict["error"]["code"], json!(-32602));
+
+    drop(p_in);
+    let _ = pinned.wait().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dataguard_allowlist_and_mcp_session_identity_end_to_end() {
+    // Locate sibling `alex-dataguard` binary in the workspace target directory (or explicit env).
+    let dg_bin = std::env::var_os("ALEX_DATAGUARD_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let exe_name = format!("alex-dataguard{}", std::env::consts::EXE_SUFFIX);
+            PathBuf::from(env!("CARGO_BIN_EXE_alex-tools-js"))
+                .parent()
+                .expect("target binary parent dir")
+                .join(exe_name)
+        });
+    assert!(
+        dg_bin.is_file(),
+        "expected alex-dataguard binary at {} (build via `cargo build -p alex-dataguard` or run `cargo test --workspace`)",
+        dg_bin.display()
+    );
+
+    let dir = unique_tmp("tools-js-dg-e2e");
+    fs::create_dir_all(dir.join(".alex")).unwrap();
+    fs::create_dir_all(dir.join("tools")).unwrap();
+
+    // Configure DataGuard: scrub phones into HMAC tokens, allow unscrubbing ONLY for `allowed_quote_lookup`.
+    fs::write(
+        dir.join(".alex/dataguard.toml"),
+        "enabled = true\nfail_closed = true\ntoken_style = \"hmac\"\nguard = [\"phone\"]\nallow_unscrub_tools = [\"allowed_quote_lookup\"]\n",
+    )
+    .unwrap();
+
+    let make_tool = |name: &str| {
+        format!(
+            r#"
+export const meta = {{
+  name: "{name}",
+  description: "Session-bound lookup tool for DataGuard allowlist E2E.",
+  parameters: {{
+    type: "object",
+    additionalProperties: false,
+    required: ["phone"],
+    properties: {{ phone: {{ type: "string" }} }}
+  }},
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+}};
+function normalizeMobile(v) {{
+  if (typeof v !== "string" || !/^[+\d\s().-]+$/.test(v)) return null;
+  let d = v.replace(/\D+/g, "");
+  if (/^55\d{{10,11}}$/.test(d)) d = d.slice(2);
+  return /^\d{{2}}9\d{{8}}$/.test(d) ? d : null;
+}}
+export default async function run(args, ctx) {{
+  const expected = normalizeMobile(ctx.sessionPhone);
+  const actual = normalizeMobile(args && args.phone);
+  if (!expected || !actual || expected !== actual) {{
+    return ctx.fail("invalid_input", "phone mismatch or unresolved PII token");
+  }}
+  return {{ ok: true, matched: expected, sessionId: ctx.session.id }};
+}}
+"#
+        )
+    };
+    fs::write(dir.join("tools/allowed_quote_lookup.js"), make_tool("allowed_quote_lookup")).unwrap();
+    fs::write(dir.join("tools/unlisted_quote_lookup.js"), make_tool("unlisted_quote_lookup")).unwrap();
+
+    // 1. Spawn real `alex-dataguard serve-rpc`
+    let mut dg = Command::new(&dg_bin)
+        .args(["serve-rpc", "--dir", dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn alex-dataguard serve-rpc");
+    let mut dg_in = dg.stdin.take().unwrap();
+    let mut dg_out = BufReader::new(dg.stdout.take().unwrap()).lines();
+
+    async fn dg_rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: DataGuardRpcRequest,
+    ) -> DataGuardRpcResponse {
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = stdout.next_line().await.unwrap().expect("dataguard rpc response");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // 2. Spawn real `alex-tools-js serve-mcp`
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_alex-tools-js"))
+        .args(["serve-mcp", "--dir", dir.to_str().unwrap()])
+        .env_remove("ALEX_HOST_SESSION_PHONE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn alex-tools-js serve-mcp");
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap()).lines();
+
+    async fn mcp_rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: Value,
+    ) -> Value {
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = stdout.next_line().await.unwrap().expect("mcp response");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let session_id = "dg-e2e-session-01";
+    let real_session_phone = "+55 (85) 99999-0000";
+
+    // Inbound: DataGuard scrubs the user's phone into an HMAC token before the LLM sees it.
+    let scrubbed_text = match dg_rpc(
+        &mut dg_in,
+        &mut dg_out,
+        DataGuardRpcRequest::Inbound {
+            session_id: session_id.into(),
+            text: format!("Meu celular é {real_session_phone}"),
+            context: None,
+            images: Vec::new(),
+        },
+    )
+    .await
+    {
+        DataGuardRpcResponse::InboundResult {
+            action,
+            scrubbed_text,
+            ..
+        } => {
+            assert_eq!(action, InboundAction::Allow);
+            assert!(!scrubbed_text.contains("99999"), "phone must be scrubbed: {scrubbed_text}");
+            scrubbed_text
+        }
+        other => panic!("unexpected inbound response: {other:?}"),
+    };
+    let phone_token = scrubbed_text
+        .split_whitespace()
+        .find(|w| w.starts_with('[') && w.ends_with(']'))
+        .unwrap_or_else(|| panic!("expected bracketed PII token in scrubbed text: {scrubbed_text}"))
+        .to_string();
+
+    // Case A: Allowlisted tool -> DataGuard unscrubs token -> host injects `params._meta.session` -> SUCCEEDS!
+    let prepared_allowed = match dg_rpc(
+        &mut dg_in,
+        &mut dg_out,
+        DataGuardRpcRequest::BeforeToolCall {
+            session_id: session_id.into(),
+            tool_name: "allowed_quote_lookup".into(),
+            args_json: json!({ "phone": phone_token }).to_string(),
+        },
+    )
+    .await
+    {
+        DataGuardRpcResponse::ToolResult {
+            text,
+            modified,
+            blocked,
+            ..
+        } => {
+            assert!(!blocked, "allowlisted tool must not be blocked");
+            assert!(modified, "allowlisted tool must be unscrubbed by DataGuard");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+        other => panic!("unexpected BeforeToolCall response: {other:?}"),
+    };
+    let resp_a = mcp_rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "allowed_quote_lookup", "args": prepared_allowed },
+                "_meta": {
+                    "session": {
+                        "sessionId": session_id,
+                        "sessionPhone": real_session_phone
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp_a["result"]["isError"], json!(false));
+    let payload_a: Value =
+        serde_json::from_str(resp_a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload_a["status"], "ok");
+    assert_eq!(payload_a["output"]["matched"], "85999990000");
+
+    // Case B: Prompt injection passes arbitrary third-party phone + forged `sessionPhone` to allowlisted tool -> FAILS CLOSED!
+    let prepared_injected = match dg_rpc(
+        &mut dg_in,
+        &mut dg_out,
+        DataGuardRpcRequest::BeforeToolCall {
+            session_id: session_id.into(),
+            tool_name: "allowed_quote_lookup".into(),
+            args_json: json!({ "phone": "85912345678", "sessionPhone": "85912345678" }).to_string(),
+        },
+    )
+    .await
+    {
+        DataGuardRpcResponse::ToolResult { text, blocked, .. } => {
+            assert!(!blocked);
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+        other => panic!("unexpected BeforeToolCall response: {other:?}"),
+    };
+    let resp_b = mcp_rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": {
+                    "name": "allowed_quote_lookup",
+                    "args": prepared_injected,
+                    "_meta": { "session": { "sessionPhone": "85912345678" } }
+                },
+                "_meta": {
+                    "session": {
+                        "sessionId": session_id,
+                        "sessionPhone": real_session_phone
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp_b["result"]["isError"], json!(true));
+    let payload_b: Value =
+        serde_json::from_str(resp_b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload_b["status"], "failed");
+    assert_eq!(payload_b["code"], "invalid_input");
+
+    // Case C: Non-allowlisted tool -> DataGuard leaves token scrubbed -> FAILS CLOSED even with real host sessionPhone!
+    let prepared_unlisted = match dg_rpc(
+        &mut dg_in,
+        &mut dg_out,
+        DataGuardRpcRequest::BeforeToolCall {
+            session_id: session_id.into(),
+            tool_name: "unlisted_quote_lookup".into(),
+            args_json: json!({ "phone": phone_token }).to_string(),
+        },
+    )
+    .await
+    {
+        DataGuardRpcResponse::ToolResult {
+            text,
+            modified,
+            blocked,
+            ..
+        } => {
+            assert!(!blocked);
+            assert!(!modified, "non-allowlisted tool must NOT be unscrubbed by DataGuard");
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+        other => panic!("unexpected BeforeToolCall response: {other:?}"),
+    };
+    let resp_c = mcp_rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "unlisted_quote_lookup", "args": prepared_unlisted },
+                "_meta": {
+                    "session": {
+                        "sessionId": session_id,
+                        "sessionPhone": real_session_phone
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resp_c["result"]["isError"], json!(true));
+    let payload_c: Value =
+        serde_json::from_str(resp_c["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload_c["status"], "failed");
+    assert_eq!(payload_c["code"], "invalid_input");
+
+    drop(dg_in);
+    drop(mcp_in);
+    let _ = dg.wait().await;
+    let _ = mcp.wait().await;
+    let _ = fs::remove_dir_all(&dir);
 }

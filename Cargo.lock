@@ -307,6 +307,7 @@ dependencies = [
 name = "alex-tools-js"
 version = "0.5.0"
 dependencies = [
+ "alex-protocol",
  "anyhow",
  "reqwest",
  "rquickjs",

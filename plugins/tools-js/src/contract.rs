@@ -261,6 +261,136 @@ pub struct ExampleExpectation {
     pub error_code: Option<String>,
 }
 
+/// Trusted host-injected authenticated session identity supplied outside LLM tool arguments.
+///
+/// Populated strictly by the host/MCP transport (`params._meta`), CLI host flags, or offline
+/// `ToolExample.hostContext` — NEVER overridable by model-controlled `arguments` / `args`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostSessionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_phone: Option<String>,
+}
+
+fn clean_opt_str(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+impl HostSessionContext {
+    /// Trim all string fields and drop empty/whitespace-only values to `None`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            session_id: clean_opt_str(self.session_id.as_deref()),
+            principal: clean_opt_str(self.principal.as_deref()),
+            channel: clean_opt_str(self.channel.as_deref()),
+            session_phone: clean_opt_str(self.session_phone.as_deref()),
+        }
+    }
+
+    /// Overlay non-empty fields from `override_ctx` on top of `self` (used by CLI overrides over
+    /// offline example fixtures).
+    pub fn with_overrides(&self, override_ctx: &Self) -> Self {
+        let base = self.normalized();
+        let over = override_ctx.normalized();
+        Self {
+            session_id: over.session_id.or(base.session_id),
+            principal: over.principal.or(base.principal),
+            channel: over.channel.or(base.channel),
+            session_phone: over.session_phone.or(base.session_phone),
+        }
+    }
+
+    /// Combine a process-pinned host session context with per-call MCP `params._meta` context.
+    /// Fails closed if a pinned field conflicts with a different per-call value.
+    pub fn merge_with_pinned(pinned: &Self, per_call: &Self) -> Result<Self> {
+        let p = pinned.normalized();
+        let c = per_call.normalized();
+
+        fn reconcile(field: &str, pinned: Option<String>, call: Option<String>) -> Result<Option<String>> {
+            match (pinned, call) {
+                (Some(pv), Some(cv)) if pv != cv => bail!(
+                    "conflicting host session field `{field}`: per-call _meta cannot override pinned host session"
+                ),
+                (Some(pv), _) => Ok(Some(pv)),
+                (None, Some(cv)) => Ok(Some(cv)),
+                (None, None) => Ok(None),
+            }
+        }
+
+        Ok(Self {
+            session_id: reconcile("sessionId", p.session_id, c.session_id)?,
+            principal: reconcile("principal", p.principal, c.principal)?,
+            channel: reconcile("channel", p.channel, c.channel)?,
+            session_phone: reconcile("sessionPhone", p.session_phone, c.session_phone)?,
+        })
+    }
+
+    /// Parse trusted host session identity strictly from MCP JSON-RPC `params._meta`.
+    ///
+    /// Supports either:
+    /// - nested `params._meta.session` or `params._meta.hostContext` object (strict schema), OR
+    /// - flat keys `sessionId` / `principal` / `channel` / `sessionPhone` on `params._meta`
+    ///   (ignoring unrelated standard MCP `_meta` keys such as `progressToken`).
+    ///
+    /// Fails closed on non-object `_meta`, ambiguous nested+flat keys, unknown nested keys,
+    /// or non-string session field values.
+    pub fn from_mcp_meta(meta: Option<&Value>) -> Result<Self> {
+        let Some(meta_val) = meta else {
+            return Ok(Self::default());
+        };
+        if meta_val.is_null() {
+            return Ok(Self::default());
+        }
+        let Some(map) = meta_val.as_object() else {
+            bail!("MCP params._meta must be a JSON object");
+        };
+
+        let nested_session = map.get("session");
+        let nested_host_ctx = map.get("hostContext");
+        if nested_session.is_some() && nested_host_ctx.is_some() {
+            bail!("MCP params._meta cannot specify both `session` and `hostContext`");
+        }
+
+        let flat_keys = ["sessionId", "principal", "channel", "sessionPhone"];
+        let has_flat = flat_keys.iter().any(|k| map.contains_key(*k));
+
+        if let Some(nested) = nested_session.or(nested_host_ctx) {
+            if has_flat {
+                bail!("MCP params._meta cannot mix nested session/hostContext with flat session keys");
+            }
+            if nested.is_null() {
+                return Ok(Self::default());
+            }
+            let parsed: Self = serde_json::from_value(nested.clone())
+                .context("parsing MCP params._meta session/hostContext")?;
+            return Ok(parsed.normalized());
+        }
+
+        fn opt_string_field(map: &Map<String, Value>, key: &str) -> Result<Option<String>> {
+            match map.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(clean_opt_str(Some(s.as_str()))),
+                Some(_) => bail!("MCP params._meta.{key} must be a string"),
+            }
+        }
+
+        Ok(Self {
+            session_id: opt_string_field(map, "sessionId")?,
+            principal: opt_string_field(map, "principal")?,
+            channel: opt_string_field(map, "channel")?,
+            session_phone: opt_string_field(map, "sessionPhone")?,
+        })
+    }
+}
+
 /// One offline runnable example declared inside `export const examples = [...]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -268,6 +398,8 @@ pub struct ToolExample {
     pub name: String,
     #[serde(default)]
     pub args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_context: Option<HostSessionContext>,
     #[serde(default)]
     pub fixtures: Vec<FixtureEntry>,
     pub expect: ExampleExpectation,

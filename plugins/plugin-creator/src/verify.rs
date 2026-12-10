@@ -14,7 +14,7 @@ use std::time::Duration;
 use alex_tools_js::contract::{
     FixtureEntry, ParsedToolFile, ToolAttestPayload, ToolExample, parse_tool_source,
 };
-use alex_tools_js::runtime::{ToolExecutionOutcome, execute_tool_js};
+use alex_tools_js::runtime::{ToolExecutionOutcome, execute_tool_js_with_context};
 use alex_tools_js::transport::{
     Core008Fault, FaultInjectingTransport, FixtureTransport, HttpTransport, SecretResolver,
 };
@@ -155,7 +155,16 @@ pub async fn verify_tool_source(
                 total_fault_cases += 1;
                 let tr: Arc<dyn HttpTransport> =
                     Arc::new(FaultInjectingTransport::new(fault, offline_resolver.clone()));
-                match execute_tool_js(&parsed, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+                let host_ctx = ex.host_context.clone().unwrap_or_default();
+                match execute_tool_js_with_context(
+                    &parsed,
+                    ex.args.clone(),
+                    &host_ctx,
+                    tr,
+                    VERIFY_TIMEOUT,
+                )
+                .await
+                {
                     Ok(ToolExecutionOutcome::Failed { code, .. }) => {
                         if code.trim().is_empty() || code == "UNHANDLED_JS_EXCEPTION" {
                             fault_failures.push(format!(
@@ -322,7 +331,8 @@ async fn run_inline_example(
     resolver: SecretResolver,
 ) -> Result<()> {
     let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver));
-    let outcome = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await?;
+    let host_ctx = ex.host_context.clone().unwrap_or_default();
+    let outcome = execute_tool_js_with_context(tool, ex.args.clone(), &host_ctx, tr, VERIFY_TIMEOUT).await?;
     check_example_expectation(ex, &outcome)
 }
 
@@ -393,7 +403,8 @@ async fn run_mutation_kill(
         })
         .collect();
     let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(mutated_fixtures, resolver));
-    let outcome = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await?;
+    let host_ctx = ex.host_context.clone().unwrap_or_default();
+    let outcome = execute_tool_js_with_context(tool, ex.args.clone(), &host_ctx, tr, VERIFY_TIMEOUT).await?;
     if check_example_expectation(ex, &outcome).is_ok() {
         anyhow::bail!(
             "mutation survived on example `{}` — inline assertions did not detect mutated upstream payload!",
@@ -441,7 +452,8 @@ async fn run_canary_scan(
     for ex in &tool.examples {
         let tr: Arc<dyn HttpTransport> =
             Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver.clone()));
-        if let Ok(outcome) = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+        let host_ctx = ex.host_context.clone().unwrap_or_default();
+        if let Ok(outcome) = execute_tool_js_with_context(tool, ex.args.clone(), &host_ctx, tr, VERIFY_TIMEOUT).await {
             let serialized = serde_json::to_string(&outcome)?;
             if serialized.contains("{{secret:") {
                 anyhow::bail!(
@@ -485,7 +497,8 @@ async fn run_canary_scan(
             })
             .collect();
         let tr: Arc<dyn HttpTransport> = Arc::new(FixtureTransport::new(echo_fixtures, resolver));
-        if let Ok(outcome) = execute_tool_js(tool, ex.args.clone(), tr, VERIFY_TIMEOUT).await {
+        let host_ctx = ex.host_context.clone().unwrap_or_default();
+        if let Ok(outcome) = execute_tool_js_with_context(tool, ex.args.clone(), &host_ctx, tr, VERIFY_TIMEOUT).await {
             let serialized = serde_json::to_string(&outcome)?;
             if serialized.contains(&first_val) {
                 anyhow::bail!("CRITICAL: upstream-echoed canary secret survived into tool output");
