@@ -104,6 +104,12 @@ pub fn build_tls_acceptor(
     cfg: &RevealTransportConfig,
 ) -> Result<RevealTlsAcceptor> {
     let Some(ref tls) = cfg.tls else {
+        if cfg.endpoint.enabled {
+            bail!(
+                "--enable-reveal-endpoint requires mTLS (--tls-cert, --tls-key, and \
+                 --tls-client-ca); plaintext loopback HTTP cannot enable POST /api/pii/reveal"
+            );
+        }
         if !cfg.allow_insecure_loopback_http {
             bail!(
                 "TLS is required (--tls-cert PEM and --tls-key PEM); pass \
@@ -120,12 +126,14 @@ pub fn build_tls_acceptor(
         return Ok(RevealTlsAcceptor::InsecureLoopbackHttp);
     };
 
-    // Require mTLS (--tls-client-ca) on every non-loopback bind so client_key is cryptographically
-    // bound to a verified client certificate rather than a network address.
-    if !cfg.bind_addr.ip().is_loopback() && tls.client_ca_pem_path.is_none() {
+    // B7-3: Require mTLS (--tls-client-ca) whenever the reveal endpoint is enabled OR on any
+    // non-loopback bind, so client_key is cryptographically bound to a verified client cert.
+    if (cfg.endpoint.enabled || !cfg.bind_addr.ip().is_loopback())
+        && tls.client_ca_pem_path.is_none()
+    {
         bail!(
-            "non-loopback bind address {} requires mTLS (--tls-client-ca PEM) so client_key is \
-             bound to a verified client certificate",
+            "mTLS (--tls-client-ca PEM) is required whenever --enable-reveal-endpoint is set \
+             or when binding non-loopback address {}",
             cfg.bind_addr
         );
     }
@@ -230,6 +238,12 @@ impl RevealHttpServer {
         cfg: &RevealTransportConfig,
     ) -> Result<Self> {
         let acceptor = build_tls_acceptor(store_dir, cfg)?;
+        if service.is_enabled() && !matches!(acceptor, RevealTlsAcceptor::Tls { mtls: true, .. }) {
+            bail!(
+                "POST /api/pii/reveal cannot be enabled without mTLS \
+                 (--tls-cert, --tls-key, and --tls-client-ca)"
+            );
+        }
         let listener = TcpListener::bind(cfg.bind_addr)
             .await
             .with_context(|| format!("failed binding reveal listener on {}", cfg.bind_addr))?;
@@ -1017,6 +1031,27 @@ mod tests {
         };
         assert!(build_tls_acceptor(&store_dir, &cfg_non_loopback_no_mtls).is_err());
 
+        // 2b-ii. B7-3: enabled=true MUST fail closed without mTLS (both plain TLS and loopback HTTP)!
+        let cfg_enabled_plain_tls = RevealTransportConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: Some(RevealTlsConfig {
+                cert_pem_path: pki.server_cert_pem_path.clone(),
+                key_pem_path: pki.server_key_pem_path.clone(),
+                client_ca_pem_path: None,
+            }),
+            endpoint: RevealEndpointConfig { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(build_tls_acceptor(&store_dir, &cfg_enabled_plain_tls).is_err());
+        let cfg_enabled_loopback_http = RevealTransportConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: None,
+            allow_insecure_loopback_http: true,
+            endpoint: RevealEndpointConfig { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        assert!(build_tls_acceptor(&store_dir, &cfg_enabled_loopback_http).is_err());
+
         // 2c. Non-loopback IPv6 peers in the same /64 collapse to one rate-limit key, while
         //     loopback ::1 and IPv4-mapped IPv6 normalize cleanly.
         assert_eq!(
@@ -1186,7 +1221,7 @@ mod tests {
             tls: Some(RevealTlsConfig {
                 cert_pem_path: pki.server_cert_pem_path.clone(),
                 key_pem_path: pki.server_key_pem_path.clone(),
-                client_ca_pem_path: None,
+                client_ca_pem_path: Some(pki.ca_pem_path.clone()),
             }),
             endpoint: RevealEndpointConfig {
                 enabled: true,
@@ -1198,12 +1233,13 @@ mod tests {
         };
         let svc = PiiRevealService::new(store, hwm_path, cfg.endpoint.clone()).unwrap();
         let server = RevealHttpServer::bind(&store_dir, svc, &cfg).await.unwrap();
+        assert_eq!(server.tls_mode(), "mtls");
         let addr = server.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = server.serve_until(async { let _ = rx.await; }).await;
         });
-        let connector = make_tls_connector(pki.ca_der, None);
+        let connector = make_tls_connector(pki.ca_der, Some((pki.client1_cert, pki.client1_key)));
 
         // 1. Content-Length > 64 KiB rejected with 413 IMMEDIATELY without sending body!
         let big_cl = format!(
@@ -1260,48 +1296,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_loopback_peer_ip_ignores_ephemeral_port_and_spoofed_headers() {
-        let base = temp_dir("loopback-peer-ip");
+    async fn transport_loopback_http_refuses_enabled_and_serves_503_when_disabled() {
+        let base = temp_dir("loopback-b7-3");
         let (store_dir, hwm_path, _, _, _, _, store) = setup_store(&base);
 
-        let cfg = RevealTransportConfig {
+        // Peer IP key strips ephemeral port (never rotates across connections).
+        assert_eq!(
+            derive_client_key("127.0.0.1:41001".parse().unwrap(), None),
+            derive_client_key("127.0.0.1:59999".parse().unwrap(), None)
+        );
+
+        // B7-3: RevealHttpServer::bind MUST refuse service.is_enabled()==true on loopback HTTP
+        // (even if transport_cfg.endpoint.enabled was left false!).
+        let enabled_svc = PiiRevealService::new(
+            store,
+            hwm_path.clone(),
+            RevealEndpointConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let disabled_cfg = RevealTransportConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             tls: None,
             allow_insecure_loopback_http: true,
-            endpoint: RevealEndpointConfig {
-                enabled: true,
-                rate_limit_max_requests: 2,
-                rate_limit_window_secs: 60,
-                max_tracked_clients: 16,
-            },
+            endpoint: RevealEndpointConfig::default(),
             ..Default::default()
         };
-        let svc = PiiRevealService::new(store, hwm_path, cfg.endpoint.clone()).unwrap();
-        let server = RevealHttpServer::bind(&store_dir, svc, &cfg).await.unwrap();
+        assert!(
+            RevealHttpServer::bind(&store_dir, enabled_svc, &disabled_cfg)
+                .await
+                .is_err(),
+            "B7-3: bind() MUST refuse enabled service when transport is not mTLS"
+        );
+
+        // Disabled loopback HTTP (for local 503 health/smoke checks) binds and returns 503.
+        let store2 =
+            PiiStore::open_with_master_key(&store_dir, Zeroizing::new([0x42u8; 32])).unwrap();
+        let disabled_svc =
+            PiiRevealService::new(store2, hwm_path, RevealEndpointConfig::default()).unwrap();
+        let server = RevealHttpServer::bind(&store_dir, disabled_svc, &disabled_cfg)
+            .await
+            .unwrap();
+        assert_eq!(server.tls_mode(), "loopback-http");
         let addr = server.local_addr().unwrap();
         let (tx, rx) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = server.serve_until(async { let _ = rx.await; }).await;
         });
 
-        // 3 separate TCP connections (3 different ephemeral source ports + 3 spoofed XFF headers):
-        // first 2 -> 401, 3rd MUST be 429 because client_key is `peer:127.0.0.1`!
-        for i in 1..=3 {
-            let mut tcp = TcpStream::connect(addr).await.unwrap();
-            let req = format!(
-                "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 198.51.100.{i}\r\nContent-Length: 2\r\n\r\n{{}}"
-            );
-            tcp.write_all(req.as_bytes()).await.unwrap();
-            tcp.flush().await.unwrap();
-            let mut resp = Vec::new();
-            let _ = tcp.read_to_end(&mut resp).await;
-            let s = String::from_utf8(resp).unwrap();
-            if i <= 2 {
-                assert!(s.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "req {i}: {s}");
-            } else {
-                assert!(s.starts_with("HTTP/1.1 429 Too Many Requests\r\n"), "req {i}: {s}");
-            }
-        }
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        tcp.flush().await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tcp.read_to_end(&mut resp).await;
+        let s = String::from_utf8(resp).unwrap();
+        assert!(s.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "got: {s}");
+        assert!(s.ends_with(r#"{"error":"reveal_endpoint_disabled"}"#));
 
         let _ = tx.send(());
         let _ = task.await;
