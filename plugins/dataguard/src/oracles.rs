@@ -2,9 +2,9 @@
 //!
 //! Always run on outbound drafts (and again after any System-1 single-pass `REWRITE`) so hard
 //! invariants are never left to probabilistic judgment alone:
-//! 1. `NoTechCoTLeak`   — blocks `<function=...>`, `<tool_call>`, `<think>`, English CoT/meta-narration,
-//!                        raw tool-execution timing traces (`<fn>() completed in <N>s`), and
-//!                        internal planner/sequence monologue leaks
+//! 1. `NoTechCoTLeak` — blocks `<function=...>`, `<tool_call>`, `<think>`, English CoT/meta-narration,
+//!    raw tool-execution timing traces (`<fn>() completed in <N>s`), and
+//!    internal planner/sequence monologue leaks
 //! 2. `PriceFromPayload` — when tool payloads contain `R$` values, flags any ungrounded `R$` amount
 //! 3. `NoRawPiiEgress`   — blocks raw unmasked API keys or check-digit-valid CPF/CNPJ/credit cards
 

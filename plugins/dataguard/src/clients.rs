@@ -248,6 +248,7 @@ or `MASK` followed by `<category>: <exact_verbatim_substring>` lines.\n\
 - For human escalation: `ESCALATE <CODE>: <short_reason>` (or JSON `{\"verdict\":\"ESCALATE\",\"violation_code\":\"<CODE>\",\"reason\":\"...\"}`).\n\
 - For safe outbound rewrite: `OK` if compliant, otherwise `REWRITE\\n<rewritten_text>`.";
 
+#[allow(clippy::too_many_arguments)]
 fn format_guard_user_prompt(
     envelope: UserEnvelope,
     custom_template: Option<&str>,
@@ -359,8 +360,8 @@ pub fn decode_martelo_code_response(
     if let Some(top_lps) = parsed["choices"][0]["logprobs"]["content"][0]["top_logprobs"].as_array()
     {
         let mut option_logits: Vec<(usize, f64)> = Vec::new();
-        for idx in 0..n {
-            let code_char = MARTELO_CODES[idx] as char;
+        for (idx, &code_byte) in MARTELO_CODES.iter().enumerate().take(n) {
+            let code_char = code_byte as char;
             let code_str = code_char.to_string();
             let mut best_lp: Option<f64> = None;
             for entry in top_lps {

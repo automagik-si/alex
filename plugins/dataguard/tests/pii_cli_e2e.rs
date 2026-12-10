@@ -1,0 +1,476 @@
+//! End-to-end CLI integration tests for RFC 0005 (`alex-dataguard pii ...`) against the compiled
+//! `alex-dataguard` binary (`CARGO_BIN_EXE_alex-dataguard`).
+
+use std::fs;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alex_vault::canon::CanonEncoder;
+use alex_vault::crypto::SigDomain;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use serde_json::{Value, json};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_alex-dataguard")
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_ed25519_reveal_json(
+    kp: &Ed25519KeyPair,
+    viewer_fp: &str,
+    tenant_id: &str,
+    conv: &str,
+    tags: &[String],
+    reason: &str,
+    ttl_secs: u64,
+    context_mode: &str,
+    nonce: &str,
+    issued_at_unix: u64,
+) -> Value {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-reveal-grant");
+    enc.field_str(1, viewer_fp);
+    enc.field_str(2, tenant_id);
+    enc.field_str(3, conv);
+    enc.field_str_list(4, tags);
+    enc.field_str(5, reason);
+    enc.field_u64(6, ttl_secs);
+    enc.field_str(7, context_mode);
+    enc.field_str(8, nonce);
+    enc.field_u64(9, issued_at_unix);
+    let payload = enc.into_bytes();
+
+    let ctx = SigDomain::PiiRevealGrant.context();
+    let mut msg = Vec::with_capacity(ctx.len() + 1 + payload.len());
+    msg.extend_from_slice(ctx);
+    msg.push(0x00);
+    msg.extend_from_slice(&payload);
+
+    let sig_b64 = B64.encode(kp.sign(&msg).as_ref());
+    json!({
+        "viewer_fingerprint": viewer_fp,
+        "tenant_id": tenant_id,
+        "conversation_hmac": conv,
+        "tags": tags,
+        "reason": reason,
+        "ttl_secs": ttl_secs,
+        "context_mode": context_mode,
+        "nonce": nonce,
+        "issued_at_unix": issued_at_unix,
+        "signature_b64": sig_b64,
+    })
+}
+
+#[test]
+fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
+    let tmp = std::env::temp_dir().join(format!("alex-dg-pii-cli-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let store_dir = tmp.join("store");
+    let external_key_file = tmp.join("external_master.key");
+    let conv = "conv_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+
+    // 0. Manifest advertises `pii` and its subcommands
+    let man = Command::new(bin()).arg("--alex-manifest").output().unwrap();
+    assert!(man.status.success());
+    let man_json: Value = serde_json::from_slice(&man.stdout).unwrap();
+    let subs = man_json["subcommands"].as_array().unwrap();
+    assert!(subs.iter().any(|v| v == "pii"));
+    let pii_subs = man_json["pii_subcommands"].as_array().unwrap();
+    for expected in [
+        "init",
+        "register-viewer",
+        "revoke-viewer",
+        "scrub",
+        "reveal",
+        "purge-expired",
+        "audit-verify",
+    ] {
+        assert!(pii_subs.iter().any(|v| v == expected));
+    }
+
+    // 0b. P1-1: init MUST fail without external --key-file or --passphrase-env, and MUST refuse a
+    //     key file placed inside --store.
+    let no_key_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !no_key_init.status.success(),
+        "pii init without --key-file or --passphrase-env MUST fail"
+    );
+    let inside_key_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+            "--key-file",
+            store_dir.join("store.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !inside_key_init.status.success(),
+        "pii init with --key-file inside --store MUST fail"
+    );
+
+    // 1. pii init with explicit external --key-file outside store_dir
+    let init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "pii init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init.stdout).unwrap();
+    assert_eq!(init_json["tenant_id"], "tenant-cli");
+    assert_eq!(init_json["created_store"], true);
+    let ledger_pk_file = tmp.join("ledger_mldsa87.pk");
+    fs::write(
+        &ledger_pk_file,
+        init_json["ml_dsa_87_pk_b64"].as_str().unwrap(),
+    )
+    .unwrap();
+
+    // 2. pii register-viewer (Ed25519)
+    let kp = Ed25519KeyPair::generate().unwrap();
+    let viewer_pk_file = tmp.join("viewer_ed25519.pk");
+    fs::write(&viewer_pk_file, B64.encode(kp.public_key().as_ref())).unwrap();
+
+    let reg = Command::new(bin())
+        .args([
+            "pii",
+            "register-viewer",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--sub",
+            "automagik|cli-reviewer-01",
+            "--alg",
+            "ed25519",
+            "--pubkey-file",
+            viewer_pk_file.to_str().unwrap(),
+            "--tenants",
+            "tenant-cli",
+            "--max-ttl",
+            "90",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reg.status.success(),
+        "register-viewer failed: {}",
+        String::from_utf8_lossy(&reg.stderr)
+    );
+    let reg_json: Value = serde_json::from_slice(&reg.stdout).unwrap();
+    let viewer_fp = reg_json["viewer_fingerprint"].as_str().unwrap().to_string();
+    assert!(viewer_fp.starts_with("aid1:"));
+
+    // 3. pii scrub
+    let scrub = Command::new(bin())
+        .args([
+            "pii",
+            "scrub",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+            "--conversation",
+            conv,
+            "--text",
+            "CPF 529.982.247-25 email cli.user@example.org",
+            "--policy-version",
+            "v1.0",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        scrub.status.success(),
+        "pii scrub failed: {}",
+        String::from_utf8_lossy(&scrub.stderr)
+    );
+    let scrub_json: Value = serde_json::from_slice(&scrub.stdout).unwrap();
+    assert_eq!(scrub_json["tag_count"], 2);
+    let tags: Vec<String> = scrub_json["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(tags.len(), 2);
+
+    // 4. pii reveal with signed Ed25519 request
+    let req_json = sign_ed25519_reveal_json(
+        &kp,
+        &viewer_fp,
+        "tenant-cli",
+        conv,
+        &tags,
+        "Escalated compliance dispute #7742 verification",
+        60,
+        "operator_inspection",
+        "nonce_cli_e2e_reveal_0001",
+        now_unix(),
+    );
+    let req_file = tmp.join("reveal_req.json");
+    fs::write(&req_file, serde_json::to_vec_pretty(&req_json).unwrap()).unwrap();
+
+    let rev = Command::new(bin())
+        .args([
+            "pii",
+            "reveal",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--request",
+            req_file.to_str().unwrap(),
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rev.status.success(),
+        "pii reveal failed: {}",
+        String::from_utf8_lossy(&rev.stderr)
+    );
+    let rev_json: Value = serde_json::from_slice(&rev.stdout).unwrap();
+    let spans = rev_json["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 2);
+    let vals: Vec<&str> = spans
+        .iter()
+        .map(|s| s["value"].as_str().unwrap())
+        .collect();
+    assert!(vals.contains(&"529.982.247-25"));
+    assert!(vals.contains(&"cli.user@example.org"));
+
+    // 5. Replaying exact same signed request exits non-zero (ReplayDetected)
+    let replay = Command::new(bin())
+        .args([
+            "pii",
+            "reveal",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--request",
+            req_file.to_str().unwrap(),
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!replay.status.success(), "replayed reveal must fail");
+
+    // 6. pii purge-expired
+    let purge = Command::new(bin())
+        .args([
+            "pii",
+            "purge-expired",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-cli",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        purge.status.success(),
+        "purge-expired failed: {}",
+        String::from_utf8_lossy(&purge.stderr)
+    );
+
+    // 6b. P1-2: pii revoke-viewer logs signed `pii.viewer_revoke` receipt and revokes access
+    let revoke = Command::new(bin())
+        .args([
+            "pii",
+            "revoke-viewer",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--fingerprint",
+            &viewer_fp,
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        revoke.status.success(),
+        "revoke-viewer failed: {}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+
+    // 7. pii audit-verify with explicit external --pubkey-file succeeds (exit 0)
+    let verify = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--pubkey-file",
+            ledger_pk_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "audit-verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let v_json: Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(v_json["valid"], true);
+    assert_eq!(v_json["scrub_events"], 1);
+    assert_eq!(v_json["reveal_events"], 1);
+    assert_eq!(v_json["denied_events"], 1);
+    assert_eq!(v_json["purge_events"], 1);
+    assert_eq!(v_json["viewer_register_events"], 1);
+    assert_eq!(v_json["viewer_revoke_events"], 1);
+    assert_eq!(v_json["pii_leak_findings"], 0);
+    assert_eq!(v_json["head_anchor_verified"], true);
+    let verified_head = v_json["head_hash"].as_str().unwrap().to_string();
+    let verified_entries = v_json["entries"].as_u64().unwrap().to_string();
+
+    // 7b. Out-of-band --expected-seq + --expected-head passes when matching and fails on mismatch
+    let verify_oob_ok = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--expected-seq",
+            &verified_entries,
+            "--expected-head",
+            &verified_head,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify_oob_ok.status.success());
+
+    let verify_oob_bad = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--expected-seq",
+            "999",
+            "--expected-head",
+            &verified_head,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!verify_oob_bad.status.success());
+
+    // 7c. Malformed --categories ',' MUST be rejected (never converted into allow-all!)
+    let bad_cats = Command::new(bin())
+        .args([
+            "pii",
+            "register-viewer",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--sub",
+            "automagik|bad-cats-viewer",
+            "--alg",
+            "ed25519",
+            "--pubkey-file",
+            viewer_pk_file.to_str().unwrap(),
+            "--tenants",
+            "tenant-cli",
+            "--categories",
+            ",",
+            "--key-file",
+            external_key_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_cats.status.success(),
+        "malformed --categories ',' MUST fail"
+    );
+
+    // 7d. --device-key-file without --passphrase-env on new store init MUST be rejected
+    let bad_init_dir = tmp.join("bad-device-init");
+    let bad_device_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            bad_init_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-x",
+            "--device-key-file",
+            "/nonexistent/device.key",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_device_init.status.success(),
+        "--device-key-file without --passphrase-env MUST fail"
+    );
+
+    // 8. Tamper 1 character in pii_receipts.jsonl -> audit-verify MUST exit non-zero!
+    let receipts_path = store_dir.join("pii_receipts.jsonl");
+    let raw = fs::read_to_string(&receipts_path).unwrap();
+    let tampered = raw.replace("Escalated", "EscalateD");
+    assert_ne!(tampered, raw);
+    fs::write(&receipts_path, tampered).unwrap();
+
+    let bad_verify = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_verify.status.success(),
+        "tampered ledger MUST exit non-zero"
+    );
+    let bad_json: Value = serde_json::from_slice(&bad_verify.stdout).unwrap();
+    assert_eq!(bad_json["valid"], false);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

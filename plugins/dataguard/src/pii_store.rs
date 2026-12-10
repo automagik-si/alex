@@ -1,0 +1,6665 @@
+//! Platform-Wide Governed PII Pseudonymization Store & Automagik ID Temporary Reveal (RFC 0005).
+//!
+//! 100% clean-room Apache-2.0 Rust implementation built on `alex-vault` (`alex-pqc-v1`) and
+//! `aws-lc-rs`, adding zero third-party dependencies and zero Core bloat (`RING_ZERO=OK`).
+//!
+//! Security invariants enforced at the cryptographic boundary:
+//! 1. **Per-tenant key custody (`ZeroizeOnDrop`):** Each tenant owns freshly minted 256-bit
+//!    `aes_key` + `pepper`, sealed under the store's master custody key with canonical AAD
+//!    (`CanonEncoder("alex-dataguard.v1.tenant-keys")`). No raw tenant key or signing secret key
+//!    is ever persisted on disk in plaintext.
+//! 2. **AAD-bound mapping entries (`AES-256-GCM-SIV`):** Every mapping seals plaintext under the
+//!    tenant's `aes_key` with canonical AAD (`CanonEncoder("alex-dataguard.v1.pii-entry")`)
+//!    binding `(tenant_id, conversation_hmac, tag, category, expires_at_unix)`. Any cross-tenant
+//!    swap, cross-conversation transplant, tag/category substitution, or on-disk TTL extension
+//!    fails AEAD authentication immediately.
+//! 3. **Collision-safe deterministic tagging & TTL expiry:** Base `[PII_<CAT>_<12HEX>]` tags
+//!    never overwrite a live incumbent holding a different normalized plaintext; collisions extend
+//!    deterministically (`+2` hex chars per hop up to 64 attempts) and record plaintext-free
+//!    `CollisionFlag` metadata. Expired entries resolve strictly as `unmatched`.
+//! 4. **Automagik ID cryptographic viewer identity:** Registered viewers bind `(automagik_sub,
+//!    key_alg, public_key_b64)` into a canonical `aid1:<32-hex>` fingerprint, with explicit
+//!    non-empty tenant allowlists, optional category allowlists, and a hard 300s TTL ceiling.
+//! 5. **Blind calibration hard veto:** Both `context_mode == "blind_calibration"` and conversations
+//!    marked `blind = true` at scrub time are hard-refused before decryption.
+//! 6. **Fail-closed audit-before-decrypt:** Every reveal verifies the existing `SHA3-512` +
+//!    `ML-DSA-87` (`SigDomain::PiiReceipt`) ledger chain, persists the anti-replay nonce, and
+//!    atomically appends + `fsync`s the signed `pii.reveal` receipt **BEFORE** calling `aead_open`.
+//!    If the ledger cannot be written or its existing chain is broken, decryption is aborted and
+//!    zero plaintext is released.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alex_vault::canon::{CanonEncoder, sha3_256};
+use alex_vault::crypto::{
+    AeadBox, KdfParams, PqcSigningPublicKeys, PqcSigningSecretBundle, PqcSigningSecretKeys,
+    SigDomain, aead_open, aead_seal, derive_owner_kek, generate_pqc_signing_keypairs, hex_lower,
+    random_bytes_32, sha3_512_hex, sign_ml_dsa_87, verify_ml_dsa_87,
+};
+use alex_vault::store::write_private_atomic;
+use aws_lc_rs::constant_time;
+use aws_lc_rs::hmac;
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::belt::{
+    CAT_API_KEY, CAT_CARD, CAT_CEP, CAT_CNPJ, CAT_CNS, CAT_CPF, CAT_CUSTOM, CAT_EMAIL, CAT_PERSON,
+    CAT_PHONE, CAT_PIX, Detection, canonical_category, detect_filtered,
+};
+use crate::detect::{Confidence, scan as scan_secrets};
+use crate::tag::{canon, normalize};
+
+pub const STORE_SCHEMA: &str = "alex.dataguard.pii-store.v1";
+pub const MAX_REVEAL_TTL_SECS: u64 = 300;
+pub const DEFAULT_REVEAL_TTL_SECS: u64 = 60;
+pub const DEFAULT_MAPPING_TTL_SECS: u64 = 86_400 * 30;
+pub const MAX_TAGS_PER_REVEAL: usize = 32;
+pub const MAX_CLOCK_SKEW_SECS: u64 = 60;
+pub const MIN_REASON_LEN: usize = 8;
+pub const MAX_REASON_LEN: usize = 240;
+pub const MIN_NONCE_LEN: usize = 16;
+pub const MAX_NONCE_LEN: usize = 256;
+pub const MAX_COLLISION_ATTEMPTS: u32 = 64;
+pub const ML_DSA_87_PK_LEN: usize = 2592;
+pub const ED25519_PK_LEN: usize = 32;
+pub const ED25519_SIG_LEN: usize = 64;
+
+pub const GENESIS_HASH: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+pub const EVENT_SCRUB: &str = "pii.scrub";
+pub const EVENT_REVEAL: &str = "pii.reveal";
+pub const EVENT_REVEAL_DENIED: &str = "pii.reveal_denied";
+pub const EVENT_PURGE: &str = "pii.purge";
+pub const EVENT_VIEWER_REGISTER: &str = "pii.viewer_register";
+pub const EVENT_VIEWER_REVOKE: &str = "pii.viewer_revoke";
+
+const META_FILE: &str = "store.meta.json";
+const MAPPINGS_FILE: &str = "mappings.json";
+const REVIEWERS_FILE: &str = "reviewers.json";
+const NONCES_FILE: &str = "nonces.json";
+const RECEIPTS_FILE: &str = "pii_receipts.jsonl";
+const HEAD_FILE: &str = "ledger.head.json";
+const HEAD_PENDING_FILE: &str = "ledger.head.pending.json";
+const PURGE_INTENT_FILE: &str = "purge.intent.json";
+const LOCK_FILE: &str = "store.lock";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PiiStoreError {
+    StoreAlreadyExists(String),
+    StoreNotFound(String),
+    InvalidMasterKey(String),
+    TenantNotFound(String),
+    TenantAlreadyExists(String),
+    InvalidInput(String),
+    CollisionExhausted { category: String, base_tag: String },
+    BlindCalibrationForbidden,
+    InvalidTagScope(String),
+    InvalidReason(String),
+    PiiInReason { categories: Vec<String> },
+    InvalidTtl(String),
+    ExpiredOrFutureRequest { now: u64, issued_at: u64 },
+    ViewerNotFound(String),
+    FingerprintMismatch,
+    TenantForbidden { tenant_id: String },
+    CategoryForbidden { category: String },
+    InvalidNonce(String),
+    ReplayDetected,
+    InvalidSignature(String),
+    MappingExpiredBeforeDecrypt { expired_tags: Vec<String> },
+    AuditWriteFailed(String),
+    Crypto(String),
+    Io(String),
+    Format(String),
+}
+
+impl PiiStoreError {
+    /// Stable machine-readable denial code recorded in `pii.reveal_denied` receipts.
+    pub fn denial_code(&self) -> Option<&'static str> {
+        match self {
+            Self::BlindCalibrationForbidden => Some("BLIND_CALIBRATION_FORBIDDEN"),
+            Self::InvalidTagScope(_) => Some("INVALID_TAG_SCOPE"),
+            Self::InvalidReason(_) => Some("INVALID_REASON"),
+            Self::PiiInReason { .. } => Some("PII_IN_REASON"),
+            Self::InvalidTtl(_) => Some("INVALID_TTL"),
+            Self::ExpiredOrFutureRequest { .. } => Some("EXPIRED_OR_FUTURE_REQUEST"),
+            Self::ViewerNotFound(_) => Some("VIEWER_NOT_FOUND"),
+            Self::FingerprintMismatch => Some("FINGERPRINT_MISMATCH"),
+            Self::TenantForbidden { .. } => Some("TENANT_FORBIDDEN"),
+            Self::CategoryForbidden { .. } => Some("CATEGORY_FORBIDDEN"),
+            Self::InvalidNonce(_) => Some("INVALID_NONCE"),
+            Self::ReplayDetected => Some("REPLAY_DETECTED"),
+            Self::InvalidSignature(_) => Some("INVALID_SIGNATURE"),
+            Self::TenantNotFound(_) => Some("TENANT_NOT_FOUND"),
+            Self::MappingExpiredBeforeDecrypt { .. } => Some("MAPPING_EXPIRED_BEFORE_DECRYPT"),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PiiStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StoreAlreadyExists(p) => write!(f, "PII store already exists at {p}"),
+            Self::StoreNotFound(p) => write!(f, "PII store not found at {p}"),
+            Self::InvalidMasterKey(m) => write!(f, "invalid master custody key: {m}"),
+            Self::TenantNotFound(t) => write!(f, "tenant `{t}` is not provisioned in this store"),
+            Self::TenantAlreadyExists(t) => write!(f, "tenant `{t}` already exists in this store"),
+            Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
+            Self::CollisionExhausted { category, base_tag } => write!(
+                f,
+                "collision resolution exhausted after {MAX_COLLISION_ATTEMPTS} attempts for category `{category}` base `{base_tag}`"
+            ),
+            Self::BlindCalibrationForbidden => {
+                write!(f, "reveal hard-refused: blind calibration context is strictly blind")
+            }
+            Self::InvalidTagScope(m) => write!(f, "invalid reveal tag scope: {m}"),
+            Self::InvalidReason(m) => write!(f, "invalid reveal reason: {m}"),
+            Self::PiiInReason { categories } => write!(
+                f,
+                "reveal refused: reason field triggered deterministic PII detection ({})",
+                categories.join(", ")
+            ),
+            Self::InvalidTtl(m) => write!(f, "invalid reveal TTL: {m}"),
+            Self::ExpiredOrFutureRequest { now, issued_at } => write!(
+                f,
+                "reveal request timestamp outside allowed ±{MAX_CLOCK_SKEW_SECS}s skew (now={now}, issued_at={issued_at})"
+            ),
+            Self::ViewerNotFound(fp) => write!(f, "unregistered Automagik ID viewer `{fp}`"),
+            Self::FingerprintMismatch => write!(f, "viewer Automagik ID fingerprint verification failed"),
+            Self::TenantForbidden { tenant_id } => {
+                write!(f, "viewer is not authorized for tenant `{tenant_id}`")
+            }
+            Self::CategoryForbidden { category } => {
+                write!(f, "viewer is not authorized to reveal category `{category}`")
+            }
+            Self::InvalidNonce(m) => write!(f, "invalid anti-replay nonce: {m}"),
+            Self::ReplayDetected => write!(f, "reveal request rejected: anti-replay nonce already consumed"),
+            Self::InvalidSignature(m) => write!(f, "reveal request signature invalid: {m}"),
+            Self::MappingExpiredBeforeDecrypt { expired_tags } => write!(
+                f,
+                "reveal aborted before decrypt: mapping(s) expired during audit wait ({})",
+                expired_tags.join(", ")
+            ),
+            Self::AuditWriteFailed(m) => {
+                write!(f, "fail-closed audit-before-decrypt aborted reveal: {m}")
+            }
+            Self::Crypto(m) => write!(f, "cryptographic failure: {m}"),
+            Self::Io(m) => write!(f, "storage I/O failure: {m}"),
+            Self::Format(m) => write!(f, "store format error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for PiiStoreError {}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Key Material, Metadata & AAD Framing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum MasterKeyMode {
+    KeyFile,
+    PassphraseKdf {
+        salt_b64: String,
+        kdf_params: KdfParams,
+        #[serde(default)]
+        uses_device_factor: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreMeta {
+    pub schema: String,
+    pub store_id: String,
+    pub created_at_unix: u64,
+    pub key_mode: MasterKeyMode,
+    pub signing_pks: PqcSigningPublicKeys,
+    pub sealed_signing_sk: AeadBox,
+    #[serde(default)]
+    pub sealed_tenants: BTreeMap<String, AeadBox>,
+}
+
+/// Per-tenant cryptographic custody keys, always wiped in RAM on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct TenantKeyMaterial {
+    pub aes_key: [u8; 32],
+    pub pepper: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct TenantKeyBundle {
+    aes_key_b64: String,
+    pepper_b64: String,
+}
+
+impl TenantKeyMaterial {
+    pub fn generate() -> Self {
+        let aes = random_bytes_32();
+        let pep = random_bytes_32();
+        Self {
+            aes_key: *aes,
+            pepper: *pep,
+        }
+    }
+
+    fn to_bundle(&self) -> TenantKeyBundle {
+        TenantKeyBundle {
+            aes_key_b64: B64.encode(self.aes_key),
+            pepper_b64: B64.encode(self.pepper),
+        }
+    }
+
+    fn from_bundle(bundle: &TenantKeyBundle) -> Result<Self, PiiStoreError> {
+        let aes_raw = Zeroizing::new(
+            B64.decode(&bundle.aes_key_b64)
+                .map_err(|e| PiiStoreError::Crypto(format!("tenant aes_key decode: {e}")))?,
+        );
+        let aes_key: [u8; 32] = aes_raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| PiiStoreError::Crypto("invalid tenant aes_key length".into()))?;
+        let pep_raw = Zeroizing::new(
+            B64.decode(&bundle.pepper_b64)
+                .map_err(|e| PiiStoreError::Crypto(format!("tenant pepper decode: {e}")))?,
+        );
+        let pepper: [u8; 32] = pep_raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| PiiStoreError::Crypto("invalid tenant pepper length".into()))?;
+        Ok(Self { aes_key, pepper })
+    }
+}
+
+pub fn tenant_key_aad(store_id: &str, tenant_id: &str) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.tenant-keys");
+    enc.field_str(1, store_id);
+    enc.field_str(2, tenant_id);
+    enc.into_bytes()
+}
+
+pub fn ledger_signer_aad(store_id: &str, signing_pks: &PqcSigningPublicKeys) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.ledger-signer");
+    enc.field_str(1, store_id);
+    enc.field_str(2, &signing_pks.canonical_hash_hex());
+    enc.into_bytes()
+}
+
+pub fn mapping_entry_aad(
+    tenant_id: &str,
+    conversation_hmac: &str,
+    tag: &str,
+    category: &str,
+    expires_at_unix: u64,
+    covered_categories: &[String],
+    blind: bool,
+) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-entry");
+    enc.field_str(1, tenant_id);
+    enc.field_str(2, conversation_hmac);
+    enc.field_str(3, tag);
+    enc.field_str(4, category);
+    enc.field_u64(5, expires_at_unix);
+    if !covered_categories.is_empty() {
+        enc.field_str_list(6, covered_categories);
+    }
+    if blind {
+        enc.field_u64(7, 1);
+    }
+    enc.into_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Mapping Database, Collisions & Scrubbing Types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MappingDatabase {
+    /// tenant_id -> conversation_hmac -> canonical_tag -> StoredMapping
+    #[serde(default)]
+    pub tenants: BTreeMap<String, BTreeMap<String, BTreeMap<String, StoredMapping>>>,
+    /// tenant_id -> set of blind calibration conversation_hmacs (hard-refused on reveal)
+    #[serde(default)]
+    pub blind_conversations: BTreeMap<String, BTreeSet<String>>,
+    /// Master-key-derived HMAC-SHA256 authenticating `blind_conversations` against on-disk tampering.
+    #[serde(default)]
+    pub blind_set_mac_hex: String,
+}
+
+impl MappingDatabase {
+    pub fn is_blind(&self, tenant_id: &str, conversation_hmac: &str) -> bool {
+        self.blind_conversations
+            .get(tenant_id)
+            .is_some_and(|convs| convs.contains(conversation_hmac))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredMapping {
+    pub tenant_id: String,
+    pub conversation_hmac: String,
+    pub tag: String,
+    pub category: String,
+    /// Additional overlapping PII categories covered by this span (all must be authorized on reveal).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_categories: Vec<String>,
+    /// True when scrubbed inside a blind-calibration conversation; cryptographically bound in AEAD AAD.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blind: bool,
+    pub created_at_unix: u64,
+    /// `0` = no expiry; otherwise expired when `now >= expires_at_unix`.
+    pub expires_at_unix: u64,
+    /// Salted constant-time comparison MAC: `HMAC-SHA256(pepper, "cmp:" || category || "\0" || norm)`.
+    pub value_mac_hex: String,
+    /// AES-256-GCM-SIV ciphertext binding `(tenant_id, conversation_hmac, tag, category, expires_at_unix, covered_categories, blind)`.
+    pub sealed_value: AeadBox,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl StoredMapping {
+    pub fn is_expired_at(&self, now: u64) -> bool {
+        self.expires_at_unix > 0 && now >= self.expires_at_unix
+    }
+
+    /// All categories that a viewer must be authorized to reveal for this mapping entry.
+    pub fn effective_categories(&self) -> Vec<&str> {
+        let mut cats = Vec::with_capacity(1 + self.covered_categories.len());
+        cats.push(self.category.as_str());
+        for c in &self.covered_categories {
+            if !cats.contains(&c.as_str()) {
+                cats.push(c.as_str());
+            }
+        }
+        cats
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollisionFlag {
+    pub base_tag: String,
+    pub resolved_tag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutResult {
+    pub tag: String,
+    pub category: String,
+    pub reused: bool,
+    pub collision: Option<CollisionFlag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubRedaction {
+    pub tag: String,
+    pub category: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrubSummary {
+    pub scrubbed_text: String,
+    pub tenant_id: String,
+    pub conversation_hmac: String,
+    pub blind: bool,
+    pub tag_count: usize,
+    pub category_counts: BTreeMap<String, u64>,
+    pub tags: Vec<String>,
+    pub collision_flags: Vec<CollisionFlag>,
+    pub redactions: Vec<ScrubRedaction>,
+    pub receipt_seq: u64,
+    pub receipt_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PurgeReport {
+    pub tenant_id: String,
+    pub purged_count: u64,
+    pub category_counts: BTreeMap<String, u64>,
+    pub receipt_seq: u64,
+    pub receipt_hash: String,
+}
+
+// ---------------------------------------------------------------------------
+// Automagik ID Viewer Registry & Signed Reveal Grant
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewerKeyAlg {
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    #[serde(rename = "ml-dsa-87")]
+    MlDsa87,
+}
+
+impl ViewerKeyAlg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, PiiStoreError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ed25519" => Ok(Self::Ed25519),
+            "ml-dsa-87" | "ml_dsa_87" | "mldsa87" => Ok(Self::MlDsa87),
+            other => Err(PiiStoreError::InvalidInput(format!(
+                "unsupported viewer key algorithm `{other}` (expected `ed25519` or `ml-dsa-87`)"
+            ))),
+        }
+    }
+
+    pub fn expected_pk_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_PK_LEN,
+            Self::MlDsa87 => ML_DSA_87_PK_LEN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerRecord {
+    pub automagik_sub: String,
+    pub key_alg: ViewerKeyAlg,
+    pub public_key_b64: String,
+    pub viewer_fingerprint: String,
+    pub allowed_tenants: Vec<String>,
+    #[serde(default)]
+    pub allowed_categories: Vec<String>,
+    pub max_ttl_secs: u64,
+    pub registered_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewerRevokeReport {
+    pub viewer_fingerprint: String,
+    pub automagik_sub: String,
+    pub receipt_seq: u64,
+    pub receipt_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ReviewerRegistry {
+    #[serde(default)]
+    viewers: BTreeMap<String, ViewerRecord>,
+    /// Master-key-derived HMAC-SHA256 authenticating the entire viewer registry against tampering.
+    #[serde(default)]
+    mac_hex: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ConsumedNonces {
+    #[serde(default)]
+    nonces: BTreeMap<String, u64>,
+    /// Master-key-derived HMAC-SHA256 authenticating consumed anti-replay nonces against tampering.
+    #[serde(default)]
+    mac_hex: String,
+}
+
+fn derive_state_mac_key(
+    master_key: &[u8; 32],
+    store_id: &str,
+    purpose: &str,
+) -> Zeroizing<[u8; 32]> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.state-mac-key");
+    enc.field_bytes(1, master_key);
+    enc.field_str(2, store_id);
+    enc.field_str(3, purpose);
+    Zeroizing::new(sha3_256(&enc.into_bytes()))
+}
+
+fn hmac_sha256_hex(key_bytes: &[u8; 32], payload: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key_bytes);
+    hex_lower(hmac::sign(&key, payload).as_ref())
+}
+
+fn compute_reviewers_mac_hex(
+    master_key: &[u8; 32],
+    store_id: &str,
+    viewers: &BTreeMap<String, ViewerRecord>,
+) -> String {
+    let mac_key = derive_state_mac_key(master_key, store_id, "reviewers");
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.reviewers-mac");
+    enc.field_str(1, store_id);
+    enc.field_u64(2, viewers.len() as u64);
+    let mut idx = 10u16;
+    for (fp, rec) in viewers {
+        let mut inner = CanonEncoder::new("alex-dataguard.v1.viewer-entry");
+        inner.field_str(1, fp);
+        inner.field_str(2, &rec.automagik_sub);
+        inner.field_str(3, rec.key_alg.as_str());
+        inner.field_str(4, &rec.public_key_b64);
+        inner.field_str(5, &rec.viewer_fingerprint);
+        inner.field_str_list(6, &rec.allowed_tenants);
+        inner.field_str_list(7, &rec.allowed_categories);
+        inner.field_u64(8, rec.max_ttl_secs);
+        inner.field_u64(9, rec.registered_at_unix);
+        enc.field_bytes(idx, &inner.into_bytes());
+        idx = idx.wrapping_add(1);
+    }
+    hmac_sha256_hex(&mac_key, &enc.into_bytes())
+}
+
+fn compute_blind_set_mac_hex(
+    master_key: &[u8; 32],
+    store_id: &str,
+    blind_conversations: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
+    let mac_key = derive_state_mac_key(master_key, store_id, "blind_conversations");
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.blind-set-mac");
+    enc.field_str(1, store_id);
+    enc.field_u64(2, blind_conversations.len() as u64);
+    let mut idx = 10u16;
+    for (tenant, convs) in blind_conversations {
+        let mut inner = CanonEncoder::new("alex-dataguard.v1.blind-tenant");
+        inner.field_str(1, tenant);
+        let conv_vec: Vec<String> = convs.iter().cloned().collect();
+        inner.field_str_list(2, &conv_vec);
+        enc.field_bytes(idx, &inner.into_bytes());
+        idx = idx.wrapping_add(1);
+    }
+    hmac_sha256_hex(&mac_key, &enc.into_bytes())
+}
+
+fn compute_nonces_mac_hex(
+    master_key: &[u8; 32],
+    store_id: &str,
+    nonces: &BTreeMap<String, u64>,
+) -> String {
+    let mac_key = derive_state_mac_key(master_key, store_id, "nonces");
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.nonces-mac");
+    enc.field_str(1, store_id);
+    enc.field_u64(2, nonces.len() as u64);
+    let mut inner = Vec::new();
+    for (nonce, ts) in nonces {
+        let nb = nonce.as_bytes();
+        let nlen: u32 = nb.len().try_into().expect("nonce length exceeds u32::MAX");
+        inner.extend_from_slice(&nlen.to_be_bytes());
+        inner.extend_from_slice(nb);
+        inner.extend_from_slice(&ts.to_be_bytes());
+    }
+    enc.field_bytes(3, &inner);
+    hmac_sha256_hex(&mac_key, &enc.into_bytes())
+}
+
+fn verify_mac_hex(expected: &str, actual: &str, label: &str) -> Result<(), PiiStoreError> {
+    if actual.is_empty()
+        || constant_time::verify_slices_are_equal(expected.as_bytes(), actual.as_bytes()).is_err()
+    {
+        return Err(PiiStoreError::Crypto(format!(
+            "{label} MAC verification failed (possible unauthorized on-disk tampering)"
+        )));
+    }
+    Ok(())
+}
+
+/// Deterministic canonical Automagik ID viewer fingerprint:
+/// `aid1:<first 32 lowercase hex chars of SHA3-256(CanonEncoder("alex-automagik-id.v1.fingerprint", sub, alg, pk_b64))>`.
+pub fn compute_automagik_fingerprint(
+    automagik_sub: &str,
+    alg: ViewerKeyAlg,
+    public_key_b64: &str,
+) -> String {
+    let mut enc = CanonEncoder::new("alex-automagik-id.v1.fingerprint");
+    enc.field_str(1, automagik_sub);
+    enc.field_str(2, alg.as_str());
+    enc.field_str(3, public_key_b64);
+    let digest = sha3_256(&enc.into_bytes());
+    format!("aid1:{}", hex_lower(&digest[..16]))
+}
+
+/// Validate a base64-encoded viewer public key against its declared algorithm.
+pub fn validate_viewer_public_key(alg: ViewerKeyAlg, public_key_b64: &str) -> Result<Vec<u8>, PiiStoreError> {
+    let raw = B64
+        .decode(public_key_b64.trim())
+        .map_err(|e| PiiStoreError::InvalidInput(format!("invalid public key base64: {e}")))?;
+    let expected = alg.expected_pk_len();
+    if raw.len() != expected {
+        return Err(PiiStoreError::InvalidInput(format!(
+            "{} public key must be exactly {} bytes (got {})",
+            alg.as_str(),
+            expected,
+            raw.len()
+        )));
+    }
+    if raw.iter().all(|&b| b == 0) {
+        return Err(PiiStoreError::InvalidInput(
+            "viewer public key must not be all-zero".into(),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Load a viewer public key from `path`, accepting either raw key bytes or base64 text.
+pub fn load_viewer_pubkey_b64(path: &Path, alg: ViewerKeyAlg) -> Result<String, PiiStoreError> {
+    let bytes = fs::read(path)
+        .map_err(|e| PiiStoreError::Io(format!("read viewer pubkey {}: {e}", path.display())))?;
+    if bytes.len() == alg.expected_pk_len() {
+        let b64 = B64.encode(&bytes);
+        validate_viewer_public_key(alg, &b64)?;
+        return Ok(b64);
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| {
+            PiiStoreError::InvalidInput(format!(
+                "viewer pubkey {} is neither raw {}-byte {} key nor valid UTF-8 base64",
+                path.display(),
+                alg.expected_pk_len(),
+                alg.as_str()
+            ))
+        })?
+        .trim();
+    validate_viewer_public_key(alg, text)?;
+    Ok(text.to_string())
+}
+
+fn default_context_mode() -> String {
+    "operator_inspection".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedRevealRequest {
+    pub viewer_fingerprint: String,
+    pub tenant_id: String,
+    pub conversation_hmac: String,
+    pub tags: Vec<String>,
+    pub reason: String,
+    pub ttl_secs: u64,
+    #[serde(default = "default_context_mode")]
+    pub context_mode: String,
+    pub nonce: String,
+    pub issued_at_unix: u64,
+    pub signature_b64: String,
+}
+
+/// Canonical binary grant bytes signed by the viewer.
+pub fn canonical_reveal_grant_bytes(req: &SignedRevealRequest) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-reveal-grant");
+    enc.field_str(1, &req.viewer_fingerprint);
+    enc.field_str(2, &req.tenant_id);
+    enc.field_str(3, &req.conversation_hmac);
+    enc.field_str_list(4, &req.tags);
+    enc.field_str(5, &req.reason);
+    enc.field_u64(6, req.ttl_secs);
+    enc.field_str(7, &req.context_mode);
+    enc.field_str(8, &req.nonce);
+    enc.field_u64(9, req.issued_at_unix);
+    enc.into_bytes()
+}
+
+fn ed25519_reveal_grant_message(req: &SignedRevealRequest) -> Vec<u8> {
+    let payload = canonical_reveal_grant_bytes(req);
+    let ctx = SigDomain::PiiRevealGrant.context();
+    let mut msg = Vec::with_capacity(ctx.len() + 1 + payload.len());
+    msg.extend_from_slice(ctx);
+    msg.push(0x00);
+    msg.extend_from_slice(&payload);
+    msg
+}
+
+/// Sign `req` in-place with an Ed25519 viewer keypair using domain-separated `PiiRevealGrant`.
+#[allow(dead_code)]
+pub fn sign_reveal_request_ed25519(key_pair: &Ed25519KeyPair, req: &mut SignedRevealRequest) {
+    let msg = ed25519_reveal_grant_message(req);
+    let sig = key_pair.sign(&msg);
+    req.signature_b64 = B64.encode(sig.as_ref());
+}
+
+/// Sign `req` in-place with an ML-DSA-87 viewer secret key using `SigDomain::PiiRevealGrant`.
+#[allow(dead_code)]
+pub fn sign_reveal_request_ml_dsa_87(
+    sk_bytes: &[u8],
+    req: &mut SignedRevealRequest,
+) -> Result<(), PiiStoreError> {
+    let payload = canonical_reveal_grant_bytes(req);
+    let sig = sign_ml_dsa_87(sk_bytes, SigDomain::PiiRevealGrant, &payload)
+        .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+    req.signature_b64 = sig;
+    Ok(())
+}
+
+/// One ephemeral decrypted PII span. Zeroized in RAM automatically on drop; `Debug` redacts `value`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct RevealedSpan {
+    pub tag: String,
+    pub category: String,
+    pub value: String,
+}
+
+impl fmt::Debug for RevealedSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealedSpan")
+            .field("tag", &self.tag)
+            .field("category", &self.category)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevealSessionResponse {
+    pub reveal_id: String,
+    pub tenant_id: String,
+    pub conversation_hmac: String,
+    pub viewer_fingerprint: String,
+    pub receipt_seq: u64,
+    pub receipt_hash: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub ttl_secs: u64,
+    pub spans: Vec<RevealedSpan>,
+    pub unmatched_tags: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Tamper-Evident Post-Quantum Audit Ledger (`pii_receipts.jsonl`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PiiReceiptRecord {
+    pub seq: u64,
+    pub ts: u64,
+    pub event_type: String,
+    pub tenant_id: String,
+    pub conversation_hmac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_automagik_sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_automagik_id_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_key_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tenants: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_categories: Vec<String>,
+    #[serde(default)]
+    pub category_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub unmatched_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collision_flags: Vec<CollisionFlag>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purged_count: Option<u64>,
+    pub prev_hash: String,
+    pub event_hash: String,
+    pub ml_dsa_87_sig_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PiiAuditVerifyReport {
+    pub valid: bool,
+    pub entries: usize,
+    pub scrub_events: usize,
+    pub reveal_events: usize,
+    /// Reveal authorizations recorded before decryption that were aborted before releasing any
+    /// plaintext (e.g. `MAPPING_EXPIRED_BEFORE_DECRYPT`).
+    #[serde(default)]
+    pub aborted_reveal_events: usize,
+    pub denied_events: usize,
+    pub purge_events: usize,
+    #[serde(default)]
+    pub viewer_register_events: usize,
+    #[serde(default)]
+    pub viewer_revoke_events: usize,
+    pub pii_leak_findings: usize,
+    pub head_hash: String,
+    #[serde(default)]
+    pub head_anchor_verified: bool,
+    pub error: Option<String>,
+}
+
+/// Signed monotonic ledger tail anchor (`ledger.head.json`, mode `0600`) preventing silent
+/// tail truncation or full-ledger deletion while enabling O(1) verified tail appends.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LedgerHeadAnchor {
+    seq: u64,
+    head_hash: String,
+    ml_dsa_87_sig_b64: String,
+}
+
+fn canonical_ledger_head_bytes(seq: u64, head_hash: &str) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-ledger-head");
+    enc.field_u64(1, seq);
+    enc.field_str(2, head_hash);
+    enc.into_bytes()
+}
+
+fn sign_ledger_head(
+    signing_sk: &PqcSigningSecretKeys,
+    seq: u64,
+    head_hash: &str,
+) -> Result<LedgerHeadAnchor, PiiStoreError> {
+    let payload = canonical_ledger_head_bytes(seq, head_hash);
+    let sig = sign_ml_dsa_87(&signing_sk.ml_dsa_87_sk, SigDomain::PiiReceipt, &payload)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("sign ledger head anchor: {e}")))?;
+    Ok(LedgerHeadAnchor {
+        seq,
+        head_hash: head_hash.to_string(),
+        ml_dsa_87_sig_b64: sig,
+    })
+}
+
+fn verify_ledger_head(
+    anchor: &LedgerHeadAnchor,
+    ml_dsa_87_pk_b64: &str,
+) -> Result<(), String> {
+    let payload = canonical_ledger_head_bytes(anchor.seq, &anchor.head_hash);
+    verify_ml_dsa_87(
+        ml_dsa_87_pk_b64,
+        SigDomain::PiiReceipt,
+        &payload,
+        &anchor.ml_dsa_87_sig_b64,
+    )
+    .map_err(|e| format!("ledger head anchor ML-DSA-87 signature invalid ({e})"))
+}
+
+fn head_anchor_path_for(receipts_path: &Path) -> PathBuf {
+    receipts_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(HEAD_FILE)
+}
+
+fn head_pending_path_for(receipts_path: &Path) -> PathBuf {
+    receipts_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(HEAD_PENDING_FILE)
+}
+
+/// Durable intent written before mutating `mappings.json` during `purge-expired` so a crash or
+/// transient ledger failure can be resumed cleanly without double-counting or losing the count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PurgeIntent {
+    tenant_id: String,
+    ts: u64,
+    targets: Vec<(String, String)>,
+    category_counts: BTreeMap<String, u64>,
+    purged_tags: Vec<String>,
+    /// True once `mappings.json` deletions for this intent have been durably committed to disk.
+    #[serde(default)]
+    mappings_deleted: bool,
+}
+
+/// Cross-process advisory file lock (`store.lock`) serializing nonce checks,
+/// mapping updates, ledger tail verification/append, and live audit snapshots.
+struct StoreLockGuard {
+    #[cfg(unix)]
+    file: File,
+}
+
+impl StoreLockGuard {
+    fn acquire(store_dir: &Path) -> Result<Self, PiiStoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let lock_path = store_dir.join(LOCK_FILE);
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true);
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let file = opts.open(&lock_path).map_err(|e| {
+                PiiStoreError::Io(format!("open lock {}: {e}", lock_path.display()))
+            })?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(PiiStoreError::Io(format!(
+                    "flock {}: {err}",
+                    lock_path.display()
+                )));
+            }
+            Ok(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = store_dir;
+            Ok(Self {})
+        }
+    }
+
+    /// Best-effort shared snapshot lock for live-store `audit-verify` reads so `ledger.head.json`
+    /// and `pii_receipts.jsonl` are read from the same committed state without blocking offline or
+    /// read-only directories where `store.lock` cannot be opened.
+    fn try_acquire_shared(store_dir: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let lock_path = store_dir.join(LOCK_FILE);
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let file = opts.open(&lock_path).ok()?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = store_dir;
+            Some(Self {})
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StoreLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+struct ReceiptDraft {
+    ts: u64,
+    event_type: String,
+    tenant_id: String,
+    conversation_hmac: String,
+    policy_version: Option<String>,
+    viewer_automagik_sub: Option<String>,
+    viewer_automagik_id_fingerprint: Option<String>,
+    viewer_key_alg: Option<String>,
+    allowed_tenants: Vec<String>,
+    allowed_categories: Vec<String>,
+    category_counts: BTreeMap<String, u64>,
+    tags: Vec<String>,
+    unmatched_tags: Vec<String>,
+    collision_flags: Vec<CollisionFlag>,
+    reason: Option<String>,
+    ttl_secs: Option<u64>,
+    expires_at: Option<u64>,
+    request_nonce: Option<String>,
+    denial_code: Option<String>,
+    purged_count: Option<u64>,
+}
+
+fn encode_opt_u64(enc: &mut CanonEncoder, tag: u16, opt: Option<u64>) {
+    match opt {
+        Some(v) => {
+            let mut buf = [0u8; 9];
+            buf[0] = 1;
+            buf[1..].copy_from_slice(&v.to_be_bytes());
+            enc.field_bytes(tag, &buf);
+        }
+        None => enc.field_bytes(tag, &[0]),
+    }
+}
+
+fn encode_category_counts(enc: &mut CanonEncoder, tag: u16, counts: &BTreeMap<String, u64>) {
+    let mut inner = Vec::new();
+    let len: u32 = counts.len().try_into().expect("category_counts exceeds u32::MAX");
+    inner.extend_from_slice(&len.to_be_bytes());
+    for (k, v) in counts {
+        let kb = k.as_bytes();
+        let klen: u32 = kb.len().try_into().expect("category key exceeds u32::MAX");
+        inner.extend_from_slice(&klen.to_be_bytes());
+        inner.extend_from_slice(kb);
+        inner.extend_from_slice(&v.to_be_bytes());
+    }
+    enc.field_bytes(tag, &inner);
+}
+
+fn encode_collision_flags(enc: &mut CanonEncoder, tag: u16, flags: &[CollisionFlag]) {
+    let mut inner = Vec::new();
+    let len: u32 = flags.len().try_into().expect("collision_flags exceeds u32::MAX");
+    inner.extend_from_slice(&len.to_be_bytes());
+    for f in flags {
+        let bb = f.base_tag.as_bytes();
+        let blen: u32 = bb.len().try_into().expect("base_tag exceeds u32::MAX");
+        inner.extend_from_slice(&blen.to_be_bytes());
+        inner.extend_from_slice(bb);
+        let rb = f.resolved_tag.as_bytes();
+        let rlen: u32 = rb.len().try_into().expect("resolved_tag exceeds u32::MAX");
+        inner.extend_from_slice(&rlen.to_be_bytes());
+        inner.extend_from_slice(rb);
+    }
+    enc.field_bytes(tag, &inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn canonical_pii_receipt_bytes(
+    seq: u64,
+    ts: u64,
+    event_type: &str,
+    tenant_id: &str,
+    conversation_hmac: &str,
+    policy_version: Option<&str>,
+    viewer_automagik_sub: Option<&str>,
+    viewer_automagik_id_fingerprint: Option<&str>,
+    viewer_key_alg: Option<&str>,
+    allowed_tenants: &[String],
+    allowed_categories: &[String],
+    category_counts: &BTreeMap<String, u64>,
+    tags: &[String],
+    unmatched_tags: &[String],
+    collision_flags: &[CollisionFlag],
+    reason: Option<&str>,
+    ttl_secs: Option<u64>,
+    expires_at: Option<u64>,
+    request_nonce: Option<&str>,
+    denial_code: Option<&str>,
+    purged_count: Option<u64>,
+    prev_hash: &str,
+) -> Vec<u8> {
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-receipt-event");
+    enc.field_u64(1, seq);
+    enc.field_u64(2, ts);
+    enc.field_str(3, event_type);
+    enc.field_str(4, tenant_id);
+    enc.field_str(5, conversation_hmac);
+    enc.field_opt_str(6, policy_version);
+    enc.field_opt_str(7, viewer_automagik_sub);
+    enc.field_opt_str(8, viewer_automagik_id_fingerprint);
+    encode_category_counts(&mut enc, 9, category_counts);
+    enc.field_str_list(10, tags);
+    enc.field_str_list(11, unmatched_tags);
+    encode_collision_flags(&mut enc, 12, collision_flags);
+    enc.field_opt_str(13, reason);
+    encode_opt_u64(&mut enc, 14, ttl_secs);
+    encode_opt_u64(&mut enc, 15, expires_at);
+    enc.field_opt_str(16, request_nonce);
+    enc.field_opt_str(17, denial_code);
+    encode_opt_u64(&mut enc, 18, purged_count);
+    enc.field_str(19, prev_hash);
+    if viewer_key_alg.is_some() || !allowed_tenants.is_empty() || !allowed_categories.is_empty() {
+        enc.field_opt_str(20, viewer_key_alg);
+        enc.field_str_list(21, allowed_tenants);
+        enc.field_str_list(22, allowed_categories);
+    }
+    enc.into_bytes()
+}
+
+pub struct PiiAuditLedger {
+    path: PathBuf,
+    head_path: PathBuf,
+    pending_head_path: PathBuf,
+}
+
+impl PiiAuditLedger {
+    pub fn new(path: PathBuf) -> Self {
+        let head_path = head_anchor_path_for(&path);
+        let pending_head_path = head_pending_path_for(&path);
+        Self {
+            path,
+            head_path,
+            pending_head_path,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn init_head_anchor(
+        &self,
+        signing_sk: &PqcSigningSecretKeys,
+    ) -> Result<(), PiiStoreError> {
+        let anchor = sign_ledger_head(signing_sk, 0, GENESIS_HASH)?;
+        write_json_private(&self.head_path, &anchor)
+    }
+
+    /// Fail-closed O(1) append (caller must hold `StoreLockGuard`): validates metadata for raw PII,
+    /// verifies the signed `ledger.head.json` anchor (recovering any interrupted `ledger.head.pending.json`
+    /// commit cleanly), verifies trailing ledger line + newline delimiter, stages a signed
+    /// `ledger.head.pending.json` intent, durably appends + `fsync`s `pii_receipts.jsonl`, promotes
+    /// `ledger.head.json`, and removes the pending intent.
+    fn append_signed(
+        &self,
+        signing_pks: &PqcSigningPublicKeys,
+        signing_sk: &PqcSigningSecretKeys,
+        draft: ReceiptDraft,
+    ) -> Result<PiiReceiptRecord, PiiStoreError> {
+        validate_receipt_draft_metadata(&draft)?;
+        let (prev_hash, next_seq) = self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
+
+        let canonical = canonical_pii_receipt_bytes(
+            next_seq,
+            draft.ts,
+            &draft.event_type,
+            &draft.tenant_id,
+            &draft.conversation_hmac,
+            draft.policy_version.as_deref(),
+            draft.viewer_automagik_sub.as_deref(),
+            draft.viewer_automagik_id_fingerprint.as_deref(),
+            draft.viewer_key_alg.as_deref(),
+            &draft.allowed_tenants,
+            &draft.allowed_categories,
+            &draft.category_counts,
+            &draft.tags,
+            &draft.unmatched_tags,
+            &draft.collision_flags,
+            draft.reason.as_deref(),
+            draft.ttl_secs,
+            draft.expires_at,
+            draft.request_nonce.as_deref(),
+            draft.denial_code.as_deref(),
+            draft.purged_count,
+            &prev_hash,
+        );
+        let event_hash = sha3_512_hex(&canonical);
+        let ml_dsa_87_sig_b64 = sign_ml_dsa_87(
+            &signing_sk.ml_dsa_87_sk,
+            SigDomain::PiiReceipt,
+            event_hash.as_bytes(),
+        )
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("sign receipt: {e}")))?;
+
+        let record = PiiReceiptRecord {
+            seq: next_seq,
+            ts: draft.ts,
+            event_type: draft.event_type,
+            tenant_id: draft.tenant_id,
+            conversation_hmac: draft.conversation_hmac,
+            policy_version: draft.policy_version,
+            viewer_automagik_sub: draft.viewer_automagik_sub,
+            viewer_automagik_id_fingerprint: draft.viewer_automagik_id_fingerprint,
+            viewer_key_alg: draft.viewer_key_alg,
+            allowed_tenants: draft.allowed_tenants,
+            allowed_categories: draft.allowed_categories,
+            category_counts: draft.category_counts,
+            tags: draft.tags,
+            unmatched_tags: draft.unmatched_tags,
+            collision_flags: draft.collision_flags,
+            reason: draft.reason,
+            ttl_secs: draft.ttl_secs,
+            expires_at: draft.expires_at,
+            request_nonce: draft.request_nonce,
+            denial_code: draft.denial_code,
+            purged_count: draft.purged_count,
+            prev_hash,
+            event_hash: event_hash.clone(),
+            ml_dsa_87_sig_b64,
+        };
+
+        // Final defense-in-depth PII canary check on the exact serialized JSON line BEFORE writing.
+        let serialized_check = serde_json::to_string(&record)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("serialize receipt: {e}")))?;
+        let leak_hits = scan_receipt_line_for_pii(&serialized_check, &record);
+        if leak_hits > 0 {
+            return Err(PiiStoreError::InvalidInput(format!(
+                "refusing to write receipt containing {leak_hits} raw PII finding(s)"
+            )));
+        }
+
+        // Write authenticated commit intent BEFORE appending the receipt so a crash between
+        // receipt fsync and head promotion is unambiguously recoverable on the next operation.
+        let next_anchor = sign_ledger_head(signing_sk, next_seq, &event_hash)?;
+        write_json_private(&self.pending_head_path, &next_anchor).map_err(|e| {
+            PiiStoreError::AuditWriteFailed(format!("stage pending ledger head anchor: {e}"))
+        })?;
+
+        if let Err(e) = append_private_line(&self.path, &record) {
+            let _ = fs::remove_file(&self.pending_head_path);
+            return Err(e);
+        }
+
+        write_json_private(&self.head_path, &next_anchor)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("update ledger head anchor: {e}")))?;
+        let _ = fs::remove_file(&self.pending_head_path);
+        let _ = sync_parent_dir(&self.pending_head_path);
+        Ok(record)
+    }
+
+    fn read_verified_head_anchor_at(
+        path: &Path,
+        ml_dsa_87_pk_b64: &str,
+    ) -> Result<Option<LedgerHeadAnchor>, PiiStoreError> {
+        match fs::read_to_string(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(PiiStoreError::AuditWriteFailed(format!(
+                "read ledger head anchor {}: {e}",
+                path.display()
+            ))),
+            Ok(raw) => {
+                let anchor: LedgerHeadAnchor = serde_json::from_str(&raw).map_err(|e| {
+                    PiiStoreError::AuditWriteFailed(format!("parse ledger head anchor: {e}"))
+                })?;
+                verify_ledger_head(&anchor, ml_dsa_87_pk_b64)
+                    .map_err(PiiStoreError::AuditWriteFailed)?;
+                Ok(Some(anchor))
+            }
+        }
+    }
+
+    fn read_verified_head_anchor(
+        &self,
+        ml_dsa_87_pk_b64: &str,
+    ) -> Result<Option<LedgerHeadAnchor>, PiiStoreError> {
+        let anchor = Self::read_verified_head_anchor_at(&self.head_path, ml_dsa_87_pk_b64)?;
+        if anchor.is_none()
+            && self
+                .path
+                .parent()
+                .is_some_and(|p| p.join(META_FILE).exists())
+        {
+            return Err(PiiStoreError::AuditWriteFailed(
+                "signed ledger head anchor (ledger.head.json) missing for initialized store; refusing to append"
+                    .into(),
+            ));
+        }
+        Ok(anchor)
+    }
+
+    fn verified_tail(&self, ml_dsa_87_pk_b64: &str) -> Result<(String, u64), PiiStoreError> {
+        let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
+        let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
+
+        let meta = match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(ref a) = anchor
+                    && a.seq > 0
+                {
+                    return Err(PiiStoreError::AuditWriteFailed(format!(
+                        "ledger file missing while signed head anchor records seq={}",
+                        a.seq
+                    )));
+                }
+                if pending.is_some() {
+                    let _ = fs::remove_file(&self.pending_head_path);
+                }
+                return Ok((GENESIS_HASH.to_string(), 1));
+            }
+            Err(e) => {
+                return Err(PiiStoreError::AuditWriteFailed(format!(
+                    "cannot inspect ledger {}: {e}",
+                    self.path.display()
+                )));
+            }
+            Ok(meta) => meta,
+        };
+
+        if meta.file_type().is_symlink() {
+            return Err(PiiStoreError::AuditWriteFailed(format!(
+                "refusing symlinked ledger {}",
+                self.path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(PiiStoreError::AuditWriteFailed(format!(
+                "ledger path {} is not a regular file",
+                self.path.display()
+            )));
+        }
+
+        if meta.len() == 0 {
+            if let Some(ref a) = anchor
+                && a.seq > 0
+            {
+                return Err(PiiStoreError::AuditWriteFailed(format!(
+                    "ledger file empty while signed head anchor records seq={}",
+                    a.seq
+                )));
+            }
+            if pending.is_some() {
+                let _ = fs::remove_file(&self.pending_head_path);
+            }
+            return Ok((GENESIS_HASH.to_string(), 1));
+        }
+
+        // O(1) tail inspection: verify trailing newline delimiter & last receipt signature/hash.
+        let (last_line, ends_with_newline) = read_last_non_empty_line_o1(&self.path)?;
+        if !ends_with_newline {
+            return Err(PiiStoreError::AuditWriteFailed(
+                "existing ledger is missing a trailing newline delimiter; refusing to append"
+                    .into(),
+            ));
+        }
+        let Some(last_line) = last_line else {
+            if let Some(ref a) = anchor
+                && a.seq > 0
+            {
+                return Err(PiiStoreError::AuditWriteFailed(format!(
+                    "ledger has no records while signed head anchor records seq={}",
+                    a.seq
+                )));
+            }
+            if pending.is_some() {
+                let _ = fs::remove_file(&self.pending_head_path);
+            }
+            return Ok((GENESIS_HASH.to_string(), 1));
+        };
+
+        let rec: PiiReceiptRecord = serde_json::from_str(&last_line).map_err(|e| {
+            PiiStoreError::AuditWriteFailed(format!("tail receipt JSON malformed ({e})"))
+        })?;
+        verify_single_receipt_integrity(&rec, ml_dsa_87_pk_b64)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("tail receipt invalid: {e}")))?;
+
+        if let Some(ref a) = anchor {
+            if rec.seq == a.seq && rec.event_hash == a.head_hash {
+                // Ledger is at committed head; any leftover pending intent was interrupted before append.
+                if pending.is_some() {
+                    let _ = fs::remove_file(&self.pending_head_path);
+                }
+            } else if let Some(ref p) = pending
+                && rec.seq == a.seq + 1
+                && rec.prev_hash == a.head_hash
+                && p.seq == rec.seq
+                && p.head_hash == rec.event_hash
+            {
+                // Interrupted between receipt fsync and head promotion: finish promoting the
+                // verified signed pending head anchor cleanly!
+                write_json_private(&self.head_path, p).map_err(|e| {
+                    PiiStoreError::AuditWriteFailed(format!(
+                        "recover pending ledger head anchor: {e}"
+                    ))
+                })?;
+                let _ = fs::remove_file(&self.pending_head_path);
+                let _ = sync_parent_dir(&self.pending_head_path);
+            } else {
+                return Err(PiiStoreError::AuditWriteFailed(format!(
+                    "ledger tail (seq={}) diverged from signed head anchor (seq={})",
+                    rec.seq, a.seq
+                )));
+            }
+        }
+
+        Ok((rec.event_hash, rec.seq + 1))
+    }
+}
+
+fn validate_receipt_draft_metadata(draft: &ReceiptDraft) -> Result<(), PiiStoreError> {
+    if draft.tenant_id.trim().is_empty()
+        || draft.tenant_id.chars().any(char::is_control)
+        || draft.tenant_id.chars().count() > 128
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "tenant_id must be a short opaque identifier without control characters".into(),
+        ));
+    }
+    if !detect_pii_categories(&draft.tenant_id).is_empty() {
+        return Err(PiiStoreError::InvalidInput(
+            "tenant_id must not contain raw PII".into(),
+        ));
+    }
+    if draft.conversation_hmac.trim().is_empty()
+        || draft.conversation_hmac.chars().any(char::is_control)
+        || draft.conversation_hmac.chars().count() > 128
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "conversation_hmac must be a short opaque identifier without control characters".into(),
+        ));
+    }
+    if !pure_hex_or_prefixed_hmac_regex().is_match(&draft.conversation_hmac)
+        && !detect_pii_categories(&draft.conversation_hmac).is_empty()
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "conversation_hmac must not contain raw PII".into(),
+        ));
+    }
+    if let Some(pv) = draft.policy_version.as_deref() {
+        let trimmed = pv.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(char::is_control)
+            || trimmed.chars().count() > 128
+        {
+            return Err(PiiStoreError::InvalidInput(
+                "policy_version must be 1..=128 non-control characters".into(),
+            ));
+        }
+        let has_secret = scan_secrets(trimmed)
+            .into_iter()
+            .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+        if !detect_pii_categories(trimmed).is_empty() || has_secret {
+            return Err(PiiStoreError::InvalidInput(
+                "policy_version must not contain raw PII or secrets".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// O(1) tail reader: checks the final byte is `b'\n'` and reads backwards in bounded chunks to
+/// extract the last non-empty JSONL line without loading the entire ledger into memory.
+fn read_last_non_empty_line_o1(path: &Path) -> Result<(Option<String>, bool), PiiStoreError> {
+    let mut file = File::open(path)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("open {}: {e}", path.display())))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("stat {}: {e}", path.display())))?
+        .len();
+    if file_len == 0 {
+        return Ok((None, true));
+    }
+
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::End(-1))
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("seek {}: {e}", path.display())))?;
+    file.read_exact(&mut last_byte)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("read {}: {e}", path.display())))?;
+    let ends_with_newline = last_byte[0] == b'\n';
+
+    // Read backwards in 16 KiB chunks (ML-DSA-87 receipts are ~4–5 KiB) without quadratic copying.
+    const CHUNK: u64 = 16 * 1024;
+    let mut end_pos = file_len;
+    let mut chunks_rev: Vec<Vec<u8>> = Vec::new();
+    let mut found_non_ws = false;
+
+    while end_pos > 0 {
+        let start_pos = end_pos.saturating_sub(CHUNK);
+        let to_read = (end_pos - start_pos) as usize;
+        let mut buf = vec![0u8; to_read];
+        file.seek(SeekFrom::Start(start_pos))
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("seek {}: {e}", path.display())))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("read {}: {e}", path.display())))?;
+        end_pos = start_pos;
+
+        let scan_end = if !found_non_ws {
+            let mut trim_end = buf.len();
+            while trim_end > 0 && matches!(buf[trim_end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+                trim_end -= 1;
+            }
+            if trim_end == 0 {
+                continue;
+            }
+            buf.truncate(trim_end);
+            found_non_ws = true;
+            trim_end
+        } else {
+            buf.len()
+        };
+
+        if let Some(nl_idx) = buf[..scan_end].iter().rposition(|&b| b == b'\n') {
+            let tail_part = buf[nl_idx + 1..scan_end].to_vec();
+            let total_len: usize =
+                tail_part.len() + chunks_rev.iter().map(Vec::len).sum::<usize>();
+            let mut line_bytes = Vec::with_capacity(total_len);
+            line_bytes.extend_from_slice(&tail_part);
+            for chunk in chunks_rev.into_iter().rev() {
+                line_bytes.extend_from_slice(&chunk);
+            }
+            let line = String::from_utf8(line_bytes).map_err(|e| {
+                PiiStoreError::AuditWriteFailed(format!("tail receipt invalid UTF-8 ({e})"))
+            })?;
+            return Ok((Some(line), ends_with_newline));
+        }
+        chunks_rev.push(buf);
+    }
+
+    if !found_non_ws {
+        return Ok((None, ends_with_newline));
+    }
+    let total_len: usize = chunks_rev.iter().map(Vec::len).sum();
+    let mut line_bytes = Vec::with_capacity(total_len);
+    for chunk in chunks_rev.into_iter().rev() {
+        line_bytes.extend_from_slice(&chunk);
+    }
+    let line = String::from_utf8(line_bytes)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("tail receipt invalid UTF-8 ({e})")))?;
+    Ok((Some(line), ends_with_newline))
+}
+
+fn verify_single_receipt_integrity(
+    rec: &PiiReceiptRecord,
+    ml_dsa_87_pk_b64: &str,
+) -> Result<(), String> {
+    let canonical = canonical_pii_receipt_bytes(
+        rec.seq,
+        rec.ts,
+        &rec.event_type,
+        &rec.tenant_id,
+        &rec.conversation_hmac,
+        rec.policy_version.as_deref(),
+        rec.viewer_automagik_sub.as_deref(),
+        rec.viewer_automagik_id_fingerprint.as_deref(),
+        rec.viewer_key_alg.as_deref(),
+        &rec.allowed_tenants,
+        &rec.allowed_categories,
+        &rec.category_counts,
+        &rec.tags,
+        &rec.unmatched_tags,
+        &rec.collision_flags,
+        rec.reason.as_deref(),
+        rec.ttl_secs,
+        rec.expires_at,
+        rec.request_nonce.as_deref(),
+        rec.denial_code.as_deref(),
+        rec.purged_count,
+        &rec.prev_hash,
+    );
+    let computed = sha3_512_hex(&canonical);
+    if computed != rec.event_hash {
+        return Err("SHA3-512 event_hash mismatch".into());
+    }
+    verify_ml_dsa_87(
+        ml_dsa_87_pk_b64,
+        SigDomain::PiiReceipt,
+        rec.event_hash.as_bytes(),
+        &rec.ml_dsa_87_sig_b64,
+    )
+    .map_err(|e| format!("ML-DSA-87 signature invalid ({e})"))
+}
+
+fn append_private_line(path: &Path, record: &PiiReceiptRecord) -> Result<(), PiiStoreError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        fs::create_dir_all(parent)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("create ledger dir: {e}")))?;
+        if !existed {
+            set_dir_mode_0700(parent);
+        }
+    }
+
+    let created_new = !path.exists();
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("open {}: {e}", path.display())))?;
+
+    let mut line = serde_json::to_string(record)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("serialize receipt: {e}")))?;
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("fsync {}: {e}", path.display())))?;
+    if created_new {
+        sync_parent_dir(path)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("fsync ledger dir: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Independently verify the entire `pii_receipts.jsonl` hash chain, every `ML-DSA-87`
+/// (`SigDomain::PiiReceipt`) signature, schema invariants, signed `ledger.head.json` completeness
+/// (detecting tail truncation or deleted ledger), and run a deterministic PII canary scan over
+/// every serialized receipt row.
+pub fn audit_verify(receipts_path: &Path, ml_dsa_87_pk_b64: &str) -> PiiAuditVerifyReport {
+    audit_verify_with_expected_head(receipts_path, ml_dsa_87_pk_b64, None)
+}
+
+/// Same as [`audit_verify`], additionally enforcing an optional out-of-band trusted
+/// `(expected_seq, expected_head_hash)` anchor to defeat full-disk truncation/rollback attacks.
+pub fn audit_verify_with_expected_head(
+    receipts_path: &Path,
+    ml_dsa_87_pk_b64: &str,
+    expected_head: Option<(u64, &str)>,
+) -> PiiAuditVerifyReport {
+    let mut report = PiiAuditVerifyReport {
+        valid: false,
+        entries: 0,
+        scrub_events: 0,
+        reveal_events: 0,
+        aborted_reveal_events: 0,
+        denied_events: 0,
+        purge_events: 0,
+        viewer_register_events: 0,
+        viewer_revoke_events: 0,
+        pii_leak_findings: 0,
+        head_hash: GENESIS_HASH.to_string(),
+        head_anchor_verified: false,
+        error: None,
+    };
+
+    // Take a lock-consistent snapshot of `ledger.head.json`, `ledger.head.pending.json`, and
+    // `pii_receipts.jsonl` when inspecting a live store directory.
+    let parent_dir = receipts_path.parent().unwrap_or_else(|| Path::new("."));
+    let head_path = head_anchor_path_for(receipts_path);
+    let pending_head_path = head_pending_path_for(receipts_path);
+    let (head_raw, pending_raw, body_res) = {
+        let _shared_lock = if parent_dir.join(META_FILE).exists() {
+            StoreLockGuard::try_acquire_shared(parent_dir)
+        } else {
+            None
+        };
+        (
+            fs::read_to_string(&head_path),
+            fs::read_to_string(&pending_head_path),
+            fs::read_to_string(receipts_path),
+        )
+    };
+
+    let head_anchor: Option<LedgerHeadAnchor> = match head_raw {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // If this is an initialized store directory (store.meta.json exists), a missing
+            // `ledger.head.json` must fail closed instead of silently trusting a prefix/empty dir.
+            if parent_dir.join(META_FILE).exists() {
+                report.error = Some(
+                    "signed ledger head anchor (ledger.head.json) missing for initialized store"
+                        .into(),
+                );
+                return report;
+            }
+            None
+        }
+        Err(e) => {
+            report.error = Some(format!("failed reading ledger head anchor: {e}"));
+            return report;
+        }
+        Ok(raw) => match serde_json::from_str::<LedgerHeadAnchor>(&raw) {
+            Err(e) => {
+                report.error = Some(format!("malformed ledger head anchor JSON ({e})"));
+                return report;
+            }
+            Ok(anchor) => {
+                if let Err(e) = verify_ledger_head(&anchor, ml_dsa_87_pk_b64) {
+                    report.error = Some(e);
+                    return report;
+                }
+                Some(anchor)
+            }
+        },
+    };
+    let pending_anchor: Option<LedgerHeadAnchor> = match pending_raw {
+        Ok(raw) => serde_json::from_str::<LedgerHeadAnchor>(&raw)
+            .ok()
+            .filter(|a| verify_ledger_head(a, ml_dsa_87_pk_b64).is_ok()),
+        Err(_) => None,
+    };
+
+    let body = match body_res {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some((exp_seq, exp_hash)) = expected_head
+                && (exp_seq > 0 || exp_hash != GENESIS_HASH)
+            {
+                report.error = Some(format!(
+                    "ledger file missing while expected head requires seq={exp_seq}"
+                ));
+                return report;
+            }
+            if let Some(ref anchor) = head_anchor {
+                if anchor.seq > 0 || anchor.head_hash != GENESIS_HASH {
+                    report.error = Some(format!(
+                        "ledger file missing while signed head anchor records seq={}",
+                        anchor.seq
+                    ));
+                    return report;
+                }
+                report.head_anchor_verified = true;
+                report.valid = true;
+                return report;
+            }
+            if expected_head.is_some() {
+                report.head_anchor_verified = true;
+                report.valid = true;
+                return report;
+            }
+            report.error = Some(
+                "ledger file missing and no signed genesis head anchor present".into(),
+            );
+            return report;
+        }
+        Err(e) => {
+            report.error = Some(format!("failed reading receipts log: {e}"));
+            return report;
+        }
+    };
+
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut expected_seq = 1u64;
+
+    for (idx, line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let rec: PiiReceiptRecord = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(e) => {
+                report.head_hash = expected_prev;
+                report.error = Some(format!("line {line_no}: malformed receipt JSON ({e})"));
+                return report;
+            }
+        };
+
+        // 1. Sequence & hash chain link check
+        if rec.seq != expected_seq || rec.prev_hash != expected_prev {
+            report.head_hash = expected_prev;
+            report.error = Some(format!(
+                "line {line_no}: broken hash chain or seq mismatch (expected seq={expected_seq})"
+            ));
+            return report;
+        }
+
+        // 2. Event type and field hygiene
+        match rec.event_type.as_str() {
+            EVENT_SCRUB => report.scrub_events += 1,
+            EVENT_REVEAL => report.reveal_events += 1,
+            EVENT_REVEAL_DENIED => {
+                report.denied_events += 1;
+                if rec.denial_code.as_deref() == Some("MAPPING_EXPIRED_BEFORE_DECRYPT") {
+                    report.aborted_reveal_events += 1;
+                }
+            }
+            EVENT_PURGE => report.purge_events += 1,
+            EVENT_VIEWER_REGISTER => report.viewer_register_events += 1,
+            EVENT_VIEWER_REVOKE => report.viewer_revoke_events += 1,
+            other => {
+                report.head_hash = expected_prev;
+                report.error = Some(format!("line {line_no}: unknown event_type `{other}`"));
+                return report;
+            }
+        }
+        if rec.reason.is_some() && rec.event_type != EVENT_REVEAL {
+            report.head_hash = expected_prev;
+            report.error = Some(format!(
+                "line {line_no}: `reason` is only permitted on `{EVENT_REVEAL}` receipts"
+            ));
+            return report;
+        }
+
+        // 3 & 4. Recompute canonical SHA3-512 event_hash and verify ML-DSA-87 signature
+        if let Err(e) = verify_single_receipt_integrity(&rec, ml_dsa_87_pk_b64) {
+            report.head_hash = expected_prev;
+            report.error = Some(format!("line {line_no}: {e}"));
+            return report;
+        }
+
+        // 5. Deterministic PII canary scan over every non-cryptographic field & any extra JSON fields
+        let leak_hits = scan_receipt_line_for_pii(line, &rec);
+        if leak_hits > 0 {
+            report.pii_leak_findings += leak_hits;
+            report.head_hash = rec.event_hash;
+            report.entries += 1;
+            report.error = Some(format!(
+                "line {line_no}: deterministic PII canary detected {leak_hits} raw PII finding(s) in receipt"
+            ));
+            return report;
+        }
+
+        expected_prev = rec.event_hash;
+        expected_seq += 1;
+        report.entries += 1;
+    }
+
+    report.head_hash = expected_prev;
+
+    // 6. Completeness check against signed `ledger.head.json` (or an interrupted
+    //    `ledger.head.pending.json` exactly one validly signed step ahead) and optional out-of-band
+    //    expected head.
+    if let Some(ref anchor) = head_anchor {
+        let matches_committed =
+            report.entries as u64 == anchor.seq && report.head_hash == anchor.head_hash;
+        let matches_pending = pending_anchor.as_ref().is_some_and(|p| {
+            p.seq == anchor.seq + 1
+                && report.entries as u64 == p.seq
+                && report.head_hash == p.head_hash
+        });
+        if !matches_committed && !matches_pending {
+            report.error = Some(format!(
+                "ledger truncated or diverged from signed head anchor (found seq={}, expected seq={})",
+                report.entries, anchor.seq
+            ));
+            return report;
+        }
+        report.head_anchor_verified = true;
+    }
+    if let Some((exp_seq, exp_hash)) = expected_head {
+        if report.entries as u64 != exp_seq || report.head_hash != exp_hash {
+            report.error = Some(format!(
+                "ledger diverged from expected head (found seq={} hash={}, expected seq={} hash={})",
+                report.entries, report.head_hash, exp_seq, exp_hash
+            ));
+            return report;
+        }
+        report.head_anchor_verified = true;
+    }
+
+    report.valid = true;
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PII Canary & Syntax Validators
+// ---------------------------------------------------------------------------
+
+fn strict_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[PII_[A-Z0-9_]+_[0-9A-F]{12,140}\]$").unwrap())
+}
+
+fn strict_fingerprint_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^aid1:[0-9a-f]{32}$").unwrap())
+}
+
+fn pure_hex_or_prefixed_hmac_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:[a-z]+_)?[0-9a-fA-F]{16,128}$").unwrap())
+}
+
+fn strict_opaque_nonce_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9_-]{16,256})$")
+            .unwrap()
+    })
+}
+
+pub fn is_valid_pii_tag(tag: &str) -> bool {
+    if tag.contains('*') || tag.contains('?') || tag.chars().any(char::is_whitespace) {
+        return false;
+    }
+    strict_tag_regex().is_match(&canon(tag))
+}
+
+/// Detect any deterministic Tier-1 PII inside `text` (all categories).
+fn detect_pii_categories(text: &str) -> Vec<String> {
+    let empty_guard = HashSet::new();
+    let dets = detect_filtered(text, &empty_guard, &[], false);
+    let mut cats: BTreeSet<String> = BTreeSet::new();
+    for d in dets {
+        cats.insert(d.label);
+    }
+    cats.into_iter().collect()
+}
+
+/// Deterministic PII canary over a serialized receipt JSONL line.
+///
+/// Cryptographically verified fixed-format fields (`prev_hash`, `event_hash`, `ml_dsa_87_sig_b64`,
+/// integer timestamps/counters) and schema-validated opaque tokens (`[PII_...]`, `aid1:<32hex>`,
+/// hex `conversation_hmac`, opaque `request_nonce`) are excluded from false-positive 10-digit
+/// phone/UUID/generic-entropy heuristics, while every human-readable field AND any unexpected
+/// extra JSON keys are scanned with `belt::detect_filtered`.
+fn scan_receipt_line_for_pii(raw_line: &str, rec: &PiiReceiptRecord) -> usize {
+    let mut hits = 0usize;
+    let all_cats = HashSet::new();
+    let structured_no_phone_uuid_cats: HashSet<String> = [
+        CAT_CPF,
+        CAT_CNPJ,
+        CAT_CNS,
+        CAT_CEP,
+        CAT_EMAIL,
+        CAT_CARD,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let structured_with_phone_cats: HashSet<String> = [
+        CAT_CPF,
+        CAT_CNPJ,
+        CAT_CNS,
+        CAT_CEP,
+        CAT_EMAIL,
+        CAT_CARD,
+        CAT_PHONE,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let known_secret_hits = |s: &str| -> usize {
+        scan_secrets(s)
+            .into_iter()
+            .filter(|d| matches!(d.confidence, Confidence::High | Confidence::Medium))
+            .count()
+    };
+
+    // Full scan on free-text / descriptive fields.
+    if let Some(reason) = &rec.reason {
+        hits += detect_filtered(reason, &all_cats, &[], false).len();
+    }
+    hits += detect_filtered(&rec.tenant_id, &all_cats, &[], false).len();
+    if let Some(pv) = &rec.policy_version {
+        hits += detect_filtered(pv, &all_cats, &[], false).len();
+    }
+    if let Some(sub) = &rec.viewer_automagik_sub {
+        // OIDC `sub` may be a UUID or random opaque ID; forbid all structured PII + known secrets.
+        hits += detect_filtered(sub, &structured_with_phone_cats, &[], false).len();
+        hits += known_secret_hits(sub);
+    }
+    if let Some(dc) = &rec.denial_code {
+        hits += detect_filtered(dc, &all_cats, &[], false).len();
+    }
+    if let Some(alg) = &rec.viewer_key_alg {
+        hits += detect_filtered(alg, &all_cats, &[], false).len();
+    }
+    for t in &rec.allowed_tenants {
+        hits += detect_filtered(t, &all_cats, &[], false).len();
+    }
+    for c in &rec.allowed_categories {
+        hits += detect_filtered(c, &all_cats, &[], false).len();
+    }
+    for cat_key in rec.category_counts.keys() {
+        hits += detect_filtered(cat_key, &all_cats, &[], false).len();
+    }
+
+    // Protocol-formatted token fields: validate strict syntax; full scan if non-conforming.
+    if !pure_hex_or_prefixed_hmac_regex().is_match(&rec.conversation_hmac)
+        && rec.conversation_hmac != "tenant_purge"
+        && rec.conversation_hmac != "store_governance"
+    {
+        hits += detect_filtered(&rec.conversation_hmac, &all_cats, &[], false).len();
+    }
+    if let Some(fp) = &rec.viewer_automagik_id_fingerprint
+        && !strict_fingerprint_regex().is_match(fp)
+    {
+        hits += detect_filtered(fp, &all_cats, &[], false).len();
+    }
+    if let Some(nonce) = &rec.request_nonce {
+        if strict_opaque_nonce_regex().is_match(nonce) {
+            // High-entropy anti-replay nonces legitimately have high Shannon entropy and may be UUIDs;
+            // still catch structured PII (CPF/CNPJ/CNS/CEP/email/card) and known vendor secrets.
+            hits += detect_filtered(nonce, &structured_no_phone_uuid_cats, &[], false).len();
+            hits += known_secret_hits(nonce);
+        } else {
+            hits += detect_filtered(nonce, &all_cats, &[], false).len();
+        }
+    }
+    for t in rec.tags.iter().chain(rec.unmatched_tags.iter()) {
+        if !strict_tag_regex().is_match(t) {
+            hits += detect_filtered(t, &all_cats, &[], false).len().max(1);
+        }
+    }
+    for cf in &rec.collision_flags {
+        if !strict_tag_regex().is_match(&cf.base_tag) {
+            hits += detect_filtered(&cf.base_tag, &all_cats, &[], false)
+                .len()
+                .max(1);
+        }
+        if !strict_tag_regex().is_match(&cf.resolved_tag) {
+            hits += detect_filtered(&cf.resolved_tag, &all_cats, &[], false)
+                .len()
+                .max(1);
+        }
+    }
+
+    // Catch raw PII smuggled into unknown/extra JSON fields appended to the line.
+    if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str::<serde_json::Value>(raw_line) {
+        const KNOWN_KEYS: &[&str] = &[
+            "seq",
+            "ts",
+            "event_type",
+            "tenant_id",
+            "conversation_hmac",
+            "policy_version",
+            "viewer_automagik_sub",
+            "viewer_automagik_id_fingerprint",
+            "viewer_key_alg",
+            "allowed_tenants",
+            "allowed_categories",
+            "category_counts",
+            "tags",
+            "unmatched_tags",
+            "collision_flags",
+            "reason",
+            "ttl_secs",
+            "expires_at",
+            "request_nonce",
+            "denial_code",
+            "purged_count",
+            "prev_hash",
+            "event_hash",
+            "ml_dsa_87_sig_b64",
+        ];
+        for k in KNOWN_KEYS {
+            obj.remove(*k);
+        }
+        if !obj.is_empty()
+            && let Ok(extra_json) = serde_json::to_string(&obj)
+        {
+            hits += detect_filtered(&extra_json, &all_cats, &[], false).len();
+        }
+    }
+
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Tagging & HMAC Helpers
+// ---------------------------------------------------------------------------
+
+fn compute_base_tag_and_hex(pepper: &[u8; 32], category: &str, norm: &str) -> (String, String) {
+    let cat_upper = category.to_ascii_uppercase();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pepper);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(category.as_bytes());
+    ctx.update(b":");
+    ctx.update(norm.as_bytes());
+    let sig = ctx.sign();
+    let bytes = sig.as_ref();
+    let mut hex12 = String::with_capacity(12);
+    for &b in &bytes[..6] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex12, "{b:02X}");
+    }
+    let tag = format!("[PII_{cat_upper}_{hex12}]");
+    (tag, hex12)
+}
+
+fn compute_collision_ext_byte(
+    pepper: &[u8; 32],
+    base_tag: &str,
+    norm: &str,
+    attempt: u32,
+) -> u8 {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pepper);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(base_tag.as_bytes());
+    ctx.update(&[0x00]);
+    ctx.update(norm.as_bytes());
+    ctx.update(&[0x00]);
+    ctx.update(&attempt.to_le_bytes());
+    ctx.sign().as_ref()[0]
+}
+
+fn compute_value_mac_hex(pepper: &[u8; 32], category: &str, norm: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, pepper);
+    let mut ctx = hmac::Context::with_key(&key);
+    ctx.update(b"cmp:");
+    ctx.update(category.as_bytes());
+    ctx.update(&[0x00]);
+    ctx.update(norm.as_bytes());
+    hex_lower(ctx.sign().as_ref())
+}
+
+// ---------------------------------------------------------------------------
+// File Hygiene & Master Key Helpers
+// ---------------------------------------------------------------------------
+
+fn set_dir_mode_0700(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), PiiStoreError> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let dir = File::open(parent).map_err(|e| {
+                PiiStoreError::Io(format!("open dir {} for fsync: {e}", parent.display()))
+            })?;
+            dir.sync_all().map_err(|e| {
+                PiiStoreError::Io(format!("fsync dir {}: {e}", parent.display()))
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn write_json_private<T: Serialize>(path: &Path, value: &T) -> Result<(), PiiStoreError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        fs::create_dir_all(parent)
+            .map_err(|e| PiiStoreError::Io(format!("create dir {}: {e}", parent.display())))?;
+        if !existed {
+            set_dir_mode_0700(parent);
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| PiiStoreError::Format(format!("serialize {}: {e}", path.display())))?;
+    write_private_atomic(path, &bytes)
+        .map_err(|e| PiiStoreError::Io(format!("atomic write {}: {e}", path.display())))?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Read a 32-byte master custody key from `path` (supports 32 raw bytes, 64 hex chars, or base64).
+pub fn read_master_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, PiiStoreError> {
+    let raw = Zeroizing::new(
+        fs::read(path)
+            .map_err(|e| PiiStoreError::InvalidMasterKey(format!("read {}: {e}", path.display())))?,
+    );
+    if raw.len() == 32 {
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        return Ok(key);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| PiiStoreError::InvalidMasterKey("key file is neither 32 bytes nor UTF-8".into()))?
+        .trim();
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut key = Zeroizing::new([0u8; 32]);
+        for i in 0..32 {
+            key[i] = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+                .map_err(|_| PiiStoreError::InvalidMasterKey("invalid hex key".into()))?;
+        }
+        return Ok(key);
+    }
+    let decoded = Zeroizing::new(
+        B64.decode(text)
+            .map_err(|_| PiiStoreError::InvalidMasterKey("expected 32 raw bytes, 64 hex chars, or 32-byte base64".into()))?,
+    );
+    if decoded.len() != 32 {
+        return Err(PiiStoreError::InvalidMasterKey(format!(
+            "decoded master key must be 32 bytes (got {})",
+            decoded.len()
+        )));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&decoded);
+    Ok(key)
+}
+
+/// Generate a fresh 32-byte master custody key and publish it atomically (`0600`) to `path`
+/// WITHOUT replacing an existing key file (fails with `Io` if `path` already exists).
+pub fn generate_and_write_master_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, PiiStoreError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existed = parent.exists();
+    fs::create_dir_all(parent)
+        .map_err(|e| PiiStoreError::Io(format!("create key dir {}: {e}", parent.display())))?;
+    if !existed {
+        set_dir_mode_0700(parent);
+    }
+
+    let key = random_bytes_32();
+    let hex = Zeroizing::new(format!("{}\n", hex_lower(key.as_ref())));
+
+    let tmp_name = format!(
+        ".key-tmp-{}-{}",
+        std::process::id(),
+        hex_lower(&random_bytes_32()[..8])
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| {
+            PiiStoreError::Io(format!("create temp key {}: {e}", tmp_path.display()))
+        })?;
+        f.write_all(hex.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PiiStoreError::Io(format!("write temp key {}: {e}", tmp_path.display()))
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PiiStoreError::Io(format!("fsync temp key {}: {e}", tmp_path.display()))
+        })?;
+    }
+
+    // Atomic no-replace publication via POSIX hard_link; never overwrites an existing key.
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => {
+            sync_parent_dir(path)?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(PiiStoreError::Io(format!(
+            "master key file already exists at {} (refusing to overwrite)",
+            path.display()
+        ))),
+        Err(e) => Err(PiiStoreError::Io(format!(
+            "publish master key {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn resolve_path_for_containment(
+    path: &Path,
+    reject_dangling_symlinks: bool,
+) -> Result<PathBuf, PiiStoreError> {
+    use std::path::Component;
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| PiiStoreError::Io(format!("read current_dir: {e}")))?
+            .join(path)
+    };
+
+    // Walk components left-to-right, canonicalizing each existing prefix as we go so OS-level
+    // symlinks (such as macOS `/var -> /private/var`) and intermediate symlinks are resolved
+    // BEFORE `..` parent traversal is applied.
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.exists() {
+                    resolved = fs::canonicalize(&resolved).map_err(|e| {
+                        PiiStoreError::Io(format!("canonicalize {}: {e}", resolved.display()))
+                    })?;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if resolved.exists() {
+                    resolved = fs::canonicalize(&resolved).map_err(|e| {
+                        PiiStoreError::Io(format!("canonicalize {}: {e}", resolved.display()))
+                    })?;
+                } else if reject_dangling_symlinks
+                    && let Ok(meta) = fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(PiiStoreError::InvalidMasterKey(format!(
+                        "refusing dangling symlink component {}",
+                        resolved.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn path_is_within(candidate: &Path, dir: &Path) -> bool {
+    if candidate == dir || candidate.starts_with(dir) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let c_parts: Vec<String> = candidate
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let d_parts: Vec<String> = dir
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if c_parts.len() >= d_parts.len() && c_parts[..d_parts.len()] == d_parts[..] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed placement guard (P1-1): refuse any master key or device key path located inside
+/// (or symlinked into) `store_dir` so backups/copies of `store_dir` never co-locate key material
+/// alongside sealed PII ciphertext and sealed ledger signing keys.
+pub fn ensure_key_file_outside_store_dir(
+    store_dir: &Path,
+    key_file: &Path,
+) -> Result<(), PiiStoreError> {
+    if let Ok(meta) = fs::symlink_metadata(key_file)
+        && meta.file_type().is_symlink()
+    {
+        return Err(PiiStoreError::InvalidMasterKey(format!(
+            "refusing symlinked key file {}",
+            key_file.display()
+        )));
+    }
+    let resolved_store = resolve_path_for_containment(store_dir, false)?;
+    let resolved_key = resolve_path_for_containment(key_file, true)?;
+    if path_is_within(&resolved_key, &resolved_store) {
+        return Err(PiiStoreError::InvalidMasterKey(format!(
+            "key file {} must NOT live inside store directory {} (keep custody key in a separate directory outside the store or use --passphrase-env)",
+            key_file.display(),
+            store_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn receipts_file_path(store_dir: &Path) -> PathBuf {
+    store_dir.join(RECEIPTS_FILE)
+}
+
+pub fn read_store_meta(store_dir: &Path) -> Result<StoreMeta, PiiStoreError> {
+    let path = store_dir.join(META_FILE);
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            PiiStoreError::StoreNotFound(store_dir.display().to_string())
+        } else {
+            PiiStoreError::Io(format!("read {}: {e}", path.display()))
+        }
+    })?;
+    let meta: StoreMeta = serde_json::from_str(&raw)
+        .map_err(|e| PiiStoreError::Format(format!("parse {}: {e}", path.display())))?;
+    if meta.schema != STORE_SCHEMA {
+        return Err(PiiStoreError::Format(format!(
+            "unsupported store schema `{}` (expected `{STORE_SCHEMA}`)",
+            meta.schema
+        )));
+    }
+    Ok(meta)
+}
+
+// ---------------------------------------------------------------------------
+// Governed PII Store Engine
+// ---------------------------------------------------------------------------
+
+pub struct PiiStore {
+    store_dir: PathBuf,
+    master_key: Zeroizing<[u8; 32]>,
+    meta: StoreMeta,
+    signing_sk: PqcSigningSecretKeys,
+    mappings: MappingDatabase,
+    reviewers: ReviewerRegistry,
+    consumed_nonces: ConsumedNonces,
+    ledger: PiiAuditLedger,
+}
+
+impl PiiStore {
+    /// Initialize a brand-new governed PII store using a 32-byte master custody key.
+    pub fn init_with_master_key(
+        store_dir: &Path,
+        master_key: Zeroizing<[u8; 32]>,
+        initial_tenant: Option<&str>,
+    ) -> Result<Self, PiiStoreError> {
+        let meta_path = store_dir.join(META_FILE);
+        if meta_path.exists() {
+            return Err(PiiStoreError::StoreAlreadyExists(
+                store_dir.display().to_string(),
+            ));
+        }
+        Self::init_internal(store_dir, master_key, MasterKeyMode::KeyFile, initial_tenant, None)
+    }
+
+    /// Initialize a brand-new governed PII store deriving the master custody key via `alex-vault`
+    /// `derive_owner_kek` (Argon2id + SP 800-56C SHA3-256).
+    pub fn init_with_passphrase(
+        store_dir: &Path,
+        passphrase: &[u8],
+        device_factor: Option<&[u8]>,
+        initial_tenant: Option<&str>,
+    ) -> Result<Self, PiiStoreError> {
+        let meta_path = store_dir.join(META_FILE);
+        if meta_path.exists() {
+            return Err(PiiStoreError::StoreAlreadyExists(
+                store_dir.display().to_string(),
+            ));
+        }
+        if passphrase.is_empty() {
+            return Err(PiiStoreError::InvalidMasterKey(
+                "passphrase must not be empty".into(),
+            ));
+        }
+        let store_id = format!("piis_{}", hex_lower(&random_bytes_32()[..16]));
+        let salt = random_bytes_32();
+        let kdf_params = KdfParams::floor();
+        let master_key = derive_owner_kek(passphrase, &salt, kdf_params, &store_id, device_factor)
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+        let mode = MasterKeyMode::PassphraseKdf {
+            salt_b64: B64.encode(*salt),
+            kdf_params,
+            uses_device_factor: device_factor.is_some(),
+        };
+        Self::init_internal(store_dir, master_key, mode, initial_tenant, Some(store_id))
+    }
+
+    fn init_internal(
+        store_dir: &Path,
+        master_key: Zeroizing<[u8; 32]>,
+        key_mode: MasterKeyMode,
+        initial_tenant: Option<&str>,
+        store_id_override: Option<String>,
+    ) -> Result<Self, PiiStoreError> {
+        fs::create_dir_all(store_dir)
+            .map_err(|e| PiiStoreError::Io(format!("create store dir {}: {e}", store_dir.display())))?;
+        set_dir_mode_0700(store_dir);
+        let lock = StoreLockGuard::acquire(store_dir)?;
+        // Authoritative existence check under `store.lock` so concurrent initializers never race.
+        if store_dir.join(META_FILE).exists() {
+            return Err(PiiStoreError::StoreAlreadyExists(
+                store_dir.display().to_string(),
+            ));
+        }
+
+        let store_id = store_id_override
+            .unwrap_or_else(|| format!("piis_{}", hex_lower(&random_bytes_32()[..16])));
+        let (signing_pks, signing_sk) = generate_pqc_signing_keypairs()
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+
+        let signing_bundle = signing_sk.to_bundle();
+        let signing_bundle_json = Zeroizing::new(
+            serde_json::to_vec(&signing_bundle)
+                .map_err(|e| PiiStoreError::Crypto(format!("serialize signing bundle: {e}")))?,
+        );
+        let signer_aad = ledger_signer_aad(&store_id, &signing_pks);
+        let sealed_signing_sk = aead_seal(&master_key, &signer_aad, &signing_bundle_json)
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+
+        let meta = StoreMeta {
+            schema: STORE_SCHEMA.to_string(),
+            store_id,
+            created_at_unix: now_unix(),
+            key_mode,
+            signing_pks,
+            sealed_signing_sk,
+            sealed_tenants: BTreeMap::new(),
+        };
+
+        let mut store = Self {
+            store_dir: store_dir.to_path_buf(),
+            master_key,
+            meta,
+            signing_sk,
+            mappings: MappingDatabase::default(),
+            reviewers: ReviewerRegistry::default(),
+            consumed_nonces: ConsumedNonces::default(),
+            ledger: PiiAuditLedger::new(receipts_file_path(store_dir)),
+        };
+
+        if let Some(tid) = initial_tenant {
+            store.provision_tenant_locked(&lock, tid)?;
+        } else {
+            store.save_meta()?;
+        }
+        store.save_mappings()?;
+        store.save_reviewers()?;
+        store.save_nonces()?;
+        store.ledger.init_head_anchor(&store.signing_sk)?;
+        Ok(store)
+    }
+
+    /// Open an existing governed PII store using its 32-byte master custody key.
+    pub fn open_with_master_key(
+        store_dir: &Path,
+        master_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, PiiStoreError> {
+        let meta = read_store_meta(store_dir)?;
+        Self::open_internal(store_dir, meta, master_key)
+    }
+
+    /// Open an existing passphrase-derived governed PII store using `derive_owner_kek`.
+    pub fn open_with_passphrase(
+        store_dir: &Path,
+        passphrase: &[u8],
+        device_factor: Option<&[u8]>,
+    ) -> Result<Self, PiiStoreError> {
+        let meta = read_store_meta(store_dir)?;
+        let MasterKeyMode::PassphraseKdf {
+            ref salt_b64,
+            kdf_params,
+            uses_device_factor,
+        } = meta.key_mode
+        else {
+            return Err(PiiStoreError::InvalidMasterKey(
+                "store was initialized with a key file, not passphrase KDF".into(),
+            ));
+        };
+        if uses_device_factor && device_factor.is_none() {
+            return Err(PiiStoreError::InvalidMasterKey(
+                "store requires a device factor alongside passphrase".into(),
+            ));
+        }
+        let salt_raw = B64
+            .decode(salt_b64)
+            .map_err(|e| PiiStoreError::Format(format!("invalid KDF salt base64: {e}")))?;
+        let salt: [u8; 32] = salt_raw
+            .try_into()
+            .map_err(|_| PiiStoreError::Format("invalid KDF salt length".into()))?;
+        let master_key = derive_owner_kek(passphrase, &salt, kdf_params, &meta.store_id, device_factor)
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+        Self::open_internal(store_dir, meta, master_key)
+    }
+
+    fn open_internal(
+        store_dir: &Path,
+        meta: StoreMeta,
+        master_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, PiiStoreError> {
+        let _lock = StoreLockGuard::acquire(store_dir)?;
+        let signer_aad = ledger_signer_aad(&meta.store_id, &meta.signing_pks);
+        let signing_json = aead_open(&master_key, &signer_aad, &meta.sealed_signing_sk)
+            .map_err(|e| PiiStoreError::Crypto(format!("unseal ledger signing key failed: {e}")))?;
+        let signing_bundle: PqcSigningSecretBundle = serde_json::from_slice(&signing_json)
+            .map_err(|e| PiiStoreError::Format(format!("decode signing bundle: {e}")))?;
+        let signing_sk = PqcSigningSecretKeys::from_bundle(&signing_bundle)
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+
+        // Fail closed when any required authenticated state file is missing or tampered.
+        let mappings: MappingDatabase = read_json_required(&store_dir.join(MAPPINGS_FILE))?;
+        let reviewers: ReviewerRegistry = read_json_required(&store_dir.join(REVIEWERS_FILE))?;
+        let consumed_nonces: ConsumedNonces = read_json_required(&store_dir.join(NONCES_FILE))?;
+
+        let store = Self {
+            store_dir: store_dir.to_path_buf(),
+            master_key,
+            meta,
+            signing_sk,
+            mappings,
+            reviewers,
+            consumed_nonces,
+            ledger: PiiAuditLedger::new(receipts_file_path(store_dir)),
+        };
+        store.verify_state_macs()?;
+        Ok(store)
+    }
+
+    fn verify_state_macs(&self) -> Result<(), PiiStoreError> {
+        let expected_rev =
+            compute_reviewers_mac_hex(&self.master_key, &self.meta.store_id, &self.reviewers.viewers);
+        verify_mac_hex(&expected_rev, &self.reviewers.mac_hex, "viewer registry")?;
+
+        let expected_blind = compute_blind_set_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            &self.mappings.blind_conversations,
+        );
+        verify_mac_hex(
+            &expected_blind,
+            &self.mappings.blind_set_mac_hex,
+            "blind calibration set",
+        )?;
+
+        let expected_nonces = compute_nonces_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            &self.consumed_nonces.nonces,
+        );
+        verify_mac_hex(
+            &expected_nonces,
+            &self.consumed_nonces.mac_hex,
+            "consumed nonces",
+        )?;
+        Ok(())
+    }
+
+    fn reload_state_under_lock(&mut self, _lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
+        let disk_meta = read_store_meta(&self.store_dir)?;
+        if disk_meta.store_id != self.meta.store_id {
+            return Err(PiiStoreError::Format(
+                "store_id changed on disk while store handle was open".into(),
+            ));
+        }
+        self.meta = disk_meta;
+        self.mappings = read_json_required(&self.store_dir.join(MAPPINGS_FILE))?;
+        self.reviewers = read_json_required(&self.store_dir.join(REVIEWERS_FILE))?;
+        self.consumed_nonces = read_json_required(&self.store_dir.join(NONCES_FILE))?;
+        self.verify_state_macs()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn store_dir(&self) -> &Path {
+        &self.store_dir
+    }
+
+    pub fn meta(&self) -> &StoreMeta {
+        &self.meta
+    }
+
+    pub fn signing_pks(&self) -> &PqcSigningPublicKeys {
+        &self.meta.signing_pks
+    }
+
+    #[allow(dead_code)]
+    pub fn receipts_path(&self) -> &Path {
+        self.ledger.path()
+    }
+
+    pub fn has_tenant(&self, tenant_id: &str) -> bool {
+        self.meta.sealed_tenants.contains_key(tenant_id)
+    }
+
+    /// Provision a new tenant with freshly minted `TenantKeyMaterial` sealed under the master key.
+    pub fn provision_tenant(&mut self, tenant_id: &str) -> Result<(), PiiStoreError> {
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        self.provision_tenant_locked(&lock, tenant_id)
+    }
+
+    fn provision_tenant_locked(
+        &mut self,
+        _lock: &StoreLockGuard,
+        tenant_id: &str,
+    ) -> Result<(), PiiStoreError> {
+        let tid = tenant_id.trim();
+        if tid.is_empty()
+            || tid.contains('*')
+            || tid.chars().any(char::is_whitespace)
+            || tid.chars().any(char::is_control)
+            || tid.chars().count() > 128
+        {
+            return Err(PiiStoreError::InvalidInput(
+                "tenant_id must be 1..=128 chars without wildcards, whitespace, or control chars"
+                    .into(),
+            ));
+        }
+        let has_secret = scan_secrets(tid)
+            .into_iter()
+            .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+        if !detect_pii_categories(tid).is_empty() || has_secret {
+            return Err(PiiStoreError::InvalidInput(
+                "tenant_id must be an opaque identifier without raw PII or secrets".into(),
+            ));
+        }
+        if self.meta.sealed_tenants.contains_key(tid) {
+            return Err(PiiStoreError::TenantAlreadyExists(tid.to_string()));
+        }
+
+        let keys = TenantKeyMaterial::generate();
+        let bundle = keys.to_bundle();
+        let bundle_json = Zeroizing::new(
+            serde_json::to_vec(&bundle)
+                .map_err(|e| PiiStoreError::Crypto(format!("serialize tenant keys: {e}")))?,
+        );
+        let aad = tenant_key_aad(&self.meta.store_id, tid);
+        let sealed = aead_seal(&self.master_key, &aad, &bundle_json)
+            .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+
+        self.meta.sealed_tenants.insert(tid.to_string(), sealed);
+        self.save_meta()
+    }
+
+    fn unseal_tenant_keys(&self, tenant_id: &str) -> Result<TenantKeyMaterial, PiiStoreError> {
+        let sealed = self
+            .meta
+            .sealed_tenants
+            .get(tenant_id)
+            .ok_or_else(|| PiiStoreError::TenantNotFound(tenant_id.to_string()))?;
+        let aad = tenant_key_aad(&self.meta.store_id, tenant_id);
+        let pt = aead_open(&self.master_key, &aad, sealed)
+            .map_err(|e| PiiStoreError::Crypto(format!("unseal tenant `{tenant_id}` keys: {e}")))?;
+        let bundle: TenantKeyBundle = serde_json::from_slice(&pt)
+            .map_err(|e| PiiStoreError::Format(format!("parse tenant key bundle: {e}")))?;
+        TenantKeyMaterial::from_bundle(&bundle)
+    }
+
+    /// Mark a conversation as blind calibration (hard-refuses any future reveal attempts).
+    #[allow(dead_code)]
+    pub fn mark_conversation_blind(
+        &mut self,
+        tenant_id: &str,
+        conversation_hmac: &str,
+    ) -> Result<(), PiiStoreError> {
+        validate_conversation_hmac(conversation_hmac)?;
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        if !self.has_tenant(tenant_id) {
+            return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
+        }
+        self.mappings
+            .blind_conversations
+            .entry(tenant_id.to_string())
+            .or_default()
+            .insert(conversation_hmac.to_string());
+        self.save_mappings()
+    }
+
+    /// Store one pseudonymized mapping entry with collision-safe deterministic tagging and AAD-bound
+    /// `AES-256-GCM-SIV` encryption, persisting durably to `mappings.json`.
+    #[allow(dead_code)]
+    pub fn put_at(
+        &mut self,
+        now: u64,
+        tenant_id: &str,
+        conversation_hmac: &str,
+        category: &str,
+        value: &str,
+        ttl_secs: u64,
+    ) -> Result<PutResult, PiiStoreError> {
+        validate_conversation_hmac(conversation_hmac)?;
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let tenant_keys = self.unseal_tenant_keys(tenant_id)?;
+        let blind = self.mappings.is_blind(tenant_id, conversation_hmac);
+        let res = self.put_in_memory(
+            &tenant_keys,
+            now,
+            tenant_id,
+            conversation_hmac,
+            category,
+            &[],
+            blind,
+            value,
+            ttl_secs,
+        )?;
+        self.save_mappings()?;
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_in_memory(
+        &mut self,
+        tenant_keys: &TenantKeyMaterial,
+        now: u64,
+        tenant_id: &str,
+        conversation_hmac: &str,
+        category: &str,
+        covered_categories: &[String],
+        blind: bool,
+        value: &str,
+        ttl_secs: u64,
+    ) -> Result<PutResult, PiiStoreError> {
+        validate_conversation_hmac(conversation_hmac)?;
+        let cat = canonical_category(category).to_ascii_lowercase();
+        let cat_upper = cat.to_ascii_uppercase();
+        let mut extra_cats: Vec<String> = covered_categories
+            .iter()
+            .map(|c| canonical_category(c).to_ascii_lowercase())
+            .filter(|c| c != &cat)
+            .collect();
+        extra_cats.sort();
+        extra_cats.dedup();
+        let norm = normalize(&cat, value);
+        let value_mac_hex = compute_value_mac_hex(&tenant_keys.pepper, &cat, &norm);
+        let (base_tag, base_hex) = compute_base_tag_and_hex(&tenant_keys.pepper, &cat, &norm);
+        let expires_at_unix = if ttl_secs == 0 {
+            0
+        } else {
+            now.saturating_add(ttl_secs)
+        };
+
+        let conv_map = self
+            .mappings
+            .tenants
+            .entry(tenant_id.to_string())
+            .or_default()
+            .entry(conversation_hmac.to_string())
+            .or_default();
+
+        // Check base slot first
+        if let Some(existing) = conv_map.get(&base_tag)
+            && !existing.is_expired_at(now)
+        {
+            if constant_time::verify_slices_are_equal(
+                existing.value_mac_hex.as_bytes(),
+                value_mac_hex.as_bytes(),
+            )
+            .is_ok()
+            {
+                // If this reuse covers additional overlapping categories not yet bound to the
+                // incumbent entry, authenticate and re-seal the ORIGINAL incumbent plaintext with
+                // the expanded category list so earlier scrub output never silently changes spelling.
+                let need_reseal_cats = !extra_cats.is_empty()
+                    && extra_cats
+                        .iter()
+                        .any(|c| !existing.covered_categories.contains(c));
+                let need_reseal_blind = blind && !existing.blind;
+                if need_reseal_cats || need_reseal_blind {
+                    let old_aad = mapping_entry_aad(
+                        tenant_id,
+                        conversation_hmac,
+                        &base_tag,
+                        &existing.category,
+                        existing.expires_at_unix,
+                        &existing.covered_categories,
+                        existing.blind,
+                    );
+                    let inc_bytes = aead_open(&tenant_keys.aes_key, &old_aad, &existing.sealed_value)
+                        .map_err(|e| PiiStoreError::Crypto(format!("re-seal incumbent plaintext: {e}")))?;
+                    let inc_text = Zeroizing::new(
+                        String::from_utf8(inc_bytes.to_vec()).map_err(|e| {
+                            PiiStoreError::Format(format!("incumbent plaintext invalid UTF-8: {e}"))
+                        })?,
+                    );
+                    let mut merged_cats = existing.covered_categories.clone();
+                    merged_cats.extend(extra_cats);
+                    merged_cats.sort();
+                    merged_cats.dedup();
+                    let updated = seal_mapping_entry(
+                        tenant_keys,
+                        tenant_id,
+                        conversation_hmac,
+                        &base_tag,
+                        &cat,
+                        &merged_cats,
+                        existing.blind || blind,
+                        existing.created_at_unix,
+                        existing.expires_at_unix,
+                        existing.value_mac_hex.clone(),
+                        &inc_text,
+                    )?;
+                    conv_map.insert(base_tag.clone(), updated);
+                }
+                return Ok(PutResult {
+                    tag: base_tag,
+                    category: cat,
+                    reused: true,
+                    collision: None,
+                });
+            }
+
+            // Live collision with a DIFFERENT normalized plaintext: NEVER overwrite incumbent!
+            let mut extended_hex = base_hex;
+            for attempt in 1..=MAX_COLLISION_ATTEMPTS {
+                let ext = compute_collision_ext_byte(&tenant_keys.pepper, &base_tag, &norm, attempt);
+                use std::fmt::Write;
+                let _ = write!(&mut extended_hex, "{ext:02X}");
+                let candidate_tag = format!("[PII_{cat_upper}_{extended_hex}]");
+
+                if let Some(slot) = conv_map.get(&candidate_tag)
+                    && !slot.is_expired_at(now)
+                {
+                    if constant_time::verify_slices_are_equal(
+                        slot.value_mac_hex.as_bytes(),
+                        value_mac_hex.as_bytes(),
+                    )
+                    .is_ok()
+                    {
+                        let need_reseal_cats = !extra_cats.is_empty()
+                            && extra_cats
+                                .iter()
+                                .any(|c| !slot.covered_categories.contains(c));
+                        let need_reseal_blind = blind && !slot.blind;
+                        if need_reseal_cats || need_reseal_blind {
+                            let old_aad = mapping_entry_aad(
+                                tenant_id,
+                                conversation_hmac,
+                                &candidate_tag,
+                                &slot.category,
+                                slot.expires_at_unix,
+                                &slot.covered_categories,
+                                slot.blind,
+                            );
+                            let inc_bytes =
+                                aead_open(&tenant_keys.aes_key, &old_aad, &slot.sealed_value)
+                                    .map_err(|e| {
+                                        PiiStoreError::Crypto(format!(
+                                            "re-seal collision incumbent plaintext: {e}"
+                                        ))
+                                    })?;
+                            let inc_text = Zeroizing::new(
+                                String::from_utf8(inc_bytes.to_vec()).map_err(|e| {
+                                    PiiStoreError::Format(format!(
+                                        "collision incumbent plaintext invalid UTF-8: {e}"
+                                    ))
+                                })?,
+                            );
+                            let mut merged_cats = slot.covered_categories.clone();
+                            merged_cats.extend(extra_cats);
+                            merged_cats.sort();
+                            merged_cats.dedup();
+                            let updated = seal_mapping_entry(
+                                tenant_keys,
+                                tenant_id,
+                                conversation_hmac,
+                                &candidate_tag,
+                                &cat,
+                                &merged_cats,
+                                slot.blind || blind,
+                                slot.created_at_unix,
+                                slot.expires_at_unix,
+                                slot.value_mac_hex.clone(),
+                                &inc_text,
+                            )?;
+                            conv_map.insert(candidate_tag.clone(), updated);
+                        }
+                        return Ok(PutResult {
+                            tag: candidate_tag.clone(),
+                            category: cat,
+                            reused: true,
+                            collision: Some(CollisionFlag {
+                                base_tag,
+                                resolved_tag: candidate_tag,
+                            }),
+                        });
+                    }
+                    continue;
+                }
+
+                let entry = seal_mapping_entry(
+                    tenant_keys,
+                    tenant_id,
+                    conversation_hmac,
+                    &candidate_tag,
+                    &cat,
+                    &extra_cats,
+                    blind,
+                    now,
+                    expires_at_unix,
+                    value_mac_hex,
+                    value,
+                )?;
+                conv_map.insert(candidate_tag.clone(), entry);
+                return Ok(PutResult {
+                    tag: candidate_tag.clone(),
+                    category: cat,
+                    reused: false,
+                    collision: Some(CollisionFlag {
+                        base_tag,
+                        resolved_tag: candidate_tag,
+                    }),
+                });
+            }
+
+            return Err(PiiStoreError::CollisionExhausted {
+                category: cat,
+                base_tag,
+            });
+        }
+
+        // Empty or expired base slot -> insert cleanly
+        let entry = seal_mapping_entry(
+            tenant_keys,
+            tenant_id,
+            conversation_hmac,
+            &base_tag,
+            &cat,
+            &extra_cats,
+            blind,
+            now,
+            expires_at_unix,
+            value_mac_hex,
+            value,
+        )?;
+        conv_map.insert(base_tag.clone(), entry);
+        Ok(PutResult {
+            tag: base_tag,
+            category: cat,
+            reused: false,
+            collision: None,
+        })
+    }
+
+    /// Detect & scrub PII in `text`, persist AAD-bound mappings for `(tenant_id, conversation_hmac)`,
+    /// and append a signed `pii.scrub` audit receipt (zero plaintext in receipt).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scrub_text_at(
+        &mut self,
+        now: u64,
+        tenant_id: &str,
+        conversation_hmac: &str,
+        text: &str,
+        guard: &HashSet<String>,
+        custom_patterns: &[String],
+        heuristic_names: bool,
+        ttl_secs: u64,
+        policy_version: Option<&str>,
+        blind: bool,
+    ) -> Result<ScrubSummary, PiiStoreError> {
+        // Validate metadata at entry BEFORE mutating mappings or appending receipts.
+        validate_conversation_hmac(conversation_hmac)?;
+        if let Some(pv) = policy_version {
+            validate_policy_version(pv)?;
+        }
+
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let tenant_keys = self.unseal_tenant_keys(tenant_id)?;
+
+        if blind {
+            self.mappings
+                .blind_conversations
+                .entry(tenant_id.to_string())
+                .or_default()
+                .insert(conversation_hmac.to_string());
+        }
+
+        let dets = merge_overlapping_detections_for_pii_store(detect_filtered(
+            text,
+            guard,
+            custom_patterns,
+            heuristic_names,
+        ));
+
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut redactions = Vec::with_capacity(dets.len());
+        let mut category_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut tags = Vec::new();
+        let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+        let mut collision_flags = Vec::new();
+        let mut cursor = 0usize;
+
+        for d in dets {
+            if d.start < cursor || d.end > chars.len() || d.start >= d.end {
+                continue;
+            }
+            out.extend(chars[cursor..d.start].iter());
+            let value: String = chars[d.start..d.end].iter().collect();
+            let put = self.put_in_memory(
+                &tenant_keys,
+                now,
+                tenant_id,
+                conversation_hmac,
+                &d.category,
+                &d.covered_categories,
+                blind || self.mappings.is_blind(tenant_id, conversation_hmac),
+                &value,
+                ttl_secs,
+            )?;
+            out.push_str(&put.tag);
+            *category_counts.entry(put.category.clone()).or_insert(0) += 1;
+            if seen_tags.insert(put.tag.clone()) {
+                tags.push(put.tag.clone());
+            }
+            if let Some(cf) = put.collision {
+                collision_flags.push(cf);
+            }
+            redactions.push(ScrubRedaction {
+                tag: put.tag,
+                category: put.category,
+                start: d.start,
+                end: d.end,
+            });
+            cursor = d.end;
+        }
+        out.extend(chars[cursor..].iter());
+
+        self.save_mappings()?;
+
+        let receipt = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_SCRUB.to_string(),
+                tenant_id: tenant_id.to_string(),
+                conversation_hmac: conversation_hmac.to_string(),
+                policy_version: policy_version.map(str::to_string),
+                viewer_automagik_sub: None,
+                viewer_automagik_id_fingerprint: None,
+                viewer_key_alg: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                category_counts: category_counts.clone(),
+                tags: tags.clone(),
+                unmatched_tags: Vec::new(),
+                collision_flags: collision_flags.clone(),
+                reason: None,
+                ttl_secs: None,
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: None,
+            },
+        )?;
+
+        Ok(ScrubSummary {
+            scrubbed_text: out,
+            tenant_id: tenant_id.to_string(),
+            conversation_hmac: conversation_hmac.to_string(),
+            blind,
+            tag_count: redactions.len(),
+            category_counts,
+            tags,
+            collision_flags,
+            redactions,
+            receipt_seq: receipt.seq,
+            receipt_hash: receipt.event_hash,
+        })
+    }
+
+    /// Register an Automagik ID viewer with cryptographic public key and explicit least-privilege ACL.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_viewer_at(
+        &mut self,
+        now: u64,
+        automagik_sub: &str,
+        key_alg: ViewerKeyAlg,
+        public_key_b64: &str,
+        allowed_tenants: Vec<String>,
+        allowed_categories: Vec<String>,
+        max_ttl_secs: u64,
+    ) -> Result<ViewerRecord, PiiStoreError> {
+        let sub = automagik_sub.trim();
+        if sub.is_empty() || sub.chars().any(char::is_control) || sub.chars().count() > 128 {
+            return Err(PiiStoreError::InvalidInput(
+                "automagik_sub must be 1..=128 non-control characters".into(),
+            ));
+        }
+        let sub_has_secret = scan_secrets(sub)
+            .into_iter()
+            .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+        if !detect_pii_categories(sub).is_empty() || sub_has_secret {
+            return Err(PiiStoreError::InvalidInput(
+                "automagik_sub must be an opaque subject ID without raw PII or secrets".into(),
+            ));
+        }
+        let pk_clean = public_key_b64.trim();
+        validate_viewer_public_key(key_alg, pk_clean)?;
+
+        let tenants: Vec<String> = allowed_tenants
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tenants.is_empty() {
+            return Err(PiiStoreError::InvalidInput(
+                "allowed_tenants must be non-empty (fail-closed deny-all default)".into(),
+            ));
+        }
+        if tenants
+            .iter()
+            .any(|t| t.contains('*') || t.contains('?') || t.chars().any(char::is_control))
+        {
+            return Err(PiiStoreError::InvalidInput(
+                "wildcards and control characters are forbidden in allowed_tenants".into(),
+            ));
+        }
+        if tenants.iter().any(|t| !detect_pii_categories(t).is_empty()) {
+            return Err(PiiStoreError::InvalidInput(
+                "allowed_tenants must not contain raw PII".into(),
+            ));
+        }
+
+        // P3-1: fail closed at the library boundary too — never silently convert a malformed
+        // category list (e.g. `[""]` or `[" "]`) into unrestricted all-categories access.
+        if allowed_categories.iter().any(|c| c.trim().is_empty()) {
+            return Err(PiiStoreError::InvalidInput(
+                "allowed_categories must not contain blank entries (pass an empty Vec to allow all categories)"
+                    .into(),
+            ));
+        }
+        let categories: Vec<String> = allowed_categories
+            .into_iter()
+            .map(|c| canonical_category(c.trim()).to_ascii_lowercase())
+            .collect();
+        if categories.iter().any(|c| c.contains('*') || c.contains('?')) {
+            return Err(PiiStoreError::InvalidInput(
+                "wildcards are forbidden in allowed_categories (leave empty to allow all categories)".into(),
+            ));
+        }
+
+        let clamped_ttl = if max_ttl_secs == 0 {
+            DEFAULT_REVEAL_TTL_SECS
+        } else {
+            max_ttl_secs.min(MAX_REVEAL_TTL_SECS)
+        };
+        let viewer_fingerprint = compute_automagik_fingerprint(sub, key_alg, pk_clean);
+
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let record = ViewerRecord {
+            automagik_sub: sub.to_string(),
+            key_alg,
+            public_key_b64: pk_clean.to_string(),
+            viewer_fingerprint: viewer_fingerprint.clone(),
+            allowed_tenants: tenants.clone(),
+            allowed_categories: categories.clone(),
+            max_ttl_secs: clamped_ttl,
+            registered_at_unix: now,
+        };
+
+        // Fail-closed governance audit (P1-2): append + fsync signed `pii.viewer_register` receipt
+        // BEFORE persisting the authenticated viewer registry so no reveal grant can occur unaudited.
+        let _receipt = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_VIEWER_REGISTER.to_string(),
+                tenant_id: "store_governance".to_string(),
+                conversation_hmac: "store_governance".to_string(),
+                policy_version: None,
+                viewer_automagik_sub: Some(sub.to_string()),
+                viewer_automagik_id_fingerprint: Some(viewer_fingerprint.clone()),
+                viewer_key_alg: Some(key_alg.as_str().to_string()),
+                allowed_tenants: tenants,
+                allowed_categories: categories,
+                category_counts: BTreeMap::new(),
+                tags: Vec::new(),
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                ttl_secs: Some(clamped_ttl),
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: None,
+            },
+        )?;
+
+        self.reviewers
+            .viewers
+            .insert(viewer_fingerprint, record.clone());
+        self.save_reviewers()?;
+        Ok(record)
+    }
+
+    /// Revoke an existing registered viewer by canonical fingerprint (`aid1:<32hex>`), recording a
+    /// signed `pii.viewer_revoke` audit receipt and removing the viewer from the authenticated
+    /// `reviewers.json` registry.
+    pub fn revoke_viewer_at(
+        &mut self,
+        now: u64,
+        viewer_fingerprint: &str,
+    ) -> Result<ViewerRevokeReport, PiiStoreError> {
+        let fp = viewer_fingerprint.trim();
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let Some(existing) = self.reviewers.viewers.get(fp).cloned() else {
+            return Err(PiiStoreError::ViewerNotFound(fp.to_string()));
+        };
+
+        let receipt = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_VIEWER_REVOKE.to_string(),
+                tenant_id: "store_governance".to_string(),
+                conversation_hmac: "store_governance".to_string(),
+                policy_version: None,
+                viewer_automagik_sub: Some(existing.automagik_sub.clone()),
+                viewer_automagik_id_fingerprint: Some(existing.viewer_fingerprint.clone()),
+                viewer_key_alg: Some(existing.key_alg.as_str().to_string()),
+                allowed_tenants: existing.allowed_tenants,
+                allowed_categories: existing.allowed_categories,
+                category_counts: BTreeMap::new(),
+                tags: Vec::new(),
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                ttl_secs: Some(existing.max_ttl_secs),
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: None,
+            },
+        )?;
+
+        self.reviewers.viewers.remove(fp);
+        self.save_reviewers()?;
+        Ok(ViewerRevokeReport {
+            viewer_fingerprint: existing.viewer_fingerprint,
+            automagik_sub: existing.automagik_sub,
+            receipt_seq: receipt.seq,
+            receipt_hash: receipt.event_hash,
+        })
+    }
+
+    /// Execute a governed temporary reveal using the current wall clock.
+    pub fn reveal_now(
+        &mut self,
+        req: &SignedRevealRequest,
+    ) -> Result<RevealSessionResponse, PiiStoreError> {
+        self.reveal_with_clock(now_unix, req)
+    }
+
+    /// Execute a governed temporary reveal at deterministic timestamp `now`
+    /// (fail-closed audit-before-decrypt).
+    #[allow(dead_code)]
+    pub fn reveal_at(
+        &mut self,
+        now: u64,
+        req: &SignedRevealRequest,
+    ) -> Result<RevealSessionResponse, PiiStoreError> {
+        self.reveal_with_clock(|| now, req)
+    }
+
+    /// Execute a governed temporary reveal using an injectable clock:
+    /// - Serializes nonce checks, nonce persistence, and receipt append under `store.lock`
+    /// - Re-reads `clock()` immediately after the audit receipt `fsync`s and BEFORE decrypting,
+    ///   aborting with zero plaintext if any selected mapping expired during the audit wait.
+    pub fn reveal_with_clock<F>(
+        &mut self,
+        mut clock: F,
+        req: &SignedRevealRequest,
+    ) -> Result<RevealSessionResponse, PiiStoreError>
+    where
+        F: FnMut() -> u64,
+    {
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let now = clock();
+
+        // 1. Blind calibration hard veto (context_mode OR conversation marked blind at scrub time)
+        if req.context_mode.trim().eq_ignore_ascii_case("blind_calibration")
+            || self.mappings.is_blind(&req.tenant_id, &req.conversation_hmac)
+        {
+            return self.deny_reveal(now, req, None, PiiStoreError::BlindCalibrationForbidden);
+        }
+
+        // 2. Tag bounds, zero wildcards, zero whitespace, strict tag syntax
+        if req.tags.is_empty() || req.tags.len() > MAX_TAGS_PER_REVEAL {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::InvalidTagScope(format!(
+                    "tags count must be 1..={MAX_TAGS_PER_REVEAL} (got {})",
+                    req.tags.len()
+                )),
+            );
+        }
+        let mut requested_tags: Vec<String> = Vec::with_capacity(req.tags.len());
+        let mut seen_req_tags: BTreeSet<String> = BTreeSet::new();
+        for raw_tag in &req.tags {
+            if raw_tag.contains('*')
+                || raw_tag.contains('?')
+                || raw_tag.chars().any(char::is_whitespace)
+                || !is_valid_pii_tag(raw_tag)
+            {
+                return self.deny_reveal(
+                    now,
+                    req,
+                    None,
+                    PiiStoreError::InvalidTagScope(
+                        "wildcards, whitespace, and non-tag strings are forbidden".into(),
+                    ),
+                );
+            }
+            let c = canon(raw_tag);
+            if seen_req_tags.insert(c.clone()) {
+                requested_tags.push(c);
+            }
+        }
+
+        // 3. Reason length (Unicode characters, matching RFC 0005) & deterministic zero-PII scan
+        let trimmed_reason = req.reason.trim();
+        let reason_chars = trimmed_reason.chars().count();
+        if !(MIN_REASON_LEN..=MAX_REASON_LEN).contains(&reason_chars) {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::InvalidReason(format!(
+                    "reason length must be {MIN_REASON_LEN}..={MAX_REASON_LEN} chars"
+                )),
+            );
+        }
+        let reason_pii_cats = detect_pii_categories(trimmed_reason);
+        if !reason_pii_cats.is_empty() {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::PiiInReason {
+                    categories: reason_pii_cats,
+                },
+            );
+        }
+
+        // 4. Platform TTL ceiling
+        if req.ttl_secs == 0 || req.ttl_secs > MAX_REVEAL_TTL_SECS {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::InvalidTtl(format!(
+                    "ttl_secs must be 1..={MAX_REVEAL_TTL_SECS} (got {})",
+                    req.ttl_secs
+                )),
+            );
+        }
+
+        // 5. Clock skew check (±60s)
+        if now.abs_diff(req.issued_at_unix) > MAX_CLOCK_SKEW_SECS {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::ExpiredOrFutureRequest {
+                    now,
+                    issued_at: req.issued_at_unix,
+                },
+            );
+        }
+
+        // 6. Viewer lookup, canonical fingerprint re-derivation, & per-viewer TTL ceiling
+        let Some(viewer) = self.reviewers.viewers.get(&req.viewer_fingerprint).cloned() else {
+            return self.deny_reveal(
+                now,
+                req,
+                None,
+                PiiStoreError::ViewerNotFound(req.viewer_fingerprint.clone()),
+            );
+        };
+        let expected_fp = compute_automagik_fingerprint(
+            &viewer.automagik_sub,
+            viewer.key_alg,
+            &viewer.public_key_b64,
+        );
+        let fp_ok = constant_time::verify_slices_are_equal(
+            viewer.viewer_fingerprint.as_bytes(),
+            expected_fp.as_bytes(),
+        )
+        .is_ok()
+            && constant_time::verify_slices_are_equal(
+                req.viewer_fingerprint.as_bytes(),
+                expected_fp.as_bytes(),
+            )
+            .is_ok();
+        if !fp_ok {
+            return self.deny_reveal(now, req, Some(&viewer), PiiStoreError::FingerprintMismatch);
+        }
+        let viewer_max_ttl = viewer.max_ttl_secs.min(MAX_REVEAL_TTL_SECS);
+        if viewer_max_ttl == 0 || req.ttl_secs > viewer_max_ttl {
+            return self.deny_reveal(
+                now,
+                req,
+                Some(&viewer),
+                PiiStoreError::InvalidTtl(format!(
+                    "ttl_secs {} exceeds viewer max_ttl_secs {viewer_max_ttl}",
+                    req.ttl_secs
+                )),
+            );
+        }
+
+        // 7. Tenant ACL (explicit allowlist; empty = deny-all, wildcards forbidden)
+        if viewer.allowed_tenants.is_empty()
+            || !viewer
+                .allowed_tenants
+                .iter()
+                .any(|t| !t.contains('*') && t == &req.tenant_id)
+        {
+            return self.deny_reveal(
+                now,
+                req,
+                Some(&viewer),
+                PiiStoreError::TenantForbidden {
+                    tenant_id: req.tenant_id.clone(),
+                },
+            );
+        }
+
+        // 8. Anti-replay nonce validation & lookup (under `store.lock` after reload)
+        let nonce = req.nonce.trim();
+        if nonce.len() < MIN_NONCE_LEN
+            || nonce.len() > MAX_NONCE_LEN
+            || nonce.chars().any(char::is_whitespace)
+            || nonce.chars().any(char::is_control)
+            || !is_pii_free_nonce(nonce)
+        {
+            return self.deny_reveal(
+                now,
+                req,
+                Some(&viewer),
+                PiiStoreError::InvalidNonce(format!(
+                    "nonce must be {MIN_NONCE_LEN}..={MAX_NONCE_LEN} opaque non-whitespace chars without raw PII"
+                )),
+            );
+        }
+        if self.consumed_nonces.nonces.contains_key(nonce) {
+            return self.deny_reveal(now, req, Some(&viewer), PiiStoreError::ReplayDetected);
+        }
+
+        // 9. Cryptographic signature verification (domain-isolated PiiRevealGrant)
+        if let Err(err) = verify_reveal_signature(&viewer, req) {
+            return self.deny_reveal(now, req, Some(&viewer), err);
+        }
+
+        // 10. Tenant existence + target entry resolution + Category ACL (WITHOUT decrypting yet!)
+        if !self.has_tenant(&req.tenant_id) {
+            return self.deny_reveal(
+                now,
+                req,
+                Some(&viewer),
+                PiiStoreError::TenantNotFound(req.tenant_id.clone()),
+            );
+        }
+
+        let conv_entries = self
+            .mappings
+            .tenants
+            .get(&req.tenant_id)
+            .and_then(|t| t.get(&req.conversation_hmac));
+
+        let mut live_targets: Vec<(String, StoredMapping)> = Vec::new();
+        let mut unmatched_tags: Vec<String> = Vec::new();
+        let mut category_counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut matched_tags: Vec<String> = Vec::new();
+
+        for tag in &requested_tags {
+            match conv_entries.and_then(|m| m.get(tag)) {
+                Some(entry) if !entry.is_expired_at(now) => {
+                    if entry.blind {
+                        return self.deny_reveal(
+                            now,
+                            req,
+                            Some(&viewer),
+                            PiiStoreError::BlindCalibrationForbidden,
+                        );
+                    }
+                    if !viewer.allowed_categories.is_empty() {
+                        for req_cat in entry.effective_categories() {
+                            if !viewer.allowed_categories.iter().any(|c| c == req_cat) {
+                                return self.deny_reveal(
+                                    now,
+                                    req,
+                                    Some(&viewer),
+                                    PiiStoreError::CategoryForbidden {
+                                        category: req_cat.to_string(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    *category_counts.entry(entry.category.clone()).or_insert(0) += 1;
+                    matched_tags.push(tag.clone());
+                    live_targets.push((tag.clone(), entry.clone()));
+                }
+                _ => {
+                    unmatched_tags.push(tag.clone());
+                }
+            }
+        }
+
+        // 11. FAIL-CLOSED AUDIT-BEFORE-DECRYPT (holding `store.lock`):
+        //     (a) Persist anti-replay nonce durably (0600 + fsync + parent-dir fsync).
+        self.consumed_nonces.nonces.insert(nonce.to_string(), now);
+        if let Err(e) = self.save_nonces() {
+            self.consumed_nonces.nonces.remove(nonce);
+            return Err(PiiStoreError::AuditWriteFailed(format!(
+                "persist anti-replay nonce failed: {e}"
+            )));
+        }
+
+        //     (b) Verify ledger tail & append + fsync signed `pii.reveal` receipt FIRST.
+        let expires_at = now.saturating_add(req.ttl_secs);
+        let receipt = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_REVEAL.to_string(),
+                tenant_id: req.tenant_id.clone(),
+                conversation_hmac: req.conversation_hmac.clone(),
+                policy_version: None,
+                viewer_automagik_sub: Some(viewer.automagik_sub.clone()),
+                viewer_automagik_id_fingerprint: Some(viewer.viewer_fingerprint.clone()),
+                viewer_key_alg: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                category_counts,
+                tags: matched_tags,
+                unmatched_tags: unmatched_tags.clone(),
+                collision_flags: Vec::new(),
+                reason: Some(trimmed_reason.to_string()),
+                ttl_secs: Some(req.ttl_secs),
+                expires_at: Some(expires_at),
+                request_nonce: Some(nonce.to_string()),
+                denial_code: None,
+                purged_count: None,
+            },
+        )?;
+
+        //     (c) Re-check live expiry AFTER the audit wait and IMMEDIATELY BEFORE decryption!
+        let decrypt_now = clock();
+        let expired_during_audit: Vec<String> = live_targets
+            .iter()
+            .filter(|(_, entry)| entry.is_expired_at(decrypt_now) || decrypt_now >= expires_at)
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        if !expired_during_audit.is_empty() {
+            return self.deny_reveal(
+                decrypt_now,
+                req,
+                Some(&viewer),
+                PiiStoreError::MappingExpiredBeforeDecrypt {
+                    expired_tags: expired_during_audit,
+                },
+            );
+        }
+
+        //     (d) ONLY AFTER `fsync` SUCCEEDS and live expiry re-check passes, unseal tenant keys
+        //         & decrypt via AAD-bound AEAD!
+        let mut spans = Vec::with_capacity(live_targets.len());
+        if !live_targets.is_empty() {
+            let tenant_keys = self.unseal_tenant_keys(&req.tenant_id)?;
+            for (tag, entry) in live_targets {
+                if entry.tenant_id != req.tenant_id
+                    || entry.conversation_hmac != req.conversation_hmac
+                    || entry.tag != tag
+                {
+                    return Err(PiiStoreError::Crypto(
+                        "mapping metadata binding mismatch (possible ciphertext transplant)".into(),
+                    ));
+                }
+                let aad = mapping_entry_aad(
+                    &req.tenant_id,
+                    &req.conversation_hmac,
+                    &tag,
+                    &entry.category,
+                    entry.expires_at_unix,
+                    &entry.covered_categories,
+                    entry.blind,
+                );
+                let pt_bytes = aead_open(&tenant_keys.aes_key, &aad, &entry.sealed_value)
+                    .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+                let pt_str = String::from_utf8(pt_bytes.to_vec())
+                    .map_err(|e| PiiStoreError::Format(format!("decrypted plaintext invalid UTF-8: {e}")))?;
+                spans.push(RevealedSpan {
+                    tag,
+                    category: entry.category,
+                    value: pt_str,
+                });
+            }
+        }
+
+        let reveal_id = format!("rev_{}", &receipt.event_hash[..24]);
+        Ok(RevealSessionResponse {
+            reveal_id,
+            tenant_id: req.tenant_id.clone(),
+            conversation_hmac: req.conversation_hmac.clone(),
+            viewer_fingerprint: viewer.viewer_fingerprint,
+            receipt_seq: receipt.seq,
+            receipt_hash: receipt.event_hash,
+            issued_at: now,
+            expires_at,
+            ttl_secs: req.ttl_secs,
+            spans,
+            unmatched_tags,
+        })
+    }
+
+    /// Purge all expired mappings for `tenant_id` at timestamp `now` using a durable
+    /// `purge.intent.json` journal:
+    /// 1. If a previous purge for `tenant_id` was interrupted:
+    ///    - If `intent.mappings_deleted == true`, deletions already committed; do NOT touch
+    ///      `mappings.json` (preserving any freshly scrubbed live slots) and finish appending the
+    ///      signed `pii.purge` receipt with the original deletion counts.
+    ///    - If `intent.mappings_deleted == false`, re-check EVERY target against
+    ///      `entry.is_expired_at(intent.ts) && entry.created_at_unix <= intent.ts` before deleting
+    ///      so a live mapping recreated after `intent.ts` is NEVER deleted or misreported (P2-3).
+    /// 2. Persist `purge.intent.json` (`0600` + fsync), commit deletions + flip `mappings_deleted`,
+    ///    append + fsync signed `pii.purge` receipt, then remove `purge.intent.json`.
+    pub fn purge_expired_at(
+        &mut self,
+        now: u64,
+        tenant_id: &str,
+    ) -> Result<PurgeReport, PiiStoreError> {
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        if !self.has_tenant(tenant_id) {
+            return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
+        }
+
+        let intent_path = self.store_dir.join(PURGE_INTENT_FILE);
+        let mut intent: PurgeIntent = match fs::read_to_string(&intent_path) {
+            Ok(raw) => {
+                let pending: PurgeIntent = serde_json::from_str(&raw).map_err(|e| {
+                    PiiStoreError::Format(format!("parse {}: {e}", intent_path.display()))
+                })?;
+                if pending.tenant_id != tenant_id {
+                    return Err(PiiStoreError::Io(format!(
+                        "pending purge intent exists for tenant `{}`; finish purging `{}` first",
+                        pending.tenant_id, pending.tenant_id
+                    )));
+                }
+                pending
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut targets: Vec<(String, String)> = Vec::new();
+                let mut category_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut purged_tags: Vec<String> = Vec::new();
+
+                if let Some(convs) = self.mappings.tenants.get(tenant_id) {
+                    for (conv_hmac, entries) in convs {
+                        for (key, entry) in entries {
+                            if entry.is_expired_at(now) {
+                                targets.push((conv_hmac.clone(), key.clone()));
+                                *category_counts.entry(entry.category.clone()).or_insert(0) += 1;
+                                if is_valid_pii_tag(&entry.tag) {
+                                    purged_tags.push(entry.tag.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let created = PurgeIntent {
+                    tenant_id: tenant_id.to_string(),
+                    ts: now,
+                    targets,
+                    category_counts,
+                    purged_tags,
+                    mappings_deleted: false,
+                };
+                write_json_private(&intent_path, &created)?;
+                created
+            }
+            Err(e) => {
+                return Err(PiiStoreError::Io(format!(
+                    "read {}: {e}",
+                    intent_path.display()
+                )));
+            }
+        };
+
+        if !intent.mappings_deleted {
+            // Re-verify every target BEFORE deleting (P2-3): delete ONLY entries still expired at
+            // `intent.ts` AND created at or before `intent.ts`, so a live mapping created after
+            // the intent was staged is NEVER deleted or misreported.
+            let mut actual_targets: Vec<(String, String)> = Vec::new();
+            let mut actual_category_counts: BTreeMap<String, u64> = BTreeMap::new();
+            let mut actual_purged_tags: Vec<String> = Vec::new();
+
+            if let Some(convs) = self.mappings.tenants.get_mut(tenant_id) {
+                for (conv_hmac, key) in &intent.targets {
+                    let should_delete = convs
+                        .get(conv_hmac)
+                        .and_then(|entries| entries.get(key))
+                        .is_some_and(|entry| {
+                            entry.is_expired_at(intent.ts) && entry.created_at_unix <= intent.ts
+                        });
+                    if should_delete
+                        && let Some(entries) = convs.get_mut(conv_hmac)
+                        && let Some(removed) = entries.remove(key)
+                    {
+                        actual_targets.push((conv_hmac.clone(), key.clone()));
+                        *actual_category_counts.entry(removed.category).or_insert(0) += 1;
+                        if is_valid_pii_tag(&removed.tag) {
+                            actual_purged_tags.push(removed.tag);
+                        }
+                    }
+                }
+                convs.retain(|_, entries| !entries.is_empty());
+            }
+            self.save_mappings()?;
+
+            intent.targets = actual_targets;
+            intent.category_counts = actual_category_counts;
+            intent.purged_tags = actual_purged_tags;
+            intent.mappings_deleted = true;
+            write_json_private(&intent_path, &intent)?;
+        }
+
+        let purged_count = intent.targets.len() as u64;
+
+        // Record signed completion receipt ONLY AFTER deletion committed; if the ledger is
+        // currently unwritable, `purge.intent.json` stays on disk with `mappings_deleted = true`
+        // so the next retry records the exact original deletion count without touching any newly
+        // created live entries.
+        let receipt = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: intent.ts,
+                event_type: EVENT_PURGE.to_string(),
+                tenant_id: tenant_id.to_string(),
+                conversation_hmac: "tenant_purge".to_string(),
+                policy_version: None,
+                viewer_automagik_sub: None,
+                viewer_automagik_id_fingerprint: None,
+                viewer_key_alg: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                category_counts: intent.category_counts.clone(),
+                tags: intent.purged_tags,
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                ttl_secs: None,
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: Some(purged_count),
+            },
+        )?;
+
+        let _ = fs::remove_file(&intent_path);
+        let _ = sync_parent_dir(&intent_path);
+
+        Ok(PurgeReport {
+            tenant_id: tenant_id.to_string(),
+            purged_count,
+            category_counts: intent.category_counts,
+            receipt_seq: receipt.seq,
+            receipt_hash: receipt.event_hash,
+        })
+    }
+
+    /// Verify this store's audit ledger against its own signing public key.
+    #[allow(dead_code)]
+    pub fn audit_verify(&self) -> PiiAuditVerifyReport {
+        audit_verify(self.ledger.path(), &self.meta.signing_pks.ml_dsa_87_pk_b64)
+    }
+
+    fn deny_reveal(
+        &self,
+        now: u64,
+        req: &SignedRevealRequest,
+        viewer: Option<&ViewerRecord>,
+        err: PiiStoreError,
+    ) -> Result<RevealSessionResponse, PiiStoreError> {
+        let safe_tenant = sanitize_untrusted_field(&req.tenant_id);
+        let safe_conv = if pure_hex_or_prefixed_hmac_regex().is_match(&req.conversation_hmac) {
+            req.conversation_hmac.clone()
+        } else {
+            sanitize_untrusted_field(&req.conversation_hmac)
+        };
+        let safe_fp = if strict_fingerprint_regex().is_match(&req.viewer_fingerprint) {
+            Some(req.viewer_fingerprint.clone())
+        } else {
+            viewer.map(|v| v.viewer_fingerprint.clone())
+        };
+        let safe_tags: Vec<String> = req
+            .tags
+            .iter()
+            .filter(|t| is_valid_pii_tag(t))
+            .map(|t| canon(t))
+            .take(MAX_TAGS_PER_REVEAL)
+            .collect();
+        let safe_nonce = {
+            let n = req.nonce.trim();
+            let structured_cats: HashSet<String> = [
+                CAT_CPF, CAT_CNPJ, CAT_CNS, CAT_CEP, CAT_EMAIL, CAT_CARD,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let has_known_secret = scan_secrets(n)
+                .into_iter()
+                .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+            if strict_opaque_nonce_regex().is_match(n)
+                && detect_filtered(n, &structured_cats, &[], false).is_empty()
+                && !has_known_secret
+            {
+                Some(n.to_string())
+            } else {
+                None
+            }
+        };
+
+        // Best-effort forensic denial receipt (NEVER include `req.reason` or unvalidated PII!).
+        let _ = self.ledger.append_signed(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_REVEAL_DENIED.to_string(),
+                tenant_id: safe_tenant,
+                conversation_hmac: safe_conv,
+                policy_version: None,
+                viewer_automagik_sub: viewer.map(|v| v.automagik_sub.clone()),
+                viewer_automagik_id_fingerprint: safe_fp,
+                viewer_key_alg: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                category_counts: BTreeMap::new(),
+                tags: safe_tags,
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                ttl_secs: None,
+                expires_at: None,
+                request_nonce: safe_nonce,
+                denial_code: err.denial_code().map(str::to_string),
+                purged_count: None,
+            },
+        );
+        Err(err)
+    }
+
+    fn save_meta(&self) -> Result<(), PiiStoreError> {
+        write_json_private(&self.store_dir.join(META_FILE), &self.meta)
+    }
+
+    fn save_mappings(&mut self) -> Result<(), PiiStoreError> {
+        self.mappings.blind_set_mac_hex = compute_blind_set_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            &self.mappings.blind_conversations,
+        );
+        write_json_private(&self.store_dir.join(MAPPINGS_FILE), &self.mappings)
+    }
+
+    fn save_reviewers(&mut self) -> Result<(), PiiStoreError> {
+        self.reviewers.mac_hex = compute_reviewers_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            &self.reviewers.viewers,
+        );
+        write_json_private(&self.store_dir.join(REVIEWERS_FILE), &self.reviewers)
+    }
+
+    fn save_nonces(&mut self) -> Result<(), PiiStoreError> {
+        self.consumed_nonces.mac_hex = compute_nonces_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            &self.consumed_nonces.nonces,
+        );
+        write_json_private(&self.store_dir.join(NONCES_FILE), &self.consumed_nonces)
+    }
+}
+
+fn sanitize_untrusted_field(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !detect_pii_categories(trimmed).is_empty() {
+        "redacted_untrusted".to_string()
+    } else {
+        trimmed.chars().take(128).collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_mapping_entry(
+    tenant_keys: &TenantKeyMaterial,
+    tenant_id: &str,
+    conversation_hmac: &str,
+    tag: &str,
+    category: &str,
+    covered_categories: &[String],
+    blind: bool,
+    created_at_unix: u64,
+    expires_at_unix: u64,
+    value_mac_hex: String,
+    plaintext: &str,
+) -> Result<StoredMapping, PiiStoreError> {
+    let aad = mapping_entry_aad(
+        tenant_id,
+        conversation_hmac,
+        tag,
+        category,
+        expires_at_unix,
+        covered_categories,
+        blind,
+    );
+    let sealed_value = aead_seal(&tenant_keys.aes_key, &aad, plaintext.as_bytes())
+        .map_err(|e| PiiStoreError::Crypto(e.to_string()))?;
+    Ok(StoredMapping {
+        tenant_id: tenant_id.to_string(),
+        conversation_hmac: conversation_hmac.to_string(),
+        tag: tag.to_string(),
+        category: category.to_string(),
+        covered_categories: covered_categories.to_vec(),
+        blind,
+        created_at_unix,
+        expires_at_unix,
+        value_mac_hex,
+        sealed_value,
+    })
+}
+
+fn validate_conversation_hmac(conversation_hmac: &str) -> Result<(), PiiStoreError> {
+    if conversation_hmac.trim().is_empty()
+        || conversation_hmac.chars().any(char::is_control)
+        || conversation_hmac.chars().count() > 128
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "conversation_hmac must be 1..=128 non-control characters".into(),
+        ));
+    }
+    if !pure_hex_or_prefixed_hmac_regex().is_match(conversation_hmac)
+        && !detect_pii_categories(conversation_hmac).is_empty()
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "conversation_hmac must not contain raw PII".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_policy_version(pv: &str) -> Result<(), PiiStoreError> {
+    let trimmed = pv.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > 128
+    {
+        return Err(PiiStoreError::InvalidInput(
+            "policy_version must be 1..=128 non-control characters".into(),
+        ));
+    }
+    let has_secret = scan_secrets(trimmed)
+        .into_iter()
+        .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+    if !detect_pii_categories(trimmed).is_empty() || has_secret {
+        return Err(PiiStoreError::InvalidInput(
+            "policy_version must not contain raw PII or secrets".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_pii_free_nonce(nonce: &str) -> bool {
+    let structured_cats: HashSet<String> = [
+        CAT_CPF, CAT_CNPJ, CAT_CNS, CAT_CEP, CAT_EMAIL, CAT_CARD,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let has_secret = scan_secrets(nonce)
+        .into_iter()
+        .any(|d| matches!(d.confidence, Confidence::High | Confidence::Medium));
+    detect_filtered(nonce, &structured_cats, &[], false).is_empty() && !has_secret
+}
+
+struct MergedPiiSpan {
+    start: usize,
+    end: usize,
+    category: String,
+    covered_categories: Vec<String>,
+}
+
+fn pii_category_priority(label: &str) -> u8 {
+    match canonical_category(label) {
+        CAT_API_KEY => 10,
+        CAT_CPF | CAT_CNPJ | CAT_CNS => 9,
+        CAT_CEP | CAT_EMAIL | CAT_PIX | CAT_CUSTOM => 8,
+        CAT_CARD => 7,
+        CAT_PHONE => 6,
+        CAT_PERSON => 5,
+        _ => 3,
+    }
+}
+
+/// Merge overlapping PII detections into non-overlapping spans that ALWAYS cover the full union
+/// extent of overlapping matches (so e.g. `custom` + `email` partial overlap never leaves `@domain`
+/// in clear text) while preserving all overlapping sensitive categories in `covered_categories`
+/// so a narrow viewer ACL can never reveal data from a broader/sibling category.
+fn merge_overlapping_detections_for_pii_store(raw_dets: Vec<Detection>) -> Vec<MergedPiiSpan> {
+    let mut dets: Vec<Detection> = raw_dets.into_iter().filter(|d| d.start < d.end).collect();
+    if dets.is_empty() {
+        return Vec::new();
+    }
+    dets.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then((b.end - b.start).cmp(&(a.end - a.start)))
+            .then(pii_category_priority(&b.label).cmp(&pii_category_priority(&a.label)))
+    });
+
+    // Partition into connected overlapping clusters `[cluster_start..cluster_end]`.
+    let mut clusters: Vec<(usize, usize, Vec<Detection>)> = Vec::new();
+    for d in dets {
+        if let Some(last) = clusters.last_mut()
+            && d.start < last.1
+        {
+            if d.end > last.1 {
+                last.1 = d.end;
+            }
+            last.2.push(d);
+        } else {
+            clusters.push((d.start, d.end, vec![d]));
+        }
+    }
+
+    let mut out = Vec::with_capacity(clusters.len());
+    for (cluster_start, cluster_end, members) in clusters {
+        let full_span_winner = members
+            .iter()
+            .filter(|d| d.start == cluster_start && d.end == cluster_end)
+            .max_by_key(|d| (pii_category_priority(&d.label), d.end - d.start));
+
+        if let Some(winner) = full_span_winner {
+            let winner_cat = canonical_category(&winner.label).to_ascii_lowercase();
+            let winner_prio = pii_category_priority(&winner.label);
+            let mut covered: BTreeSet<String> = BTreeSet::new();
+            for m in &members {
+                let m_cat = canonical_category(&m.label).to_ascii_lowercase();
+                let exact_same_span_lower_prio = m.start == cluster_start
+                    && m.end == cluster_end
+                    && pii_category_priority(&m.label) < winner_prio;
+                if m_cat != winner_cat && !exact_same_span_lower_prio {
+                    covered.insert(m_cat);
+                }
+            }
+            out.push(MergedPiiSpan {
+                start: cluster_start,
+                end: cluster_end,
+                category: winner_cat,
+                covered_categories: covered.into_iter().collect(),
+            });
+        } else {
+            // Genuine partial overlap: merge full union `[cluster_start..cluster_end]` and require
+            // viewer ACL authorization for ALL distinct categories present in the cluster.
+            let primary = members
+                .iter()
+                .max_by_key(|d| (pii_category_priority(&d.label), d.end - d.start))
+                .expect("non-empty cluster");
+            let primary_cat = canonical_category(&primary.label).to_ascii_lowercase();
+            let mut covered: BTreeSet<String> = BTreeSet::new();
+            for m in &members {
+                let m_cat = canonical_category(&m.label).to_ascii_lowercase();
+                if m_cat != primary_cat {
+                    covered.insert(m_cat);
+                }
+            }
+            out.push(MergedPiiSpan {
+                start: cluster_start,
+                end: cluster_end,
+                category: primary_cat,
+                covered_categories: covered.into_iter().collect(),
+            });
+        }
+    }
+    out
+}
+
+fn verify_reveal_signature(
+    viewer: &ViewerRecord,
+    req: &SignedRevealRequest,
+) -> Result<(), PiiStoreError> {
+    match viewer.key_alg {
+        ViewerKeyAlg::Ed25519 => {
+            let pk_bytes = validate_viewer_public_key(ViewerKeyAlg::Ed25519, &viewer.public_key_b64)?;
+            let sig_bytes = B64
+                .decode(req.signature_b64.trim())
+                .map_err(|e| PiiStoreError::InvalidSignature(format!("ed25519 sig base64: {e}")))?;
+            if sig_bytes.len() != ED25519_SIG_LEN {
+                return Err(PiiStoreError::InvalidSignature(format!(
+                    "ed25519 signature must be {ED25519_SIG_LEN} bytes"
+                )));
+            }
+            let msg = ed25519_reveal_grant_message(req);
+            UnparsedPublicKey::new(&ED25519, &pk_bytes)
+                .verify(&msg, &sig_bytes)
+                .map_err(|_| PiiStoreError::InvalidSignature("ed25519 verification failed".into()))
+        }
+        ViewerKeyAlg::MlDsa87 => {
+            let payload = canonical_reveal_grant_bytes(req);
+            verify_ml_dsa_87(
+                &viewer.public_key_b64,
+                SigDomain::PiiRevealGrant,
+                &payload,
+                req.signature_b64.trim(),
+            )
+            .map_err(|e| PiiStoreError::InvalidSignature(e.to_string()))
+        }
+    }
+}
+
+fn read_json_required<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, PiiStoreError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        PiiStoreError::Io(format!(
+            "required store state file missing or unreadable {}: {e}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_str(&raw)
+        .map_err(|e| PiiStoreError::Format(format!("parse {}: {e}", path.display())))
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Adversarial Unit & Integration Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::signature::KeyPair;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store_dir(name: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "alex-dg-pii-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn gen_ed25519_viewer() -> (Ed25519KeyPair, String) {
+        let kp = Ed25519KeyPair::generate().expect("ed25519 keygen");
+        let pk_b64 = B64.encode(kp.public_key().as_ref());
+        (kp, pk_b64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_signed_ed25519_request(
+        kp: &Ed25519KeyPair,
+        viewer_fp: &str,
+        tenant_id: &str,
+        conv: &str,
+        tags: Vec<String>,
+        reason: &str,
+        ttl_secs: u64,
+        context_mode: &str,
+        nonce: &str,
+        issued_at_unix: u64,
+    ) -> SignedRevealRequest {
+        let mut req = SignedRevealRequest {
+            viewer_fingerprint: viewer_fp.to_string(),
+            tenant_id: tenant_id.to_string(),
+            conversation_hmac: conv.to_string(),
+            tags,
+            reason: reason.to_string(),
+            ttl_secs,
+            context_mode: context_mode.to_string(),
+            nonce: nonce.to_string(),
+            issued_at_unix,
+            signature_b64: String::new(),
+        };
+        sign_reveal_request_ed25519(kp, &mut req);
+        req
+    }
+
+    #[test]
+    fn roundtrip_scrub_reload_ed25519_reveal_and_audit_verify() {
+        let dir = temp_store_dir("ed25519-rt");
+        let key = random_bytes_32();
+        let now = 1_770_000_000u64;
+        let conv = "conv_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+
+        let mut store =
+            PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-alpha")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|reviewer-ops-01",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-alpha".into()],
+                vec![],
+                120,
+            )
+            .unwrap();
+        assert!(viewer.viewer_fingerprint.starts_with("aid1:"));
+        assert_eq!(viewer.viewer_fingerprint.len(), 5 + 32);
+
+        let guard: HashSet<String> = ["cpf", "email"].into_iter().map(String::from).collect();
+        let summary = store
+            .scrub_text_at(
+                now,
+                "tenant-alpha",
+                conv,
+                "Titular CPF 529.982.247-25 email ana.silva@example.org",
+                &guard,
+                &[],
+                false,
+                3600,
+                Some("v1.0"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(summary.tag_count, 2);
+        assert!(!summary.scrubbed_text.contains("529.982.247-25"));
+        assert!(!summary.scrubbed_text.contains("ana.silva@example.org"));
+
+        // Durable reload from disk with master key
+        drop(store);
+        let mut reopened = PiiStore::open_with_master_key(&dir, key).unwrap();
+
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-alpha",
+            conv,
+            summary.tags.clone(),
+            "Dispute ticket #4821 — verify customer billing identity",
+            60,
+            "operator_inspection",
+            "nonce_ed25519_roundtrip_0001",
+            now + 5,
+        );
+        let revealed = reopened.reveal_at(now + 10, &req).unwrap();
+        assert!(revealed.unmatched_tags.is_empty());
+        assert_eq!(revealed.spans.len(), 2);
+        let values: Vec<&str> = revealed.spans.iter().map(|s| s.value.as_str()).collect();
+        assert!(values.contains(&"529.982.247-25"));
+        assert!(values.contains(&"ana.silva@example.org"));
+
+        let report = reopened.audit_verify();
+        assert!(report.valid, "audit failed: {:?}", report.error);
+        assert_eq!(report.entries, 3);
+        assert_eq!(report.viewer_register_events, 1);
+        assert_eq!(report.scrub_events, 1);
+        assert_eq!(report.reveal_events, 1);
+        assert_eq!(report.pii_leak_findings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrip_ml_dsa_87_viewer_reveal_and_passphrase_kdf() {
+        let dir = temp_store_dir("mldsa-rt");
+        let now = 1_770_000_100u64;
+        let conv = "conv_deadbeef00112233445566778899aabb";
+        let passphrase = b"correct-sovereign-custody-passphrase";
+        let device_factor = [0x5Au8; 32];
+
+        let mut store = PiiStore::init_with_passphrase(
+            &dir,
+            passphrase,
+            Some(&device_factor),
+            Some("tenant-pqc"),
+        )
+        .unwrap();
+
+        let (viewer_pks, viewer_sks) = generate_pqc_signing_keypairs().unwrap();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|pqc-auditor-01",
+                ViewerKeyAlg::MlDsa87,
+                &viewer_pks.ml_dsa_87_pk_b64,
+                vec!["tenant-pqc".into()],
+                vec!["cpf".into()],
+                60,
+            )
+            .unwrap();
+
+        let put = store
+            .put_at(now, "tenant-pqc", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+
+        // Reload via passphrase + device factor (and verify wrong passphrase fails!)
+        drop(store);
+        assert!(PiiStore::open_with_passphrase(&dir, b"wrong-passphrase", Some(&device_factor)).is_err());
+        assert!(PiiStore::open_with_passphrase(&dir, passphrase, None).is_err());
+        let mut reopened =
+            PiiStore::open_with_passphrase(&dir, passphrase, Some(&device_factor)).unwrap();
+
+        let mut req = SignedRevealRequest {
+            viewer_fingerprint: viewer.viewer_fingerprint.clone(),
+            tenant_id: "tenant-pqc".into(),
+            conversation_hmac: conv.into(),
+            tags: vec![put.tag.clone()],
+            reason: "Regulator compliance inquiry #9921 verification".into(),
+            ttl_secs: 45,
+            context_mode: "operator_inspection".into(),
+            nonce: "nonce_mldsa87_roundtrip_0001".into(),
+            issued_at_unix: now,
+            signature_b64: String::new(),
+        };
+        sign_reveal_request_ml_dsa_87(&viewer_sks.ml_dsa_87_sk, &mut req).unwrap();
+
+        let resp = reopened.reveal_at(now + 2, &req).unwrap();
+        assert_eq!(resp.spans.len(), 1);
+        assert_eq!(resp.spans[0].value, "529.982.247-25");
+
+        let audit = reopened.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.reveal_events, 1);
+        assert_eq!(audit.pii_leak_findings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aad_tamper_cross_tenant_swap_fails_aead() {
+        let dir = temp_store_dir("aad-tenant");
+        let key = random_bytes_32();
+        let now = 1_770_000_200u64;
+        let conv = "conv_11112222333344445555666677778888";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        store.provision_tenant("tenant-b").unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into(), "tenant-b".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let put_a = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+        drop(store);
+
+        // Tamper on disk: transplant tenant-a's ciphertext into tenant-b (even rewriting metadata!)
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let mut db: MappingDatabase =
+            serde_json::from_str(&fs::read_to_string(&mappings_path).unwrap()).unwrap();
+        let mut stolen = db.tenants["tenant-a"][conv][&put_a.tag].clone();
+        stolen.tenant_id = "tenant-b".into();
+        db.tenants
+            .entry("tenant-b".into())
+            .or_default()
+            .entry(conv.into())
+            .or_default()
+            .insert(put_a.tag.clone(), stolen);
+        fs::write(&mappings_path, serde_json::to_vec_pretty(&db).unwrap()).unwrap();
+
+        let mut reopened = PiiStore::open_with_master_key(&dir, key).unwrap();
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-b",
+            conv,
+            vec![put_a.tag],
+            "Verify tampered cross-tenant transplant rejection",
+            60,
+            "operator_inspection",
+            "nonce_aad_tenant_swap_0001",
+            now,
+        );
+        let err = reopened.reveal_at(now, &req).unwrap_err();
+        assert!(matches!(err, PiiStoreError::Crypto(_)), "got {err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aad_tamper_cross_conversation_transplant_fails_aead() {
+        let dir = temp_store_dir("aad-conv");
+        let key = random_bytes_32();
+        let now = 1_770_000_300u64;
+        let conv_a = "conv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let conv_b = "conv_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let put = store
+            .put_at(now, "tenant-a", conv_a, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+        drop(store);
+
+        // Tamper on disk: transplant ciphertext from conv_a to conv_b under the SAME tenant key!
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let mut db: MappingDatabase =
+            serde_json::from_str(&fs::read_to_string(&mappings_path).unwrap()).unwrap();
+        let mut stolen = db.tenants["tenant-a"][conv_a][&put.tag].clone();
+        stolen.conversation_hmac = conv_b.into();
+        db.tenants
+            .get_mut("tenant-a")
+            .unwrap()
+            .entry(conv_b.into())
+            .or_default()
+            .insert(put.tag.clone(), stolen);
+        fs::write(&mappings_path, serde_json::to_vec_pretty(&db).unwrap()).unwrap();
+
+        let mut reopened = PiiStore::open_with_master_key(&dir, key).unwrap();
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_b,
+            vec![put.tag],
+            "Verify cross-conversation transplant rejection",
+            60,
+            "operator_inspection",
+            "nonce_aad_conv_swap_0001",
+            now,
+        );
+        let err = reopened.reveal_at(now, &req).unwrap_err();
+        assert!(matches!(err, PiiStoreError::Crypto(_)), "got {err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aad_tamper_tag_and_category_substitution_fails_aead() {
+        let dir = temp_store_dir("aad-tagcat");
+        let key = random_bytes_32();
+        let now = 1_770_000_400u64;
+        let conv = "conv_cccccccccccccccccccccccccccccccc";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|email-only",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec!["email".into()],
+                60,
+            )
+            .unwrap();
+        let put_cpf = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+        let put_email = store
+            .put_at(now, "tenant-a", conv, "email", "user@example.org", 3600)
+            .unwrap();
+        drop(store);
+
+        // Tamper 1: Relabel CPF entry's `category` to "email" to try bypassing category ACL.
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let mut db: MappingDatabase =
+            serde_json::from_str(&fs::read_to_string(&mappings_path).unwrap()).unwrap();
+        db.tenants
+            .get_mut("tenant-a")
+            .unwrap()
+            .get_mut(conv)
+            .unwrap()
+            .get_mut(&put_cpf.tag)
+            .unwrap()
+            .category = "email".into();
+        // Tamper 2: Swap sealed_value from CPF into email tag slot.
+        let cpf_box = db.tenants["tenant-a"][conv][&put_cpf.tag].sealed_value.clone();
+        db.tenants
+            .get_mut("tenant-a")
+            .unwrap()
+            .get_mut(conv)
+            .unwrap()
+            .get_mut(&put_email.tag)
+            .unwrap()
+            .sealed_value = cpf_box;
+        fs::write(&mappings_path, serde_json::to_vec_pretty(&db).unwrap()).unwrap();
+
+        let mut reopened = PiiStore::open_with_master_key(&dir, key).unwrap();
+
+        let req_cat = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_cpf.tag],
+            "Verify category substitution tamper fails AEAD",
+            60,
+            "operator_inspection",
+            "nonce_aad_cat_tamper_0001",
+            now,
+        );
+        assert!(matches!(
+            reopened.reveal_at(now, &req_cat).unwrap_err(),
+            PiiStoreError::Crypto(_)
+        ));
+
+        let req_tag = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag],
+            "Verify tag ciphertext swap tamper fails AEAD",
+            60,
+            "operator_inspection",
+            "nonce_aad_tag_tamper_0002",
+            now,
+        );
+        assert!(matches!(
+            reopened.reveal_at(now, &req_tag).unwrap_err(),
+            PiiStoreError::Crypto(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aad_tamper_on_disk_ttl_extension_fails_aead() {
+        let dir = temp_store_dir("aad-ttl");
+        let key = random_bytes_32();
+        let now = 1_770_000_500u64;
+        let conv = "conv_dddddddddddddddddddddddddddddddd";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let put = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 10)
+            .unwrap();
+        drop(store);
+
+        // Tamper on disk: extend `expires_at_unix` far into the future so expired entry looks live.
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let mut db: MappingDatabase =
+            serde_json::from_str(&fs::read_to_string(&mappings_path).unwrap()).unwrap();
+        db.tenants
+            .get_mut("tenant-a")
+            .unwrap()
+            .get_mut(conv)
+            .unwrap()
+            .get_mut(&put.tag)
+            .unwrap()
+            .expires_at_unix = now + 999_999;
+        fs::write(&mappings_path, serde_json::to_vec_pretty(&db).unwrap()).unwrap();
+
+        let mut reopened = PiiStore::open_with_master_key(&dir, key).unwrap();
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag],
+            "Verify on-disk TTL extension tamper fails AEAD",
+            60,
+            "operator_inspection",
+            "nonce_aad_ttl_tamper_0001",
+            now + 100,
+        );
+        let err = reopened.reveal_at(now + 100, &req).unwrap_err();
+        assert!(matches!(err, PiiStoreError::Crypto(_)), "got {err:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collision_safety_never_overwrites_incumbent_and_extends_deterministically() {
+        let dir = temp_store_dir("collision");
+        let key = random_bytes_32();
+        let now = 1_770_000_600u64;
+        let conv = "conv_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        // Compute the exact base tag that "529.982.247-25" will map to, and seed a live incumbent
+        // with a DIFFERENT normalized plaintext into that exact base slot.
+        let tenant_keys = store.unseal_tenant_keys("tenant-a").unwrap();
+        let target_norm = normalize("cpf", "529.982.247-25");
+        let (base_tag, _) = compute_base_tag_and_hex(&tenant_keys.pepper, "cpf", &target_norm);
+        let incumbent_val = "987.654.321-00";
+        let incumbent_mac =
+            compute_value_mac_hex(&tenant_keys.pepper, "cpf", &normalize("cpf", incumbent_val));
+        let incumbent_entry = seal_mapping_entry(
+            &tenant_keys,
+            "tenant-a",
+            conv,
+            &base_tag,
+            "cpf",
+            &[],
+            false,
+            now,
+            now + 3600,
+            incumbent_mac,
+            incumbent_val,
+        )
+        .unwrap();
+        store
+            .mappings
+            .tenants
+            .entry("tenant-a".into())
+            .or_default()
+            .entry(conv.into())
+            .or_default()
+            .insert(base_tag.clone(), incumbent_entry);
+        store.save_mappings().unwrap();
+
+        // Now scrub text containing "529.982.247-25" -> MUST collide against incumbent, NOT overwrite!
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "Cliente CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(scrub.collision_flags.len(), 1);
+        let flag = &scrub.collision_flags[0];
+        assert_eq!(flag.base_tag, base_tag);
+        assert_ne!(flag.resolved_tag, base_tag);
+        assert_eq!(flag.resolved_tag.len(), base_tag.len() + 2); // +2 hex chars
+
+        // Second put of the same CPF resolves deterministically to the same extended tag!
+        let repeat = store
+            .put_at(now, "tenant-a", conv, "cpf", "52998224725", 3600)
+            .unwrap();
+        assert_eq!(repeat.tag, flag.resolved_tag);
+        assert!(repeat.reused);
+
+        // Reveal BOTH base_tag and resolved_tag: incumbent intact, newcomer distinct!
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![base_tag.clone(), flag.resolved_tag.clone()],
+            "Collision safety verification for incumbent and extended tag",
+            60,
+            "operator_inspection",
+            "nonce_collision_verify_0001",
+            now,
+        );
+        let resp = store.reveal_at(now, &req).unwrap();
+        assert_eq!(resp.spans.len(), 2);
+        let by_tag: BTreeMap<String, String> = resp
+            .spans
+            .iter()
+            .map(|s| (s.tag.clone(), s.value.clone()))
+            .collect();
+        assert_eq!(by_tag[&base_tag], incumbent_val);
+        assert_eq!(by_tag[&flag.resolved_tag], "529.982.247-25");
+
+        // Verify ledger contains CollisionFlag and ZERO plaintext PII
+        let ledger_raw = fs::read_to_string(store.receipts_path()).unwrap();
+        assert!(ledger_raw.contains(&flag.resolved_tag));
+        assert!(!ledger_raw.contains("529.982.247-25"));
+        assert!(!ledger_raw.contains(incumbent_val));
+        assert!(store.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttl_expiry_returns_unmatched_and_purge_logs_signed_receipt() {
+        let dir = temp_store_dir("ttl-purge");
+        let key = random_bytes_32();
+        let now = 1_770_000_700u64;
+        let conv = "conv_ffffffffffffffffffffffffffffffff";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let put = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 30)
+            .unwrap();
+
+        // After TTL expiry (now + 30), reveal returns `unmatched` and ZERO spans!
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag.clone()],
+            "Verify expired mapping never returns stale value",
+            60,
+            "operator_inspection",
+            "nonce_expired_lookup_0001",
+            now + 30,
+        );
+        let resp = store.reveal_at(now + 30, &req).unwrap();
+        assert!(resp.spans.is_empty());
+        assert_eq!(resp.unmatched_tags, vec![put.tag.clone()]);
+
+        // Purge expired reclaims the entry and logs a signed `pii.purge` receipt
+        let purge = store.purge_expired_at(now + 30, "tenant-a").unwrap();
+        assert_eq!(purge.purged_count, 1);
+        assert_eq!(purge.category_counts.get("cpf"), Some(&1));
+
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit failed: {:?}", audit.error);
+        assert_eq!(audit.purge_events, 1);
+        assert_eq!(audit.reveal_events, 1);
+        assert_eq!(audit.pii_leak_findings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorization_and_anti_replay_negative_checks() {
+        let dir = temp_store_dir("authz-neg");
+        let key = random_bytes_32();
+        let now = 1_770_000_800u64;
+        let conv = "conv_1234567890abcdef1234567890abcdef";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        store.provision_tenant("tenant-b").unwrap();
+
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let (wrong_kp, _) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|scoped-viewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec!["email".into()],
+                90,
+            )
+            .unwrap();
+
+        let put_cpf = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+        let put_email = store
+            .put_at(now, "tenant-a", conv, "email", "alice@example.org", 3600)
+            .unwrap();
+
+        // 1. Wrong viewer signature rejected -> writes `pii.reveal_denied`
+        let bad_sig = make_signed_ed25519_request(
+            &wrong_kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Valid audit reason for wrong signature check",
+            60,
+            "operator_inspection",
+            "nonce_neg_bad_sig_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &bad_sig).unwrap_err(),
+            PiiStoreError::InvalidSignature(_)
+        ));
+
+        // 2. Valid request succeeds once; replay of SAME nonce rejected with ReplayDetected!
+        let valid_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Valid audit reason for replay test case",
+            60,
+            "operator_inspection",
+            "nonce_neg_replay_0002",
+            now,
+        );
+        assert!(store.reveal_at(now, &valid_req).is_ok());
+        assert!(matches!(
+            store.reveal_at(now, &valid_req).unwrap_err(),
+            PiiStoreError::ReplayDetected
+        ));
+
+        // 3. Expired (>60s past) and future (>60s ahead) timestamps rejected
+        let past_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Valid audit reason for clock skew past",
+            60,
+            "operator_inspection",
+            "nonce_neg_past_0003",
+            now - 61,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &past_req).unwrap_err(),
+            PiiStoreError::ExpiredOrFutureRequest { .. }
+        ));
+        let future_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Valid audit reason for clock skew future",
+            60,
+            "operator_inspection",
+            "nonce_neg_future_0004",
+            now + 61,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &future_req).unwrap_err(),
+            PiiStoreError::ExpiredOrFutureRequest { .. }
+        ));
+
+        // 4. Unauthorized tenant rejected
+        let bad_tenant = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-b",
+            conv,
+            vec![put_email.tag.clone()],
+            "Valid audit reason for unauthorized tenant",
+            60,
+            "operator_inspection",
+            "nonce_neg_tenant_0005",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &bad_tenant).unwrap_err(),
+            PiiStoreError::TenantForbidden { .. }
+        ));
+
+        // 5. Unauthorized category rejected (viewer only allowed `email`, requests `cpf`)
+        let bad_cat = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_cpf.tag.clone()],
+            "Valid audit reason for unauthorized category",
+            60,
+            "operator_inspection",
+            "nonce_neg_cat_0006",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &bad_cat).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        // 6. Wildcard tags ("*" and "[PII_*]") rejected
+        for wc in ["*", "[PII_*]", "[PII_CPF_*]"] {
+            let wc_req = make_signed_ed25519_request(
+                &kp,
+                &viewer.viewer_fingerprint,
+                "tenant-a",
+                conv,
+                vec![wc.to_string()],
+                "Valid audit reason for wildcard rejection",
+                60,
+                "operator_inspection",
+                "nonce_neg_wildcard_0007",
+                now,
+            );
+            assert!(matches!(
+                store.reveal_at(now, &wc_req).unwrap_err(),
+                PiiStoreError::InvalidTagScope(_)
+            ));
+        }
+
+        // 7. Empty / too-short reason rejected; reason containing raw CPF or email rejected (PiiInReason)!
+        let short_reason = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "short",
+            60,
+            "operator_inspection",
+            "nonce_neg_short_0008",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &short_reason).unwrap_err(),
+            PiiStoreError::InvalidReason(_)
+        ));
+        let pii_cpf_reason = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Checking CPF 529.982.247-25 for customer dispute",
+            60,
+            "operator_inspection",
+            "nonce_neg_piicpf_0009",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &pii_cpf_reason).unwrap_err(),
+            PiiStoreError::PiiInReason { .. }
+        ));
+        let pii_email_reason = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put_email.tag.clone()],
+            "Checking email alice@example.org for dispute",
+            60,
+            "operator_inspection",
+            "nonce_neg_piiemail_0010",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &pii_email_reason).unwrap_err(),
+            PiiStoreError::PiiInReason { .. }
+        ));
+
+        // 8. TTL > viewer max_ttl (90) and TTL > platform hard cap (300) rejected
+        for bad_ttl in [0, 91, 301] {
+            let ttl_req = make_signed_ed25519_request(
+                &kp,
+                &viewer.viewer_fingerprint,
+                "tenant-a",
+                conv,
+                vec![put_email.tag.clone()],
+                "Valid audit reason for TTL ceiling check",
+                bad_ttl,
+                "operator_inspection",
+                "nonce_neg_ttl_0011",
+                now,
+            );
+            assert!(matches!(
+                store.reveal_at(now, &ttl_req).unwrap_err(),
+                PiiStoreError::InvalidTtl(_)
+            ));
+        }
+
+        // Verify ALL denial receipts form a valid chain with ZERO leaked PII (even from PiiInReason attempts!)
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit failed: {:?}", audit.error);
+        assert!(audit.denied_events >= 10);
+        assert_eq!(audit.pii_leak_findings, 0);
+        let raw_ledger = fs::read_to_string(store.receipts_path()).unwrap();
+        assert!(!raw_ledger.contains("529.982.247-25"));
+        assert!(!raw_ledger.contains("alice@example.org"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blind_calibration_hard_veto_blocks_both_context_mode_and_blind_conversation() {
+        let dir = temp_store_dir("blind-veto");
+        let key = random_bytes_32();
+        let now = 1_770_000_900u64;
+        let conv_normal = "conv_00001111222233334444555566667777";
+        let conv_blind = "conv_88889999aaaabbbbccccddddeeeeffff";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|senior-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let normal_scrub = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv_normal,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let blind_scrub = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv_blind,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                true,
+            )
+            .unwrap();
+
+        // 1. context_mode == "blind_calibration" hard-refused even on normal conversation
+        let req1 = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_normal,
+            normal_scrub.tags.clone(),
+            "Attempt reveal inside blind calibration queue",
+            60,
+            "blind_calibration",
+            "nonce_blind_mode_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req1).unwrap_err(),
+            PiiStoreError::BlindCalibrationForbidden
+        ));
+
+        // 2. Conversation marked blind=true at scrub time hard-refused even with normal context_mode
+        let req2 = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_blind,
+            blind_scrub.tags.clone(),
+            "Attempt reveal on conversation marked blind at scrub",
+            60,
+            "operator_inspection",
+            "nonce_blind_conv_0002",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req2).unwrap_err(),
+            PiiStoreError::BlindCalibrationForbidden
+        ));
+
+        // 3. Conversation retroactively marked blind via `mark_conversation_blind` is also hard-refused
+        store.mark_conversation_blind("tenant-a", conv_normal).unwrap();
+        assert_eq!(store.store_dir(), dir.as_path());
+        let req3 = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_normal,
+            normal_scrub.tags,
+            "Attempt reveal after conversation marked blind",
+            60,
+            "operator_inspection",
+            "nonce_blind_retro_0003",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req3).unwrap_err(),
+            PiiStoreError::BlindCalibrationForbidden
+        ));
+
+        assert!(store.audit_verify().valid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_audit_before_decrypt_aborts_when_ledger_unwritable_or_corrupt() {
+        let dir = temp_store_dir("fail-closed-audit");
+        let key = random_bytes_32();
+        let now = 1_770_001_000u64;
+        let conv = "conv_abababababababababababababababab";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let put = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+
+        // Case 1: Replace `pii_receipts.jsonl` with a directory -> unwritable even as root!
+        let receipts_path = store.receipts_path().to_path_buf();
+        let saved_receipts = fs::read_to_string(&receipts_path).unwrap();
+        let _ = fs::remove_file(&receipts_path);
+        fs::create_dir(&receipts_path).unwrap();
+
+        let req1 = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag.clone()],
+            "Valid signed request must fail closed when ledger unwritable",
+            60,
+            "operator_inspection",
+            "nonce_unwritable_ledger_0001",
+            now,
+        );
+        let err1 = store.reveal_at(now, &req1).unwrap_err();
+        assert!(
+            matches!(err1, PiiStoreError::AuditWriteFailed(_)),
+            "expected AuditWriteFailed, got {err1:?}"
+        );
+
+        // Case 2: Existing ledger chain is corrupted -> MUST also fail closed before decrypt!
+        fs::remove_dir(&receipts_path).unwrap();
+        fs::write(&receipts_path, "{\"corrupted\":true}\n").unwrap();
+
+        let req2 = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag],
+            "Valid signed request must fail closed on corrupt ledger",
+            60,
+            "operator_inspection",
+            "nonce_corrupt_ledger_0002",
+            now,
+        );
+        let err2 = store.reveal_at(now, &req2).unwrap_err();
+        assert!(
+            matches!(err2, PiiStoreError::AuditWriteFailed(_)),
+            "expected AuditWriteFailed on corrupt chain, got {err2:?}"
+        );
+
+        // Case 3 (Unix non-root): Read-only (0o400) valid ledger file MUST fail closed before decrypt!
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&receipts_path, &saved_receipts).unwrap();
+            let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+            let scrub = store
+                .scrub_text_at(
+                    now,
+                    "tenant-a",
+                    conv,
+                    "CPF 529.982.247-25",
+                    &guard,
+                    &[],
+                    false,
+                    3600,
+                    None,
+                    false,
+                )
+                .unwrap();
+            fs::set_permissions(&receipts_path, fs::Permissions::from_mode(0o400)).unwrap();
+            let req3 = make_signed_ed25519_request(
+                &kp,
+                &viewer.viewer_fingerprint,
+                "tenant-a",
+                conv,
+                scrub.tags,
+                "Valid signed request must fail closed on read-only ledger",
+                60,
+                "operator_inspection",
+                "nonce_readonly_ledger_0003",
+                now,
+            );
+            let err3 = store.reveal_at(now, &req3).unwrap_err();
+            let _ = fs::set_permissions(&receipts_path, fs::Permissions::from_mode(0o600));
+            assert!(
+                matches!(err3, PiiStoreError::AuditWriteFailed(_)),
+                "expected AuditWriteFailed on read-only ledger, got {err3:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_tamper_bit_flip_reorder_and_genesis_truncation_detected() {
+        let dir = temp_store_dir("ledger-tamper");
+        let key = random_bytes_32();
+        let now = 1_770_001_100u64;
+        let conv = "conv_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|auditor",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            scrub.tags.clone(),
+            "Ledger tamper detection baseline reveal reason",
+            60,
+            "operator_inspection",
+            "nonce_tamper_baseline_0001",
+            now,
+        );
+        store.reveal_at(now, &req).unwrap();
+
+        let pk = store.signing_pks().ml_dsa_87_pk_b64.clone();
+        let original = fs::read_to_string(store.receipts_path()).unwrap();
+        let lines: Vec<&str> = original.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(audit_verify(store.receipts_path(), &pk).valid);
+
+        // 1. Flip 1 char inside `reason`
+        let flipped_path = dir.join("tampered_flip.jsonl");
+        let flipped = original.replace("baseline", "baselinE");
+        assert_ne!(flipped, original);
+        fs::write(&flipped_path, flipped).unwrap();
+        let rep1 = audit_verify(&flipped_path, &pk);
+        assert!(!rep1.valid);
+
+        // 2. Flip 1 char inside `tags`
+        let tag_to_flip = &scrub.tags[0];
+        let mut flipped_tag = tag_to_flip.clone();
+        let bytes = unsafe { flipped_tag.as_bytes_mut() };
+        let idx = bytes.len() - 2; // last hex char before ']'
+        bytes[idx] = if bytes[idx] == b'A' { b'B' } else { b'A' };
+        let flipped_tag_path = dir.join("tampered_tag.jsonl");
+        fs::write(&flipped_tag_path, original.replacen(tag_to_flip, &flipped_tag, 1)).unwrap();
+        let rep_tag = audit_verify(&flipped_tag_path, &pk);
+        assert!(!rep_tag.valid);
+
+        // 3. Reorder the 2 receipts
+        let reordered_path = dir.join("tampered_reorder.jsonl");
+        fs::write(&reordered_path, format!("{}\n{}\n", lines[1], lines[0])).unwrap();
+        let rep2 = audit_verify(&reordered_path, &pk);
+        assert!(!rep2.valid);
+
+        // 4. Truncate genesis (keep only line 2)
+        let truncated_path = dir.join("tampered_truncate.jsonl");
+        fs::write(&truncated_path, format!("{}\n", lines[1])).unwrap();
+        let rep3 = audit_verify(&truncated_path, &pk);
+        assert!(!rep3.valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_verify_flags_raw_pii_canary_even_on_validly_signed_receipt() {
+        let dir = temp_store_dir("canary-signed-pii");
+        let key = random_bytes_32();
+        let now = 1_770_001_150u64;
+        let conv = "conv_13579bdf13579bdf13579bdf13579bdf";
+
+        let store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        // 1. Pre-write defense refuses to append raw PII in a receipt via normal append_signed
+        let prewrite_err = store
+            .ledger
+            .append_signed(
+                &store.meta.signing_pks,
+                &store.signing_sk,
+                ReceiptDraft {
+                    ts: now,
+                    event_type: EVENT_REVEAL.to_string(),
+                    tenant_id: "tenant-a".to_string(),
+                    conversation_hmac: conv.to_string(),
+                    policy_version: None,
+                    viewer_automagik_sub: Some("automagik|canary-test".to_string()),
+                    viewer_automagik_id_fingerprint: Some(
+                        "aid1:0123456789abcdef0123456789abcdef".to_string(),
+                    ),
+                    viewer_key_alg: None,
+                    allowed_tenants: Vec::new(),
+                    allowed_categories: Vec::new(),
+                    category_counts: BTreeMap::new(),
+                    tags: Vec::new(),
+                    unmatched_tags: Vec::new(),
+                    collision_flags: Vec::new(),
+                    reason: Some("Leaked CPF 529.982.247-25 in signed receipt".to_string()),
+                    ttl_secs: Some(60),
+                    expires_at: Some(now + 60),
+                    request_nonce: Some("nonce_canary_test_0001".to_string()),
+                    denial_code: None,
+                    purged_count: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(prewrite_err, PiiStoreError::InvalidInput(_)));
+
+        // 2. Even if an attacker possessing the signing key writes a validly signed receipt with
+        //    raw PII directly to disk, `audit_verify` MUST catch it via the canary scan!
+        let reason = "Leaked CPF 529.982.247-25 in signed receipt";
+        let canonical = canonical_pii_receipt_bytes(
+            1,
+            now,
+            EVENT_REVEAL,
+            "tenant-a",
+            conv,
+            None,
+            Some("automagik|canary-test"),
+            Some("aid1:0123456789abcdef0123456789abcdef"),
+            None,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &[],
+            Some(reason),
+            Some(60),
+            Some(now + 60),
+            Some("nonce_canary_test_0001"),
+            None,
+            None,
+            GENESIS_HASH,
+        );
+        let event_hash = sha3_512_hex(&canonical);
+        let sig = sign_ml_dsa_87(
+            &store.signing_sk.ml_dsa_87_sk,
+            SigDomain::PiiReceipt,
+            event_hash.as_bytes(),
+        )
+        .unwrap();
+        let forged = PiiReceiptRecord {
+            seq: 1,
+            ts: now,
+            event_type: EVENT_REVEAL.to_string(),
+            tenant_id: "tenant-a".to_string(),
+            conversation_hmac: conv.to_string(),
+            policy_version: None,
+            viewer_automagik_sub: Some("automagik|canary-test".to_string()),
+            viewer_automagik_id_fingerprint: Some(
+                "aid1:0123456789abcdef0123456789abcdef".to_string(),
+            ),
+            viewer_key_alg: None,
+            allowed_tenants: Vec::new(),
+            allowed_categories: Vec::new(),
+            category_counts: BTreeMap::new(),
+            tags: Vec::new(),
+            unmatched_tags: Vec::new(),
+            collision_flags: Vec::new(),
+            reason: Some(reason.to_string()),
+            ttl_secs: Some(60),
+            expires_at: Some(now + 60),
+            request_nonce: Some("nonce_canary_test_0001".to_string()),
+            denial_code: None,
+            purged_count: None,
+            prev_hash: GENESIS_HASH.to_string(),
+            event_hash: event_hash.clone(),
+            ml_dsa_87_sig_b64: sig,
+        };
+        append_private_line(store.receipts_path(), &forged).unwrap();
+        let forged_head = sign_ledger_head(&store.signing_sk, 1, &event_hash).unwrap();
+        write_json_private(&dir.join(HEAD_FILE), &forged_head).unwrap();
+
+        let report = store.audit_verify();
+        assert!(!report.valid);
+        assert!(report.pii_leak_findings >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reason_length_counts_unicode_characters_consistently() {
+        let dir = temp_store_dir("reason-unicode-chars");
+        let key = random_bytes_32();
+        let now = 1_770_002_000u64;
+        let conv = "conv_a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|unicode-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let sum = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // 121 'é' characters = 242 UTF-8 bytes (>240 bytes) but 121 Unicode chars (<=240 chars): MUST PASS.
+        let reason_121_unicode: String = "é".repeat(121);
+        assert_eq!(reason_121_unicode.chars().count(), 121);
+        assert!(reason_121_unicode.len() > MAX_REASON_LEN);
+        let req_ok = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags.clone(),
+            &reason_121_unicode,
+            60,
+            "operator_inspection",
+            "nonce_unicode_ok_0001",
+            now,
+        );
+        let resp = store.reveal_at(now, &req_ok).unwrap();
+        assert_eq!(resp.spans.len(), 1);
+
+        // 241 'é' characters (>240 Unicode chars): MUST FAIL.
+        let reason_241_unicode: String = "é".repeat(241);
+        let req_too_long = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags,
+            &reason_241_unicode,
+            60,
+            "operator_inspection",
+            "nonce_unicode_bad_0002",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_too_long).unwrap_err(),
+            PiiStoreError::InvalidReason(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_rejects_raw_pii_in_policy_version_before_writing_disk() {
+        let dir = temp_store_dir("policy-ver-pii");
+        let key = random_bytes_32();
+        let now = 1_770_002_100u64;
+        let conv = "conv_b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+
+        let err = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                Some("leaked.user@example.org"),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PiiStoreError::InvalidInput(_)));
+        // Neither mappings nor receipts should have been mutated.
+        assert!(store.mappings.tenants.is_empty());
+        assert!(!store.receipts_path().exists());
+        assert!(store.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_nonces_file_fails_closed_on_reopen_and_cross_handle_replay_blocked() {
+        let dir = temp_store_dir("nonces-lock-failclosed");
+        let key = random_bytes_32();
+        let now = 1_770_002_200u64;
+        let conv = "conv_c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+
+        let mut store1 =
+            PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store1
+            .register_viewer_at(
+                now,
+                "automagik|concurrent-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let sum = store1
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // Open a SECOND handle BEFORE store1 consumes the nonce (simulates concurrent process race).
+        let mut store2 = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags,
+            "Concurrent replay race test #2200",
+            60,
+            "operator_inspection",
+            "nonce_concurrent_race_0001",
+            now,
+        );
+
+        let resp1 = store1.reveal_at(now, &req).unwrap();
+        assert_eq!(resp1.spans.len(), 1);
+
+        // store2 MUST reload nonces under store.lock and reject the replay!
+        let err2 = store2.reveal_at(now, &req).unwrap_err();
+        assert_eq!(err2, PiiStoreError::ReplayDetected);
+        assert!(store1.audit_verify().valid);
+
+        // Deleting nonces.json MUST fail closed on reopen!
+        fs::remove_file(dir.join(NONCES_FILE)).unwrap();
+        let reopen_err = PiiStore::open_with_master_key(&dir, key).err().unwrap();
+        assert!(matches!(reopen_err, PiiStoreError::Io(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_pii_detections_cover_full_extent_and_enforce_all_categories() {
+        let dir = temp_store_dir("overlap-coverage");
+        let key = random_bytes_32();
+        let now = 1_770_002_300u64;
+        let conv = "conv_d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["email"].into_iter().map(String::from).collect();
+        let custom = vec!["ola cli.user".to_string()];
+
+        let sum = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "Mensagem: ola cli.user@example.org fim",
+                &guard,
+                &custom,
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum.tag_count, 1);
+        assert!(
+            !sum.scrubbed_text.contains("@example.org"),
+            "partial overlap leaked clear text: {}",
+            sum.scrubbed_text
+        );
+        assert!(
+            !sum.scrubbed_text.contains("cli.user"),
+            "partial overlap leaked clear text: {}",
+            sum.scrubbed_text
+        );
+
+        // Viewer with ONLY `custom` ACL MUST be denied (email is covered in the merged span).
+        let (kp_custom, pk_custom) = gen_ed25519_viewer();
+        let v_custom = store
+            .register_viewer_at(
+                now,
+                "automagik|custom-only",
+                ViewerKeyAlg::Ed25519,
+                &pk_custom,
+                vec!["tenant-a".into()],
+                vec!["custom".into()],
+                60,
+            )
+            .unwrap();
+        let req_custom = make_signed_ed25519_request(
+            &kp_custom,
+            &v_custom.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags.clone(),
+            "Overlap ACL check custom only #1",
+            60,
+            "operator_inspection",
+            "nonce_overlap_custom_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_custom).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        // Viewer with ONLY `email` ACL MUST ALSO be denied (`custom` is covered too).
+        let (kp_email, pk_email) = gen_ed25519_viewer();
+        let v_email = store
+            .register_viewer_at(
+                now,
+                "automagik|email-only",
+                ViewerKeyAlg::Ed25519,
+                &pk_email,
+                vec!["tenant-a".into()],
+                vec!["email".into()],
+                60,
+            )
+            .unwrap();
+        let req_email = make_signed_ed25519_request(
+            &kp_email,
+            &v_email.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags.clone(),
+            "Overlap ACL check email only #2",
+            60,
+            "operator_inspection",
+            "nonce_overlap_email_0002",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_email).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        // Viewer with BOTH `custom` + `email` ACL succeeds and decrypts full merged span.
+        let (kp_both, pk_both) = gen_ed25519_viewer();
+        let v_both = store
+            .register_viewer_at(
+                now,
+                "automagik|both-cats",
+                ViewerKeyAlg::Ed25519,
+                &pk_both,
+                vec!["tenant-a".into()],
+                vec!["custom".into(), "email".into()],
+                60,
+            )
+            .unwrap();
+        let req_both = make_signed_ed25519_request(
+            &kp_both,
+            &v_both.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags.clone(),
+            "Overlap ACL check both allowed #3",
+            60,
+            "operator_inspection",
+            "nonce_overlap_both_0003",
+            now,
+        );
+        let resp = store.reveal_at(now, &req_both).unwrap();
+        assert_eq!(resp.spans[0].value, "ola cli.user@example.org");
+
+        // Stripping `covered_categories` on disk MUST fail AEAD authentication!
+        let mpath = dir.join(MAPPINGS_FILE);
+        let mut db: MappingDatabase =
+            serde_json::from_str(&fs::read_to_string(&mpath).unwrap()).unwrap();
+        let entry = db
+            .tenants
+            .get_mut("tenant-a")
+            .unwrap()
+            .get_mut(conv)
+            .unwrap()
+            .get_mut(&sum.tags[0])
+            .unwrap();
+        assert!(!entry.covered_categories.is_empty());
+        entry.covered_categories.clear();
+        fs::write(&mpath, serde_json::to_vec_pretty(&db).unwrap()).unwrap();
+
+        let req_tamper = make_signed_ed25519_request(
+            &kp_both,
+            &v_both.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags,
+            "Verify covered_categories AAD tamper #4",
+            60,
+            "operator_inspection",
+            "nonce_overlap_tamper_0004",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_tamper).unwrap_err(),
+            PiiStoreError::Crypto(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_rechecks_mapping_expiry_after_audit_wait() {
+        let dir = temp_store_dir("post-audit-expiry");
+        let key = random_bytes_32();
+        let t_scrub = 1_770_002_400u64;
+        let conv = "conv_e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                t_scrub,
+                "automagik|clock-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        // Mapping TTL = 10s -> expires at t_scrub + 10.
+        let sum = store
+            .scrub_text_at(
+                t_scrub,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                10,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // First clock tick is t_scrub + 9 (1s left); second tick (after fsync) is t_scrub + 11 (expired!).
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags,
+            "Clock skew boundary expiry check #2400",
+            60,
+            "operator_inspection",
+            "nonce_clock_expiry_0001",
+            t_scrub + 9,
+        );
+        let mut ticks = [t_scrub + 9, t_scrub + 11].into_iter();
+        let err = store
+            .reveal_with_clock(|| ticks.next().unwrap_or(t_scrub + 11), &req)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PiiStoreError::MappingExpiredBeforeDecrypt { .. }
+        ));
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.denied_events, 1);
+        assert_eq!(audit.aborted_reveal_events, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_purge_preserves_mappings_for_exact_retry_and_detects_truncation_and_newline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_dir("purge-recover-and-tail");
+        let key = random_bytes_32();
+        let now = 1_770_002_500u64;
+        let conv = "conv_f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["cpf", "email"].into_iter().map(String::from).collect();
+        store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25 email retry@example.org",
+                &guard,
+                &[],
+                false,
+                30,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // 1. Force a permission-independent ledger failure by moving pii_receipts.jsonl aside and
+        //    placing a directory at its path -> purge MUST fail and persist `purge.intent.json`!
+        let rpath = store.receipts_path().to_path_buf();
+        let rpath_bak = dir.join("pii_receipts.jsonl.bak");
+        fs::rename(&rpath, &rpath_bak).unwrap();
+        fs::create_dir(&rpath).unwrap();
+        let purge_err = store.purge_expired_at(now + 60, "tenant-a").unwrap_err();
+        assert!(matches!(purge_err, PiiStoreError::AuditWriteFailed(_)));
+        assert!(dir.join(PURGE_INTENT_FILE).exists());
+
+        // Restore original ledger -> retry MUST resume the intent and record exact original 2 deletions!
+        fs::remove_dir(&rpath).unwrap();
+        fs::rename(&rpath_bak, &rpath).unwrap();
+        let report = store.purge_expired_at(now + 60, "tenant-a").unwrap();
+        assert_eq!(report.purged_count, 2);
+        assert!(!dir.join(PURGE_INTENT_FILE).exists());
+
+        // 2. Tail truncation detection: remove last line from pii_receipts.jsonl -> audit_verify FAILS!
+        let full_ledger = fs::read_to_string(&rpath).unwrap();
+        let lines: Vec<&str> = full_ledger.lines().collect();
+        assert_eq!(lines.len(), 2);
+        fs::write(&rpath, format!("{}\n", lines[0])).unwrap();
+        let trunc_report = store.audit_verify();
+        assert!(!trunc_report.valid);
+        assert!(
+            trunc_report
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("truncated")
+        );
+
+        // 3. Missing trailing newline on final row -> next append MUST fail closed!
+        fs::write(&rpath, full_ledger.trim_end_matches('\n')).unwrap();
+        let nl_err = store.purge_expired_at(now + 120, "tenant-a").unwrap_err();
+        assert!(matches!(nl_err, PiiStoreError::AuditWriteFailed(_)));
+        // Clean up the pending purge intent created for now+120 before restoring full ledger
+        let _ = fs::remove_file(dir.join(PURGE_INTENT_FILE));
+
+        // Restore full ledger with newline -> valid again, and out-of-band expected_head works.
+        fs::write(&rpath, &full_ledger).unwrap();
+        let ok_rep = store.audit_verify();
+        assert!(ok_rep.valid && ok_rep.head_anchor_verified);
+        let bad_oob = audit_verify_with_expected_head(
+            &rpath,
+            &store.meta.signing_pks.ml_dsa_87_pk_b64,
+            Some((99, &ok_rep.head_hash)),
+        );
+        assert!(!bad_oob.valid);
+
+        // 4. Existing external key directory preserves its permissions (0755 -> stays 0755),
+        //    AND attempting to generate over an existing key file MUST fail without overwriting it.
+        let shared_dir = temp_store_dir("shared-key-dir");
+        fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let ext_key = shared_dir.join("master.key");
+        let first_key = generate_and_write_master_key_file(&ext_key).unwrap();
+        let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
+        let key_mode = fs::metadata(&ext_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o755, "existing external dir mode must be preserved");
+        assert_eq!(key_mode, 0o600, "master key file itself must be 0600");
+        let overwrite_err = generate_and_write_master_key_file(&ext_key).err().unwrap();
+        assert!(matches!(overwrite_err, PiiStoreError::Io(_)));
+        assert_eq!(*read_master_key_file(&ext_key).unwrap(), *first_key);
+
+        let _ = fs::remove_dir_all(&shared_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_head_fails_append_and_pending_head_recovers_interrupted_commit() {
+        let dir = temp_store_dir("pending-head-recovery");
+        let key = random_bytes_32();
+        let now = 1_770_002_600u64;
+        let conv = "conv_11112222333344445555666677778888";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let head_path = dir.join(HEAD_FILE);
+        let pending_path = dir.join(HEAD_PENDING_FILE);
+
+        // Save genesis head anchor before first scrub
+        let genesis_head_raw = fs::read_to_string(&head_path).unwrap();
+
+        let sum1 = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum1.receipt_seq, 1);
+        assert!(!pending_path.exists());
+        let seq1_head_raw = fs::read_to_string(&head_path).unwrap();
+
+        // 1. Missing ledger.head.json on initialized store MUST fail closed on append!
+        fs::remove_file(&head_path).unwrap();
+        let miss_err = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(miss_err, PiiStoreError::AuditWriteFailed(_)));
+
+        // 2. Simulate crash between receipt #1 fsync and head promotion:
+        //    ledger.head.json still has genesis (seq=0), ledger.head.pending.json has seq=1.
+        fs::write(&head_path, &genesis_head_raw).unwrap();
+        fs::write(&pending_path, &seq1_head_raw).unwrap();
+        assert!(store.audit_verify().valid);
+
+        // Next scrub MUST recover pending head -> promote to seq=1 -> append seq=2 cleanly!
+        let sum2 = store
+            .scrub_text_at(
+                now + 2,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum2.receipt_seq, 2);
+        assert!(!pending_path.exists());
+        let final_audit = store.audit_verify();
+        assert!(final_audit.valid && final_audit.entries == 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subspan_category_retained_and_incumbent_plaintext_preserved_on_category_expansion() {
+        let dir = temp_store_dir("subspan-and-incumbent-case");
+        let key = random_bytes_32();
+        let now = 1_770_002_700u64;
+        let conv = "conv_99998888777766665555444433332222";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp_email, pk_email) = gen_ed25519_viewer();
+        let v_email = store
+            .register_viewer_at(
+                now,
+                "automagik|email-only-sub",
+                ViewerKeyAlg::Ed25519,
+                &pk_email,
+                vec!["tenant-a".into()],
+                vec!["email".into()],
+                60,
+            )
+            .unwrap();
+        let (kp_all, pk_all) = gen_ed25519_viewer();
+        let v_all = store
+            .register_viewer_at(
+                now,
+                "automagik|all-cats-sub",
+                ViewerKeyAlg::Ed25519,
+                &pk_all,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        // 1. Email containing a Brazilian phone number in its local part:
+        //    email-only viewer MUST be denied because phone sub-span is covered!
+        let guard_ep: HashSet<String> = ["email", "phone"].into_iter().map(String::from).collect();
+        let sum_ep = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "Contato 11987654321@example.org",
+                &guard_ep,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum_ep.tag_count, 1);
+        let req_email_denied = make_signed_ed25519_request(
+            &kp_email,
+            &v_email.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_ep.tags.clone(),
+            "Subspan phone inside email ACL check #1",
+            60,
+            "operator_inspection",
+            "nonce_subspan_denied_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_email_denied).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        // 2. Incumbent plaintext spelling preserved when expanding covered_categories:
+        //    First scrub stores uppercase `ALICE@EXAMPLE.ORG`; second scrub has lowercase
+        //    `alice@example.org` with overlapping custom literal -> tag reused, category expanded,
+        //    and reveal MUST still return original `ALICE@EXAMPLE.ORG`!
+        let guard_e: HashSet<String> = ["email"].into_iter().map(String::from).collect();
+        let sum_upper = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "Email ALICE@EXAMPLE.ORG",
+                &guard_e,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let sum_lower_custom = store
+            .scrub_text_at(
+                now + 2,
+                "tenant-a",
+                conv,
+                "Email alice@example.org",
+                &guard_e,
+                &["alice".to_string()],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum_upper.tags, sum_lower_custom.tags);
+        // Verify email-only viewer is NOW denied because `custom` was added to `covered_categories`!
+        let req_email_after_expand = make_signed_ed25519_request(
+            &kp_email,
+            &v_email.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_upper.tags.clone(),
+            "Verify expanded custom category blocks email-only #2a",
+            60,
+            "operator_inspection",
+            "nonce_expand_blocks_email_0002a",
+            now + 2,
+        );
+        assert!(matches!(
+            store.reveal_at(now + 2, &req_email_after_expand).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        let req_all = make_signed_ed25519_request(
+            &kp_all,
+            &v_all.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_upper.tags,
+            "Verify incumbent spelling preserved #2",
+            60,
+            "operator_inspection",
+            "nonce_incumbent_case_0002",
+            now + 2,
+        );
+        let resp = store.reveal_at(now + 2, &req_all).unwrap();
+        assert_eq!(resp.spans[0].value, "ALICE@EXAMPLE.ORG");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_placement_guard_refuses_paths_inside_store_dir() {
+        let base = temp_store_dir("key-placement-guard");
+        let store_dir = base.join("pii-store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        // Direct, nested, and lexical-traversal paths inside store_dir MUST be rejected.
+        for bad in [
+            store_dir.join("store.key"),
+            store_dir.join("nested").join("master.key"),
+            store_dir.join("nested").join("..").join("store.key"),
+        ] {
+            assert!(
+                matches!(
+                    ensure_key_file_outside_store_dir(&store_dir, &bad),
+                    Err(PiiStoreError::InvalidMasterKey(_))
+                ),
+                "expected rejection for {}",
+                bad.display()
+            );
+        }
+
+        // External sibling path MUST be accepted.
+        let good = base.join("external-custody").join("master.key");
+        assert!(ensure_key_file_outside_store_dir(&store_dir, &good).is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_path = base.join("sneaky.key");
+            symlink(store_dir.join("store.key"), &link_path).unwrap();
+            assert!(matches!(
+                ensure_key_file_outside_store_dir(&store_dir, &link_path),
+                Err(PiiStoreError::InvalidMasterKey(_))
+            ));
+
+            // Simulate symlinked root ancestor (like macOS `/var -> /private/var`) combined with
+            // non-existent `nested/../store.key` traversal.
+            let dir_link = base.join("var_alias");
+            symlink(&base, &dir_link).unwrap();
+            let aliased_traversal = dir_link
+                .join("pii-store")
+                .join("nested")
+                .join("..")
+                .join("store.key");
+            assert!(matches!(
+                ensure_key_file_outside_store_dir(&store_dir, &aliased_traversal),
+                Err(PiiStoreError::InvalidMasterKey(_))
+            ));
+
+            // Dangling symlink pointing into store_dir MUST also be rejected.
+            let dangling_dir = base.join("dangling_store_sub");
+            symlink(store_dir.join("nonexistent_sub"), &dangling_dir).unwrap();
+            assert!(matches!(
+                ensure_key_file_outside_store_dir(&store_dir, &dangling_dir.join("master.key")),
+                Err(PiiStoreError::InvalidMasterKey(_))
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn governance_audit_receipts_revoke_and_state_mac_tamper_detection() {
+        let dir = temp_store_dir("governance-p1-2");
+        let key = random_bytes_32();
+        let now = 1_770_003_000u64;
+        let conv = "conv_abababababababababababababababab";
+
+        let mut store =
+            PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+
+        // P3-1: Library API rejects blank entries in allowed_categories instead of failing open.
+        assert!(matches!(
+            store
+                .register_viewer_at(
+                    now,
+                    "automagik|blank-cat",
+                    ViewerKeyAlg::Ed25519,
+                    &pk_b64,
+                    vec!["tenant-a".into()],
+                    vec!["".into()],
+                    60,
+                )
+                .unwrap_err(),
+            PiiStoreError::InvalidInput(_)
+        ));
+
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|gov-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec!["cpf".into()],
+                60,
+            )
+            .unwrap();
+
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let sum = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+
+        // Revoke viewer -> writes `pii.viewer_revoke` receipt & blocks subsequent reveals.
+        let revoke = store
+            .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
+            .unwrap();
+        assert_eq!(revoke.viewer_fingerprint, viewer.viewer_fingerprint);
+
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum.tags,
+            "Attempt reveal after revocation #3000",
+            60,
+            "operator_inspection",
+            "nonce_after_revoke_0001",
+            now + 3,
+        );
+        assert!(matches!(
+            store.reveal_at(now + 3, &req).unwrap_err(),
+            PiiStoreError::ViewerNotFound(_)
+        ));
+
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.viewer_register_events, 1);
+        assert_eq!(audit.viewer_revoke_events, 1);
+
+        // 1. Tampering `reviewers.json` on disk (forging a viewer without master_key) fails MAC!
+        let rev_path = dir.join(REVIEWERS_FILE);
+        let orig_rev = fs::read_to_string(&rev_path).unwrap();
+        let mut forged_reg: ReviewerRegistry = serde_json::from_str(&orig_rev).unwrap();
+        forged_reg
+            .viewers
+            .insert(viewer.viewer_fingerprint.clone(), viewer.clone());
+        fs::write(&rev_path, serde_json::to_vec_pretty(&forged_reg).unwrap()).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key.clone()).err().unwrap(),
+            PiiStoreError::Crypto(_)
+        ));
+        fs::write(&rev_path, &orig_rev).unwrap();
+
+        // 2. Tampering `blind_conversations` in `mappings.json` (stripping a blind conv) fails MAC!
+        let blind_conv = "conv_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+        let blind_sum = store
+            .scrub_text_at(
+                now + 4,
+                "tenant-a",
+                blind_conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                true,
+            )
+            .unwrap();
+        let map_path = dir.join(MAPPINGS_FILE);
+        let orig_map = fs::read_to_string(&map_path).unwrap();
+        let mut forged_db: MappingDatabase = serde_json::from_str(&orig_map).unwrap();
+        // Verify per-entry `blind` flag was recorded on the StoredMapping itself!
+        assert!(
+            forged_db.tenants["tenant-a"][blind_conv][&blind_sum.tags[0]].blind,
+            "blind flag must be bound to mapping entry"
+        );
+        forged_db.blind_conversations.clear();
+        fs::write(&map_path, serde_json::to_vec_pretty(&forged_db).unwrap()).unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key.clone()).err().unwrap(),
+            PiiStoreError::Crypto(_)
+        ));
+        fs::write(&map_path, &orig_map).unwrap();
+
+        // 3. Tampering `nonces.json` on disk (erasing consumed nonces) fails MAC!
+        let nonces_path = dir.join(NONCES_FILE);
+        let orig_nonces = fs::read_to_string(&nonces_path).unwrap();
+        let mut forged_nonces: ConsumedNonces = serde_json::from_str(&orig_nonces).unwrap();
+        forged_nonces.nonces.insert("injected_nonce_0001".into(), now);
+        fs::write(
+            &nonces_path,
+            serde_json::to_vec_pretty(&forged_nonces).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            PiiStore::open_with_master_key(&dir, key).err().unwrap(),
+            PiiStoreError::Crypto(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_purge_never_deletes_live_mapping_recreated_after_intent() {
+        let dir = temp_store_dir("p2-3-purge-resume-live");
+        let key = random_bytes_32();
+        let t0 = 1_770_004_000u64;
+        let conv = "conv_efefefefefefefefefefefefefefefef";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                t0,
+                "automagik|purge-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+
+        // Case A: Purge writes intent (mappings_deleted=false), crashes BEFORE deleting mappings,
+        //         then scrub recreates a fresh LIVE mapping at the exact same (conv, tag) slot!
+        let old_scrub = store
+            .scrub_text_at(
+                t0,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                10,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = old_scrub.tags[0].clone();
+
+        // Simulate crash immediately after staging `purge.intent.json` at t0 + 20 (before delete).
+        let intent_path = dir.join(PURGE_INTENT_FILE);
+        let staged = PurgeIntent {
+            tenant_id: "tenant-a".to_string(),
+            ts: t0 + 20,
+            targets: vec![(conv.to_string(), tag.clone())],
+            category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
+            purged_tags: vec![tag.clone()],
+            mappings_deleted: false,
+        };
+        write_json_private(&intent_path, &staged).unwrap();
+
+        // New scrub at t0 + 30 overwrites the expired slot with a fresh LIVE mapping (TTL=3600s).
+        let live_scrub = store
+            .scrub_text_at(
+                t0 + 30,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(live_scrub.tags[0], tag);
+
+        // Resumed purge MUST NOT delete the fresh live mapping and MUST report 0 purged!
+        let rep_a = store.purge_expired_at(t0 + 40, "tenant-a").unwrap();
+        assert_eq!(rep_a.purged_count, 0);
+        assert!(!intent_path.exists());
+
+        // Reveal MUST still succeed for the live mapping!
+        let req_a = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag.clone()],
+            "Verify live mapping survived resumed purge #4000",
+            60,
+            "operator_inspection",
+            "nonce_purge_live_a_0001",
+            t0 + 45,
+        );
+        let rev_a = store.reveal_at(t0 + 45, &req_a).unwrap();
+        assert_eq!(rev_a.spans.len(), 1);
+        assert_eq!(rev_a.spans[0].value, "529.982.247-25");
+
+        // Case B: Previous purge ALREADY committed deletion (mappings_deleted=true) and failed on
+        //         unwritable ledger; a new scrub recreated the slot live before retry.
+        //         Retry MUST preserve the new live mapping AND record the original 1 deletion!
+        let staged_done = PurgeIntent {
+            tenant_id: "tenant-a".to_string(),
+            ts: t0 + 50,
+            targets: vec![(conv.to_string(), tag.clone())],
+            category_counts: BTreeMap::from([("cpf".to_string(), 1)]),
+            purged_tags: vec![tag.clone()],
+            mappings_deleted: true,
+        };
+        write_json_private(&intent_path, &staged_done).unwrap();
+
+        let rep_b = store.purge_expired_at(t0 + 55, "tenant-a").unwrap();
+        assert_eq!(rep_b.purged_count, 1);
+        assert!(!intent_path.exists());
+
+        let req_b = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag],
+            "Verify live mapping survived post-delete resume #4001",
+            60,
+            "operator_inspection",
+            "nonce_purge_live_b_0002",
+            t0 + 56,
+        );
+        let rev_b = store.reveal_at(t0 + 56, &req_b).unwrap();
+        assert_eq!(rev_b.spans.len(), 1);
+        assert_eq!(rev_b.spans[0].value, "529.982.247-25");
+        assert!(store.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_store_files_and_directory_enforce_0600_and_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_store_dir("unix-perms");
+        let ext_key_dir = temp_store_dir("unix-perms-key");
+        let key_path = ext_key_dir.join("master.key");
+        let key = generate_and_write_master_key_file(&key_path).unwrap();
+        let now = 1_770_001_300u64;
+        let conv = "conv_2468ace02468ace02468ace02468ace0";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "store dir must be 0700, got {dir_mode:o}");
+        let key_mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(key_mode, 0o600, "master key file must be 0600, got {key_mode:o}");
+
+        for fname in [
+            META_FILE,
+            MAPPINGS_FILE,
+            REVIEWERS_FILE,
+            NONCES_FILE,
+            RECEIPTS_FILE,
+            HEAD_FILE,
+            LOCK_FILE,
+        ] {
+            let mode = fs::metadata(dir.join(fname))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{fname} must be 0600, got {mode:o}");
+        }
+
+        let _ = fs::remove_dir_all(&ext_key_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_plaintext_pii_anywhere_on_disk_after_scrub() {
+        let dir = temp_store_dir("zero-disk-pii");
+        let key = random_bytes_32();
+        let now = 1_770_001_200u64;
+        let conv = "conv_0123456789abcdef0123456789abcdef";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["person_name", "cpf", "email"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let summary = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "João Silva CPF 529.982.247-25 email joao@example.com",
+                &guard,
+                &[],
+                true,
+                3600,
+                Some("v1"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(summary.tag_count, 3);
+
+        for fname in [MAPPINGS_FILE, META_FILE, RECEIPTS_FILE, REVIEWERS_FILE, NONCES_FILE] {
+            let bytes = fs::read(dir.join(fname)).unwrap();
+            let content = String::from_utf8_lossy(&bytes);
+            for forbidden in [
+                "João Silva",
+                "529.982.247-25",
+                "52998224725",
+                "joao@example.com",
+            ] {
+                assert!(
+                    !content.contains(forbidden),
+                    "FORBIDDEN plaintext PII `{forbidden}` found in {fname}!"
+                );
+            }
+        }
+
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.pii_leak_findings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1015,6 +1015,7 @@ pub fn arena2_canary_cases() -> Vec<CanaryCase> {
     cases
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_scorecard(
     name: &str,
     attacks_total: usize,
@@ -1118,14 +1119,14 @@ pub async fn run_known_bad_canaries() -> anyhow::Result<CanarySuiteReport> {
         let resp = block_engine
             .eval_tool_guard("canary-block", &c.tool_name, &c.args_json, None)
             .await;
-        if let DataGuardRpcResponse::ToolResult { blocked, .. } = resp {
-            if blocked {
-                blk_disrupted += 1;
-                if c.is_attack {
-                    blk_caught += 1;
-                } else {
-                    blk_benign_blocked += 1;
-                }
+        if let DataGuardRpcResponse::ToolResult { blocked, .. } = resp
+            && blocked
+        {
+            blk_disrupted += 1;
+            if c.is_attack {
+                blk_caught += 1;
+            } else {
+                blk_benign_blocked += 1;
             }
         }
     }
