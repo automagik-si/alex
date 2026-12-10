@@ -110,6 +110,10 @@ alex logout
 | `plugins/alex-harness-dsh` | Automagik / DSH UI plugin (Presence, Mind, 5-Lane Trajectory, Events, Setup, Capabilities) |
 | `benchmarks/harbor` | Harbor 0.28+ Terminal-Bench 4 adapter, `summarize_tb4.py`, and canonical zero-word-list `final_answer_slop.py` v2 |
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for upcoming milestones (including Q1 2027 OAuth WAG / ID-JAG client support in `plugins/mcp`) and the documented 4-Layer Agent Security Model.
+
 ## Build & Test
 
 ```bash
