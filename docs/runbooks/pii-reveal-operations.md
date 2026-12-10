@@ -1,24 +1,26 @@
 # Governed PII Reveal Operations Runbook (`alex-dataguard pii`, RFC 0005)
 
-> **Default posture:** `POST /api/pii/reveal` (`alex-dataguard pii serve-reveal`) starts **disabled (`enabled=false`)** and returns `503 {"error":"reveal_endpoint_disabled"}` until an operator explicitly enables it after verifying every control in this runbook.
+> **Default posture:** `POST /api/pii/reveal` (`alex-dataguard pii serve-reveal`) starts **disabled (`enabled=false`)** and returns `503 {"error":"reveal_endpoint_disabled"}`. Enabling the endpoint (`--enable-reveal-endpoint`) is refused fail-closed by `RevealHttpServer::bind` unless **`transport=mtls`** (`--tls-cert`, `--tls-key`, and `--tls-client-ca`) is active.
 
 ---
 
-## 1. Custody Layout, Trust Boundary & ACLs
+## 1. Custody Layout, Single Custody UID & Trust Boundary (B7-1)
 
-Place the out-of-store high-water mark (`reveal.hwm.json`) **beside the master key file** with the **exact same restrictive filesystem ACL**, strictly outside `--store DIR` and strictly outside the write boundary of any unprivileged store/backup writer. Scope the TLS server private key (`server.key`) **exclusively** to `alex-pii-reveal` in its own `0700` directory so ingest workers and operators cannot read the TLS key.
+`alex-dataguard` writes `reveal.hwm.json` and store files atomically with mode **`0600` owned by the writing UID** (`write_private_atomic`). Separate OS UIDs writing `reveal.hwm.json` (for example, a distinct ingest UID running `pii scrub --blind`) would leave `reveal.hwm.json` unreadable (`0600`) to the reveal daemon and cause every reveal to fail closed (`503`).
+
+Use **one dedicated custody UID (`alex-pii-custody`)** for all custody-side writers and the reveal daemon, while keeping backup/storage agents and auditors on separate unprivileged UIDs:
 
 ```text
-/etc/alex-dataguard/custody/             # mode 0700, owner root:alex-custody (separate volume/ACL from store_dir!)
-├── master.key                           # mode 0600 (master custody key, or use --passphrase-env + device.key)
-└── reveal.hwm.json                      # mode 0600 (out-of-store monotonic high-water mark, SAME ACL as key)
+/etc/alex-dataguard/custody/             # mode 0700, owner alex-pii-custody:alex-pii-custody (SEPARATE backup policy from store_dir!)
+├── master.key                           # mode 0600, owner alex-pii-custody (master custody key, or use --passphrase-env + device.key)
+└── reveal.hwm.json                      # mode 0600, owner alex-pii-custody (out-of-store monotonic HWM, SAME ACL as key)
 
-/etc/alex-dataguard/reveal-tls/          # mode 0700, owner alex-pii-reveal:alex-pii-reveal ONLY
+/etc/alex-dataguard/reveal-tls/          # mode 0700, owner alex-pii-custody:alex-pii-custody
 ├── server.crt                           # mode 0644 (TLS server cert)
-├── server.key                           # mode 0600 (TLS private key — readable ONLY by alex-pii-reveal; refused inside store_dir)
-└── client-ca.pem                        # mode 0644 (mTLS client CA bundle for operator/gateway certs)
+├── server.key                           # mode 0600 (TLS private key; refused inside store_dir)
+└── client-ca.pem                        # mode 0644 (dedicated mTLS client CA bundle)
 
-/var/lib/alex-dataguard/pii-store/       # mode 0700, store_dir (NO key, NO HWM, NO TLS key inside!)
+/var/lib/alex-dataguard/pii-store/       # mode 0700, owner alex-pii-custody:alex-pii-custody (NO key, NO HWM, NO TLS key inside!)
 ├── store.meta.json                      # mode 0600
 ├── mappings.json                        # mode 0600
 ├── reviewers.json                       # mode 0600
@@ -27,55 +29,52 @@ Place the out-of-store high-water mark (`reveal.hwm.json`) **beside the master k
 └── pii_receipts.jsonl                   # mode 0600 (append-only hash-chained ML-DSA-87 audit ledger)
 ```
 
-### Trust Boundary (Custody Dir vs. Store / Backup Writer)
+### Role Execution & Plain Trust-Boundary Statement
 
-The security guarantee of Gate B Option A relies on separating **custody state** (`/etc/alex-dataguard/custody/`) from **store/backup state** (`/var/lib/alex-dataguard/pii-store/`):
-- Backup agents, snapshot restore jobs, and any unprivileged storage-layer operator that can write to or restore `pii-store/` MUST have **zero write access** (and ideally zero read access) to `/etc/alex-dataguard/custody/`.
-- Because `reveal.hwm.json` shares the exact same custody directory and ACL as `master.key`, an attacker who tampers with or rolls back `pii-store/` cannot forge, delete, or roll back `reveal.hwm.json`; `alex-pii-reveal` and every HWM-attached writer fail closed with `RollbackDetected` (`503`).
-
-### Service Identity Ownership
-
-| Identity / Role | Allowed Commands | Custody & TLS Access |
+| Role | Execution Identity | Allowed Commands & Access |
 |---|---|---|
-| `alex-pii-ingest` (dedicated ingest/scrub worker) | `pii scrub`, `pii scrub --blind`, `pii purge-expired` | Accesses `custody/` (`master.key` + `reveal.hwm.json` via canonical `ALEX_DATAGUARD_PII_HWM_FILE`) so every `scrub --blind` advances `blind_gen` atomically under `store.lock`. **Zero access** to `reveal-tls/server.key`. |
-| `alex-pii-reveal` (reveal HTTPS/mTLS daemon) | `pii serve-reveal` | Accesses `custody/` (`master.key` + `reveal.hwm.json`) AND **exclusive** read access to `reveal-tls/server.key` (+ `server.crt`, `client-ca.pem`). |
-| `alex-pii-operator` (break-glass governance shell) | `pii init`, `pii register-viewer`, `pii revoke-viewer`, `pii rebaseline-hwm` | Accesses `custody/` via exact same `ALEX_DATAGUARD_PII_HWM_FILE`. **Zero access** to `reveal-tls/server.key`. |
-| `alex-pii-auditor` (independent verifier) | `pii audit-verify --pubkey-file ...` or `--expected-signing-pks-hash ...` | Read-only access to `pii-store/` + out-of-band pinned ledger public key / hash (**zero access** to `custody/` or `reveal-tls/`). |
+| Reveal daemon (`alex-pii-reveal.service`) | Runs directly as `User=alex-pii-custody` | `pii serve-reveal` (reads `custody/master.key`, `reveal-tls/server.key`, `reveal-tls/client-ca.pem`; reads/writes `custody/reveal.hwm.json` and `pii-store/`). |
+| Ingest / scrub worker | Scoped `sudo -u alex-pii-custody` (only `alex-dataguard pii scrub ...` and `purge-expired`) | Advances `pii-store/` and `custody/reveal.hwm.json` (including `scrub --blind`) as `alex-pii-custody` so `0600` atomic rewrites stay readable by the reveal daemon. |
+| Break-glass governance operator | Scoped `sudo -u alex-pii-custody` | `pii init`, `pii register-viewer`, `pii revoke-viewer`, `pii rebaseline-hwm` via the exact same `ALEX_DATAGUARD_PII_HWM_FILE`. |
+| Host backup / snapshot agent | Separate unprivileged UID (NEVER `alex-pii-custody`) | May back up/restore `pii-store/` ONLY; **zero write access** (and zero read access) to `/etc/alex-dataguard/custody/` or `reveal-tls/`. |
+| Independent auditor | Separate read-only UID (`alex-pii-auditor`) | Runs `pii audit-verify` against a read-only replica/export of `pii-store/` with an out-of-band pinned ledger public key or `signing_pks_hash` (**zero access** to `custody/` or `reveal-tls/`). |
 
-> **Never** store `master.key`, `device.key`, `reveal.hwm.json`, or `server.key` inside `--store DIR`, and never link them into `--store DIR` via symlinks or hard links (all refused fail-closed by `alex-dataguard`).
+- **Plain scope disclosure:** Because `alex-pii-reveal`, ingest, and break-glass operator commands all execute as `alex-pii-custody`, any role holding that UID can also read `reveal-tls/server.key`. This does **not** widen the Gate B D1 trust boundary, because those roles already hold the master custody key (`custody/master.key`).
+- **Store/backup writer boundary:** Any host backup agent, storage operator, or compromised process outside `alex-pii-custody` that can write to or restore `pii-store/` has **zero access** to `/etc/alex-dataguard/custody/` (neither `master.key` nor `reveal.hwm.json`).
+- **Never** place `master.key`, `device.key`, `reveal.hwm.json`, or `server.key` inside `--store DIR` (or link them into `--store DIR` via symlinks/hard links — all refused fail-closed).
 
 ---
 
 ## 2. Single Canonical `ALEX_DATAGUARD_PII_HWM_FILE` Everywhere
 
-Export **one identical path** in every operator shell profile, systemd unit, and container environment that touches the store:
+Export **one identical path** in the `alex-pii-reveal.service` unit, every `sudo -u alex-pii-custody` wrapper, and every operator shell:
 
 ```bash
 export ALEX_DATAGUARD_PII_HWM_FILE=/etc/alex-dataguard/custody/reveal.hwm.json
 ```
 
 Rules:
-1. **Never point two services or operators at different HWM files** for the same store (until signed `hwm_id` pinning lands in issue #92, pointing an operator at a second HWM path advances the wrong file without advancing the reveal service's mark).
-2. **Never pass `--no-high-water-mark` in production.** Once a store is initialized or synced with an HWM (`hwm_bound = true` in signed `ledger.head.json`), `alex-dataguard` refuses every write and reveal without an attached HWM even if `--no-high-water-mark` is passed.
-3. Verify the environment variable is exported before running any governance command (`register-viewer`, `revoke-viewer`, `scrub --blind`, `purge-expired`):
-   ```bash
-   test -n "${ALEX_DATAGUARD_PII_HWM_FILE:-}" && ls -l "$ALEX_DATAGUARD_PII_HWM_FILE"
-   ```
+1. **Never point two services or operators at different HWM files** for the same store (until signed `hwm_id` pinning lands in issue #92, writing to a second HWM path advances the wrong file without advancing the reveal daemon's mark).
+2. **Never pass `--no-high-water-mark` in production.** Once `hwm_bound = true` is signed in `ledger.head.json`, `alex-dataguard` refuses every write and reveal without an attached HWM even if `--no-high-water-mark` is passed.
+3. **Record every governance head off-host:** After every `init`, `register-viewer`, `revoke-viewer`, `scrub --blind`, or `rebaseline-hwm`, log the resulting `(seq, head_hash)` to an **off-host append-only audit log / ticketing system** so a full host/VM restore can be independently checked in Section 4.
 
 ---
 
-## 3. Transport Deployment (`alex-dataguard pii serve-reveal`)
+## 3. Transport & mTLS Policy (`alex-dataguard pii serve-reveal`)
 
-Mandatory transport controls enforced by `alex-dataguard pii serve-reveal`:
-- **TLS + mTLS required on any non-loopback bind:** always pass `--tls-cert`, `--tls-key`, and `--tls-client-ca` (mTLS). Plaintext HTTP is refused by default and refused unconditionally on non-loopback addresses.
-- **Non-rotatable `client_key`:** rate limiting keys on `mtls:sha256:<leaf_cert_sha256>` when `--tls-client-ca` is set (or canonical TCP peer IP `peer:<ip>` otherwise). `X-Forwarded-For`, `X-Real-IP`, and ephemeral TCP ports are **never** used. Do **not** terminate TLS at an untrusted shared proxy that collapses all clients onto one loopback IP without mTLS.
-- **Streaming 64 KiB cap:** `Content-Length > 65536` and `Transfer-Encoding: chunked` streams exceeding 64 KiB are aborted mid-stream with `413 {"error":"payload_too_large"}` before buffering.
+Mandatory controls enforced by `alex-dataguard pii serve-reveal`:
+- **mTLS mandatory whenever enabled (B7-3):** `RevealHttpServer::bind` refuses `--enable-reveal-endpoint` unless `--tls-cert`, `--tls-key`, and `--tls-client-ca` are all configured and startup logs `transport=mtls`. Plaintext HTTP is refused by default and refused unconditionally on non-loopback binds.
+- **Dedicated client CA & revocation policy (R7-8):**
+  - Issue operator/gateway client certificates from a **dedicated mTLS client CA** used exclusively for `alex-dataguard pii serve-reveal` (never a general-purpose org/mesh CA).
+  - Because `rustls` WebPKI does not query CRL/OCSP online, **revoking a compromised client cert requires rotating `--tls-client-ca`** (issuing fresh short-lived client certs under a new CA and restarting `alex-pii-reveal` with the new `--tls-client-ca` bundle; also immediately run `pii revoke-viewer` for that viewer's Automagik ID fingerprint).
+  - **No TLS-terminating shared proxy:** clients MUST terminate mTLS directly at `alex-dataguard pii serve-reveal` (or pass through L4 TCP/SNI without terminating TLS) so every client's `client_key` is its own verified `mtls:sha256:<leaf_cert_sha256>`. `X-Forwarded-For`, `X-Real-IP`, and ephemeral ports are **never** used.
+- **Streaming 64 KiB cap:** `Content-Length > 65536` and `Transfer-Encoding: chunked` streams exceeding 64 KiB abort mid-stream with `413 {"error":"payload_too_large"}` before buffering.
 - **Zero error echo & no-store headers:** all responses return static JSON bodies with `Cache-Control: no-store, no-cache, must-revalidate, max-age=0`, `Pragma: no-cache`, `X-Content-Type-Options: nosniff`, and `Connection: close`.
-- **Disabled by default:** omitting `--enable-reveal-endpoint` keeps the server bound for health/TLS verification while returning `503 {"error":"reveal_endpoint_disabled"}` on every `POST /api/pii/reveal`.
 
-Example systemd invocation (keep `--enable-reveal-endpoint` **omitted** until pre-flight verification passes):
+Example systemd invocation (keep `--enable-reveal-endpoint` **omitted** until pre-flight verification passes, and confirm startup logs `transport=mtls`):
 
 ```bash
+# Runs as User=alex-pii-custody
 ALEX_DATAGUARD_PII_HWM_FILE=/etc/alex-dataguard/custody/reveal.hwm.json \
 alex-dataguard pii serve-reveal \
   --store /var/lib/alex-dataguard/pii-store \
@@ -86,44 +85,49 @@ alex-dataguard pii serve-reveal \
   --tls-client-ca /etc/alex-dataguard/reveal-tls/client-ca.pem \
   --rate-limit-max 10 \
   --rate-limit-window 60
-  # Add --enable-reveal-endpoint ONLY after pre-flight checklist passes.
+  # Add --enable-reveal-endpoint ONLY after pre-flight checklist passes and startup prints transport=mtls.
 ```
 
 ---
 
-## 4. Backup-Restore Recovery Procedure (Strict Order — Zero-Window Fail-Closed!)
+## 4. Backup-Restore Recovery Procedure (Mandatory Trigger & Strict Order, B7-2)
 
-> **CRITICAL:** Restoring an older backup of `pii-store/` causes the live out-of-store HWM (`reveal.hwm.json`) to refuse all operations with `RollbackDetected` (`503`). **NEVER re-baseline the live `ALEX_DATAGUARD_PII_HWM_FILE` before re-applying every revocation and blind-conversation marking that occurred after the backup timestamp.** Keeping the live `reveal.hwm.json` untouched until after revokes are re-applied guarantees that even an accidental restart of `alex-pii-reveal` mid-recovery still fails closed (`503`).
+> **CRITICAL — Backup Exclusion & Mandatory Trigger:**
+> 1. **Exclude `custody/reveal.hwm.json` from any backup or snapshot restore set that includes `pii-store/`.** Keep `custody/` on a separate backup policy/volume.
+> 2. **NEVER rely solely on `RollbackDetected` (`503`) to tell you a restore happened.** A full host, VM, or volume restore that brings back `custody/` alongside `pii-store/` restores a stale `reveal.hwm.json` matching the old store — **silently undoing every viewer revocation and blind-conversation marking applied after the backup** with ZERO error from the local HWM!
+> 3. **ANY restore of `pii-store/`, `custody/`, or the host/VM is a MANDATORY trigger for this entire section with all services stopped**, including verification against your **off-host `(seq, head_hash)` record** before starting services.
 
-Follow this exact sequence (**restore -> re-apply revokes -> re-baseline live HWM**):
+Follow this exact sequence (**stop services -> restore -> re-apply revokes & blinds -> re-baseline live HWM -> off-host head audit -> start**):
 
-1. **Stop all writers and the reveal service** (`alex-pii-reveal` and `alex-pii-ingest`).
-2. **Collect post-backup governance events** from your out-of-band ticket log / archived ledger replica:
+1. **Stop all writers and the reveal service** (`alex-pii-reveal.service` and all ingest cron/workers). Keep them stopped until Step 7.
+2. **Collect post-backup governance events & off-host head record** from your out-of-band ticket log / archived ledger replica:
+   - The last known off-host `(expected_seq, expected_head)` recorded before the incident/restore.
    - Every viewer `aid1:...` fingerprint revoked after the backup timestamp.
    - Every `(tenant_id, conversation_hmac)` marked blind after the backup timestamp.
-3. **Restore the coherent `pii-store/` backup snapshot** (all files together: `store.meta.json`, `mappings.json`, `reviewers.json`, `nonces.json`, `ledger.head.json`, `pii_receipts.jsonl`; verify `0700`/`0600` permissions). **Leave the live `reveal.hwm.json` untouched** so `alex-pii-reveal` stays hard-blocked (`503`) throughout step 4.
-4. **Re-apply every post-backup revocation and blind marking using a temporary offline staging HWM** (inside the custody dir, `0600`), then delete the staging file:
+3. **Restore the coherent `pii-store/` backup snapshot** (all files together: `store.meta.json`, `mappings.json`, `reviewers.json`, `nonces.json`, `ledger.head.json`, `pii_receipts.jsonl`; verify `0700`/`0600` owned by `alex-pii-custody:alex-pii-custody`).
+   - Do **NOT** restore `custody/reveal.hwm.json` from the store backup. Leave the live `reveal.hwm.json` untouched so `alex-pii-reveal` stays hard-blocked (`503`) throughout Step 4.
+   - First check whether the restored snapshot's `(seq, head_hash)` is behind your off-host `(expected_seq, expected_head)` record (if it matches an older backup, every post-backup revoke/blind MUST be re-applied in Step 4 even if a host restore also brought back an older HWM!).
+4. **Re-apply every post-backup revocation and blind marking using a temporary offline staging HWM** (owned by `alex-pii-custody`, `0600`), keeping the live `reveal.hwm.json` untouched:
    ```bash
    STAGING_HWM=/etc/alex-dataguard/custody/recovery-staging.hwm.json
-   rm -f "$STAGING_HWM"
+   sudo -u alex-pii-custody rm -f "$STAGING_HWM"
 
-   # 4a. Initialize staging HWM on the restored store (live reveal.hwm.json remains untouched!)
-   alex-dataguard pii rebaseline-hwm \
+   # 4a. Initialize staging HWM on the restored store (live reveal.hwm.json stays untouched!)
+   sudo -u alex-pii-custody alex-dataguard pii rebaseline-hwm \
      --store /var/lib/alex-dataguard/pii-store \
      --key-file /etc/alex-dataguard/custody/master.key \
      --high-water-file "$STAGING_HWM" \
      --reason "OPS_SUPPORT:INC-1234 staging restore before re-applying revokes"
 
    # 4b. Re-apply EVERY viewer revocation that occurred after the backup
-   alex-dataguard pii revoke-viewer \
+   sudo -u alex-pii-custody alex-dataguard pii revoke-viewer \
      --store /var/lib/alex-dataguard/pii-store \
      --key-file /etc/alex-dataguard/custody/master.key \
      --high-water-file "$STAGING_HWM" \
      --fingerprint "aid1:<revoked-fingerprint>"
 
    # 4c. Re-apply EVERY post-backup blind-calibration conversation marking
-   #     (advances `blind_gen` and marks the conversation permanently non-revealable)
-   alex-dataguard pii scrub \
+   sudo -u alex-pii-custody alex-dataguard pii scrub \
      --store /var/lib/alex-dataguard/pii-store \
      --key-file /etc/alex-dataguard/custody/master.key \
      --high-water-file "$STAGING_HWM" \
@@ -132,37 +136,42 @@ Follow this exact sequence (**restore -> re-apply revokes -> re-baseline live HW
      --blind \
      --text "blind calibration restore marker"
    ```
-5. **Re-baseline the live `ALEX_DATAGUARD_PII_HWM_FILE` ONLY AFTER all post-backup revocations and blinds are applied**, and remove the staging HWM:
+5. **Re-baseline the live `ALEX_DATAGUARD_PII_HWM_FILE` ONLY AFTER all post-backup revocations and blinds are committed**, and remove the staging HWM:
    ```bash
-   export ALEX_DATAGUARD_PII_HWM_FILE=/etc/alex-dataguard/custody/reveal.hwm.json
+   sudo -u alex-pii-custody \
+     ALEX_DATAGUARD_PII_HWM_FILE=/etc/alex-dataguard/custody/reveal.hwm.json \
+     alex-dataguard pii rebaseline-hwm \
+       --store /var/lib/alex-dataguard/pii-store \
+       --key-file /etc/alex-dataguard/custody/master.key \
+       --high-water-file /etc/alex-dataguard/custody/reveal.hwm.json \
+       --reason "OPS_SUPPORT:INC-1234 verified restore with post-backup revokes re-applied"
 
-   alex-dataguard pii rebaseline-hwm \
-     --store /var/lib/alex-dataguard/pii-store \
-     --key-file /etc/alex-dataguard/custody/master.key \
-     --high-water-file "$ALEX_DATAGUARD_PII_HWM_FILE" \
-     --reason "OPS_SUPPORT:INC-1234 verified restore with post-backup revokes re-applied"
-
-   rm -f "$STAGING_HWM"
+   sudo -u alex-pii-custody rm -f "$STAGING_HWM"
    ```
-6. **Verify the restored ledger independently** using the out-of-band pinned ledger public key or `signing_pks_hash` (never rely on `--allow-self-attested-key` in production):
+   Record the new `(seq, head_hash)` returned by Step 5 in your off-host audit log.
+6. **Verify the restored ledger independently against your pinned key/hash AND expected head** before starting any service:
    ```bash
+   # For a non-rollback host check (or after recording the new post-restore head in Step 5):
    alex-dataguard pii audit-verify \
      --store /var/lib/alex-dataguard/pii-store \
      --expected-signing-pks-hash "<pinned-sha3-256-hex>" \
+     --expected-seq "<expected-seq>" \
+     --expected-head "<expected-head-sha3-512-hex>" \
      --json
    ```
-   Confirm `"valid": true`, `"pii_leak_findings": 0`, `"head_anchor_verified": true`, and that every re-applied `pii.viewer_revoke` receipt is present before the final `pii.hwm_rebaseline` receipt.
-7. **Start `alex-pii-ingest` and `alex-pii-reveal`** only after Step 6 passes completely.
+   Confirm `"valid": true`, `"pii_leak_findings": 0`, `"head_anchor_verified": true`, and that every re-applied `pii.viewer_revoke` and blind `pii.scrub` receipt is present before the final `pii.hwm_rebaseline` receipt.
+7. **Start ingest workers and `alex-pii-reveal.service`** only after Step 6 passes completely (and verify startup prints `transport=mtls`).
 
 ---
 
 ## 5. Pre-Flight Checklist Before Enabling `--enable-reveal-endpoint`
 
-- [ ] `master.key` (or passphrase + `device.key`) and `reveal.hwm.json` reside in `custody/` outside `store_dir` (`0700`/`0600`), and `reveal-tls/server.key` is readable ONLY by `alex-pii-reveal`.
-- [ ] `ALEX_DATAGUARD_PII_HWM_FILE` is identical across `alex-pii-ingest`, `alex-pii-reveal`, and every operator shell.
-- [ ] `--tls-cert`, `--tls-key`, and `--tls-client-ca` (mTLS) are configured; `--allow-insecure-loopback-http` is NOT used.
-- [ ] Out-of-band pinned `signing_pks_hash` (or `ledger_mldsa87.pk`) is recorded in auditor storage and `pii audit-verify` passes cleanly.
-- [ ] Backup-restore drill (restore -> re-apply revokes -> `rebaseline-hwm` -> `audit-verify`) verified in staging.
+- [ ] One dedicated custody UID (`alex-pii-custody`) owns `/etc/alex-dataguard/custody/`, `/etc/alex-dataguard/reveal-tls/`, and `/var/lib/alex-dataguard/pii-store/` (`0700`/`0600`), while backup agents and auditors run under separate UIDs with zero access to `custody/`.
+- [ ] `custody/reveal.hwm.json` is excluded from backup/restore sets that include `pii-store/`, and an off-host `(seq, head_hash)` log is active.
+- [ ] `ALEX_DATAGUARD_PII_HWM_FILE` is identical across `alex-pii-reveal.service` and every `sudo -u alex-pii-custody` ingest/operator command.
+- [ ] Dedicated mTLS client CA (`--tls-client-ca`) is configured with no shared TLS-terminating proxy; startup prints `transport=mtls`.
+- [ ] Out-of-band pinned `signing_pks_hash` (or `ledger_mldsa87.pk`) is recorded in auditor storage and `pii audit-verify --expected-seq ... --expected-head ...` passes cleanly.
+- [ ] Backup-restore drill (stop -> restore -> re-apply revokes & blinds -> `rebaseline-hwm` -> `audit-verify` against off-host head -> start) verified in staging.
 
 ---
 
@@ -172,3 +181,4 @@ Follow this exact sequence (**restore -> re-apply revokes -> re-baseline live HW
 - **#84:** Master-key MAC authentication and `intent.ts <= now` check on `purge.intent.json`.
 - **#91:** Dedicated signed `pii.hwm_bind` ledger receipt when transitioning `hwm_bound: false -> true`.
 - **#92:** Signed `hwm_id` pinning inside `ledger.head.json` and `HighWaterMark` MAC.
+- **#94:** Transport P3 residuals (`127.0.0.0/8` loopback mask, pre-handshake slot isolation, `spawn_blocking`, `SIGTERM` + accept backoff, strict chunk-size parsing, TLS 1.3-only + handshake failure accounting).
