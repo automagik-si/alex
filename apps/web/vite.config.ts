@@ -113,7 +113,7 @@ function readBearer(): string | undefined {
 export default defineConfig({
   plugins: [react(), alexVoicePlugin(), alexConnectVaultPlugin()],
   server: {
-    host: '0.0.0.0',
+    host: process.env.ALEX_WEB_HOST || '127.0.0.1',
     port: 5177,
     strictPort: true,
     allowedHosts: true,

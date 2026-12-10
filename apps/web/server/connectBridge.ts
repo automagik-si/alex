@@ -92,8 +92,8 @@ function resolveVaultBin(): string {
 const RE_NS = /^[a-z][a-z0-9_-]{0,31}$/;
 const RE_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const RE_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
-const RE_REPO = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
-const RE_SSH_TARGET = /^(?:[A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._-]{1,192}(?::\d{1,5})?$/;
+const RE_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const RE_SSH_TARGET = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,191}(?::\d{1,5})?$/;
 
 export interface AlexSshGrant {
   publicKey: string;
@@ -754,7 +754,7 @@ async function runSshExec(
   timeoutMs = 12_000,
 ): Promise<{ stdout: string; stderr: string }> {
   const { args, hostTarget } = buildSshBaseArgs(rawTarget);
-  const fullArgs = [...args, hostTarget, remoteCmd];
+  const fullArgs = [...args, '--', hostTarget, remoteCmd];
   return new Promise((resolve, reject) => {
     const child = spawn('ssh', fullArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
     const out: Buffer[] = [];
@@ -1371,7 +1371,7 @@ export function alexConnectVaultPlugin(): Plugin {
               'printf "HOST=%s\\nOS=%s\\n" "$(hostname 2>/dev/null || echo unknown)" "$(uname -srm 2>/dev/null || echo unknown)"; ' +
               '(docker ps --format "{{.Names}} {{.Image}}" 2>/dev/null; ps -eo comm= 2>/dev/null; ss -ltn 2>/dev/null || true) | tr "[:upper:]" "[:lower:]" | ' +
               'awk \'/postgres|psql|5432/{p=1} /nats|4222/{n=1} /omni/{o=1} /agno/{a=1} /langwatch/{l=1} END{if(o)print "SVC=omni"; if(a)print "SVC=agno"; if(p)print "SVC=postgres"; if(n)print "SVC=nats"; if(l)print "SVC=langwatch"}\'';
-            sshArgs.push(hostTarget, probeCmd);
+            sshArgs.push('--', hostTarget, probeCmd);
 
             const t0 = Date.now();
             try {
