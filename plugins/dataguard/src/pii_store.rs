@@ -5079,6 +5079,10 @@ impl PiiRevealService {
         &mut self.store
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
     fn check_rate_limit(&mut self, now: u64, client_key: &str) -> bool {
         let win = self.config.rate_limit_window_secs.max(1);
         let max_req = self.config.rate_limit_max_requests.max(1);
