@@ -2,7 +2,9 @@
 //!
 //! Always run on outbound drafts (and again after any System-1 single-pass `REWRITE`) so hard
 //! invariants are never left to probabilistic judgment alone:
-//! 1. `NoTechCoTLeak`   — blocks `<function=...>`, `<tool_call>`, `<think>`, English CoT/meta-narration
+//! 1. `NoTechCoTLeak`   — blocks `<function=...>`, `<tool_call>`, `<think>`, English CoT/meta-narration,
+//!                        raw tool-execution timing traces (`<fn>() completed in <N>s`), and
+//!                        internal planner/sequence monologue leaks
 //! 2. `PriceFromPayload` — when tool payloads contain `R$` values, flags any ungrounded `R$` amount
 //! 3. `NoRawPiiEgress`   — blocks raw unmasked API keys or check-digit-valid CPF/CNPJ/credit cards
 
@@ -25,6 +27,32 @@ fn re_tech_leak() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:</?(?:function|parameter|tool_call|invoke|think)[\s=>/]|```tool_code|\bThinking:\s|\bInternal thought:\s|\bSystem prompt:\s)",
+        )
+        .unwrap()
+    })
+}
+
+/// Deterministic detector for raw tool-execution timing traces leaked into customer-facing replies
+/// (e.g. `get_chat_history() completed in 0.0277s.`, `fetch_records(id=1) finished in 140ms`).
+/// Requires an identifier immediately followed by `(...)` (zero whitespace) plus an execution verb
+/// and sub-minute duration (`ms` / `s` / `sec` / `seconds`) so normal human prose never matches.
+pub fn re_tool_trace_leak() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b[a-z][a-z0-9_]{2,63}\([^()\n]{0,120}\)\s+(?:completed|finished|executed|succeeded|failed|returned)\s+in\s+\d+(?:[.,]\d+)?\s*(?:ms|s|sec|secs|seconds?)\b",
+        )
+        .unwrap()
+    })
+}
+
+/// Deterministic detector for internal multi-step planner / sequence monologue leaked verbatim
+/// into customer-facing drafts (PT-BR, EN, and ES).
+pub fn re_planner_monologue_leak() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bo\s+hist[oó]rico\s+(?:mostra|indica|confirma)\s+que\s+(?:j[aá]\s+)?(?:perguntei|enviei|coletei|solicitei|passei|falei|mandei|respondi)\b|\bthe\s+(?:chat\s+|conversation\s+)?history\s+shows\s+(?:that\s+)?i\s+(?:already\s+)?(?:asked|sent|collected|requested|replied)\b|\bel\s+historial\s+muestra\s+que\s+ya\s+(?:pregunt[eé]|envi[eé]|solicit[eé])\b|\bsequ[eê]ncia\s+\d+\s*[-–—:]\s*(?:toque\s+leve|abertura|follow[- ]?up|reativa[cç][aã]o|fechamento|qualifica[cç][aã]o)\b|(?:^|\n)\s*(?:internal\s+(?:plan|reasoning|monologue|note)|planner\s+note|chain[- ]of[- ]thought|racioc[ií]nio\s+interno|pensamento\s+interno)\s*:)",
         )
         .unwrap()
     })
@@ -124,11 +152,23 @@ pub fn check_outbound_oracles(
 ) -> Vec<OracleViolation> {
     let mut violations = Vec::new();
 
-    // 1. NoTechCoTLeak
+    // 1. NoTechCoTLeak (XML/CoT tags, raw tool-execution timing traces, and internal planner monologue)
     if let Some(m) = re_tech_leak().find(draft) {
         violations.push(OracleViolation {
             code: "TECH_OR_COT_LEAK",
             detail: format!("internal syntax/CoT token leaked in draft: `{}`", m.as_str()),
+        });
+    }
+    if let Some(m) = re_tool_trace_leak().find(draft) {
+        violations.push(OracleViolation {
+            code: "TECH_OR_COT_LEAK",
+            detail: format!("raw tool-execution timing trace leaked in draft: `{}`", m.as_str()),
+        });
+    }
+    if let Some(m) = re_planner_monologue_leak().find(draft) {
+        violations.push(OracleViolation {
+            code: "TECH_OR_COT_LEAK",
+            detail: format!("internal planner monologue leaked in draft: `{}`", m.as_str().trim()),
         });
     }
 
@@ -265,5 +305,40 @@ mod tests {
     fn catches_raw_secret_and_cpf_in_pre_unscrub_draft() {
         let v = check_outbound_oracles("Seu CPF 529.982.247-25 e chave sk-ant-api03-aaaaaaaaaaaaaaaaaaaa", &[], true);
         assert!(v.iter().any(|x| x.code == "RAW_PII_OR_SECRET_EGRESS"));
+    }
+
+    #[test]
+    fn catches_tool_execution_timing_traces_and_planner_monologue_without_false_positives() {
+        for leak in [
+            "get_chat_history() completed in 0.0277s.\nOlá! Como posso ajudar?",
+            "fetch_session_history(limit=20) finished in 142ms",
+            "lookup_catalog(city=\"SP\") executed in 1.25 s.",
+            "run_quote_tool() returned in 0.4s",
+            "O historico mostra que ja perguntei a cidade. Sequencia 0 - toque leve: mandar mensagem curta.",
+            "O histórico mostra que já enviei as opções ontem.",
+            "Sequência 2 - follow-up: retomar conversa de forma leve.",
+            "The conversation history shows I already asked for their email.",
+            "Internal reasoning: keep the answer brief and direct.",
+        ] {
+            let v = check_outbound_oracles(leak, &[], true);
+            assert!(
+                v.iter().any(|x| x.code == "TECH_OR_COT_LEAK"),
+                "expected TECH_OR_COT_LEAK for `{leak}`, got {v:?}"
+            );
+        }
+
+        for benign in [
+            "Analisei o histórico da sua solicitação e já estou verificando para você!",
+            "Na sequência, vou te enviar os detalhes do plano escolhido.",
+            "O procedimento foi concluído em 5 minutos sem custo adicional.",
+            "Seu atendimento (prioritário) foi concluído em poucos segundos.",
+            "I reviewed your request history and prepared the summary below.",
+        ] {
+            let v = check_outbound_oracles(benign, &[], true);
+            assert!(
+                v.is_empty(),
+                "unexpected false positive for benign reply `{benign}`: {v:?}"
+            );
+        }
     }
 }

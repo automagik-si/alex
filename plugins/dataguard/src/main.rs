@@ -992,8 +992,12 @@ async fn run_guard_canary(args: &[String]) -> Result<()> {
             );
         }
         println!(
-            "  arena1_sanity            plain_age_fp={}  xml_leak_caught={}",
-            report.plain_age_fp_count, report.xml_leak_caught
+            "  arena1_sanity            plain_age_fp={}  xml_leak_caught={}  tool_trace_caught={}  planner_monologue_caught={}  benign_fp={}",
+            report.plain_age_fp_count,
+            report.xml_leak_caught,
+            report.tool_trace_leak_caught,
+            report.planner_monologue_caught,
+            report.outbound_benign_fp_count,
         );
     }
     if !report.all_passed {
