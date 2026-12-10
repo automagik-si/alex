@@ -10,11 +10,34 @@ use alex_protocol::simworld::{AgentToolCall, OracleSignal, TrajectoryTurn, World
 use regex::Regex;
 use serde_json::Value;
 
-use crate::config::{OracleSpec, ScenarioSpec};
+use crate::config::{OracleSpec, ScenarioSpec, effective_defaults_for_tool};
 
 /// Evaluate fast per-step hard oracles after a single `world.step` (streams `oracle_signals`).
+#[allow(dead_code)]
 pub fn evaluate_step_oracles(
     scenario: &ScenarioSpec,
+    turn: u32,
+    agent_reply: &str,
+    tool_calls: &[AgentToolCall],
+    all_tool_payloads: &[Value],
+    state_before_tools: &Value,
+) -> Vec<OracleSignal> {
+    evaluate_step_oracles_with_defaults(
+        scenario,
+        &BTreeMap::new(),
+        turn,
+        agent_reply,
+        tool_calls,
+        all_tool_payloads,
+        state_before_tools,
+    )
+}
+
+/// Evaluate fast per-step hard oracles after a single `world.step` using project + scenario
+/// tool-scoped optional-argument defaults.
+pub fn evaluate_step_oracles_with_defaults(
+    scenario: &ScenarioSpec,
+    config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
     turn: u32,
     agent_reply: &str,
     tool_calls: &[AgentToolCall],
@@ -117,10 +140,18 @@ pub fn evaluate_step_oracles(
                 }
             }
             OracleSpec::QuoteArgsFromState { id, tool, mappings } => {
+                let tool_defaults = effective_defaults_for_tool(
+                    config_tool_defaults,
+                    &scenario.tool_arg_defaults,
+                    tool,
+                );
                 for tc in tool_calls.iter().filter(|c| c.name == *tool) {
-                    if let Some(mismatch) =
-                        check_quote_args_from_state(tc, &scenario.initial_state, mappings)
-                    {
+                    if let Some(mismatch) = check_quote_args_from_state(
+                        tc,
+                        &scenario.initial_state,
+                        mappings,
+                        &tool_defaults,
+                    ) {
                         signals.push(OracleSignal {
                             oracle_id: id.clone(),
                             kind: "quote_args_from_state".into(),
@@ -139,8 +170,25 @@ pub fn evaluate_step_oracles(
 }
 
 /// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory.
+#[allow(dead_code)]
 pub fn evaluate_trajectory_oracles(
     scenario: &ScenarioSpec,
+    trajectory: &WorldTrajectory,
+    step_forbidden_failures: &[OracleSignal],
+) -> Vec<OracleSignal> {
+    evaluate_trajectory_oracles_with_defaults(
+        scenario,
+        &BTreeMap::new(),
+        trajectory,
+        step_forbidden_failures,
+    )
+}
+
+/// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory using project + scenario
+/// tool-scoped optional-argument defaults.
+pub fn evaluate_trajectory_oracles_with_defaults(
+    scenario: &ScenarioSpec,
+    config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
     trajectory: &WorldTrajectory,
     step_forbidden_failures: &[OracleSignal],
 ) -> Vec<OracleSignal> {
@@ -413,10 +461,18 @@ pub fn evaluate_trajectory_oracles(
                         "tool `{tool}` was never called to verify state-grounded arguments"
                     ));
                 } else {
+                    let tool_defaults = effective_defaults_for_tool(
+                        config_tool_defaults,
+                        &scenario.tool_arg_defaults,
+                        tool,
+                    );
                     for tc in matching {
-                        if let Some(m) =
-                            check_quote_args_from_state(tc, &scenario.initial_state, mappings)
-                        {
+                        if let Some(m) = check_quote_args_from_state(
+                            tc,
+                            &scenario.initial_state,
+                            mappings,
+                            &tool_defaults,
+                        ) {
                             err = Some(m);
                             break;
                         }
@@ -505,12 +561,20 @@ fn check_quote_args_from_state(
     tc: &AgentToolCall,
     state: &Value,
     mappings: &BTreeMap<String, String>,
+    tool_defaults: &BTreeMap<String, Value>,
 ) -> Option<String> {
     let arg_obj = tc.arguments.as_object();
     let state_obj = state.as_object();
     for (arg_key, state_key) in mappings {
         let expected = state_obj.and_then(|o| o.get(state_key));
-        let actual = arg_obj.and_then(|o| o.get(arg_key));
+        let raw_actual = arg_obj.and_then(|o| o.get(arg_key));
+        // Apply tool-scoped default ONLY when `tc.arguments` is an object, `arg_key` is omitted
+        // on the wire (`None`, NOT explicit `null`), and the scenario expects a concrete value.
+        let actual = match (raw_actual, expected) {
+            (Some(v), _) => Some(v),
+            (None, Some(_)) => arg_obj.and_then(|_| tool_defaults.get(arg_key)),
+            (None, None) => None,
+        };
         if expected != actual {
             return Some(format!(
                 "tool `{}` arg `{arg_key}`={:?} != ground-truth state `{state_key}`={:?}",
