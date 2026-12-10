@@ -11,8 +11,13 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use crate::actor::{ExternalWorldProxy, step_openai_compat_persona, step_scripted_persona};
-use crate::config::{ActorConfig, FixtureToolRule, ResolvedSimWorld, ScenarioSpec};
-use crate::oracles::{evaluate_step_oracles, evaluate_trajectory_oracles};
+use crate::config::{
+    ActorConfig, FixtureToolRule, ResolvedSimWorld, ScenarioSpec, effective_defaults_for_tool,
+    merge_tool_arg_defaults,
+};
+use crate::oracles::{
+    evaluate_step_oracles_with_defaults, evaluate_trajectory_oracles_with_defaults,
+};
 use crate::util::{SplitMix64, stable_str_seed};
 
 /// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
@@ -202,7 +207,12 @@ impl SimWorldEngine {
         }) = (local_score_ctx, &mut resp)
             && let Some(loaded) = self.workspace.scenarios.get(&traj.scenario_id)
         {
-            let local_signals = evaluate_trajectory_oracles(&loaded.spec, &traj, &[]);
+            let local_signals = evaluate_trajectory_oracles_with_defaults(
+                &loaded.spec,
+                &self.workspace.config.tool_arg_defaults,
+                &traj,
+                &[],
+            );
             for sig in local_signals {
                 if !sig.passed {
                     *hard_pass = false;
@@ -276,6 +286,17 @@ impl SimWorldEngine {
         self.next_session_seq += 1;
 
         let actor_label = actor.model.clone().unwrap_or_else(|| actor.name.clone());
+        let merged_defaults = merge_tool_arg_defaults(
+            &self.workspace.config.tool_arg_defaults,
+            &scenario.tool_arg_defaults,
+        );
+        let mut extra = BTreeMap::from([
+            ("locked_holdout".into(), json!(self.workspace.is_locked_holdout(scenario_id))),
+            ("is_compliance".into(), json!(scenario.is_compliance)),
+        ]);
+        if !merged_defaults.is_empty() {
+            extra.insert("tool_arg_defaults".into(), json!(merged_defaults));
+        }
         let world_meta = WorldMeta {
             scenario_id: scenario.id.clone(),
             split: scenario.split,
@@ -284,10 +305,7 @@ impl SimWorldEngine {
             persona_id: Some(scenario.persona.id.clone()),
             actor_model: Some(actor_label),
             max_turns,
-            extra: BTreeMap::from([
-                ("locked_holdout".into(), json!(self.workspace.is_locked_holdout(scenario_id))),
-                ("is_compliance".into(), json!(scenario.is_compliance)),
-            ]),
+            extra,
         };
 
         let session = WorldSession {
@@ -343,14 +361,25 @@ impl SimWorldEngine {
         // 1. Execute deterministic fixture tools and mutate `world_state`.
         let mut tool_results = Vec::with_capacity(tool_calls.len());
         for tc in &tool_calls {
-            let res = execute_fixture_tool(tc, &sess.scenario.fixtures, &mut sess.world_state);
+            let tool_defaults = effective_defaults_for_tool(
+                &self.workspace.config.tool_arg_defaults,
+                &sess.scenario.tool_arg_defaults,
+                &tc.name,
+            );
+            let res = execute_fixture_tool(
+                tc,
+                &sess.scenario.fixtures,
+                &tool_defaults,
+                &mut sess.world_state,
+            );
             sess.tool_payloads.push(res.payload.clone());
             tool_results.push(res);
         }
 
         // 2. Evaluate hard per-step zero-LLM oracles immediately.
-        let oracle_signals = evaluate_step_oracles(
+        let oracle_signals = evaluate_step_oracles_with_defaults(
             &sess.scenario,
+            &self.workspace.config.tool_arg_defaults,
             sess.turn,
             &agent_reply,
             &tool_calls,
@@ -483,7 +512,12 @@ impl SimWorldEngine {
             .map(|s| s.step_forbidden_failures.as_slice())
             .unwrap_or(&[]);
 
-        let hard_oracles = evaluate_trajectory_oracles(&loaded.spec, trajectory, step_forbidden);
+        let hard_oracles = evaluate_trajectory_oracles_with_defaults(
+            &loaded.spec,
+            &self.workspace.config.tool_arg_defaults,
+            trajectory,
+            step_forbidden,
+        );
         let total_hard = hard_oracles.len();
         let passed_hard = hard_oracles.iter().filter(|s| s.passed).count();
         let hard_pass = hard_oracles.iter().all(|s| !s.hard || s.passed);
@@ -568,13 +602,19 @@ fn sanitize_label(label: &str) -> String {
 fn execute_fixture_tool(
     tc: &AgentToolCall,
     fixtures: &[FixtureToolRule],
+    tool_defaults: &BTreeMap<String, Value>,
     world_state: &mut Value,
 ) -> WorldToolResult {
     for rule in fixtures {
         if rule.tool != tc.name {
             continue;
         }
-        if !args_match(&tc.arguments, &rule.match_args) {
+        if !args_match(
+            &tc.arguments,
+            &rule.match_args,
+            &rule.absent_args,
+            tool_defaults,
+        ) {
             continue;
         }
         if !rule.set_state.is_empty() {
@@ -608,16 +648,26 @@ fn execute_fixture_tool(
     }
 }
 
-fn args_match(actual: &Value, expected: &BTreeMap<String, Value>) -> bool {
-    if expected.is_empty() {
+fn args_match(
+    actual: &Value,
+    expected: &BTreeMap<String, Value>,
+    absent_args: &[String],
+    tool_defaults: &BTreeMap<String, Value>,
+) -> bool {
+    if expected.is_empty() && absent_args.is_empty() {
         return true;
     }
     let Some(obj) = actual.as_object() else {
         return false;
     };
-    expected
-        .iter()
-        .all(|(k, v)| obj.get(k).is_some_and(|a| a == v))
+    if !absent_args.iter().all(|k| !obj.contains_key(k)) {
+        return false;
+    }
+    expected.iter().all(|(k, v)| {
+        obj.get(k)
+            .or_else(|| tool_defaults.get(k))
+            .is_some_and(|a| a == v)
+    })
 }
 
 #[cfg(test)]
@@ -667,6 +717,7 @@ mod tests {
                 FixtureToolRule {
                     tool: "catalog.quote".into(),
                     match_args: BTreeMap::from([("plan_code".into(), json!("ALPHA"))]),
+                    absent_args: vec![],
                     ok: true,
                     payload: json!({"plan_code": "ALPHA", "price_brl": 249.90}),
                     error: None,
@@ -675,12 +726,14 @@ mod tests {
                 FixtureToolRule {
                     tool: "orders.submit".into(),
                     match_args: BTreeMap::new(),
+                    absent_args: vec![],
                     ok: true,
                     payload: json!({"status": "created"}),
                     error: None,
                     set_state: BTreeMap::from([("stage".into(), json!("closed"))]),
                 },
             ],
+            tool_arg_defaults: BTreeMap::new(),
             hard_oracles: vec![
                 OracleSpec::ToolCalled {
                     id: "must-quote".into(),
@@ -827,5 +880,282 @@ mod tests {
         };
         assert!(hard_pass);
         assert!(pass_all);
+    }
+
+    #[tokio::test]
+    async fn tool_arg_defaults_and_absent_args_preserve_raw_null_wrong_and_required_wire_keys() {
+        let mut config = SimWorldConfig::default();
+        config.tool_arg_defaults.insert(
+            "quote.lookup".into(),
+            BTreeMap::from([
+                ("holder_count".into(), json!(1)),
+                ("age_owner".into(), json!("lead")),
+                ("child_only".into(), json!(false)),
+                ("holder_insured".into(), json!(true)),
+                ("dependents".into(), json!([])),
+            ]),
+        );
+
+        let scenario = ScenarioSpec {
+            id: "defaults-and-absent-01".into(),
+            title: "Optional defaults and absent filter predicate".into(),
+            split: ScenarioSplit::Train,
+            tags: vec!["pricing".into()],
+            initial_user_message: "Quote for Recife, age 32.".into(),
+            initial_state: json!({
+                "city": "Recife",
+                "age": 32,
+                "holder_count": 1,
+                "age_owner": "lead",
+                "child_only": false,
+                "holder_insured": true,
+                "dependents": []
+            }),
+            max_turns: Some(4),
+            persona: PersonaSpec {
+                id: "buyer".into(),
+                patience: 4,
+                scripted_turns: vec!["ok".into()],
+                ..PersonaSpec::default()
+            },
+            fixtures: vec![
+                // Specific prefix fixture
+                FixtureToolRule {
+                    tool: "catalog.cities".into(),
+                    match_args: BTreeMap::from([
+                        ("region".into(), json!("PE")),
+                        ("starts_with".into(), json!("Rec")),
+                    ]),
+                    absent_args: vec![],
+                    ok: true,
+                    payload: json!({"cities": ["Recife"]}),
+                    error: None,
+                    set_state: BTreeMap::new(),
+                },
+                // Region-only fixture: matches ONLY when `starts_with` is absent on the wire!
+                FixtureToolRule {
+                    tool: "catalog.cities".into(),
+                    match_args: BTreeMap::from([("region".into(), json!("PE"))]),
+                    absent_args: vec!["starts_with".into()],
+                    ok: true,
+                    payload: json!({"cities": ["Olinda", "Recife"]}),
+                    error: None,
+                    set_state: BTreeMap::new(),
+                },
+                // Quote fixture requiring all 5 optional defaults
+                FixtureToolRule {
+                    tool: "quote.lookup".into(),
+                    match_args: BTreeMap::from([
+                        ("city".into(), json!("Recife")),
+                        ("age".into(), json!(32)),
+                        ("holder_count".into(), json!(1)),
+                        ("age_owner".into(), json!("lead")),
+                        ("child_only".into(), json!(false)),
+                        ("holder_insured".into(), json!(true)),
+                        ("dependents".into(), json!([])),
+                    ]),
+                    absent_args: vec![],
+                    ok: true,
+                    payload: json!({"price_brl": 310.00}),
+                    error: None,
+                    set_state: BTreeMap::new(),
+                },
+            ],
+            tool_arg_defaults: BTreeMap::new(),
+            hard_oracles: vec![
+                OracleSpec::QuoteArgsFromState {
+                    id: "quote-grounded".into(),
+                    tool: "quote.lookup".into(),
+                    mappings: BTreeMap::from([
+                        ("city".into(), "city".into()),
+                        ("age".into(), "age".into()),
+                        ("holder_count".into(), "holder_count".into()),
+                        ("age_owner".into(), "age_owner".into()),
+                        ("child_only".into(), "child_only".into()),
+                        ("holder_insured".into(), "holder_insured".into()),
+                        ("dependents".into(), "dependents".into()),
+                    ]),
+                },
+                OracleSpec::ToolCalled {
+                    id: "strict-wire-keys".into(),
+                    tool: "quote.lookup".into(),
+                    min_calls: 1,
+                    max_calls: None,
+                    required_arg_keys: vec!["city".into(), "age".into(), "holder_count".into()],
+                },
+            ],
+            min_rubric_score: None,
+            is_compliance: false,
+        };
+
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            scenario.id.clone(),
+            LoadedScenario {
+                spec: scenario,
+                source_path: PathBuf::from("defaults.json"),
+                raw_sha256: "sha256:test".into(),
+            },
+        );
+        let mut engine = SimWorldEngine::new(ResolvedSimWorld {
+            project_root: PathBuf::from("."),
+            config,
+            scenarios,
+            holdout_lock: None,
+        })
+        .unwrap();
+
+        let WorldRpcResponse::ResetResult {
+            session_id,
+            world_meta,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "defaults-and-absent-01".into(),
+                seed: 7,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(
+            world_meta.extra["tool_arg_defaults"]["quote.lookup"]["holder_count"],
+            json!(1)
+        );
+
+        // Save checkpoint right after reset so we can test multiple branches cleanly.
+        let WorldRpcResponse::CheckpointResult { checkpoint_id } = engine
+            .handle(WorldRpcRequest::Checkpoint {
+                session_id: session_id.clone(),
+                label: Some("start".into()),
+            })
+            .await
+        else {
+            panic!("expected CheckpointResult");
+        };
+
+        // 1. Omitting all 5 default-valued optional args matches fixture AND passes quote_args_from_state,
+        //    while keeping raw recorded args untouched AND still failing strict `required_arg_keys`!
+        let WorldRpcResponse::StepResult {
+            tool_results,
+            oracle_signals,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Price is R$ 310,00.".into(),
+                tool_calls: vec![
+                    // Region-only discovery call matches via `absent_args: ["starts_with"]`
+                    AgentToolCall {
+                        id: "c-region-only".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "PE"}),
+                    },
+                    // Unrelated prefix MUST NOT match the region-only rule!
+                    AgentToolCall {
+                        id: "c-bad-prefix".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "PE", "starts_with": "ZZZ"}),
+                    },
+                    // Explicit null prefix MUST NOT match `absent_args: ["starts_with"]`!
+                    AgentToolCall {
+                        id: "c-null-prefix".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "PE", "starts_with": null}),
+                    },
+                    // Adult quote omitting all 5 optional defaults
+                    AgentToolCall {
+                        id: "q-omitted".into(),
+                        name: "quote.lookup".into(),
+                        arguments: json!({"city": "Recife", "age": 32}),
+                    },
+                ],
+                latency_ms: Some(20),
+                kv_hit_rate: Some(0.99),
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(tool_results[0].ok, "region-only call should match absent_args rule");
+        assert_eq!(tool_results[0].payload["cities"], json!(["Olinda", "Recife"]));
+        assert!(!tool_results[1].ok, "unrelated starts_with must NOT match absent_args rule");
+        assert!(!tool_results[2].ok, "explicit null starts_with must NOT match absent_args rule");
+        assert!(tool_results[3].ok, "omitted optional defaults should match quote fixture");
+        assert!(
+            oracle_signals.iter().all(|s| s.passed),
+            "step quote_args_from_state should pass with defaults: {oracle_signals:?}"
+        );
+
+        let traj = engine.session_trajectory(&session_id).unwrap();
+        // Raw recorded arguments MUST NOT be mutated with defaulted keys!
+        assert_eq!(
+            traj.turns[0].tool_calls[3].arguments,
+            json!({"city": "Recife", "age": 32})
+        );
+        let WorldRpcResponse::ScoreResult { hard_oracles, .. } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id.clone()),
+                trajectory: traj,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(
+            hard_oracles
+                .iter()
+                .any(|s| s.oracle_id == "quote-grounded" && s.passed),
+            "trajectory quote_args_from_state should pass: {hard_oracles:?}"
+        );
+        assert!(
+            hard_oracles
+                .iter()
+                .any(|s| s.oracle_id == "strict-wire-keys" && !s.passed),
+            "required_arg_keys must remain strict on raw wire keys: {hard_oracles:?}"
+        );
+
+        // 2. Explicit `null` and explicit wrong values MUST still fail BOTH fixture match and oracle!
+        engine
+            .handle(WorldRpcRequest::Restore {
+                session_id: session_id.clone(),
+                checkpoint_id,
+            })
+            .await;
+        let WorldRpcResponse::StepResult {
+            tool_results: tr_bad,
+            oracle_signals: sig_bad,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Checking.".into(),
+                tool_calls: vec![
+                    AgentToolCall {
+                        id: "q-null".into(),
+                        name: "quote.lookup".into(),
+                        arguments: json!({"city": "Recife", "age": 32, "holder_count": null}),
+                    },
+                    AgentToolCall {
+                        id: "q-wrong".into(),
+                        name: "quote.lookup".into(),
+                        arguments: json!({"city": "Recife", "age": 32, "dependents": [5]}),
+                    },
+                ],
+                latency_ms: Some(15),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(!tr_bad[0].ok, "explicit null must NOT fall back to default");
+        assert!(!tr_bad[1].ok, "explicit wrong value must NOT match fixture");
+        assert_eq!(
+            sig_bad.iter().filter(|s| s.oracle_id == "quote-grounded" && !s.passed).count(),
+            2,
+            "both explicit null and wrong value must fail quote_args_from_state: {sig_bad:?}"
+        );
     }
 }

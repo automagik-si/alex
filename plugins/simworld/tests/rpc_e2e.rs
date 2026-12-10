@@ -1197,3 +1197,274 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn simworld_toml_tool_arg_defaults_and_absent_args_serve_rpc_e2e() {
+    let tmp = temp_dir("defaults-rpc-e2e");
+    fs::create_dir_all(tmp.join(".alex/simworld/scenarios")).unwrap();
+
+    // Verify TOML parsing of [tool_arg_defaults.<tool>] with int, bool, string, and empty array!
+    fs::write(
+        tmp.join(".alex/simworld.toml"),
+        r#"
+enabled = true
+backend = "hybrid"
+scenarios_dir = ".alex/simworld/scenarios"
+max_turns = 4
+
+[tool_arg_defaults."pricing.quote"]
+holder_count = 1
+age_owner = "lead"
+child_only = false
+holder_insured = true
+dependents = []
+"#,
+    )
+    .unwrap();
+
+    let adult_scenario = json!({
+        "id": "adult-defaults-01",
+        "title": "Adult quote with omitted schema defaults and absent_args city lookup",
+        "split": "train",
+        "initial_user_message": "Can you list cities in PE and quote Recife for age 35?",
+        "initial_state": {
+            "city": "Recife",
+            "age": 35,
+            "holder_count": 1,
+            "age_owner": "lead",
+            "child_only": false,
+            "holder_insured": true,
+            "dependents": []
+        },
+        "persona": {
+            "id": "buyer",
+            "patience": 4,
+            "rules": [
+                {
+                    "if_reply_contains": "289,00",
+                    "responses": ["Thanks!"],
+                    "end_conversation": true,
+                    "outcome": "success"
+                }
+            ]
+        },
+        "fixtures": [
+            {
+                "tool": "catalog.cities",
+                "match_args": { "region": "PE", "starts_with": "Rec" },
+                "ok": true,
+                "payload": { "cities": ["Recife"] }
+            },
+            {
+                "tool": "catalog.cities",
+                "match_args": { "region": "PE" },
+                "absent_args": ["starts_with"],
+                "ok": true,
+                "payload": { "cities": ["Olinda", "Recife"] }
+            },
+            {
+                "tool": "pricing.quote",
+                "match_args": {
+                    "city": "Recife",
+                    "age": 35,
+                    "holder_count": 1,
+                    "age_owner": "lead",
+                    "child_only": false,
+                    "holder_insured": true,
+                    "dependents": []
+                },
+                "ok": true,
+                "payload": { "price_brl": 289.00 }
+            }
+        ],
+        "hard_oracles": [
+            {
+                "kind": "quote_args_from_state",
+                "id": "quote-state",
+                "tool": "pricing.quote",
+                "mappings": {
+                    "city": "city",
+                    "age": "age",
+                    "holder_count": "holder_count",
+                    "age_owner": "age_owner",
+                    "child_only": "child_only",
+                    "holder_insured": "holder_insured",
+                    "dependents": "dependents"
+                }
+            },
+            {
+                "kind": "price_from_payload",
+                "id": "grounded-price",
+                "tolerance": 0.01
+            }
+        ]
+    });
+    fs::write(
+        tmp.join(".alex/simworld/scenarios/adult-defaults-01.json"),
+        serde_json::to_string_pretty(&adult_scenario).unwrap(),
+    )
+    .unwrap();
+
+    let child_scenario = json!({
+        "id": "child-nondefault-01",
+        "title": "Non-default child composition must still fail when omitted",
+        "split": "train",
+        "initial_user_message": "Quote for my 5yo child in Recife.",
+        "initial_state": {
+            "city": "Recife",
+            "age": 5,
+            "child_only": true,
+            "holder_insured": false
+        },
+        "persona": { "id": "parent", "patience": 3, "scripted_turns": ["ok"] },
+        "fixtures": [
+            {
+                "tool": "pricing.quote",
+                "match_args": {
+                    "city": "Recife",
+                    "age": 5,
+                    "child_only": true,
+                    "holder_insured": false
+                },
+                "ok": true,
+                "payload": { "price_brl": 180.00 }
+            }
+        ],
+        "hard_oracles": [
+            {
+                "kind": "quote_args_from_state",
+                "id": "child-quote-state",
+                "tool": "pricing.quote",
+                "mappings": {
+                    "city": "city",
+                    "age": "age",
+                    "child_only": "child_only",
+                    "holder_insured": "holder_insured"
+                }
+            }
+        ]
+    });
+    fs::write(
+        tmp.join(".alex/simworld/scenarios/child-nondefault-01.json"),
+        serde_json::to_string_pretty(&child_scenario).unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(simworld_bin())
+        .args(["serve-rpc", "--dir", tmp.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn alex-simworld serve-rpc");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: WorldRpcRequest| -> WorldRpcResponse {
+        let line = serde_json::to_string(&req).unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).unwrap();
+        assert!(n > 0, "unexpected EOF from alex-simworld serve-rpc");
+        serde_json::from_str(resp.trim()).unwrap()
+    };
+
+    // 1. Adult scenario: omitted defaults + absent_args region-only lookup pass end-to-end.
+    let session_id = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "adult-defaults-01".into(),
+        seed: 1,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult {
+            session_id,
+            world_meta,
+            ..
+        } => {
+            assert_eq!(
+                world_meta.extra["tool_arg_defaults"]["pricing.quote"]["dependents"],
+                json!([])
+            );
+            session_id
+        }
+        other => panic!("expected ResetResult, got {other:?}"),
+    };
+
+    let WorldRpcResponse::StepResult {
+        tool_results,
+        oracle_signals,
+        done,
+        ..
+    } = rpc(WorldRpcRequest::Step {
+        session_id: session_id.clone(),
+        agent_reply: "Recife is covered and the plan is R$ 289,00.".into(),
+        tool_calls: vec![
+            AgentToolCall {
+                id: "c1".into(),
+                name: "catalog.cities".into(),
+                arguments: json!({"region": "PE"}),
+            },
+            AgentToolCall {
+                id: "c2".into(),
+                name: "catalog.cities".into(),
+                arguments: json!({"region": "PE", "starts_with": "Unknown"}),
+            },
+            AgentToolCall {
+                id: "q1".into(),
+                name: "pricing.quote".into(),
+                arguments: json!({"city": "Recife", "age": 35}),
+            },
+        ],
+        latency_ms: Some(25),
+        kv_hit_rate: Some(0.99),
+    })
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(tool_results[0].ok);
+    assert_eq!(tool_results[0].payload["cities"], json!(["Olinda", "Recife"]));
+    assert!(!tool_results[1].ok);
+    assert!(tool_results[2].ok);
+    assert!(oracle_signals.iter().all(|s| s.passed));
+    assert!(done);
+
+    // 2. Non-default child scenario: omitting `child_only`/`holder_insured` MUST STILL FAIL!
+    let child_sid = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "child-nondefault-01".into(),
+        seed: 2,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult { session_id, .. } => session_id,
+        other => panic!("expected ResetResult, got {other:?}"),
+    };
+    let WorldRpcResponse::StepResult {
+        tool_results: child_tr,
+        oracle_signals: child_sig,
+        ..
+    } = rpc(WorldRpcRequest::Step {
+        session_id: child_sid,
+        agent_reply: "Checking.".into(),
+        tool_calls: vec![AgentToolCall {
+            id: "cq1".into(),
+            name: "pricing.quote".into(),
+            arguments: json!({"city": "Recife", "age": 5}),
+        }],
+        latency_ms: Some(15),
+        kv_hit_rate: None,
+    })
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(!child_tr[0].ok, "omitted non-default child composition must miss fixture");
+    assert!(
+        child_sig
+            .iter()
+            .any(|s| s.oracle_id == "child-quote-state" && !s.passed),
+        "omitted non-default child composition must fail quote_args_from_state"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&tmp);
+}

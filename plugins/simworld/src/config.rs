@@ -34,6 +34,14 @@ pub struct SimWorldConfig {
     /// Rotating actor model configs (anti-overfitting rule: configure >=2 for LLM persona sweeps).
     #[serde(default)]
     pub actors: Vec<ActorConfig>,
+    /// Optional tool-scoped default values applied ONLY when an optional argument key is omitted
+    /// from a tool call's raw JSON object during fixture matching and `quote_args_from_state`
+    /// evaluation (explicit values, including explicit `null`, always take precedence; raw recorded
+    /// arguments and `tool_called.required_arg_keys` remain untouched).
+    ///
+    /// Shape: `tool_name -> { arg_key -> default_json_value }`.
+    #[serde(default)]
+    pub tool_arg_defaults: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl Default for SimWorldConfig {
@@ -46,6 +54,7 @@ impl Default for SimWorldConfig {
             max_turns: default_max_turns(),
             external_rpc: None,
             actors: vec![ActorConfig::default()],
+            tool_arg_defaults: BTreeMap::new(),
         }
     }
 }
@@ -130,9 +139,14 @@ fn default_actor_timeout_ms() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FixtureToolRule {
     pub tool: String,
-    /// Optional subset of JSON fields that must match the incoming `tool_call.arguments`.
+    /// Optional subset of JSON fields that must match the incoming `tool_call.arguments`
+    /// (resolved with any tool-scoped optional-argument defaults for omitted keys).
     #[serde(default)]
     pub match_args: BTreeMap<String, Value>,
+    /// Optional list of argument keys that MUST be absent from the raw `tool_call.arguments`
+    /// JSON object (explicit `null`, empty string, or any other present value does NOT match).
+    #[serde(default)]
+    pub absent_args: Vec<String>,
     #[serde(default = "default_true")]
     pub ok: bool,
     #[serde(default)]
@@ -318,6 +332,10 @@ pub struct ScenarioSpec {
     pub persona: PersonaSpec,
     #[serde(default)]
     pub fixtures: Vec<FixtureToolRule>,
+    /// Optional scenario-scoped overlay of `tool_name -> { arg_key -> default_value }` merged on
+    /// top of `SimWorldConfig.tool_arg_defaults`.
+    #[serde(default)]
+    pub tool_arg_defaults: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default)]
     pub hard_oracles: Vec<OracleSpec>,
     /// Optional minimum rubric threshold (`0.0..=1.0`) required alongside `hard_pass`.
@@ -362,6 +380,38 @@ pub fn default_global_alex_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(h));
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".alex"))
+}
+
+/// Merge project-level (`SimWorldConfig.tool_arg_defaults`) and scenario-level
+/// (`ScenarioSpec.tool_arg_defaults`) maps, with scenario entries overriding config entries
+/// per `(tool, arg_key)`.
+pub fn merge_tool_arg_defaults(
+    config_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    scenario_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+) -> BTreeMap<String, BTreeMap<String, Value>> {
+    let mut merged = config_defaults.clone();
+    for (tool, args) in scenario_defaults {
+        let entry = merged.entry(tool.clone()).or_default();
+        for (k, v) in args {
+            entry.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+/// Resolve the effective optional-argument defaults map for a single tool name.
+pub fn effective_defaults_for_tool(
+    config_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    scenario_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    tool: &str,
+) -> BTreeMap<String, Value> {
+    let mut merged = config_defaults.get(tool).cloned().unwrap_or_default();
+    if let Some(scen) = scenario_defaults.get(tool) {
+        for (k, v) in scen {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
 }
 
 impl ResolvedSimWorld {
