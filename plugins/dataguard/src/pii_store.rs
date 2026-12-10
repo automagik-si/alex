@@ -2250,7 +2250,12 @@ pub fn generate_and_write_master_key_file(path: &Path) -> Result<Zeroizing<[u8; 
     }
 }
 
-fn resolve_path_for_containment(path: &Path) -> Result<PathBuf, PiiStoreError> {
+fn resolve_path_for_containment(
+    path: &Path,
+    reject_dangling_symlinks: bool,
+) -> Result<PathBuf, PiiStoreError> {
+    use std::path::Component;
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2259,41 +2264,63 @@ fn resolve_path_for_containment(path: &Path) -> Result<PathBuf, PiiStoreError> {
             .join(path)
     };
 
-    // Walk upward until we hit an existing ancestor, canonicalize it (resolving symlinks),
-    // then lexically apply remaining components.
-    let mut existing = abs.as_path();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            suffix.push(name.to_os_string());
-        } else {
-            break;
-        }
-        match existing.parent() {
-            Some(p) if !p.as_os_str().is_empty() => existing = p,
-            _ => break,
+    // Walk components left-to-right, canonicalizing each existing prefix as we go so OS-level
+    // symlinks (such as macOS `/var -> /private/var`) and intermediate symlinks are resolved
+    // BEFORE `..` parent traversal is applied.
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.exists() {
+                    resolved = fs::canonicalize(&resolved).map_err(|e| {
+                        PiiStoreError::Io(format!("canonicalize {}: {e}", resolved.display()))
+                    })?;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if resolved.exists() {
+                    resolved = fs::canonicalize(&resolved).map_err(|e| {
+                        PiiStoreError::Io(format!("canonicalize {}: {e}", resolved.display()))
+                    })?;
+                } else if reject_dangling_symlinks
+                    && let Ok(meta) = fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(PiiStoreError::InvalidMasterKey(format!(
+                        "refusing dangling symlink component {}",
+                        resolved.display()
+                    )));
+                }
+            }
         }
     }
+    Ok(resolved)
+}
 
-    let mut base = if existing.exists() {
-        fs::canonicalize(existing).map_err(|e| {
-            PiiStoreError::Io(format!("canonicalize {}: {e}", existing.display()))
-        })?
-    } else {
-        existing.to_path_buf()
-    };
-
-    for comp in suffix.into_iter().rev() {
-        if comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            base.pop();
-        } else {
-            base.push(comp);
+fn path_is_within(candidate: &Path, dir: &Path) -> bool {
+    if candidate == dir || candidate.starts_with(dir) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let c_parts: Vec<String> = candidate
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let d_parts: Vec<String> = dir
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if c_parts.len() >= d_parts.len() && c_parts[..d_parts.len()] == d_parts[..] {
+            return true;
         }
     }
-    Ok(base)
+    false
 }
 
 /// Fail-closed placement guard (P1-1): refuse any master key or device key path located inside
@@ -2311,9 +2338,9 @@ pub fn ensure_key_file_outside_store_dir(
             key_file.display()
         )));
     }
-    let resolved_store = resolve_path_for_containment(store_dir)?;
-    let resolved_key = resolve_path_for_containment(key_file)?;
-    if resolved_key == resolved_store || resolved_key.starts_with(&resolved_store) {
+    let resolved_store = resolve_path_for_containment(store_dir, false)?;
+    let resolved_key = resolve_path_for_containment(key_file, true)?;
+    if path_is_within(&resolved_key, &resolved_store) {
         return Err(PiiStoreError::InvalidMasterKey(format!(
             "key file {} must NOT live inside store directory {} (keep custody key in a separate directory outside the store or use --passphrase-env)",
             key_file.display(),
@@ -6226,6 +6253,28 @@ mod tests {
             symlink(store_dir.join("store.key"), &link_path).unwrap();
             assert!(matches!(
                 ensure_key_file_outside_store_dir(&store_dir, &link_path),
+                Err(PiiStoreError::InvalidMasterKey(_))
+            ));
+
+            // Simulate symlinked root ancestor (like macOS `/var -> /private/var`) combined with
+            // non-existent `nested/../store.key` traversal.
+            let dir_link = base.join("var_alias");
+            symlink(&base, &dir_link).unwrap();
+            let aliased_traversal = dir_link
+                .join("pii-store")
+                .join("nested")
+                .join("..")
+                .join("store.key");
+            assert!(matches!(
+                ensure_key_file_outside_store_dir(&store_dir, &aliased_traversal),
+                Err(PiiStoreError::InvalidMasterKey(_))
+            ));
+
+            // Dangling symlink pointing into store_dir MUST also be rejected.
+            let dangling_dir = base.join("dangling_store_sub");
+            symlink(store_dir.join("nonexistent_sub"), &dangling_dir).unwrap();
+            assert!(matches!(
+                ensure_key_file_outside_store_dir(&store_dir, &dangling_dir.join("master.key")),
                 Err(PiiStoreError::InvalidMasterKey(_))
             ));
         }
