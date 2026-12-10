@@ -2751,6 +2751,11 @@ pub struct PiiStore {
     reviewers: ReviewerRegistry,
     consumed_nonces: ConsumedNonces,
     ledger: PiiAuditLedger,
+    /// Optional out-of-store monotonic high-water mark path (Gate B Option A / B1).
+    /// When attached, every state-advancing mutation verifies against and automatically advances
+    /// this file under `LOCK_EX` so revocations, registrations, blind marks, scrubs, purges, and
+    /// reveals cannot be rolled back by restoring a coherent pre-change store snapshot.
+    hwm_path: Option<PathBuf>,
 }
 
 impl PiiStore {
@@ -2852,6 +2857,7 @@ impl PiiStore {
             reviewers: ReviewerRegistry::default(),
             consumed_nonces: ConsumedNonces::default(),
             ledger: PiiAuditLedger::new(receipts_file_path(store_dir)),
+            hwm_path: None,
         };
 
         if let Some(tid) = initial_tenant {
@@ -2908,6 +2914,33 @@ impl PiiStore {
         Self::open_internal(store_dir, meta, master_key)
     }
 
+    /// Open an existing governed PII store using its 32-byte master custody key and attach an
+    /// out-of-store high-water mark (fail-closed if HWM is missing, tampered, or ahead of store).
+    #[allow(dead_code)]
+    pub fn open_with_master_key_and_hwm(
+        store_dir: &Path,
+        master_key: Zeroizing<[u8; 32]>,
+        hwm_path: &Path,
+    ) -> Result<Self, PiiStoreError> {
+        let mut store = Self::open_with_master_key(store_dir, master_key)?;
+        store.sync_high_water_mark(hwm_path)?;
+        Ok(store)
+    }
+
+    /// Open an existing passphrase-derived governed PII store and attach an out-of-store
+    /// high-water mark (fail-closed if HWM is missing, tampered, or ahead of store).
+    #[allow(dead_code)]
+    pub fn open_with_passphrase_and_hwm(
+        store_dir: &Path,
+        passphrase: &[u8],
+        device_factor: Option<&[u8]>,
+        hwm_path: &Path,
+    ) -> Result<Self, PiiStoreError> {
+        let mut store = Self::open_with_passphrase(store_dir, passphrase, device_factor)?;
+        store.sync_high_water_mark(hwm_path)?;
+        Ok(store)
+    }
+
     fn open_internal(
         store_dir: &Path,
         meta: StoreMeta,
@@ -2936,6 +2969,7 @@ impl PiiStore {
             reviewers,
             consumed_nonces,
             ledger: PiiAuditLedger::new(receipts_file_path(store_dir)),
+            hwm_path: None,
         };
         store.verify_state_macs_under_lock(&lock)?;
         Ok(store)
@@ -3108,6 +3142,7 @@ impl PiiStore {
         validate_conversation_hmac(conversation_hmac)?;
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         if !self.has_tenant(tenant_id) {
             return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
         }
@@ -3149,6 +3184,7 @@ impl PiiStore {
                 false,
                 true,
             )?;
+            self.verify_and_advance_configured_hwm_under_lock(&lock)?;
             self.mappings.blind_generation = next_blind_gen;
         }
         self.save_mappings()
@@ -3169,6 +3205,7 @@ impl PiiStore {
         validate_conversation_hmac(conversation_hmac)?;
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         let tenant_keys = self.unseal_tenant_keys(tenant_id)?;
         let blind = self.mappings.is_blind(tenant_id, conversation_hmac);
         let res = self.put_in_memory(
@@ -3444,6 +3481,7 @@ impl PiiStore {
 
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         let tenant_keys = self.unseal_tenant_keys(tenant_id)?;
 
         let newly_blinded = if blind {
@@ -3542,12 +3580,13 @@ impl PiiStore {
                 false,
                 true,
             )?;
+            self.verify_and_advance_configured_hwm_under_lock(&lock)?;
             self.mappings.blind_generation = next_blind_gen;
             self.save_mappings()?;
             rec
         } else {
             self.save_mappings()?;
-            self.ledger.append_signed(
+            let rec = self.ledger.append_signed(
                 &self.meta.signing_pks,
                 &self.signing_sk,
                 ReceiptDraft {
@@ -3575,7 +3614,9 @@ impl PiiStore {
                     denial_code: None,
                     purged_count: None,
                 },
-            )?
+            )?;
+            self.verify_and_advance_configured_hwm_under_lock(&lock)?;
+            rec
         };
 
         Ok(ScrubSummary {
@@ -3673,6 +3714,7 @@ impl PiiStore {
 
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         let record = ViewerRecord {
             automagik_sub: sub.to_string(),
             key_alg,
@@ -3718,6 +3760,7 @@ impl PiiStore {
             false,
         )?;
 
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         self.reviewers.generation = next_rev_gen;
         self.reviewers
             .viewers
@@ -3742,6 +3785,7 @@ impl PiiStore {
         let fp = viewer_fingerprint.trim();
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         let Some(existing) = self.reviewers.viewers.get(fp).cloned() else {
             return Err(PiiStoreError::ViewerNotFound(fp.to_string()));
         };
@@ -3778,6 +3822,7 @@ impl PiiStore {
             false,
         )?;
 
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         self.reviewers.generation = next_rev_gen;
         self.reviewers.viewers.remove(fp);
         self.save_reviewers()?;
@@ -3814,16 +3859,21 @@ impl PiiStore {
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let seq = next_seq.saturating_sub(1);
-        self.write_hwm_file(hwm_path, seq, &head_hash, rev_gen, blind_gen)
+        let hwm = self.write_hwm_file(hwm_path, seq, &head_hash, rev_gen, blind_gen)?;
+        self.hwm_path = Some(hwm_path.to_path_buf());
+        Ok(hwm)
     }
 
-    /// Verify monotonicity against an existing out-of-store high-water mark and advance it to the
-    /// current verified ledger head (Gate B Option A). Fails closed with `RollbackDetected` if the
-    /// store moved backwards or forked, or if the HWM file is missing or tampered.
+    /// Verify monotonicity against an existing out-of-store high-water mark, attach it to this
+    /// `PiiStore` handle so subsequent mutations advance it automatically (B1), and advance it
+    /// to the current verified ledger head (Gate B Option A). Fails closed with `RollbackDetected`
+    /// if the store moved backwards or forked, or if the HWM file is missing or tampered.
     pub fn sync_high_water_mark(&mut self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
-        self.verify_and_advance_hwm_under_lock(&lock, hwm_path)
+        let hwm = self.verify_and_advance_hwm_under_lock(&lock, hwm_path)?;
+        self.hwm_path = Some(hwm_path.to_path_buf());
+        Ok(hwm)
     }
 
     /// Explicitly re-baseline an out-of-store high-water mark after a legitimate operator backup
@@ -3884,7 +3934,19 @@ impl PiiStore {
             false,
             false,
         )?;
-        self.write_hwm_file(hwm_path, rec.seq, &rec.event_hash, rev_gen, blind_gen)
+        let hwm = self.write_hwm_file(hwm_path, rec.seq, &rec.event_hash, rev_gen, blind_gen)?;
+        self.hwm_path = Some(hwm_path.to_path_buf());
+        Ok(hwm)
+    }
+
+    fn verify_and_advance_configured_hwm_under_lock(
+        &self,
+        lock: &StoreLockGuard,
+    ) -> Result<(), PiiStoreError> {
+        if let Some(hwm_path) = self.hwm_path.as_deref() {
+            self.verify_and_advance_hwm_under_lock(lock, hwm_path)?;
+        }
+        Ok(())
     }
 
     fn read_verified_hwm(&self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
@@ -4074,7 +4136,8 @@ impl PiiStore {
     where
         F: FnMut() -> u64,
     {
-        self.reveal_with_clock_internal(clock, req, None)
+        let configured = self.hwm_path.clone();
+        self.reveal_with_clock_internal(clock, req, configured.as_deref())
     }
 
     fn reveal_with_clock_internal<F>(
@@ -4511,6 +4574,7 @@ impl PiiStore {
     ) -> Result<PurgeReport, PiiStoreError> {
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         if !self.has_tenant(tenant_id) {
             return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
         }
@@ -4698,6 +4762,7 @@ impl PiiStore {
             },
         )?;
 
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         let _ = fs::remove_file(&intent_path);
         let _ = sync_parent_dir(&intent_path);
 
@@ -8382,11 +8447,11 @@ mod tests {
         let snap_mappings = fs::read(store_dir.join(MAPPINGS_FILE)).unwrap();
         let snap_nonces = fs::read(store_dir.join(NONCES_FILE)).unwrap();
 
-        // Revoke viewer and sync out-of-store HWM to seq=N+1, rev_gen=2!
+        // Revoke viewer — out-of-store HWM MUST advance automatically under LOCK_EX with ZERO manual sync!
         store
             .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
             .unwrap();
-        let hwm_after_revoke = store.sync_high_water_mark(&hwm_path).unwrap();
+        let hwm_after_revoke = store.read_verified_hwm(&hwm_path).unwrap();
         assert_eq!(hwm_after_revoke.reviewers_gen, 2);
 
         // Coherent snapshot rollback attack (T-write without key, NO pending file):
@@ -8680,5 +8745,159 @@ mod tests {
         assert_eq!(reset.status, 401);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn b1_auto_hwm_advance_without_manual_sync_blocks_revoke_and_blind_rollback_via_reveal_service() {
+        let base = temp_store_dir("b1-auto-hwm-no-manual-sync");
+        let store_dir = base.join("store");
+        let hwm_path = base.join("hwm-outside").join("reveal.hwm.json");
+        let key = random_bytes_32();
+        let now = 1_770_008_000u64;
+        let conv_normal = "conv_78787878787878787878787878787878";
+        let conv_blind = "conv_90909090909090909090909090909090";
+
+        let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
+        let hwm0 = store.init_high_water_mark(&hwm_path).unwrap();
+        assert_eq!(hwm0.seq, 0);
+        assert_eq!(hwm0.reviewers_gen, 0);
+        assert_eq!(hwm0.blind_gen, 0);
+
+        // Start a live PiiRevealService (with enabled=true for testing HTTP 503 rollback refusal).
+        let mut svc = PiiRevealService::new(
+            store,
+            hwm_path.clone(),
+            RevealEndpointConfig {
+                enabled: true,
+                rate_limit_max_requests: 16,
+                rate_limit_window_secs: 60,
+                max_tracked_clients: 64,
+            },
+        )
+        .unwrap();
+
+        // 1. Register viewer V through store_mut() with ZERO manual sync_high_water_mark.
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = svc
+            .store_mut()
+            .register_viewer_at(
+                now,
+                "automagik|b1-reviewer",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let hwm_after_reg = svc.store().read_verified_hwm(&hwm_path).unwrap();
+        assert_eq!(hwm_after_reg.seq, 1);
+        assert_eq!(hwm_after_reg.reviewers_gen, 1);
+
+        // 2. Scrub normal conversation with ZERO manual sync -> HWM seq advances to 2.
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = svc
+            .store_mut()
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv_normal,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+        assert_eq!(svc.store().read_verified_hwm(&hwm_path).unwrap().seq, 2);
+
+        // Snapshot coherent pre-revoke store state N (seq=2, rev_gen=1, blind_gen=0).
+        let snap_n_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
+        let snap_n_receipts = fs::read(store_dir.join(RECEIPTS_FILE)).unwrap();
+        let snap_n_reviewers = fs::read(store_dir.join(REVIEWERS_FILE)).unwrap();
+        let snap_n_mappings = fs::read(store_dir.join(MAPPINGS_FILE)).unwrap();
+        let snap_n_nonces = fs::read(store_dir.join(NONCES_FILE)).unwrap();
+
+        // 3. Revoke viewer V via a separate opened-with-HWM handle (matching real CLI/ops workflow)
+        //    with ZERO manual sync_high_water_mark call!
+        let mut ops_store = PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm_path).unwrap();
+        ops_store
+            .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
+            .unwrap();
+        let hwm_after_rev = ops_store.read_verified_hwm(&hwm_path).unwrap();
+        assert_eq!(hwm_after_rev.seq, 3);
+        assert_eq!(hwm_after_rev.reviewers_gen, 2);
+
+        // 4. Attacker restores coherent pre-revoke snapshot N into store_dir while PiiRevealService is live.
+        fs::write(store_dir.join(HEAD_FILE), &snap_n_head).unwrap();
+        fs::write(store_dir.join(RECEIPTS_FILE), &snap_n_receipts).unwrap();
+        fs::write(store_dir.join(REVIEWERS_FILE), &snap_n_reviewers).unwrap();
+        fs::write(store_dir.join(MAPPINGS_FILE), &snap_n_mappings).unwrap();
+        fs::write(store_dir.join(NONCES_FILE), &snap_n_nonces).unwrap();
+
+        // 5. handle_http_reveal_at MUST fail closed with 503 and ZERO plaintext!
+        let req_body = serde_json::to_string(&make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_normal,
+            vec![tag],
+            "INCIDENT:INC-8101 b1 rollback probe",
+            60,
+            "operator_inspection",
+            "nonce_b1_revoke_rollback_0001",
+            now + 3,
+        ))
+        .unwrap();
+        let resp = svc.handle_http_reveal_at(now + 3, "client-b1", &req_body);
+        assert_eq!(
+            resp.status, 503,
+            "B1: coherent pre-revoke rollback MUST fail closed 503 via PiiRevealService, got: {resp:?}"
+        );
+        assert!(
+            !resp.body_json.contains("529.982.247-25"),
+            "zero plaintext may be leaked on rollback: {}",
+            resp.body_json
+        );
+        assert_eq!(resp.body_json, r#"{"error":"service_unavailable"}"#);
+        // Also verify reopening directly with HWM attached fails closed with RollbackDetected.
+        assert!(matches!(
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm_path),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+
+        // 6. Verify blind scrub AND mark_conversation_blind also advance HWM automatically (no manual sync).
+        let base2 = temp_store_dir("b1-auto-hwm-blind");
+        let store2_dir = base2.join("store");
+        let hwm2_path = base2.join("hwm-outside").join("reveal.hwm.json");
+        let mut s2 = PiiStore::init_with_master_key(&store2_dir, key.clone(), Some("tenant-a")).unwrap();
+        s2.init_high_water_mark(&hwm2_path).unwrap();
+        s2.scrub_text_at(
+            now + 10,
+            "tenant-a",
+            conv_blind,
+            "CPF 529.982.247-25",
+            &guard,
+            &[],
+            false,
+            3600,
+            None,
+            true,
+        )
+        .unwrap();
+        let hwm_after_blind_scrub = s2.read_verified_hwm(&hwm2_path).unwrap();
+        assert_eq!(hwm_after_blind_scrub.seq, 1);
+        assert_eq!(hwm_after_blind_scrub.blind_gen, 1);
+
+        s2.mark_conversation_blind("tenant-a", conv_normal).unwrap();
+        let hwm_after_mark_blind = s2.read_verified_hwm(&hwm2_path).unwrap();
+        assert_eq!(hwm_after_mark_blind.seq, 2);
+        assert_eq!(hwm_after_mark_blind.blind_gen, 2);
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base2);
     }
 }
