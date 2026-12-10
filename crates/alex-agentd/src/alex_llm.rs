@@ -875,12 +875,7 @@ impl AlexLlmConfig {
     }
 
     pub fn from_env() -> Result<Self> {
-        let base_url = std::env::var("ALEX_BASE_URL")
-            .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
-            .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let base_url = crate::auth::resolve_base_url(None);
         let model = std::env::var("ALEX_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())

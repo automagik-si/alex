@@ -279,6 +279,78 @@ pub fn save_config_api_base(api_base: &str, base_dir: Option<&Path>) -> Result<P
     Ok(path)
 }
 
+fn read_api_base_from_file(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let s = val.get("api_base")?.as_str()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn load_config_api_base_from(primary_dir: Option<&Path>, legacy_dir: Option<&Path>) -> Option<String> {
+    let primary = primary_dir.map(|d| d.join("config.json"));
+    if let Some(ref p) = primary
+        && let Some(url) = read_api_base_from_file(p)
+    {
+        return Some(url);
+    }
+    if let Some(ld) = legacy_dir {
+        let legacy = ld.join("config.json");
+        if primary.as_ref() != Some(&legacy)
+            && let Some(url) = read_api_base_from_file(&legacy)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Read persisted `api_base` from `~/.alex/config.json` (or `base_dir/config.json`),
+/// with silent fallback to legacy `~/.config/alex/config.json` when using the default home.
+pub fn load_config_api_base(base_dir: Option<&Path>) -> Option<String> {
+    let primary = match base_dir {
+        Some(d) => Some(d.to_path_buf()),
+        None => alex_config_dir(),
+    };
+    let explicit_config_env = std::env::var_os("ALEX_CONFIG_DIR")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let legacy = if base_dir.is_none() && !explicit_config_env {
+        legacy_config_dir()
+    } else {
+        None
+    };
+    load_config_api_base_from(primary.as_deref(), legacy.as_deref())
+}
+
+fn resolve_base_url_with<F>(mut env_lookup: F, base_dir: Option<&Path>) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for key in [
+        "ALEX_BASE_URL",
+        "AUTOMAGIK_LLM_BASE_URL",
+        "AUTOMAGIK_LLM_GATEWAY_URL",
+    ] {
+        if let Some(val) = env_lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    load_config_api_base(base_dir).unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}
+
+/// Resolve the OpenAI-compatible API base URL with strict precedence:
+/// `ALEX_BASE_URL` > `AUTOMAGIK_LLM_BASE_URL` > `AUTOMAGIK_LLM_GATEWAY_URL`
+/// > persisted `config.json` `api_base` > `DEFAULT_BASE_URL`.
+pub fn resolve_base_url(base_dir: Option<&Path>) -> String {
+    resolve_base_url_with(|k| std::env::var(k).ok(), base_dir)
+}
+
 pub fn clear_credentials(base_dir: Option<&Path>) -> Result<(PathBuf, bool)> {
     let path = credentials_path(base_dir).ok_or_else(|| anyhow!("could not determine Alex config directory (HOME unset)"))?;
     let mut removed_primary = false;
@@ -863,5 +935,91 @@ mod tests {
         assert_eq!(path, dir.join("automagik_llm_api_key"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_api_base_roundtrip_legacy_fallback_and_env_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "alex-api-base-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let primary = root.join("primary");
+        let legacy = root.join("legacy");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+
+        // 1. Empty dir -> None; resolves to DEFAULT_BASE_URL.
+        assert_eq!(load_config_api_base(Some(&primary)), None);
+        assert_eq!(resolve_base_url_with(|_| None, Some(&primary)), DEFAULT_BASE_URL);
+
+        // 2. Legacy fallback works when primary has no config.json.
+        save_config_api_base("https://legacy.example/v1", Some(&legacy)).unwrap();
+        assert_eq!(
+            load_config_api_base_from(Some(&primary), Some(&legacy)),
+            Some("https://legacy.example/v1".to_string())
+        );
+
+        // 3. Primary config.json preserves sibling keys and wins over legacy.
+        fs::write(primary.join("config.json"), r#"{"theme":"warm","api_base":"  "}"#).unwrap();
+        // Blank primary api_base falls back to legacy.
+        assert_eq!(
+            load_config_api_base_from(Some(&primary), Some(&legacy)),
+            Some("https://legacy.example/v1".to_string())
+        );
+        save_config_api_base("https://tenant.example/v1", Some(&primary)).unwrap();
+        assert_eq!(
+            load_config_api_base(Some(&primary)),
+            Some("https://tenant.example/v1".to_string())
+        );
+        assert_eq!(
+            load_config_api_base_from(Some(&primary), Some(&legacy)),
+            Some("https://tenant.example/v1".to_string())
+        );
+        let saved_raw: Value =
+            serde_json::from_str(&fs::read_to_string(primary.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved_raw["theme"], "warm");
+
+        // 4. Precedence: ALEX_BASE_URL > AUTOMAGIK_LLM_BASE_URL > AUTOMAGIK_LLM_GATEWAY_URL > config.json > DEFAULT_BASE_URL.
+        assert_eq!(
+            resolve_base_url_with(|_| None, Some(&primary)),
+            "https://tenant.example/v1"
+        );
+        assert_eq!(
+            resolve_base_url_with(
+                |k| match k {
+                    "ALEX_BASE_URL" => Some("   ".to_string()),
+                    "AUTOMAGIK_LLM_GATEWAY_URL" => Some("https://gw.example/v1".to_string()),
+                    _ => None,
+                },
+                Some(&primary),
+            ),
+            "https://gw.example/v1"
+        );
+        assert_eq!(
+            resolve_base_url_with(
+                |k| match k {
+                    "AUTOMAGIK_LLM_BASE_URL" => Some("https://llm.example/v1".to_string()),
+                    "AUTOMAGIK_LLM_GATEWAY_URL" => Some("https://gw.example/v1".to_string()),
+                    _ => None,
+                },
+                Some(&primary),
+            ),
+            "https://llm.example/v1"
+        );
+        assert_eq!(
+            resolve_base_url_with(
+                |k| match k {
+                    "ALEX_BASE_URL" => Some("https://alex.example/v1".to_string()),
+                    "AUTOMAGIK_LLM_BASE_URL" => Some("https://llm.example/v1".to_string()),
+                    _ => None,
+                },
+                Some(&primary),
+            ),
+            "https://alex.example/v1"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
