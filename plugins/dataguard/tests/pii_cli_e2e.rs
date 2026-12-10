@@ -154,6 +154,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     let init_json: Value = serde_json::from_slice(&init.stdout).unwrap();
     assert_eq!(init_json["tenant_id"], "tenant-cli");
     assert_eq!(init_json["created_store"], true);
+    let signing_pks_hash = init_json["signing_pks_hash"].as_str().unwrap().to_string();
     let ledger_pk_file = tmp.join("ledger_mldsa87.pk");
     fs::write(
         &ledger_pk_file,
@@ -337,7 +338,17 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         String::from_utf8_lossy(&revoke.stderr)
     );
 
-    // 7. pii audit-verify with explicit external --pubkey-file succeeds (exit 0)
+    // 7. P2-4: audit-verify without pinned key or explicit opt-in MUST fail closed!
+    let verify_unpinned = Command::new(bin())
+        .args(["pii", "audit-verify", "--store", store_dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !verify_unpinned.status.success(),
+        "audit-verify without --pubkey-file / --expected-signing-pks-hash MUST fail closed"
+    );
+
+    // 7a. pii audit-verify with explicit external --pubkey-file succeeds (exit 0)
     let verify = Command::new(bin())
         .args([
             "pii",
@@ -357,6 +368,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     );
     let v_json: Value = serde_json::from_slice(&verify.stdout).unwrap();
     assert_eq!(v_json["valid"], true);
+    assert_eq!(v_json["key_trust"], "pinned_pubkey_file");
     assert_eq!(v_json["scrub_events"], 1);
     assert_eq!(v_json["reveal_events"], 1);
     assert_eq!(v_json["denied_events"], 1);
@@ -368,13 +380,16 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     let verified_head = v_json["head_hash"].as_str().unwrap().to_string();
     let verified_entries = v_json["entries"].as_u64().unwrap().to_string();
 
-    // 7b. Out-of-band --expected-seq + --expected-head passes when matching and fails on mismatch
+    // 7b. Out-of-band --expected-signing-pks-hash + --expected-seq + --expected-head passes when
+    //     matching and fails on hash or head mismatch; --allow-self-attested-key labels trust.
     let verify_oob_ok = Command::new(bin())
         .args([
             "pii",
             "audit-verify",
             "--store",
             store_dir.to_str().unwrap(),
+            "--expected-signing-pks-hash",
+            &signing_pks_hash,
             "--expected-seq",
             &verified_entries,
             "--expected-head",
@@ -384,6 +399,37 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         .output()
         .unwrap();
     assert!(verify_oob_ok.status.success());
+    let v_oob: Value = serde_json::from_slice(&verify_oob_ok.stdout).unwrap();
+    assert_eq!(v_oob["key_trust"], "pinned_pks_hash");
+
+    let verify_wrong_pks_hash = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--expected-signing-pks-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!verify_wrong_pks_hash.status.success());
+
+    let verify_self_attested = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--allow-self-attested-key",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify_self_attested.status.success());
+    let v_self: Value = serde_json::from_slice(&verify_self_attested.stdout).unwrap();
+    assert_eq!(v_self["key_trust"], "self_attested_not_independent");
 
     let verify_oob_bad = Command::new(bin())
         .args([
@@ -391,6 +437,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "audit-verify",
             "--store",
             store_dir.to_str().unwrap(),
+            "--expected-signing-pks-hash",
+            &signing_pks_hash,
             "--expected-seq",
             "999",
             "--expected-head",
@@ -448,10 +496,17 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "--device-key-file without --passphrase-env MUST fail"
     );
 
-    // 8. Tamper 1 character in pii_receipts.jsonl -> audit-verify MUST exit non-zero!
+    // 8. P2-2: Verify raw free-text reason NEVER entered the immutable ledger, and tamper 1 char ->
+    //    audit-verify with pinned key MUST exit non-zero!
     let receipts_path = store_dir.join("pii_receipts.jsonl");
     let raw = fs::read_to_string(&receipts_path).unwrap();
-    let tampered = raw.replace("Escalated", "EscalateD");
+    assert!(
+        !raw.contains("Escalated compliance dispute"),
+        "raw free-text reason MUST NOT be stored verbatim in immutable pii_receipts.jsonl"
+    );
+    assert!(raw.contains("\"reason_sha3_256\""));
+    assert!(raw.contains("\"reason_code\""));
+    let tampered = raw.replacen("tenant-cli", "tenant-clI", 1);
     assert_ne!(tampered, raw);
     fs::write(&receipts_path, tampered).unwrap();
 
@@ -461,6 +516,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "audit-verify",
             "--store",
             store_dir.to_str().unwrap(),
+            "--pubkey-file",
+            ledger_pk_file.to_str().unwrap(),
             "--json",
         ])
         .output()

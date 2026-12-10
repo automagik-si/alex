@@ -1274,7 +1274,7 @@ fn run_pii(args: &[String]) -> Result<()> {
                  alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
                  alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) [--json]\n  \
                  alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]"
+                 alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--json]"
             );
             Ok(())
         }
@@ -1980,6 +1980,8 @@ fn run_pii_purge_expired(args: &[String]) -> Result<()> {
 fn run_pii_audit_verify(args: &[String]) -> Result<()> {
     let mut store_dir: Option<PathBuf> = None;
     let mut pubkey_file: Option<PathBuf> = None;
+    let mut expected_signing_pks_hash: Option<String> = None;
+    let mut allow_self_attested_key = false;
     let mut expected_seq: Option<u64> = None;
     let mut expected_head: Option<String> = None;
     let mut as_json = false;
@@ -1999,6 +2001,15 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--pubkey-file needs a path"))?,
                 ));
             }
+            "--expected-signing-pks-hash" => {
+                i += 1;
+                expected_signing_pks_hash = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--expected-signing-pks-hash needs a hex digest"))?
+                        .clone(),
+                );
+            }
+            "--allow-self-attested-key" => allow_self_attested_key = true,
             "--expected-seq" => {
                 i += 1;
                 expected_seq = Some(
@@ -2029,24 +2040,60 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
     };
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
-    let pk_b64 = match pubkey_file {
-        Some(p) => pii_store::load_viewer_pubkey_b64(&p, pii_store::ViewerKeyAlg::MlDsa87)?,
-        None => pii_store::read_store_meta(&store_dir)?
-            .signing_pks
-            .ml_dsa_87_pk_b64,
+
+    // P2-4: Refuse to silently trust the on-disk `store.meta.json` public key without either an
+    // out-of-band `--pubkey-file`, an out-of-band `--expected-signing-pks-hash`, or explicit
+    // `--allow-self-attested-key` (which labels the verdict as non-independent).
+    if pubkey_file.is_none() && expected_signing_pks_hash.is_none() && !allow_self_attested_key {
+        bail!(
+            "independent audit-verify requires --pubkey-file PATH or --expected-signing-pks-hash HEX \
+             (pass --allow-self-attested-key for non-independent local-only verification)"
+        );
+    }
+
+    let (pk_b64, key_trust) = match (pubkey_file, expected_signing_pks_hash.as_deref()) {
+        (Some(p), Some(exp_hash)) => {
+            let meta = pii_store::read_store_meta(&store_dir)?;
+            pii_store::verify_signing_pks_hash(&meta, exp_hash)?;
+            let pk = pii_store::load_viewer_pubkey_b64(&p, pii_store::ViewerKeyAlg::MlDsa87)?;
+            if pk != meta.signing_pks.ml_dsa_87_pk_b64 {
+                bail!("--pubkey-file does not match store.meta.json signing key pinned by --expected-signing-pks-hash");
+            }
+            (pk, "pinned_pubkey_file_and_pks_hash")
+        }
+        (Some(p), None) => (
+            pii_store::load_viewer_pubkey_b64(&p, pii_store::ViewerKeyAlg::MlDsa87)?,
+            "pinned_pubkey_file",
+        ),
+        (None, Some(exp_hash)) => {
+            let meta = pii_store::read_store_meta(&store_dir)?;
+            pii_store::verify_signing_pks_hash(&meta, exp_hash)?;
+            (meta.signing_pks.ml_dsa_87_pk_b64, "pinned_pks_hash")
+        }
+        (None, None) => (
+            pii_store::read_store_meta(&store_dir)?
+                .signing_pks
+                .ml_dsa_87_pk_b64,
+            "self_attested_not_independent",
+        ),
     };
 
-    let report = pii_store::audit_verify_with_expected_head(
+    let mut report = pii_store::audit_verify_with_expected_head(
         &pii_store::receipts_file_path(&store_dir),
         &pk_b64,
         expected_anchor,
     );
+    report.key_trust = Some(key_trust.to_string());
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
+        let verdict = match (report.valid, key_trust) {
+            (true, "self_attested_not_independent") => "VALID - SELF-ATTESTED KEY, NOT INDEPENDENT",
+            (true, _) => "VALID",
+            (false, _) => "INVALID",
+        };
         println!(
-            "PII Audit Verify [{}]: entries={} (scrub={}, reveal={}, denied={}, purge={}) pii_leak_findings={} head={}",
-            if report.valid { "VALID" } else { "INVALID" },
+            "PII Audit Verify [{verdict}]: key_trust={key_trust} entries={} (scrub={}, reveal={}, denied={}, purge={}) pii_leak_findings={} head={}",
             report.entries,
             report.scrub_events,
             report.reveal_events,

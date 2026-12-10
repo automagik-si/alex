@@ -805,6 +805,12 @@ pub struct PiiReceiptRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_ticket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_sha3_256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
@@ -839,6 +845,10 @@ pub struct PiiAuditVerifyReport {
     pub head_hash: String,
     #[serde(default)]
     pub head_anchor_verified: bool,
+    /// Trust provenance of the verification key (e.g. `pinned_pubkey_file`, `pinned_pks_hash`,
+    /// or `self_attested_not_independent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_trust: Option<String>,
     pub error: Option<String>,
 }
 
@@ -1008,6 +1018,9 @@ struct ReceiptDraft {
     unmatched_tags: Vec<String>,
     collision_flags: Vec<CollisionFlag>,
     reason: Option<String>,
+    reason_code: Option<String>,
+    reason_ticket: Option<String>,
+    reason_sha3_256: Option<String>,
     ttl_secs: Option<u64>,
     expires_at: Option<u64>,
     request_nonce: Option<String>,
@@ -1076,6 +1089,9 @@ fn canonical_pii_receipt_bytes(
     unmatched_tags: &[String],
     collision_flags: &[CollisionFlag],
     reason: Option<&str>,
+    reason_code: Option<&str>,
+    reason_ticket: Option<&str>,
+    reason_sha3_256: Option<&str>,
     ttl_secs: Option<u64>,
     expires_at: Option<u64>,
     request_nonce: Option<&str>,
@@ -1107,6 +1123,11 @@ fn canonical_pii_receipt_bytes(
         enc.field_opt_str(20, viewer_key_alg);
         enc.field_str_list(21, allowed_tenants);
         enc.field_str_list(22, allowed_categories);
+    }
+    if reason_code.is_some() || reason_ticket.is_some() || reason_sha3_256.is_some() {
+        enc.field_opt_str(23, reason_code);
+        enc.field_opt_str(24, reason_ticket);
+        enc.field_opt_str(25, reason_sha3_256);
     }
     enc.into_bytes()
 }
@@ -1172,6 +1193,9 @@ impl PiiAuditLedger {
             &draft.unmatched_tags,
             &draft.collision_flags,
             draft.reason.as_deref(),
+            draft.reason_code.as_deref(),
+            draft.reason_ticket.as_deref(),
+            draft.reason_sha3_256.as_deref(),
             draft.ttl_secs,
             draft.expires_at,
             draft.request_nonce.as_deref(),
@@ -1204,6 +1228,9 @@ impl PiiAuditLedger {
             unmatched_tags: draft.unmatched_tags,
             collision_flags: draft.collision_flags,
             reason: draft.reason,
+            reason_code: draft.reason_code,
+            reason_ticket: draft.reason_ticket,
+            reason_sha3_256: draft.reason_sha3_256,
             ttl_secs: draft.ttl_secs,
             expires_at: draft.expires_at,
             request_nonce: draft.request_nonce,
@@ -1554,6 +1581,9 @@ fn verify_single_receipt_integrity(
         &rec.unmatched_tags,
         &rec.collision_flags,
         rec.reason.as_deref(),
+        rec.reason_code.as_deref(),
+        rec.reason_ticket.as_deref(),
+        rec.reason_sha3_256.as_deref(),
         rec.ttl_secs,
         rec.expires_at,
         rec.request_nonce.as_deref(),
@@ -1640,6 +1670,7 @@ pub fn audit_verify_with_expected_head(
         pii_leak_findings: 0,
         head_hash: GENESIS_HASH.to_string(),
         head_anchor_verified: false,
+        key_trust: None,
         error: None,
     };
 
@@ -1784,10 +1815,15 @@ pub fn audit_verify_with_expected_head(
                 return report;
             }
         }
-        if rec.reason.is_some() && rec.event_type != EVENT_REVEAL {
+        if (rec.reason.is_some()
+            || rec.reason_code.is_some()
+            || rec.reason_ticket.is_some()
+            || rec.reason_sha3_256.is_some())
+            && rec.event_type != EVENT_REVEAL
+        {
             report.head_hash = expected_prev;
             report.error = Some(format!(
-                "line {line_no}: `reason` is only permitted on `{EVENT_REVEAL}` receipts"
+                "line {line_no}: reason fields are only permitted on `{EVENT_REVEAL}` receipts"
             ));
             return report;
         }
@@ -1887,7 +1923,65 @@ pub fn is_valid_pii_tag(tag: &str) -> bool {
     strict_tag_regex().is_match(&canon(tag))
 }
 
-/// Detect any deterministic Tier-1 PII inside `text` (all categories).
+/// Closed set of structured reveal reason codes written to the immutable audit ledger (P2-2).
+/// Raw free-text reasons are NEVER persisted verbatim in the ledger; only the closed code,
+/// optional structured ticket ID (`^[A-Z]{2,12}-[0-9]{1,10}$`), and domain-separated SHA3-256
+/// commitment (`reason_sha3_256`) are recorded.
+pub const ALLOWED_REASON_CODES: &[&str] = &[
+    "INCIDENT",
+    "DISPUTE",
+    "DSAR",
+    "FRAUD",
+    "LEGAL",
+    "QA_AUDIT",
+    "OPS_SUPPORT",
+    "HASHED_FREEFORM",
+];
+
+fn strict_reason_ticket_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Z]{2,12}-[0-9]{1,10}$").unwrap())
+}
+
+fn embedded_reason_ticket_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Z]{2,12}-[0-9]{1,10})\b").unwrap())
+}
+
+fn strict_sha3_256_hex_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[0-9a-f]{64}$").unwrap())
+}
+
+fn classify_and_hash_reason(trimmed_reason: &str) -> (String, Option<String>, String) {
+    let mut preimage = Vec::with_capacity(19 + trimmed_reason.len());
+    preimage.extend_from_slice(b"alex:pii:reason:v1\0");
+    preimage.extend_from_slice(trimmed_reason.as_bytes());
+    let reason_sha3_256 = hex_lower(&sha3_256(&preimage));
+
+    let prefix_token = trimmed_reason
+        .split(|c: char| c == ':' || c == '-' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reason_code = if ALLOWED_REASON_CODES
+        .iter()
+        .any(|c| *c != "HASHED_FREEFORM" && *c == prefix_token)
+    {
+        prefix_token
+    } else {
+        "HASHED_FREEFORM".to_string()
+    };
+
+    let reason_ticket = embedded_reason_ticket_regex()
+        .captures(trimmed_reason)
+        .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+        .filter(|t| strict_reason_ticket_regex().is_match(t));
+
+    (reason_code, reason_ticket, reason_sha3_256)
+}
+
+/// Detect Tier-1 PII inside `text` (all categories).
 fn detect_pii_categories(text: &str) -> Vec<String> {
     let empty_guard = HashSet::new();
     let dets = detect_filtered(text, &empty_guard, &[], false);
@@ -1896,6 +1990,31 @@ fn detect_pii_categories(text: &str) -> Vec<String> {
         cats.insert(d.label);
     }
     cats.into_iter().collect()
+}
+
+/// Detect Tier-1 PII AND heuristic person names inside reveal `reason` text (P2-2).
+fn detect_pii_categories_for_reason(text: &str) -> Vec<String> {
+    let empty_guard = HashSet::new();
+    let dets = detect_filtered(text, &empty_guard, &[], true);
+    let mut cats: BTreeSet<String> = BTreeSet::new();
+    for d in dets {
+        cats.insert(d.label);
+    }
+    cats.into_iter().collect()
+}
+
+/// Verify an out-of-band `signing_pks_hash` against `store.meta.json` in constant time (P2-4).
+pub fn verify_signing_pks_hash(meta: &StoreMeta, expected_hex: &str) -> Result<(), PiiStoreError> {
+    let actual = meta.signing_pks.canonical_hash_hex();
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.is_empty()
+        || constant_time::verify_slices_are_equal(actual.as_bytes(), expected.as_bytes()).is_err()
+    {
+        return Err(PiiStoreError::InvalidInput(format!(
+            "signing_pks_hash mismatch (store meta has `{actual}`, expected `{expected}`)"
+        )));
+    }
+    Ok(())
 }
 
 /// Deterministic PII canary over a serialized receipt JSONL line.
@@ -1939,9 +2058,24 @@ fn scan_receipt_line_for_pii(raw_line: &str, rec: &PiiReceiptRecord) -> usize {
             .count()
     };
 
-    // Full scan on free-text / descriptive fields.
+    // Full scan on free-text / descriptive fields (including heuristic names on legacy `reason`).
     if let Some(reason) = &rec.reason {
-        hits += detect_filtered(reason, &all_cats, &[], false).len();
+        hits += detect_filtered(reason, &all_cats, &[], true).len();
+    }
+    if let Some(code) = &rec.reason_code
+        && !ALLOWED_REASON_CODES.contains(&code.as_str())
+    {
+        hits += detect_filtered(code, &all_cats, &[], true).len().max(1);
+    }
+    if let Some(ticket) = &rec.reason_ticket
+        && !strict_reason_ticket_regex().is_match(ticket)
+    {
+        hits += detect_filtered(ticket, &all_cats, &[], true).len().max(1);
+    }
+    if let Some(h) = &rec.reason_sha3_256
+        && !strict_sha3_256_hex_regex().is_match(h)
+    {
+        hits += detect_filtered(h, &all_cats, &[], false).len().max(1);
     }
     hits += detect_filtered(&rec.tenant_id, &all_cats, &[], false).len();
     if let Some(pv) = &rec.policy_version {
@@ -2027,6 +2161,9 @@ fn scan_receipt_line_for_pii(raw_line: &str, rec: &PiiReceiptRecord) -> usize {
             "unmatched_tags",
             "collision_flags",
             "reason",
+            "reason_code",
+            "reason_ticket",
+            "reason_sha3_256",
             "ttl_secs",
             "expires_at",
             "request_nonce",
@@ -3100,6 +3237,9 @@ impl PiiStore {
                 unmatched_tags: Vec::new(),
                 collision_flags: collision_flags.clone(),
                 reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
                 ttl_secs: None,
                 expires_at: None,
                 request_nonce: None,
@@ -3235,6 +3375,9 @@ impl PiiStore {
                 unmatched_tags: Vec::new(),
                 collision_flags: Vec::new(),
                 reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
                 ttl_secs: Some(clamped_ttl),
                 expires_at: None,
                 request_nonce: None,
@@ -3284,6 +3427,9 @@ impl PiiStore {
                 unmatched_tags: Vec::new(),
                 collision_flags: Vec::new(),
                 reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
                 ttl_secs: Some(existing.max_ttl_secs),
                 expires_at: None,
                 request_nonce: None,
@@ -3321,8 +3467,31 @@ impl PiiStore {
         self.reveal_with_clock(|| now, req)
     }
 
+    /// Phase-1 pre-lock authenticated viewer lookup: acquires at most a shared lock (`LOCK_SH`),
+    /// MAC-verifies `reviewers.json` from disk, and looks up `fingerprint` without touching
+    /// `LOCK_EX` or the immutable audit ledger (P2-1).
+    fn load_verified_viewer_prelock(
+        &self,
+        fingerprint: &str,
+    ) -> Result<ViewerRecord, PiiStoreError> {
+        let _shared = StoreLockGuard::try_acquire_shared(&self.store_dir);
+        let reviewers: ReviewerRegistry = read_json_required(&self.store_dir.join(REVIEWERS_FILE))?;
+        let expected_rev =
+            compute_reviewers_mac_hex(&self.master_key, &self.meta.store_id, &reviewers.viewers);
+        verify_mac_hex(&expected_rev, &reviewers.mac_hex, "viewer registry")?;
+        reviewers
+            .viewers
+            .get(fingerprint)
+            .cloned()
+            .ok_or_else(|| PiiStoreError::ViewerNotFound(fingerprint.to_string()))
+    }
+
     /// Execute a governed temporary reveal using an injectable clock:
-    /// - Serializes nonce checks, nonce persistence, and receipt append under `store.lock`
+    /// - Authenticates the viewer (`viewer_fingerprint` + canonical re-derivation + cryptographic
+    ///   signature + clock skew) BEFORE acquiring exclusive `store.lock` or writing any ledger
+    ///   denial receipt, preventing unauthenticated callers from forging viewer-attributed denials,
+    ///   probing blind conversations, or holding the exclusive lock (P2-1 / P3-2).
+    /// - Serializes nonce checks, nonce persistence, and receipt append under `store.lock`.
     /// - Re-reads `clock()` immediately after the audit receipt `fsync`s and BEFORE decrypting,
     ///   aborting with zero plaintext if any selected mapping expired during the audit wait.
     pub fn reveal_with_clock<F>(
@@ -3333,23 +3502,77 @@ impl PiiStore {
     where
         F: FnMut() -> u64,
     {
+        // Phase 1 (pre-LOCK_EX, zero ledger writes on failure):
+        // 1. Viewer lookup & canonical fingerprint re-derivation
+        let viewer_pre = self.load_verified_viewer_prelock(&req.viewer_fingerprint)?;
+        let expected_fp = compute_automagik_fingerprint(
+            &viewer_pre.automagik_sub,
+            viewer_pre.key_alg,
+            &viewer_pre.public_key_b64,
+        );
+        let fp_ok = constant_time::verify_slices_are_equal(
+            viewer_pre.viewer_fingerprint.as_bytes(),
+            expected_fp.as_bytes(),
+        )
+        .is_ok()
+            && constant_time::verify_slices_are_equal(
+                req.viewer_fingerprint.as_bytes(),
+                expected_fp.as_bytes(),
+            )
+            .is_ok();
+        if !fp_ok {
+            return Err(PiiStoreError::FingerprintMismatch);
+        }
+
+        // 2. Cryptographic signature verification (domain-isolated PiiRevealGrant) BEFORE any
+        //    exclusive lock or ledger denial receipt!
+        verify_reveal_signature(&viewer_pre, req)?;
+
+        // 3. Clock skew check (±60s) before taking LOCK_EX so stale captured requests cannot
+        //    hold the exclusive lock or spam the ledger.
+        let now = clock();
+        if now.abs_diff(req.issued_at_unix) > MAX_CLOCK_SKEW_SECS {
+            return Err(PiiStoreError::ExpiredOrFutureRequest {
+                now,
+                issued_at: req.issued_at_unix,
+            });
+        }
+
+        // Phase 2 (under exclusive `store.lock`, reloading authenticated state):
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
-        let now = clock();
 
-        // 1. Blind calibration hard veto (context_mode OR conversation marked blind at scrub time)
+        // Re-confirm the authenticated viewer is still registered with the exact verified key
+        // under `store.lock` (eliminating revoke/key-rotation TOCTOU between Phase 1 and Phase 2).
+        let Some(viewer) = self.reviewers.viewers.get(&req.viewer_fingerprint).cloned() else {
+            return Err(PiiStoreError::ViewerNotFound(req.viewer_fingerprint.clone()));
+        };
+        if viewer.automagik_sub != viewer_pre.automagik_sub
+            || viewer.key_alg != viewer_pre.key_alg
+            || viewer.public_key_b64 != viewer_pre.public_key_b64
+            || viewer.viewer_fingerprint != viewer_pre.viewer_fingerprint
+        {
+            return Err(PiiStoreError::FingerprintMismatch);
+        }
+
+        // 4. Blind calibration hard veto (context_mode OR conversation marked blind at scrub time)
         if req.context_mode.trim().eq_ignore_ascii_case("blind_calibration")
             || self.mappings.is_blind(&req.tenant_id, &req.conversation_hmac)
         {
-            return self.deny_reveal(now, req, None, PiiStoreError::BlindCalibrationForbidden);
+            return self.deny_reveal(
+                now,
+                req,
+                Some(&viewer),
+                PiiStoreError::BlindCalibrationForbidden,
+            );
         }
 
-        // 2. Tag bounds, zero wildcards, zero whitespace, strict tag syntax
+        // 5. Tag bounds, zero wildcards, zero whitespace, strict tag syntax
         if req.tags.is_empty() || req.tags.len() > MAX_TAGS_PER_REVEAL {
             return self.deny_reveal(
                 now,
                 req,
-                None,
+                Some(&viewer),
                 PiiStoreError::InvalidTagScope(format!(
                     "tags count must be 1..={MAX_TAGS_PER_REVEAL} (got {})",
                     req.tags.len()
@@ -3367,7 +3590,7 @@ impl PiiStore {
                 return self.deny_reveal(
                     now,
                     req,
-                    None,
+                    Some(&viewer),
                     PiiStoreError::InvalidTagScope(
                         "wildcards, whitespace, and non-tag strings are forbidden".into(),
                     ),
@@ -3379,83 +3602,45 @@ impl PiiStore {
             }
         }
 
-        // 3. Reason length (Unicode characters, matching RFC 0005) & deterministic zero-PII scan
+        // 6. Reason length (Unicode characters) & strict PII scan (including heuristic names);
+        //    only structured code + optional ticket + SHA3-256 commitment ever enter the ledger (P2-2).
         let trimmed_reason = req.reason.trim();
         let reason_chars = trimmed_reason.chars().count();
         if !(MIN_REASON_LEN..=MAX_REASON_LEN).contains(&reason_chars) {
             return self.deny_reveal(
                 now,
                 req,
-                None,
+                Some(&viewer),
                 PiiStoreError::InvalidReason(format!(
                     "reason length must be {MIN_REASON_LEN}..={MAX_REASON_LEN} chars"
                 )),
             );
         }
-        let reason_pii_cats = detect_pii_categories(trimmed_reason);
+        let reason_pii_cats = detect_pii_categories_for_reason(trimmed_reason);
         if !reason_pii_cats.is_empty() {
             return self.deny_reveal(
                 now,
                 req,
-                None,
+                Some(&viewer),
                 PiiStoreError::PiiInReason {
                     categories: reason_pii_cats,
                 },
             );
         }
+        let (reason_code, reason_ticket, reason_sha3_256) =
+            classify_and_hash_reason(trimmed_reason);
 
-        // 4. Platform TTL ceiling
+        // 7. Platform & per-viewer TTL ceiling
         if req.ttl_secs == 0 || req.ttl_secs > MAX_REVEAL_TTL_SECS {
             return self.deny_reveal(
                 now,
                 req,
-                None,
+                Some(&viewer),
                 PiiStoreError::InvalidTtl(format!(
                     "ttl_secs must be 1..={MAX_REVEAL_TTL_SECS} (got {})",
                     req.ttl_secs
                 )),
             );
-        }
-
-        // 5. Clock skew check (±60s)
-        if now.abs_diff(req.issued_at_unix) > MAX_CLOCK_SKEW_SECS {
-            return self.deny_reveal(
-                now,
-                req,
-                None,
-                PiiStoreError::ExpiredOrFutureRequest {
-                    now,
-                    issued_at: req.issued_at_unix,
-                },
-            );
-        }
-
-        // 6. Viewer lookup, canonical fingerprint re-derivation, & per-viewer TTL ceiling
-        let Some(viewer) = self.reviewers.viewers.get(&req.viewer_fingerprint).cloned() else {
-            return self.deny_reveal(
-                now,
-                req,
-                None,
-                PiiStoreError::ViewerNotFound(req.viewer_fingerprint.clone()),
-            );
-        };
-        let expected_fp = compute_automagik_fingerprint(
-            &viewer.automagik_sub,
-            viewer.key_alg,
-            &viewer.public_key_b64,
-        );
-        let fp_ok = constant_time::verify_slices_are_equal(
-            viewer.viewer_fingerprint.as_bytes(),
-            expected_fp.as_bytes(),
-        )
-        .is_ok()
-            && constant_time::verify_slices_are_equal(
-                req.viewer_fingerprint.as_bytes(),
-                expected_fp.as_bytes(),
-            )
-            .is_ok();
-        if !fp_ok {
-            return self.deny_reveal(now, req, Some(&viewer), PiiStoreError::FingerprintMismatch);
         }
         let viewer_max_ttl = viewer.max_ttl_secs.min(MAX_REVEAL_TTL_SECS);
         if viewer_max_ttl == 0 || req.ttl_secs > viewer_max_ttl {
@@ -3470,7 +3655,7 @@ impl PiiStore {
             );
         }
 
-        // 7. Tenant ACL (explicit allowlist; empty = deny-all, wildcards forbidden)
+        // 8. Tenant ACL (explicit allowlist; empty = deny-all, wildcards forbidden)
         if viewer.allowed_tenants.is_empty()
             || !viewer
                 .allowed_tenants
@@ -3487,7 +3672,7 @@ impl PiiStore {
             );
         }
 
-        // 8. Anti-replay nonce validation & lookup (under `store.lock` after reload)
+        // 9. Anti-replay nonce validation & lookup (under `store.lock` after reload)
         let nonce = req.nonce.trim();
         if nonce.len() < MIN_NONCE_LEN
             || nonce.len() > MAX_NONCE_LEN
@@ -3506,11 +3691,6 @@ impl PiiStore {
         }
         if self.consumed_nonces.nonces.contains_key(nonce) {
             return self.deny_reveal(now, req, Some(&viewer), PiiStoreError::ReplayDetected);
-        }
-
-        // 9. Cryptographic signature verification (domain-isolated PiiRevealGrant)
-        if let Err(err) = verify_reveal_signature(&viewer, req) {
-            return self.deny_reveal(now, req, Some(&viewer), err);
         }
 
         // 10. Tenant existence + target entry resolution + Category ACL (WITHOUT decrypting yet!)
@@ -3599,7 +3779,10 @@ impl PiiStore {
                 tags: matched_tags,
                 unmatched_tags: unmatched_tags.clone(),
                 collision_flags: Vec::new(),
-                reason: Some(trimmed_reason.to_string()),
+                reason: None,
+                reason_code: Some(reason_code),
+                reason_ticket,
+                reason_sha3_256: Some(reason_sha3_256),
                 ttl_secs: Some(req.ttl_secs),
                 expires_at: Some(expires_at),
                 request_nonce: Some(nonce.to_string()),
@@ -3813,6 +3996,9 @@ impl PiiStore {
                 unmatched_tags: Vec::new(),
                 collision_flags: Vec::new(),
                 reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
                 ttl_secs: None,
                 expires_at: None,
                 request_nonce: None,
@@ -3905,6 +4091,9 @@ impl PiiStore {
                 unmatched_tags: Vec::new(),
                 collision_flags: Vec::new(),
                 reason: None,
+                reason_code: None,
+                reason_ticket: None,
+                reason_sha3_256: None,
                 ttl_secs: None,
                 expires_at: None,
                 request_nonce: safe_nonce,
@@ -5419,6 +5608,9 @@ mod tests {
                     unmatched_tags: Vec::new(),
                     collision_flags: Vec::new(),
                     reason: Some("Leaked CPF 529.982.247-25 in signed receipt".to_string()),
+                    reason_code: None,
+                    reason_ticket: None,
+                    reason_sha3_256: None,
                     ttl_secs: Some(60),
                     expires_at: Some(now + 60),
                     request_nonce: Some("nonce_canary_test_0001".to_string()),
@@ -5449,6 +5641,9 @@ mod tests {
             &[],
             &[],
             Some(reason),
+            None,
+            None,
+            None,
             Some(60),
             Some(now + 60),
             Some("nonce_canary_test_0001"),
@@ -5482,6 +5677,9 @@ mod tests {
             unmatched_tags: Vec::new(),
             collision_flags: Vec::new(),
             reason: Some(reason.to_string()),
+            reason_code: None,
+            reason_ticket: None,
+            reason_sha3_256: None,
             ttl_secs: Some(60),
             expires_at: Some(now + 60),
             request_nonce: Some("nonce_canary_test_0001".to_string()),
@@ -6660,6 +6858,221 @@ mod tests {
         assert!(audit.valid, "audit error: {:?}", audit.error);
         assert_eq!(audit.pii_leak_findings, 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_1_unauthenticated_and_stale_callers_never_write_ledger_or_probe_blind() {
+        let dir = temp_store_dir("p2-1-auth-before-denial");
+        let key = random_bytes_32();
+        let now = 1_770_005_000u64;
+        let conv_blind = "conv_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let (wrong_kp, _) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|real-viewer-p21",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv_blind,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                true,
+            )
+            .unwrap();
+
+        let baseline = store.audit_verify();
+        assert!(baseline.valid);
+        let baseline_entries = baseline.entries;
+        assert_eq!(baseline.denied_events, 0);
+
+        // 1. Unknown viewer targeting blind conversation -> ViewerNotFound (NOT BlindCalibrationForbidden),
+        //    ZERO ledger entries written!
+        let unknown_req = make_signed_ed25519_request(
+            &wrong_kp,
+            "aid1:00000000000000000000000000000000",
+            "tenant-a",
+            conv_blind,
+            scrub.tags.clone(),
+            "INCIDENT:INC-1001 probing blind status",
+            60,
+            "blind_calibration",
+            "nonce_p21_unknown_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &unknown_req).unwrap_err(),
+            PiiStoreError::ViewerNotFound(_)
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // 2. Real viewer fingerprint + wrong key targeting blind conversation & wrong tenant ->
+        //    InvalidSignature (NOT BlindCalibrationForbidden or TenantForbidden), ZERO ledger writes!
+        let forged_req = make_signed_ed25519_request(
+            &wrong_kp,
+            &viewer.viewer_fingerprint,
+            "tenant-other",
+            conv_blind,
+            vec!["*".into()],
+            "short",
+            999,
+            "blind_calibration",
+            "nonce_p21_forged_0002",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &forged_req).unwrap_err(),
+            PiiStoreError::InvalidSignature(_)
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // 3. Stale (>60s) legitimately signed request -> ExpiredOrFutureRequest, ZERO ledger writes!
+        let stale_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv_blind,
+            scrub.tags.clone(),
+            "INCIDENT:INC-1002 stale replay attempt",
+            60,
+            "operator_inspection",
+            "nonce_p21_stale_0003",
+            now - 120,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &stale_req).unwrap_err(),
+            PiiStoreError::ExpiredOrFutureRequest { .. }
+        ));
+        assert_eq!(store.audit_verify().entries, baseline_entries);
+
+        // 4. Authenticated, in-window request from real viewer violating tenant ACL ->
+        //    TenantForbidden AND exactly 1 properly attributed denial receipt written.
+        let auth_bad_tenant = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-other",
+            conv_blind,
+            scrub.tags,
+            "INCIDENT:INC-1003 checking policy",
+            60,
+            "operator_inspection",
+            "nonce_p21_auth_tenant_0004",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &auth_bad_tenant).unwrap_err(),
+            PiiStoreError::BlindCalibrationForbidden | PiiStoreError::TenantForbidden { .. }
+        ));
+        let after = store.audit_verify();
+        assert!(after.valid);
+        assert_eq!(after.entries, baseline_entries + 1);
+        assert_eq!(after.denied_events, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_2_reason_never_persisted_verbatim_and_heuristic_names_blocked() {
+        let dir = temp_store_dir("p2-2-reason-hashed");
+        let key = random_bytes_32();
+        let now = 1_770_005_100u64;
+        let conv = "conv_cccccccccccccccccccccccccccccccc";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|reviewer-p22",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let put = store
+            .put_at(now, "tenant-a", conv, "cpf", "529.982.247-25", 3600)
+            .unwrap();
+
+        // 1. Free-text reason containing a person name is rejected up-front by heuristic name scan.
+        let name_reason_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag.clone()],
+            "Cliente Maria Souza pediu verificacao de contrato",
+            60,
+            "operator_inspection",
+            "nonce_p22_name_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &name_reason_req).unwrap_err(),
+            PiiStoreError::PiiInReason { .. }
+        ));
+
+        // 2. Clean structured reason succeeds; ledger records ONLY reason_code, reason_ticket,
+        //    and reason_sha3_256 — NEVER the raw free-text string!
+        let clean_reason = "INCIDENT:INC-4021 verifying escalated production alert";
+        let ok_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![put.tag],
+            clean_reason,
+            60,
+            "operator_inspection",
+            "nonce_p22_clean_0002",
+            now,
+        );
+        store.reveal_at(now, &ok_req).unwrap();
+
+        let raw_ledger = fs::read_to_string(store.receipts_path()).unwrap();
+        assert!(!raw_ledger.contains("Maria Souza"));
+        assert!(!raw_ledger.contains("verifying escalated production alert"));
+        assert!(!raw_ledger.contains("\"reason\":"));
+        assert!(raw_ledger.contains("\"reason_code\":\"INCIDENT\""));
+        assert!(raw_ledger.contains("\"reason_ticket\":\"INC-4021\""));
+        assert!(raw_ledger.contains("\"reason_sha3_256\":\""));
+
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.pii_leak_findings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_4_verify_signing_pks_hash_enforces_constant_time_pin() {
+        let dir = temp_store_dir("p2-4-pks-hash-pin");
+        let key = random_bytes_32();
+        let store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let hash = store.signing_pks().canonical_hash_hex();
+        assert!(verify_signing_pks_hash(store.meta(), &hash).is_ok());
+        assert!(verify_signing_pks_hash(store.meta(), &hash.to_uppercase()).is_ok());
+        assert!(verify_signing_pks_hash(store.meta(), "").is_err());
+        assert!(verify_signing_pks_hash(store.meta(), &"0".repeat(64)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
