@@ -187,8 +187,23 @@ pub fn build_drama3_payload(
     body
 }
 
+/// Produce a sanitized, user-safe transport error summary that never echoes internal
+/// URLs, Tailscale IPs, or hostnames into WebSocket/UI error events.
+fn describe_transport_error(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "upstream timed out"
+    } else if err.is_connect() {
+        "could not connect to upstream"
+    } else if err.is_body() || err.is_decode() {
+        "failed reading upstream response"
+    } else {
+        "upstream connection closed or reset"
+    }
+}
+
 /// Synthesize a single spoken utterance via Drama 3 and resample lossless 44.1 kHz WAV -> target
-/// mono PCM16 (`output_sample_rate`).
+/// mono PCM16 (`output_sample_rate`). Retries once on a transport/send error so stale keep-alive
+/// sockets (e.g. uvicorn's 5s idle close) recover transparently.
 async fn synthesize_drama3_pcm(
     http: &reqwest::Client,
     tts_url: &str,
@@ -197,13 +212,36 @@ async fn synthesize_drama3_pcm(
     output_sample_rate: u32,
 ) -> Result<(Vec<u8>, u32), String> {
     let payload = build_drama3_payload(text, voice_ref);
-    let resp = http
-        .post(tts_url)
-        .json(&payload)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| format!("Drama 3 TTS request failed: {e}"))?;
+    let mut last_err = None;
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        let mut req = http
+            .post(tts_url)
+            .json(&payload)
+            .timeout(Duration::from_secs(30));
+        if attempt > 0 {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        match req.send().await {
+            Ok(resp) => {
+                resp_opt = Some(resp);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            let reason = last_err
+                .as_ref()
+                .map(describe_transport_error)
+                .unwrap_or("upstream connection closed or reset");
+            return Err(format!("Drama 3 TTS request failed: {reason}"));
+        }
+    };
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
@@ -212,7 +250,7 @@ async fn synthesize_drama3_pcm(
     let wav_bytes = resp
         .bytes()
         .await
-        .map_err(|e| format!("Drama 3 TTS body read failed: {e}"))?;
+        .map_err(|e| format!("Drama 3 TTS body read failed: {}", describe_transport_error(&e)))?;
     let decoded = wav::parse(&wav_bytes).map_err(|e| format!("Drama 3 WAV decode failed: {e}"))?;
     let target_rate = output_sample_rate.max(8_000);
     let pcm_i16 = decoded.to_i16_at(target_rate);
@@ -278,7 +316,7 @@ async fn transcribe_utterance_stt(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("STT request failed: {e}"))?;
+        .map_err(|e| format!("STT request failed: {}", describe_transport_error(&e)))?;
     if !resp.status().is_success() {
         let code = resp.status();
         let txt = resp.text().await.unwrap_or_default();
@@ -287,7 +325,7 @@ async fn transcribe_utterance_stt(
     let parsed: Value = resp
         .json()
         .await
-        .map_err(|e| format!("STT JSON decode failed: {e}"))?;
+        .map_err(|e| format!("STT JSON decode failed: {}", describe_transport_error(&e)))?;
     Ok(parsed
         .get("text")
         .and_then(Value::as_str)
@@ -415,6 +453,27 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
     Value::Array(tools)
 }
 
+fn build_voice_decision_payload(
+    cfg: &LiveVoiceConfig,
+    messages: Vec<Value>,
+    allow_delegation: bool,
+) -> Value {
+    json!({
+        "model": cfg.llm_model,
+        "messages": messages,
+        "tools": build_voice_tools(allow_delegation),
+        "tool_choice": "auto",
+        "temperature": 0.3,
+        "max_tokens": 384,
+        "stream": false,
+        // Keep voice routing fast (~150ms) and prevent <think> from exhausting
+        // max_tokens mid-<tool_call> on Qwen4/SGLang reasoning-capable routes.
+        "chat_template_kwargs": {
+            "enable_thinking": false,
+        },
+    })
+}
+
 async fn decide_voice_action(
     http: &reqwest::Client,
     cfg: &LiveVoiceConfig,
@@ -431,27 +490,41 @@ async fn decide_voice_action(
     messages.extend(history.iter().cloned());
 
     let url = format!("{}/chat/completions", cfg.llm_base_url.trim_end_matches('/'));
-    let payload = json!({
-        "model": cfg.llm_model,
-        "messages": messages,
-        "tools": build_voice_tools(allow_delegation),
-        "tool_choice": "auto",
-        "temperature": 0.3,
-        "max_tokens": 256,
-        "stream": false,
-    });
+    let payload = build_voice_decision_payload(cfg, messages, allow_delegation);
 
-    let mut req = http
-        .post(&url)
-        .json(&payload)
-        .timeout(Duration::from_secs(25));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
+    let mut last_err = None;
+    let mut resp_opt = None;
+    for attempt in 0..2 {
+        let mut req = http
+            .post(&url)
+            .json(&payload)
+            .timeout(Duration::from_secs(25));
+        if let Some(k) = api_key {
+            req = req.bearer_auth(k);
+        }
+        if attempt > 0 {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        match req.send().await {
+            Ok(resp) => {
+                resp_opt = Some(resp);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("voice LLM request failed: {e}"))?;
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            let reason = last_err
+                .as_ref()
+                .map(describe_transport_error)
+                .unwrap_or("upstream connection closed or reset");
+            return Err(format!("voice LLM request failed: {reason}"));
+        }
+    };
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
@@ -463,7 +536,7 @@ async fn decide_voice_action(
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| format!("voice LLM JSON decode failed: {e}"))?;
+        .map_err(|e| format!("voice LLM JSON decode failed: {}", describe_transport_error(&e)))?;
     let msg = body
         .get("choices")
         .and_then(Value::as_array)
@@ -802,8 +875,10 @@ pub async fn run_live_voice_session(
 ) {
     ensure_rustls_provider();
     let cfg = Arc::new(cfg);
+    // Keep idle pool timeout strictly below uvicorn's 5s HTTP/1.1 keep-alive window
+    // so paused turns never write POST /v1/audio/speech onto a closed socket.
     let http = reqwest::Client::builder()
-        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(3))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1445,5 +1520,87 @@ mod tests {
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), srv).await;
+    }
+
+    #[test]
+    fn voice_decision_payload_disables_thinking_with_headroom() {
+        let cfg = LiveVoiceConfig {
+            llm_base_url: "http://127.0.0.1:8000/v1".into(),
+            llm_model: "alex".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: None,
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+        };
+        let payload = build_voice_decision_payload(
+            &cfg,
+            vec![json!({ "role": "user", "content": "Hello" })],
+            true,
+        );
+        assert_eq!(payload["max_tokens"], 384);
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(payload["tool_choice"], "auto");
+        assert_eq!(payload["stream"], false);
+    }
+
+    #[tokio::test]
+    async fn drama3_tts_retries_once_on_dropped_connection_and_sanitizes_errors() {
+        let wav_ok = encode_mono_wav_16bit(&vec![1200i16; 882], 44_100);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let wav_bg = wav_ok.clone();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if idx == 0 {
+                    // Simulate uvicorn closing an idle keep-alive socket abruptly before responding.
+                    drop(sock);
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_bg.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&wav_bg).await;
+                }
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/v1/audio/speech");
+        let (pcm, rate) = synthesize_drama3_pcm(&http, &url, "Hello again.", None, 24_000)
+            .await
+            .expect("retry after stale socket drop should succeed");
+        assert_eq!(rate, 24_000);
+        assert!(!pcm.is_empty());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = srv.await;
+
+        // Now hit a dead port and confirm the error message NEVER leaks internal URL/host/port.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}/v1/audio/speech");
+        let err = synthesize_drama3_pcm(&http, &dead_url, "Hello.", None, 24_000)
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            !err.contains("127.0.0.1") && !err.contains("http://") && !err.contains(&dead_addr.port().to_string()),
+            "sanitized error must not leak internal URL/host/port: {err}"
+        );
     }
 }
