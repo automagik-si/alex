@@ -12,6 +12,7 @@ import { loadCatalog } from '../src/catalog.js'
 import { EventWindow } from '../src/window.js'
 import { computeMap, loadRegistry } from '../src/capmap.js'
 import { applyLoopbackBridge } from '../src/loopback-bridge.js'
+import { applySession } from '../src/session.js'
 import { createWatch } from '../src/bridge/watch.js'
 import { bundleClient } from '../scripts/build-client.mjs'
 
@@ -189,4 +190,69 @@ test('committed client.js matches fresh esbuild output', async () => {
   const committed = readFileSync(join(PLUGIN_ROOT, 'client.js'), 'utf8')
   const fresh = await bundleClient()
   assert.equal(committed, fresh)
+})
+
+test('applySession logs and counts dropped voice items when agent.followup fails', async () => {
+  const warnings = []
+  const listeners = []
+  const disposers = []
+  const fakeAgent = {
+    inbox: { nextTurn: [], nextStep: [] },
+    session: { snapshotEvents: () => [] },
+    async followup() {
+      throw new Error('followup channel closed')
+    },
+  }
+  const ctx = {
+    logger: {
+      info: () => {},
+      warn: (m) => warnings.push(String(m)),
+    },
+    agents: new Map([['alex-root', fakeAgent]]),
+    effect: (fn) => {
+      const d = fn()
+      if (typeof d === 'function') disposers.push(d)
+    },
+    on: () => {},
+    inject: () => {},
+    provide: () => () => {},
+    get: () => undefined,
+  }
+  const bridge = {
+    onChange: (cb) => {
+      listeners.push(cb)
+      return () => {}
+    },
+    start: () => {},
+    stop: () => {},
+    nudge: () => {},
+    link: {},
+    stats: {},
+    voiceStats: {},
+    ledger: { stats: {} },
+    voiceTracks: new Map(),
+  }
+  const svc = applySession(
+    ctx,
+    { sessionId: 'alex-root' },
+    {
+      runtime: { start: async () => null, stop: async () => {} },
+      host: { status: async () => ({ status: 503, body: {} }) },
+      answerWith: { read: async () => null, menu: () => null, facts: null },
+      bridge,
+    },
+  )
+  try {
+    for (const cb of listeners) {
+      cb('voice-opened', { responseId: 'resp-1', decisionId: 'dec-1', heard: 'hello alex' })
+    }
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(svc.counters.voice_dropped, 1)
+    assert.ok(
+      warnings.some((w) => w.includes('followup channel closed')),
+      `expected followup failure warning, got: ${JSON.stringify(warnings)}`,
+    )
+  } finally {
+    for (const d of disposers) d()
+  }
 })

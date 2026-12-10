@@ -20,11 +20,14 @@ Usage (Terminal-Bench 4):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, override
+
+logger = logging.getLogger(__name__)
 
 from pydantic import AliasChoices, Field
 
@@ -221,16 +224,34 @@ def convert_alex_session_to_atif(
         return None
 
     records: list[dict[str, Any]] = []
-    for raw_line in session_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    malformed_lines = 0
+    for line_no, raw_line in enumerate(
+        session_jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+        start=1,
+    ):
         line = raw_line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            malformed_lines += 1
+            if malformed_lines <= 5:
+                logger.warning(
+                    "Skipping malformed JSONL line %d in %s: %s",
+                    line_no,
+                    session_jsonl_path,
+                    exc,
+                )
             continue
         if isinstance(obj, dict):
             records.append(obj)
+    if malformed_lines > 5:
+        logger.warning(
+            "Skipped %d total malformed JSONL lines in %s",
+            malformed_lines,
+            session_jsonl_path,
+        )
 
     if not records:
         return None
@@ -600,7 +621,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
             )
             stdout = getattr(res, "stdout", None) or ""
             supported = "ALEX_SKILLS_DIR" in stdout
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed probing native ALEX_SKILLS_DIR support: %s", exc)
             supported = False
         self._native_skills_supported = supported
         return supported
@@ -620,7 +642,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 ),
                 timeout_sec=10,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed listing SKILL.md files in %s: %s", self.skills_dir, exc)
             return None
         if getattr(find_res, "return_code", 1) != 0 or not (getattr(find_res, "stdout", None) or "").strip():
             return None
@@ -636,7 +659,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
                     command=f"head -c 8192 {shlex.quote(skill_md_path)}",
                     timeout_sec=10,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed reading skill file %s: %s", skill_md_path, exc)
                 continue
             if getattr(cat_res, "return_code", 1) != 0 or not (getattr(cat_res, "stdout", None) or ""):
                 continue
@@ -847,7 +871,8 @@ class AlexHarnessAgent(BaseInstalledAgent):
         if report_path.is_file():
             try:
                 report = json.loads(report_path.read_text(encoding="utf-8"))
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed to parse alex-report.json at %s: %s", report_path, exc)
                 report = None
         return convert_alex_session_to_atif(
             session_path,
@@ -860,13 +885,22 @@ class AlexHarnessAgent(BaseInstalledAgent):
     def populate_context_post_run(self, context: AgentContext) -> None:
         self._populate_from_local_logs(context, getattr(self, "_last_instruction", None))
 
-    def _populate_from_local_logs(self, context: AgentContext, instruction: str | None) -> None:
+    def _populate_from_local_logs(
+        self,
+        context: AgentContext,
+        instruction: str | None,
+        artifact_errors: list[str] | None = None,
+    ) -> None:
+        errors: list[str] = list(artifact_errors or [])
         report: dict[str, Any] | None = None
         local_report_path = self.logs_dir / "alex-report.json"
         if local_report_path.is_file():
             try:
                 report = json.loads(local_report_path.read_text(encoding="utf-8"))
-            except Exception:
+            except Exception as exc:
+                msg = f"parse {local_report_path.name}: {exc}"
+                logger.warning("Failed to parse local report %s: %s", local_report_path, exc)
+                errors.append(msg)
                 report = None
 
         session_jsonl_local = self._find_local_session_jsonl(self.logs_dir)
@@ -920,21 +954,33 @@ class AlexHarnessAgent(BaseInstalledAgent):
             context.n_cache_tokens = fm.total_cached_tokens
             context.n_output_tokens = fm.total_completion_tokens
 
+        if errors:
+            if context.metadata is None:
+                context.metadata = {}
+            context.metadata["alex_artifact_errors"] = errors
+
     async def _collect_artifacts_and_context(
         self,
         environment: BaseEnvironment,
         context: AgentContext,
         instruction: str,
     ) -> None:
+        artifact_errors: list[str] = []
         local_report_path = self.logs_dir / "alex-report.json"
         if not local_report_path.is_file():
+            download_errors: list[str] = []
             for remote_candidate in (REMOTE_REPORT_PATH, FALLBACK_REPORT_PATH):
                 try:
                     await environment.download_file(remote_candidate, local_report_path)
                     if local_report_path.is_file():
+                        download_errors.clear()
                         break
-                except Exception:
+                except Exception as exc:
+                    msg = f"download {remote_candidate}: {exc}"
+                    logger.warning("Failed downloading remote report %s: %s", remote_candidate, exc)
+                    download_errors.append(msg)
                     continue
+            artifact_errors.extend(download_errors)
         if not local_report_path.is_file():
             try:
                 res = await self.exec_as_agent(
@@ -948,8 +994,10 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 if raw.strip():
                     json.loads(raw)
                     local_report_path.write_text(raw, encoding="utf-8")
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = f"fallback cat/parse remote report: {exc}"
+                logger.warning("Failed fallback reading/parsing remote report: %s", exc)
+                artifact_errors.append(msg)
 
         if self._find_local_session_jsonl(self.logs_dir) is None and local_report_path.is_file():
             try:
@@ -957,7 +1005,9 @@ class AlexHarnessAgent(BaseInstalledAgent):
                 remote_log = rep.get("session_log")
                 if isinstance(remote_log, str) and remote_log:
                     await environment.download_file(remote_log, self.logs_dir / "alex-session.jsonl")
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = f"download session_log: {exc}"
+                logger.warning("Failed downloading session_log from report: %s", exc)
+                artifact_errors.append(msg)
 
-        self._populate_from_local_logs(context, instruction)
+        self._populate_from_local_logs(context, instruction, artifact_errors=artifact_errors)

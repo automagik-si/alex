@@ -170,6 +170,14 @@ export function applySession(ctx, config, deps = {}) {
 
   const voice = { items: new Map(), chain: Promise.resolve(), controller: null }
   const log = (m) => ctx.logger?.info?.(m)
+  const warn = (m) => (ctx.logger?.warn ? ctx.logger.warn(m) : log(m))
+  const recordVoiceDrop = (item, err) => {
+    if (item.state !== 'failed') {
+      item.state = 'failed'
+      counters.voice_dropped++
+    }
+    warn(`alex-session: voice item ${item.key} delivery failed (${err?.message ?? err})`)
+  }
   const inSession = (agent, key) =>
     agent.inbox?.nextTurn?.some((m) => voiceKeyOf(m) === key) ||
     agent.inbox?.nextStep?.some((m) => voiceKeyOf(m) === key) ||
@@ -196,9 +204,15 @@ export function applySession(ctx, config, deps = {}) {
     }
     const agent = ctx.agents?.get?.(ROOT)
     if (agent) {
-      if (!inSession(agent, item.key)) agent.followup(llm.createUserMessage({ content, source: { kind: 'user', rpcId: item.key } }))
-      item.state = 'queued'
-      afterTurn(agent)
+      try {
+        if (!inSession(agent, item.key)) {
+          await agent.followup(llm.createUserMessage({ content, source: { kind: 'user', rpcId: item.key } }))
+        }
+        item.state = 'queued'
+        afterTurn(agent)
+      } catch (e) {
+        recordVoiceDrop(item, e)
+      }
       return
     }
     if (item.state !== 'waiting') counters.voice_waiting++
@@ -222,7 +236,9 @@ export function applySession(ctx, config, deps = {}) {
   }
   const flushVoice = () => {
     for (const item of voice.items.values()) {
-      if (item.state === 'waiting') voice.chain = voice.chain.then(() => deliver(item)).catch(() => {})
+      if (item.state === 'waiting') {
+        voice.chain = voice.chain.then(() => deliver(item)).catch((e) => recordVoiceDrop(item, e))
+      }
     }
   }
   function offerVoice(item) {
@@ -234,7 +250,7 @@ export function applySession(ctx, config, deps = {}) {
       if (old.state === 'pending' || old.state === 'waiting') counters.voice_dropped++
       voice.items.delete(k)
     }
-    voice.chain = voice.chain.then(() => deliver(item)).catch(() => {})
+    voice.chain = voice.chain.then(() => deliver(item)).catch((e) => recordVoiceDrop(item, e))
   }
 
   const liveHub = sseHub()
