@@ -36,7 +36,10 @@ use alex_harness::compaction::{
     compact_messages_tiered_async, decide_radix_compaction,
 };
 use alex_harness::multimodal::{load_local_media_part, parse_codex_user_inputs};
-use alex_harness::tools::{ToolContext, tool_definitions};
+use alex_harness::tools::{ToolContext, ToolOutcome, tool_definitions};
+use alex_harness::turn_guard::{
+    RecoveryAction, TurnGuardState, classify_turn, is_mutating_or_side_effect_tool,
+};
 use crate::expression::{
     Expression, ExpressionInertia, ExpressionSource, ExpressionUpdate,
     classify_reply_expression_radix_fork, looks_dry_technical_reply,
@@ -1656,6 +1659,9 @@ impl CodexRpcServer {
         let mut error_msg: Option<String> = None;
         let mut last_kv_hit_pct: Option<f64> = None;
         let mut last_kv_pressure: Option<f64> = None;
+        let mut turn_guard = TurnGuardState::default();
+        let mut next_thinking_override: Option<ThinkingLevel> = None;
+        let mut next_max_tokens_override: Option<u32> = None;
 
         'steps: for _step in 1..=cfg.max_turns {
             if *cancel_rx.borrow() {
@@ -1723,6 +1729,8 @@ impl CodexRpcServer {
                 opts.known_input_tokens = Some(known_input_tokens);
                 opts.context_window_override = Some(effective_ctx_window);
                 opts.session_id = Some(tid.clone());
+                opts.overrides.thinking_override = next_thinking_override;
+                opts.overrides.max_tokens_override = next_max_tokens_override;
 
                 let stream_res = {
                     let srv_stream = Arc::clone(&self);
@@ -1918,6 +1926,9 @@ impl CodexRpcServer {
                 }
             };
 
+            next_thinking_override = None;
+            next_max_tokens_override = None;
+
             if let Some(gw_ctx) = turn_res.timing.gateway_headers.x_alex_context_window
                 && gw_ctx >= 4_096
             {
@@ -1932,7 +1943,10 @@ impl CodexRpcServer {
             }
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
-                known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
+                // Exclude internal `reasoning_tokens` from next-turn prompt size estimates: chat
+                // templates strip prior `<think>` blocks on subsequent turns, so counting 30K+
+                // ghost reasoning tokens prematurely triggers 78% compaction & KV cache thrash.
+                known_input_tokens = next_known_input_tokens(u);
                 let cumulative = {
                     let mut g = thread.lock().await;
                     g.total_usage.add(u);
@@ -1951,6 +1965,60 @@ impl CodexRpcServer {
                     }),
                 );
             }
+
+            let verdict = classify_turn(&turn_res);
+            let recovery = turn_guard.decide(verdict, client.config.thinking);
+            match recovery {
+                RecoveryAction::Exhausted {
+                    status: exhausted_status,
+                    keep_assistant_turn,
+                } => {
+                    if keep_assistant_turn {
+                        messages.push(ChatMessage::Assistant {
+                            content: if turn_res.content.is_empty() {
+                                None
+                            } else {
+                                Some(turn_res.content.clone())
+                            },
+                            reasoning_content: turn_res.reasoning_content.clone(),
+                            tool_calls: turn_res.tool_calls.clone(),
+                        });
+                    }
+                    final_status = "failed";
+                    error_msg = Some(format!("turn recovery exhausted ({exhausted_status})"));
+                    break 'steps;
+                }
+                RecoveryAction::SteerAndContinue {
+                    keep_assistant_turn,
+                    user_nudge,
+                    next_turn_thinking_override,
+                    next_turn_max_tokens_override,
+                    ..
+                } => {
+                    if keep_assistant_turn {
+                        messages.push(ChatMessage::Assistant {
+                            content: if turn_res.content.is_empty() {
+                                None
+                            } else {
+                                Some(turn_res.content.clone())
+                            },
+                            reasoning_content: turn_res.reasoning_content.clone(),
+                            tool_calls: turn_res.tool_calls.clone(),
+                        });
+                    } else if u.prompt_tokens > 0 {
+                        // Discarded turn did not enter `messages`; keep only the prior prompt prefix.
+                        known_input_tokens = u.prompt_tokens;
+                    }
+                    messages.push(ChatMessage::user_text(user_nudge));
+                    next_thinking_override = next_turn_thinking_override;
+                    next_max_tokens_override = next_turn_max_tokens_override;
+                    continue 'steps;
+                }
+                RecoveryAction::Proceed | RecoveryAction::RefuseMutatingToolsFromCutTurn => {}
+            }
+
+            let refuse_mutating_from_cut =
+                matches!(recovery, RecoveryAction::RefuseMutatingToolsFromCutTurn);
 
             messages.push(ChatMessage::Assistant {
                 content: if turn_res.content.is_empty() { None } else { Some(turn_res.content.clone()) },
@@ -1971,18 +2039,42 @@ impl CodexRpcServer {
                     cancelled_tools = true;
                     break;
                 }
-                let parsed_args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let parsed_result = parse_tool_arguments_strict(&tc.arguments);
+                let display_args = parsed_result.as_ref().cloned().unwrap_or_else(|_| json!({}));
                 let tool_item_id = self.next_item_id();
                 let tool_t0 = Instant::now();
                 let cwd_str = tool_ctx.workspace.display().to_string();
 
+                let pre_refusal: Option<ToolOutcome> = if let Err(ref parse_err) = parsed_result {
+                    Some(ToolOutcome::err_with_class(
+                        format!(
+                            "invalid JSON arguments for tool `{}`: {parse_err}; resend valid JSON arguments",
+                            tc.name
+                        ),
+                        "invalid_tool_args",
+                    ))
+                } else if refuse_mutating_from_cut && is_mutating_or_side_effect_tool(&tc.name) {
+                    turn_guard.stats.truncated_mutating_refusals += 1;
+                    Some(ToolOutcome::err_with_class(
+                        format!(
+                            "refused `{}` from truncated turn (finish_reason=length); retry with smaller or surgical edits",
+                            tc.name
+                        ),
+                        "truncated_turn",
+                    ))
+                } else {
+                    None
+                };
+
                 // Snapshot file content before edit/write so we emit authentic Codex fileChange diffs!
-                let target_file_rel = parsed_args
+                let target_file_rel = display_args
                     .get("path")
-                    .or_else(|| parsed_args.get("file_path"))
+                    .or_else(|| display_args.get("file_path"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let before_file = if matches!(tc.name.as_str(), "edit" | "write") {
+                let before_file = if pre_refusal.is_none()
+                    && matches!(tc.name.as_str(), "edit" | "write")
+                {
                     target_file_rel.as_deref().map(|rel| {
                         let p = resolve_in(&tool_ctx.workspace, rel);
                         let existed = p.exists();
@@ -1993,7 +2085,7 @@ impl CodexRpcServer {
                     None
                 };
 
-                let start_item = build_tool_start_item(&tool_item_id, &tc.name, &parsed_args, &cwd_str);
+                let start_item = build_tool_start_item(&tool_item_id, &tc.name, &display_args, &cwd_str);
                 self.emit(
                     "item/started",
                     json!({
@@ -2004,13 +2096,18 @@ impl CodexRpcServer {
                     }),
                 );
 
-                let exec = tokio::select! {
-                    out = tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
-                    _ = wait_cancelled(&mut cancel_rx) => None,
-                };
-                let Some(outcome) = exec else {
-                    cancelled_tools = true;
-                    break;
+                let outcome = if let Some(refused) = pre_refusal {
+                    refused
+                } else {
+                    let exec = tokio::select! {
+                        out = tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
+                        _ = wait_cancelled(&mut cancel_rx) => None,
+                    };
+                    let Some(outcome) = exec else {
+                        cancelled_tools = true;
+                        break;
+                    };
+                    outcome
                 };
                 let dur_ms = tool_t0.elapsed().as_millis() as i64;
 
@@ -2030,7 +2127,7 @@ impl CodexRpcServer {
                 let (done_item, maybe_diff) = build_tool_completed_item(
                     &tool_item_id,
                     &tc.name,
-                    &parsed_args,
+                    &display_args,
                     &cwd_str,
                     &outcome.output,
                     outcome.ok,
@@ -2345,6 +2442,23 @@ impl CodexRpcServer {
             "createdAtMs": mtime,
             "modifiedAtMs": mtime,
         }))
+    }
+}
+
+/// Compute next-turn known input token estimate excluding internal `reasoning_tokens`,
+/// matching `agent_loop.rs` (chat templates strip prior `<think>` blocks on subsequent turns).
+fn next_known_input_tokens(u: &TokenUsage) -> u64 {
+    let visible_completion = u.completion_tokens.saturating_sub(u.reasoning_tokens);
+    u.prompt_tokens.saturating_add(visible_completion)
+}
+
+/// Strictly parse tool call arguments JSON: empty/whitespace is treated as `{}` (for zero-arg
+/// tools), while malformed or truncated JSON returns `Err` instead of silently coercing to `{}`.
+fn parse_tool_arguments_strict(raw: &str) -> Result<Value, serde_json::Error> {
+    if raw.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_str(raw)
     }
 }
 
@@ -3501,6 +3615,150 @@ mod tests {
         assert_eq!(events_c[0]["expression"], "focused");
         assert_eq!(events_c[1]["expression"], "sad");
         assert_eq!(events_c[1]["source"], "lifecycle");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_known_input_tokens_excludes_ghost_reasoning_and_strict_json_rejects_malformed() {
+        let u = TokenUsage {
+            prompt_tokens: 50_000,
+            completion_tokens: 42_000,
+            cached_tokens: 45_000,
+            reasoning_tokens: 40_000,
+        };
+        assert_eq!(next_known_input_tokens(&u), 52_000);
+        // Must not trigger premature 78% compaction on a 100K window (92K would have!).
+        let dec = decide_radix_compaction(&RadixCompactionInput {
+            est_tokens: next_known_input_tokens(&u),
+            context_window: 100_000,
+            message_count: 10,
+            last_kv_hit_pct: Some(90.0),
+            last_kv_pressure: None,
+        });
+        assert!(!dec.should_compact, "ghost reasoning tokens must not trigger premature compaction");
+
+        assert_eq!(parse_tool_arguments_strict("").unwrap(), json!({}));
+        assert_eq!(parse_tool_arguments_strict("   ").unwrap(), json!({}));
+        assert_eq!(
+            parse_tool_arguments_strict(r#"{"path":"a.rs"}"#).unwrap(),
+            json!({"path": "a.rs"})
+        );
+        assert!(parse_tool_arguments_strict(r#"{"path":"a.rs","content":"cut"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_rpc_refuses_cut_turn_mutating_tool_and_malformed_json_arguments() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "alex-codex-rpc-w1-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let turn_num = Arc::new(AtomicU64::new(0));
+        let tn_srv = Arc::clone(&turn_num);
+
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let tn = tn_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = vec![0u8; 65_536];
+                let n = s.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req_buf[..n]).to_string();
+
+                let sse = if tn == 0 {
+                    // Turn 1: finish_reason="length" with a mutating `write` tool call AND a
+                    // malformed-JSON `read` tool call -> BOTH must be refused without executing!
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"call_cut_write\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"forbidden.txt\\\",\\\"content\\\":\\\"truncated\\\"}\"}},",
+                        "{\"index\":1,\"id\":\"call_bad_json\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"unterminated\"}}",
+                        "]},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30500,\"completion_tokens_details\":{\"reasoning_tokens\":30000}}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                    .to_string()
+                } else {
+                    // Verify both error tool results reached the model on Turn 2!
+                    assert!(
+                        req_text.contains("refused `write` from truncated turn"),
+                        "expected cut-turn refusal in turn 2 request: {req_text}"
+                    );
+                    assert!(
+                        req_text.contains("invalid JSON arguments for tool `read`"),
+                        "expected malformed-JSON error in turn 2 request: {req_text}"
+                    );
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"recovered safely\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n"
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                if tn >= 1 {
+                    break;
+                }
+            }
+        });
+
+        let cfg = CodexRpcConfig {
+            cwd: ws.clone(),
+            data_dir: dir.join("data"),
+            base_url: format!("http://{addr}/v1"),
+            model: "alex".into(),
+            thinking: ThinkingLevel::High,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: Some(128_000),
+            max_turns: 4,
+            enable_tools: true,
+            allow_unauthenticated: true,
+        };
+        let rpc = CodexRpcServer::new(cfg);
+        let mut rx = rpc.subscribe();
+
+        let t_resp = rpc
+            .handle_message(json!({ "id": 1, "method": "thread/start", "params": { "cwd": ws.display().to_string() } }))
+            .await
+            .unwrap();
+        let tid = t_resp["result"]["thread"]["id"].as_str().unwrap().to_string();
+
+        let _ = rpc
+            .handle_message(json!({
+                "id": 2,
+                "method": "turn/start",
+                "params": { "threadId": tid, "input": [{ "type": "text", "text": "test guards" }] }
+            }))
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                && ev["method"] == "turn/completed"
+            {
+                assert_eq!(ev["params"]["turn"]["status"], "completed");
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed, "expected turn/completed after safe recovery");
+        assert!(
+            !ws.join("forbidden.txt").exists(),
+            "mutating `write` from finish_reason=length turn MUST NOT touch disk"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

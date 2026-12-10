@@ -2340,20 +2340,52 @@ pub fn connect(cfg: AlexLlmConfig) -> Result<Session> {
                         let rid = response_id.clone();
                         let task = tokio::spawn(async move {
                             let _ = out.send(Output::Started { response_id: rid.clone(), request_id }).await;
-                            let res = c.stream_turn_with_opts(
-                                &req_msgs,
-                                &[],
-                                StreamTurnOpts {
-                                    replay_after_deltas: false,
-                                    ..StreamTurnOpts::default()
-                                },
-                                |ev| {
-                                    if let StreamEvent::ContentDelta(delta) = ev {
-                                        let _ = out.try_send(Output::Delta { response_id: rid.clone(), text: delta.to_string() });
+                            // Lossless unbounded per-turn delta queue drained in FIFO order into
+                            // `out` BEFORE signaling `done_tx`, preventing silent delta drops under
+                            // bounded-channel backpressure while preserving exact event ordering.
+                            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<Output>();
+                            let rid_stream = rid.clone();
+                            let stream_fut = async move {
+                                let res = c.stream_turn_with_opts(
+                                    &req_msgs,
+                                    &[],
+                                    StreamTurnOpts {
+                                        replay_after_deltas: false,
+                                        ..StreamTurnOpts::default()
+                                    },
+                                    |ev| {
+                                        if let StreamEvent::ContentDelta(delta) = ev {
+                                            let _ = delta_tx.send(Output::Delta {
+                                                response_id: rid_stream.clone(),
+                                                text: delta.to_string(),
+                                            });
+                                        }
+                                    },
+                                ).await.map_err(|e| e.to_string());
+                                drop(delta_tx);
+                                res
+                            };
+                            let out_fwd = out.clone();
+                            let drain_fut = async move {
+                                let mut delivered_all = true;
+                                while let Some(ev) = delta_rx.recv().await {
+                                    if out_fwd.send(ev).await.is_err() {
+                                        delivered_all = false;
+                                        break;
                                     }
-                                },
-                            ).await.map_err(|e| e.to_string());
-                            let _ = dtx.send((rid, res));
+                                }
+                                delivered_all
+                            };
+                            let (res, delivered_all) = tokio::join!(stream_fut, drain_fut);
+                            let final_res = match (res, delivered_all) {
+                                (Ok(turn), true) => Ok(turn),
+                                (Ok(_), false) => Err(
+                                    "output receiver closed before all streamed deltas were delivered"
+                                        .to_string(),
+                                ),
+                                (Err(e), _) => Err(e),
+                            };
+                            let _ = dtx.send((rid, final_res));
                         });
                         active = Some((response_id, task));
                     }
@@ -3340,5 +3372,83 @@ mod tests {
         let pq_only = pq_only_crypto_provider();
         assert_eq!(pq_only.kx_groups.len(), 1);
         assert_eq!(pq_only.kx_groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn connect_delivers_all_deltas_past_bounded_channel_capacity_without_drops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const TOTAL_DELTAS: usize = 1_500;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+
+            let mut sse = String::with_capacity(TOTAL_DELTAS * 64);
+            for i in 0..TOTAL_DELTAS {
+                sse.push_str(&format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"d{i};\"}}}}]}}\n\n"
+                ));
+            }
+            sse.push_str(
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1500}}\n\ndata: [DONE]\n\n",
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::Off);
+        cfg.api_key = Some("test-key".into());
+        let mut sess = connect(cfg).unwrap();
+
+        sess.commands
+            .send(Command::UserText {
+                request_id: "req-1".into(),
+                response_id: "resp-1".into(),
+                text: "stream 1500 deltas".into(),
+                context: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // Simulate a slow consumer so the bounded 1024-slot `Session.outputs` fills up completely
+        // while the SSE stream finishes sending all 1,500 deltas.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut received = String::new();
+        let mut delta_count = 0usize;
+        let mut saw_completed = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), sess.outputs.recv())
+            .await
+            .expect("timed out waiting for alex_llm output")
+        {
+            match ev {
+                Output::Delta { text, .. } => {
+                    delta_count += 1;
+                    received.push_str(&text);
+                }
+                Output::Done { status, .. } => {
+                    assert_eq!(status, ResponseStatus::Completed);
+                    saw_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        server.await.unwrap();
+        assert!(saw_completed, "expected ResponseStatus::Completed");
+        assert_eq!(
+            delta_count, TOTAL_DELTAS,
+            "zero deltas may be dropped under bounded-channel backpressure"
+        );
+        let expected: String = (0..TOTAL_DELTAS).map(|i| format!("d{i};")).collect();
+        assert_eq!(received, expected, "deltas must arrive in exact FIFO order");
     }
 }
