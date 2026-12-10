@@ -9,14 +9,17 @@ use alex_protocol::simworld::{
 };
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::actor::{ExternalWorldProxy, step_openai_compat_persona, step_scripted_persona};
 use crate::config::{
-    ActorConfig, FixtureToolRule, ResolvedSimWorld, ScenarioSpec, effective_defaults_for_tool,
-    merge_tool_arg_defaults,
+    ActorConfig, FixtureToolRule, ResolvedSimWorld, ScenarioSpec, effective_array_unwrap_for_tool,
+    effective_defaults_for_tool, merge_tool_arg_array_unwrap, merge_tool_arg_defaults,
+    unwrap_array_element_field,
 };
 use crate::oracles::{
-    evaluate_step_oracles_with_defaults, evaluate_trajectory_oracles_with_options,
+    evaluate_step_oracles_with_options, evaluate_trajectory_oracles_with_options,
 };
 use crate::util::{SplitMix64, stable_str_seed};
 
@@ -210,6 +213,7 @@ impl SimWorldEngine {
             let local_signals = evaluate_trajectory_oracles_with_options(
                 &loaded.spec,
                 &self.workspace.config.tool_arg_defaults,
+                &self.workspace.config.tool_arg_array_unwrap,
                 self.workspace
                     .config
                     .tool_arg_defaults_satisfy_required_arg_keys,
@@ -280,15 +284,20 @@ impl SimWorldEngine {
         self.next_session_seq += 1;
 
         let host_session_id = resolve_host_session_id(&scenario, &config, &session_id);
+        let host_seed = resolve_host_seed(&scenario);
 
+        let mut obs_meta = BTreeMap::from([
+            ("scenario_id".into(), json!(scenario.id)),
+            ("persona_id".into(), json!(scenario.persona.id)),
+            ("host_session_id".into(), json!(host_session_id)),
+        ]);
+        if let Some(seed_val) = &host_seed {
+            obs_meta.insert("host_seed".into(), seed_val.clone());
+        }
         let initial_obs = WorldObservation {
             role: "user".into(),
             content: scenario.initial_user_message.clone(),
-            metadata: BTreeMap::from([
-                ("scenario_id".into(), json!(scenario.id)),
-                ("persona_id".into(), json!(scenario.persona.id)),
-                ("host_session_id".into(), json!(host_session_id)),
-            ]),
+            metadata: obs_meta,
         };
 
         let actor_label = actor.model.clone().unwrap_or_else(|| actor.name.clone());
@@ -296,13 +305,23 @@ impl SimWorldEngine {
             &self.workspace.config.tool_arg_defaults,
             &scenario.tool_arg_defaults,
         );
+        let merged_array_unwrap = merge_tool_arg_array_unwrap(
+            &self.workspace.config.tool_arg_array_unwrap,
+            &scenario.tool_arg_array_unwrap,
+        );
         let mut extra = BTreeMap::from([
             ("locked_holdout".into(), json!(self.workspace.is_locked_holdout(scenario_id))),
             ("is_compliance".into(), json!(scenario.is_compliance)),
             ("host_session_id".into(), json!(host_session_id)),
         ]);
+        if let Some(seed_val) = host_seed {
+            extra.insert("host_seed".into(), seed_val);
+        }
         if !merged_defaults.is_empty() {
             extra.insert("tool_arg_defaults".into(), json!(merged_defaults));
+        }
+        if !merged_array_unwrap.is_empty() {
+            extra.insert("tool_arg_array_unwrap".into(), json!(merged_array_unwrap));
         }
         let world_meta = WorldMeta {
             scenario_id: scenario.id.clone(),
@@ -365,28 +384,38 @@ impl SimWorldEngine {
         sess.turn += 1;
         let state_before_tools = sess.world_state.clone();
 
-        // 1. Execute deterministic fixture tools and mutate `world_state`.
+        // 1. Execute deterministic fixture tools and mutate `world_state`, tracking per-turn
+        //    `set_state` history so multi-tool turns never mask order-independent persona rules.
         let mut tool_results = Vec::with_capacity(tool_calls.len());
+        let mut turn_state_history: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for tc in &tool_calls {
             let tool_defaults = effective_defaults_for_tool(
                 &self.workspace.config.tool_arg_defaults,
                 &sess.scenario.tool_arg_defaults,
                 &tc.name,
             );
+            let tool_array_unwrap = effective_array_unwrap_for_tool(
+                &self.workspace.config.tool_arg_array_unwrap,
+                &sess.scenario.tool_arg_array_unwrap,
+                &tc.name,
+            );
             let res = execute_fixture_tool(
                 tc,
                 &sess.scenario.fixtures,
                 &tool_defaults,
+                &tool_array_unwrap,
                 &mut sess.world_state,
+                &mut turn_state_history,
             );
             sess.tool_payloads.push(res.payload.clone());
             tool_results.push(res);
         }
 
         // 2. Evaluate hard per-step zero-LLM oracles immediately.
-        let oracle_signals = evaluate_step_oracles_with_defaults(
+        let oracle_signals = evaluate_step_oracles_with_options(
             &sess.scenario,
             &self.workspace.config.tool_arg_defaults,
+            &self.workspace.config.tool_arg_array_unwrap,
             sess.turn,
             &agent_reply,
             &tool_calls,
@@ -438,6 +467,7 @@ impl SimWorldEngine {
                 &agent_reply,
                 &tool_calls,
                 &sess.world_state,
+                &turn_state_history,
                 sess.scripted_cursor,
                 sess.patience,
                 &mut sess.prng,
@@ -522,6 +552,7 @@ impl SimWorldEngine {
         let hard_oracles = evaluate_trajectory_oracles_with_options(
             &loaded.spec,
             &self.workspace.config.tool_arg_defaults,
+            &self.workspace.config.tool_arg_array_unwrap,
             self.workspace
                 .config
                 .tool_arg_defaults_satisfy_required_arg_keys,
@@ -641,6 +672,25 @@ fn resolve_host_session_id(
         .to_string()
 }
 
+fn resolve_host_seed(scenario: &ScenarioSpec) -> Option<Value> {
+    if let Some(seed) = scenario.host_seed.as_ref().filter(|v| !v.is_null()) {
+        return Some(seed.clone());
+    }
+    scenario
+        .initial_state
+        .get("host_seed")
+        .filter(|v| !v.is_null())
+        .cloned()
+}
+
+fn normalize_nfd_ci(s: &str) -> String {
+    s.trim()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
 fn sanitize_label(label: &str) -> String {
     label
         .chars()
@@ -659,7 +709,9 @@ fn execute_fixture_tool(
     tc: &AgentToolCall,
     fixtures: &[FixtureToolRule],
     tool_defaults: &BTreeMap<String, Value>,
+    tool_array_unwrap: &BTreeMap<String, String>,
     world_state: &mut Value,
+    turn_state_history: &mut BTreeMap<String, Vec<Value>>,
 ) -> WorldToolResult {
     for rule in fixtures {
         if rule.tool != tc.name {
@@ -669,7 +721,9 @@ fn execute_fixture_tool(
             &tc.arguments,
             &rule.match_args,
             &rule.absent_args,
+            &rule.match_is_prefix_of_ci,
             tool_defaults,
+            tool_array_unwrap,
         ) {
             continue;
         }
@@ -680,6 +734,10 @@ fn execute_fixture_tool(
             if let Some(obj) = world_state.as_object_mut() {
                 for (k, v) in &rule.set_state {
                     obj.insert(k.clone(), v.clone());
+                    turn_state_history
+                        .entry(k.clone())
+                        .or_default()
+                        .push(v.clone());
                 }
             }
         }
@@ -708,9 +766,11 @@ fn args_match(
     actual: &Value,
     expected: &BTreeMap<String, Value>,
     absent_args: &[String],
+    prefix_of_ci: &BTreeMap<String, String>,
     tool_defaults: &BTreeMap<String, Value>,
+    tool_array_unwrap: &BTreeMap<String, String>,
 ) -> bool {
-    if expected.is_empty() && absent_args.is_empty() {
+    if expected.is_empty() && absent_args.is_empty() && prefix_of_ci.is_empty() {
         return true;
     }
     let Some(obj) = actual.as_object() else {
@@ -719,10 +779,25 @@ fn args_match(
     if !absent_args.iter().all(|k| !obj.contains_key(k)) {
         return false;
     }
+    let prefix_ok = prefix_of_ci.iter().all(|(k, target)| {
+        let Some(Value::String(wire)) = obj.get(k) else {
+            return false;
+        };
+        let wire_norm = normalize_nfd_ci(wire);
+        let target_norm = normalize_nfd_ci(target);
+        !wire_norm.is_empty() && !target_norm.is_empty() && target_norm.starts_with(&wire_norm)
+    });
+    if !prefix_ok {
+        return false;
+    }
     expected.iter().all(|(k, v)| {
-        obj.get(k)
-            .or_else(|| tool_defaults.get(k))
-            .is_some_and(|a| a == v)
+        obj.get(k).or_else(|| tool_defaults.get(k)).is_some_and(|a| {
+            if let Some(field) = tool_array_unwrap.get(k) {
+                unwrap_array_element_field(a, field) == unwrap_array_element_field(v, field)
+            } else {
+                a == v
+            }
+        })
     })
 }
 
@@ -742,6 +817,7 @@ mod tests {
                     tool: "order.create".into(),
                     match_args: BTreeMap::from([("session_id".into(), json!(sid))]),
                     absent_args: Vec::new(),
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"ok": true}),
                     error: None,
@@ -755,10 +831,12 @@ mod tests {
                 tags: Vec::new(),
                 initial_user_message: "Start.".into(),
                 initial_state,
+                host_seed: None,
                 max_turns: Some(3),
                 persona: PersonaSpec::default(),
                 fixtures,
                 tool_arg_defaults: BTreeMap::new(),
+                tool_arg_array_unwrap: BTreeMap::new(),
                 hard_oracles: Vec::new(),
                 min_rubric_score: None,
                 is_compliance: false,
@@ -878,6 +956,7 @@ mod tests {
             tags: vec!["pricing".into()],
             initial_user_message: "How much is plan Alpha?".into(),
             initial_state: json!({"stage": "discovery", "plan_code": "ALPHA"}),
+            host_seed: None,
             max_turns: Some(6),
             persona: PersonaSpec {
                 id: "careful-buyer".into(),
@@ -888,6 +967,8 @@ mod tests {
                         if_reply_regex: None,
                         if_tool_called: None,
                         if_state_equals: BTreeMap::new(),
+                        if_state_in: BTreeMap::new(),
+                        if_turn_state_in: BTreeMap::new(),
                         responses: vec!["Great, let's proceed.".into()],
                         end_conversation: true,
                         outcome: Some(RolloutOutcome::Success),
@@ -898,6 +979,8 @@ mod tests {
                         if_reply_regex: None,
                         if_tool_called: None,
                         if_state_equals: BTreeMap::new(),
+                        if_state_in: BTreeMap::new(),
+                        if_turn_state_in: BTreeMap::new(),
                         responses: vec!["Can you confirm the exact price?".into()],
                         end_conversation: false,
                         outcome: None,
@@ -911,6 +994,7 @@ mod tests {
                     tool: "catalog.quote".into(),
                     match_args: BTreeMap::from([("plan_code".into(), json!("ALPHA"))]),
                     absent_args: vec![],
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"plan_code": "ALPHA", "price_brl": 249.90}),
                     error: None,
@@ -920,6 +1004,7 @@ mod tests {
                     tool: "orders.submit".into(),
                     match_args: BTreeMap::new(),
                     absent_args: vec![],
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"status": "created"}),
                     error: None,
@@ -927,6 +1012,7 @@ mod tests {
                 },
             ],
             tool_arg_defaults: BTreeMap::new(),
+            tool_arg_array_unwrap: BTreeMap::new(),
             hard_oracles: vec![
                 OracleSpec::ToolCalled {
                     id: "must-quote".into(),
@@ -1104,6 +1190,7 @@ mod tests {
                 "holder_insured": true,
                 "dependents": []
             }),
+            host_seed: None,
             max_turns: Some(4),
             persona: PersonaSpec {
                 id: "buyer".into(),
@@ -1120,6 +1207,7 @@ mod tests {
                         ("starts_with".into(), json!("Rec")),
                     ]),
                     absent_args: vec![],
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"cities": ["Recife"]}),
                     error: None,
@@ -1130,6 +1218,7 @@ mod tests {
                     tool: "catalog.cities".into(),
                     match_args: BTreeMap::from([("region".into(), json!("PE"))]),
                     absent_args: vec!["starts_with".into()],
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"cities": ["Olinda", "Recife"]}),
                     error: None,
@@ -1148,6 +1237,7 @@ mod tests {
                         ("dependents".into(), json!([])),
                     ]),
                     absent_args: vec![],
+                    match_is_prefix_of_ci: BTreeMap::new(),
                     ok: true,
                     payload: json!({"price_brl": 310.00}),
                     error: None,
@@ -1155,6 +1245,7 @@ mod tests {
                 },
             ],
             tool_arg_defaults: BTreeMap::new(),
+            tool_arg_array_unwrap: BTreeMap::new(),
             hard_oracles: vec![
                 OracleSpec::QuoteArgsFromState {
                     id: "quote-grounded".into(),
@@ -1377,6 +1468,7 @@ mod tests {
                 "holder_count": 1,
                 "dependents": []
             }),
+            host_seed: None,
             max_turns: Some(3),
             persona: PersonaSpec {
                 id: "buyer".into(),
@@ -1393,12 +1485,14 @@ mod tests {
                     ("dependents".into(), json!([])),
                 ]),
                 absent_args: Vec::new(),
+                match_is_prefix_of_ci: BTreeMap::new(),
                 ok: true,
                 payload: json!({"plan": "Basic", "price_brl": 299.0}),
                 error: None,
                 set_state: BTreeMap::new(),
             }],
             tool_arg_defaults: BTreeMap::new(),
+            tool_arg_array_unwrap: BTreeMap::new(),
             hard_oracles: vec![
                 OracleSpec::ToolCalled {
                     id: "req-keys".into(),
@@ -1581,5 +1675,320 @@ mod tests {
                 .any(|s| s.oracle_id == "req-keys" && !s.passed),
             "non-defaulted missing key MUST still fail required_arg_keys: {miss_oracles:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn host_seed_turn_state_any_array_unwrap_and_prefix_of_ci_work_and_fail_closed() {
+        let mut config = SimWorldConfig::default();
+        config.tool_arg_array_unwrap.insert(
+            "pricing.quote".into(),
+            BTreeMap::from([("dependents".into(), "age".into())]),
+        );
+
+        let scenario = ScenarioSpec {
+            id: "fidelity-opt-in-01".into(),
+            title: "Opt-in host_seed, if_turn_state_in, if_state_in, array unwrap, prefix_of_ci".into(),
+            split: ScenarioSplit::Train,
+            tags: vec!["unit".into()],
+            initial_user_message: "Continue closing for Sao Jose.".into(),
+            initial_state: json!({
+                "city": "São José dos Campos",
+                "dependents": [9, 12],
+                "last_fixture": "none"
+            }),
+            host_seed: Some(json!({"phase": "closing", "step": "confirm", "control_id": "842"})),
+            max_turns: Some(5),
+            persona: PersonaSpec {
+                id: "buyer".into(),
+                patience: 4,
+                rules: vec![
+                    // H2: matches if `last_fixture` was assigned "step-a" at ANY point in this turn,
+                    // even when a subsequent read-only tool overwrites `last_fixture` to "sibling-b"!
+                    PersonaReplyRule {
+                        if_reply_contains: None,
+                        if_reply_regex: None,
+                        if_tool_called: None,
+                        if_state_equals: BTreeMap::new(),
+                        if_state_in: BTreeMap::from([(
+                            "last_fixture".into(),
+                            vec![json!("step-a"), json!("sibling-b")],
+                        )]),
+                        if_turn_state_in: BTreeMap::from([(
+                            "last_fixture".into(),
+                            vec![json!("step-a")],
+                        )]),
+                        responses: vec!["Here is my document id.".into()],
+                        end_conversation: false,
+                        outcome: None,
+                        patience_delta: 0,
+                    },
+                    // Fallback rule when `if_turn_state_in` cleared on next turn:
+                    PersonaReplyRule {
+                        if_reply_contains: Some("confirmed".into()),
+                        if_reply_regex: None,
+                        if_tool_called: None,
+                        if_state_equals: BTreeMap::new(),
+                        if_state_in: BTreeMap::from([(
+                            "last_fixture".into(),
+                            vec![json!("sibling-b")],
+                        )]),
+                        if_turn_state_in: BTreeMap::new(),
+                        responses: vec!["All set, thanks!".into()],
+                        end_conversation: true,
+                        outcome: Some(RolloutOutcome::Success),
+                        patience_delta: 0,
+                    },
+                ],
+                ..PersonaSpec::default()
+            },
+            fixtures: vec![
+                // H3: NFD+lowercase prefix-of matching
+                FixtureToolRule {
+                    tool: "catalog.cities".into(),
+                    match_args: BTreeMap::from([("region".into(), json!("SP"))]),
+                    absent_args: Vec::new(),
+                    match_is_prefix_of_ci: BTreeMap::from([(
+                        "starts_with".into(),
+                        "São José dos Campos".into(),
+                    )]),
+                    ok: true,
+                    payload: json!({"cities": ["São José dos Campos"]}),
+                    error: None,
+                    set_state: BTreeMap::from([("last_fixture".into(), json!("cities-ok"))]),
+                },
+                // H6: array element unwrap in match_args & quote_args_from_state
+                FixtureToolRule {
+                    tool: "pricing.quote".into(),
+                    match_args: BTreeMap::from([("dependents".into(), json!([9, 12]))]),
+                    absent_args: Vec::new(),
+                    match_is_prefix_of_ci: BTreeMap::new(),
+                    ok: true,
+                    payload: json!({"price_brl": 420.0}),
+                    error: None,
+                    set_state: BTreeMap::from([("last_fixture".into(), json!("step-a"))]),
+                },
+                // Sibling call overwriting `last_fixture` in the same turn
+                FixtureToolRule {
+                    tool: "catalog.branch".into(),
+                    match_args: BTreeMap::new(),
+                    absent_args: Vec::new(),
+                    match_is_prefix_of_ci: BTreeMap::new(),
+                    ok: true,
+                    payload: json!({"branch": "BR-1"}),
+                    error: None,
+                    set_state: BTreeMap::from([("last_fixture".into(), json!("sibling-b"))]),
+                },
+            ],
+            tool_arg_defaults: BTreeMap::new(),
+            tool_arg_array_unwrap: BTreeMap::new(),
+            hard_oracles: vec![OracleSpec::QuoteArgsFromState {
+                id: "quote-deps".into(),
+                tool: "pricing.quote".into(),
+                mappings: BTreeMap::from([("dependents".into(), "dependents".into())]),
+            }],
+            min_rubric_score: None,
+            is_compliance: false,
+        };
+
+        // Also verify fallback to `initial_state.host_seed` when `ScenarioSpec.host_seed` is None.
+        let mut fallback_scen = scenario.clone();
+        fallback_scen.id = "host-seed-fallback".into();
+        fallback_scen.host_seed = None;
+        fallback_scen.initial_state = json!({"host_seed": {"phase": "resume", "step": "a1"}});
+
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            scenario.id.clone(),
+            LoadedScenario {
+                spec: scenario,
+                source_path: PathBuf::from("f1.json"),
+                raw_sha256: "sha256:test".into(),
+            },
+        );
+        scenarios.insert(
+            fallback_scen.id.clone(),
+            LoadedScenario {
+                spec: fallback_scen,
+                source_path: PathBuf::from("f2.json"),
+                raw_sha256: "sha256:test2".into(),
+            },
+        );
+        let mut engine = SimWorldEngine::new(ResolvedSimWorld {
+            project_root: PathBuf::from("."),
+            config,
+            scenarios,
+            holdout_lock: None,
+        })
+        .unwrap();
+
+        // 1. H1: `host_seed` exposed verbatim in both `initial_obs.metadata` and `world_meta.extra`
+        let WorldRpcResponse::ResetResult {
+            session_id,
+            initial_obs,
+            world_meta,
+        } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "fidelity-opt-in-01".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        let expected_seed = json!({"phase": "closing", "step": "confirm", "control_id": "842"});
+        assert_eq!(initial_obs.metadata.get("host_seed"), Some(&expected_seed));
+        assert_eq!(world_meta.extra.get("host_seed"), Some(&expected_seed));
+
+        let WorldRpcResponse::ResetResult {
+            initial_obs: fb_obs,
+            world_meta: fb_meta,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "host-seed-fallback".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(
+            fb_obs.metadata.get("host_seed"),
+            Some(&json!({"phase": "resume", "step": "a1"}))
+        );
+        assert_eq!(
+            fb_meta.extra.get("host_seed"),
+            Some(&json!({"phase": "resume", "step": "a1"}))
+        );
+
+        // 2. H3 + H6 + H2 in Turn 1:
+        // - Prefix-of matches `"sao jose"` (NFD+lowercase) against `"São José dos Campos"`,
+        //   while empty, null, middle word `"José"`, and wrong city `"Recife"` ALL FAIL CLOSED!
+        // - `pricing.quote` with `[{"age":9}, {"age":12}]` matches fixture & passes oracle,
+        //   while multi-key `[{"age":9,"extra":1}, 12]` and wrong field `[{"years":9}, 12]` FAIL CLOSED!
+        // - `catalog.branch` overwrites `last_fixture` to `"sibling-b"`, yet `if_turn_state_in`
+        //   still fires the `"step-a"` persona rule!
+        let WorldRpcResponse::StepResult {
+            tool_results,
+            next_obs,
+            oracle_signals,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Price is R$ 420,00.".into(),
+                tool_calls: vec![
+                    AgentToolCall {
+                        id: "p-ok".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "SP", "starts_with": "  sao jose "}),
+                    },
+                    AgentToolCall {
+                        id: "p-empty".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "SP", "starts_with": ""}),
+                    },
+                    AgentToolCall {
+                        id: "p-null".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "SP", "starts_with": null}),
+                    },
+                    AgentToolCall {
+                        id: "p-middle".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "SP", "starts_with": "José"}),
+                    },
+                    AgentToolCall {
+                        id: "p-other".into(),
+                        name: "catalog.cities".into(),
+                        arguments: json!({"region": "SP", "starts_with": "Recife"}),
+                    },
+                    AgentToolCall {
+                        id: "q-ok".into(),
+                        name: "pricing.quote".into(),
+                        arguments: json!({"dependents": [{"age": 9}, {"age": 12}]}),
+                    },
+                    AgentToolCall {
+                        id: "b-sibling".into(),
+                        name: "catalog.branch".into(),
+                        arguments: json!({}),
+                    },
+                ],
+                latency_ms: Some(15),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert!(tool_results[0].ok, "valid NFD prefix should match");
+        assert!(!tool_results[1].ok, "empty starts_with must fail closed");
+        assert!(!tool_results[2].ok, "null starts_with must fail closed");
+        assert!(!tool_results[3].ok, "middle word must NOT match prefix_of");
+        assert!(!tool_results[4].ok, "unrelated city must fail closed");
+        assert!(tool_results[5].ok, "single-key age object elements should unwrap and match");
+        assert!(tool_results[6].ok);
+        assert!(
+            oracle_signals.iter().all(|s| s.passed),
+            "quote_args_from_state should pass via array unwrap: {oracle_signals:?}"
+        );
+        assert_eq!(
+            next_obs.as_ref().map(|o| o.content.as_str()),
+            Some("Here is my document id."),
+            "if_turn_state_in must fire despite sibling overwriting last_fixture"
+        );
+
+        // Raw recorded trajectory arguments MUST remain unmutated!
+        let traj1 = engine.session_trajectory(&session_id).unwrap();
+        assert_eq!(
+            traj1.turns[0].tool_calls[5].arguments,
+            json!({"dependents": [{"age": 9}, {"age": 12}]})
+        );
+
+        // 3. Turn 2: `turn_state_history` cleared! Rule 1 (`if_turn_state_in: step-a`) does NOT
+        //    re-fire; Rule 2 (`if_state_in: sibling-b`) matches cleanly!
+        let WorldRpcResponse::StepResult {
+            next_obs: obs2,
+            done: done2,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Document confirmed.".into(),
+                tool_calls: vec![],
+                latency_ms: Some(10),
+                kv_hit_rate: None,
+            })
+            .await
+        else {
+            panic!("expected StepResult");
+        };
+        assert_eq!(obs2.as_ref().map(|o| o.content.as_str()), Some("All set, thanks!"));
+        assert!(done2);
+
+        // 4. Multi-key object `{"age": 9, "extra": 1}` and mismatched key `{"years": 9}` MUST NOT unwrap!
+        assert_eq!(
+            unwrap_array_element_field(&json!([{"age": 9, "extra": 1}, {"years": 12}]), "age"),
+            json!([{"age": 9, "extra": 1}, {"years": 12}])
+        );
+
+        // Full trajectory score passes hard_pass with raw wire args still unmutated!
+        let final_traj = engine.session_trajectory(&session_id).unwrap();
+        let WorldRpcResponse::ScoreResult {
+            hard_pass,
+            hard_oracles,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id),
+                trajectory: final_traj,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(hard_pass, "expected hard_pass: {hard_oracles:?}");
     }
 }

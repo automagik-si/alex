@@ -1,6 +1,7 @@
 //! Pluggable human persona actors (scripted deterministic + rotating OpenAI-compat LLM)
 //! and external 5-method `WorldProvider` subprocess proxy for drop-in neural World Models.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::process::Stdio;
 use std::time::Duration;
@@ -31,11 +32,13 @@ pub struct ActorTurnOutput {
 }
 
 /// Deterministic branching persona engine (zero network calls, 100% reproducible given `seed`).
+#[allow(clippy::too_many_arguments)]
 pub fn step_scripted_persona(
     persona: &PersonaSpec,
     agent_reply: &str,
     tool_calls: &[AgentToolCall],
     world_state: &Value,
+    turn_state_history: &BTreeMap<String, Vec<Value>>,
     scripted_cursor: usize,
     current_patience: i32,
     prng: &mut SplitMix64,
@@ -64,6 +67,14 @@ pub fn step_scripted_persona(
         }
         if !rule.if_state_equals.is_empty()
             && !state_matches_all(world_state, &rule.if_state_equals)
+        {
+            continue;
+        }
+        if !rule.if_state_in.is_empty() && !state_matches_in(world_state, &rule.if_state_in) {
+            continue;
+        }
+        if !rule.if_turn_state_in.is_empty()
+            && !turn_state_matches_in(turn_state_history, &rule.if_turn_state_in)
         {
             continue;
         }
@@ -154,6 +165,27 @@ pub fn step_scripted_persona(
         patience_delta: 0,
         consumed_scripted_turn: false,
     }
+}
+
+fn state_matches_in(state: &Value, expected: &BTreeMap<String, Vec<Value>>) -> bool {
+    let Some(obj) = state.as_object() else {
+        return false;
+    };
+    expected.iter().all(|(k, allowed)| {
+        !allowed.is_empty() && obj.get(k).is_some_and(|actual| allowed.iter().any(|a| a == actual))
+    })
+}
+
+fn turn_state_matches_in(
+    turn_state_history: &BTreeMap<String, Vec<Value>>,
+    expected: &BTreeMap<String, Vec<Value>>,
+) -> bool {
+    expected.iter().all(|(k, allowed)| {
+        !allowed.is_empty()
+            && turn_state_history
+                .get(k)
+                .is_some_and(|vals| vals.iter().any(|v| allowed.iter().any(|a| a == v)))
+    })
 }
 
 /// Rotating multi-model OpenAI-compatible HTTP persona simulator.

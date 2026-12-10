@@ -1608,3 +1608,167 @@ copay = true
     let _ = child.wait();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn simworld_toml_host_seed_turn_state_array_unwrap_and_prefix_of_ci_e2e() {
+    let tmp = temp_dir("gen19-opt-in-e2e");
+    fs::create_dir_all(tmp.join(".alex/simworld/scenarios")).unwrap();
+    fs::write(
+        tmp.join(".alex/simworld.toml"),
+        r#"
+enabled = true
+backend = "hybrid"
+scenarios_dir = ".alex/simworld/scenarios"
+holdout_lock = ".alex/simworld/holdout.lock.json"
+max_turns = 4
+
+[tool_arg_array_unwrap."pricing.quote"]
+dependents = "age"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.join(".alex/simworld/scenarios/opt-in-fidelity.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "opt-in-fidelity",
+            "title": "TOML array unwrap, host_seed, prefix_of_ci, and if_turn_state_in E2E",
+            "split": "train",
+            "initial_user_message": "Resume my quote in Sao Jose.",
+            "host_seed": { "phase": "closing", "step": "resume", "control_id": "901" },
+            "initial_state": { "dependents": [7] },
+            "persona": {
+                "id": "buyer",
+                "patience": 4,
+                "rules": [
+                    {
+                        "if_turn_state_in": { "last_fixture": ["quote-done"] },
+                        "if_state_in": { "last_fixture": ["quote-done", "branch-done"] },
+                        "responses": ["Looks right, proceed."],
+                        "end_conversation": true,
+                        "outcome": "success"
+                    }
+                ]
+            },
+            "fixtures": [
+                {
+                    "tool": "catalog.cities",
+                    "match_args": { "region": "SP" },
+                    "match_is_prefix_of_ci": { "starts_with": "São José" },
+                    "ok": true,
+                    "payload": { "cities": ["São José"] }
+                },
+                {
+                    "tool": "pricing.quote",
+                    "match_args": { "dependents": [7] },
+                    "ok": true,
+                    "payload": { "price_brl": 199.0 },
+                    "set_state": { "last_fixture": "quote-done" }
+                },
+                {
+                    "tool": "catalog.branch",
+                    "match_args": {},
+                    "ok": true,
+                    "payload": { "branch": "SP-1" },
+                    "set_state": { "last_fixture": "branch-done" }
+                }
+            ],
+            "hard_oracles": [
+                {
+                    "kind": "quote_args_from_state",
+                    "id": "deps-grounded",
+                    "tool": "pricing.quote",
+                    "mappings": { "dependents": "dependents" }
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(simworld_bin())
+        .args(["serve-rpc", "--dir", tmp.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn alex-simworld serve-rpc");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: WorldRpcRequest| -> WorldRpcResponse {
+        let line = serde_json::to_string(&req).unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).unwrap();
+        assert!(n > 0);
+        serde_json::from_str(resp.trim()).unwrap()
+    };
+
+    let (sid, initial_obs, world_meta) = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "opt-in-fidelity".into(),
+        seed: 1,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult {
+            session_id,
+            initial_obs,
+            world_meta,
+        } => (session_id, initial_obs, world_meta),
+        other => panic!("expected ResetResult, got {other:?}"),
+    };
+    let expected_seed = json!({"phase": "closing", "step": "resume", "control_id": "901"});
+    assert_eq!(initial_obs.metadata.get("host_seed"), Some(&expected_seed));
+    assert_eq!(world_meta.extra.get("host_seed"), Some(&expected_seed));
+
+    let WorldRpcResponse::StepResult {
+        tool_results,
+        next_obs,
+        oracle_signals,
+        done,
+        ..
+    } = rpc(WorldRpcRequest::Step {
+        session_id: sid.clone(),
+        agent_reply: "Price is R$ 199,00.".into(),
+        tool_calls: vec![
+            AgentToolCall {
+                id: "c1".into(),
+                name: "catalog.cities".into(),
+                arguments: json!({"region": "SP", "starts_with": "sao"}),
+            },
+            AgentToolCall {
+                id: "c2".into(),
+                name: "catalog.cities".into(),
+                arguments: json!({"region": "SP", "starts_with": "Jose"}),
+            },
+            AgentToolCall {
+                id: "q1".into(),
+                name: "pricing.quote".into(),
+                arguments: json!({"dependents": [{"age": 7}]}),
+            },
+            AgentToolCall {
+                id: "b1".into(),
+                name: "catalog.branch".into(),
+                arguments: json!({}),
+            },
+        ],
+        latency_ms: Some(14),
+        kv_hit_rate: None,
+    })
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(tool_results[0].ok, "NFD prefix `sao` should match `São José`");
+    assert!(!tool_results[1].ok, "middle word `Jose` must fail closed");
+    assert!(tool_results[2].ok, "single-key object `[{{\"age\":7}}]` should match `[7]`");
+    assert!(tool_results[3].ok);
+    assert!(oracle_signals.iter().all(|s| s.passed));
+    assert_eq!(
+        next_obs.as_ref().map(|o| o.content.as_str()),
+        Some("Looks right, proceed.")
+    );
+    assert!(done);
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&tmp);
+}

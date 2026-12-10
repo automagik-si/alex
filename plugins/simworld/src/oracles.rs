@@ -10,7 +10,10 @@ use alex_protocol::simworld::{AgentToolCall, OracleSignal, TrajectoryTurn, World
 use regex::Regex;
 use serde_json::Value;
 
-use crate::config::{OracleSpec, ScenarioSpec, effective_defaults_for_tool};
+use crate::config::{
+    OracleSpec, ScenarioSpec, effective_array_unwrap_for_tool, effective_defaults_for_tool,
+    unwrap_array_element_field,
+};
 
 /// Evaluate fast per-step hard oracles after a single `world.step` (streams `oracle_signals`).
 #[allow(dead_code)]
@@ -35,9 +38,35 @@ pub fn evaluate_step_oracles(
 
 /// Evaluate fast per-step hard oracles after a single `world.step` using project + scenario
 /// tool-scoped optional-argument defaults.
+#[allow(dead_code)]
 pub fn evaluate_step_oracles_with_defaults(
     scenario: &ScenarioSpec,
     config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    turn: u32,
+    agent_reply: &str,
+    tool_calls: &[AgentToolCall],
+    all_tool_payloads: &[Value],
+    state_before_tools: &Value,
+) -> Vec<OracleSignal> {
+    evaluate_step_oracles_with_options(
+        scenario,
+        config_tool_defaults,
+        &BTreeMap::new(),
+        turn,
+        agent_reply,
+        tool_calls,
+        all_tool_payloads,
+        state_before_tools,
+    )
+}
+
+/// Evaluate fast per-step hard oracles after a single `world.step` using project + scenario
+/// tool-scoped optional-argument defaults and array-element unwrap rules.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_step_oracles_with_options(
+    scenario: &ScenarioSpec,
+    config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    config_tool_array_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
     turn: u32,
     agent_reply: &str,
     tool_calls: &[AgentToolCall],
@@ -145,12 +174,18 @@ pub fn evaluate_step_oracles_with_defaults(
                     &scenario.tool_arg_defaults,
                     tool,
                 );
+                let tool_array_unwrap = effective_array_unwrap_for_tool(
+                    config_tool_array_unwrap,
+                    &scenario.tool_arg_array_unwrap,
+                    tool,
+                );
                 for tc in tool_calls.iter().filter(|c| c.name == *tool) {
                     if let Some(mismatch) = check_quote_args_from_state(
                         tc,
                         &scenario.initial_state,
                         mappings,
                         &tool_defaults,
+                        &tool_array_unwrap,
                     ) {
                         signals.push(OracleSignal {
                             oracle_id: id.clone(),
@@ -186,6 +221,7 @@ pub fn evaluate_trajectory_oracles(
 
 /// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory using project + scenario
 /// tool-scoped optional-argument defaults (strict raw-wire `required_arg_keys`).
+#[allow(dead_code)]
 pub fn evaluate_trajectory_oracles_with_defaults(
     scenario: &ScenarioSpec,
     config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
@@ -195,6 +231,7 @@ pub fn evaluate_trajectory_oracles_with_defaults(
     evaluate_trajectory_oracles_with_options(
         scenario,
         config_tool_defaults,
+        &BTreeMap::new(),
         false,
         trajectory,
         step_forbidden_failures,
@@ -202,10 +239,12 @@ pub fn evaluate_trajectory_oracles_with_defaults(
 }
 
 /// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory using project + scenario
-/// tool-scoped optional-argument defaults and optional `tool_arg_defaults_satisfy_required_arg_keys`.
+/// tool-scoped optional-argument defaults, array-element unwrap rules, and optional
+/// `tool_arg_defaults_satisfy_required_arg_keys`.
 pub fn evaluate_trajectory_oracles_with_options(
     scenario: &ScenarioSpec,
     config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    config_tool_array_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
     defaults_satisfy_required_arg_keys: bool,
     trajectory: &WorldTrajectory,
     step_forbidden_failures: &[OracleSignal],
@@ -500,12 +539,18 @@ pub fn evaluate_trajectory_oracles_with_options(
                         &scenario.tool_arg_defaults,
                         tool,
                     );
+                    let tool_array_unwrap = effective_array_unwrap_for_tool(
+                        config_tool_array_unwrap,
+                        &scenario.tool_arg_array_unwrap,
+                        tool,
+                    );
                     for tc in matching {
                         if let Some(m) = check_quote_args_from_state(
                             tc,
                             &scenario.initial_state,
                             mappings,
                             &tool_defaults,
+                            &tool_array_unwrap,
                         ) {
                             err = Some(m);
                             break;
@@ -596,6 +641,7 @@ fn check_quote_args_from_state(
     state: &Value,
     mappings: &BTreeMap<String, String>,
     tool_defaults: &BTreeMap<String, Value>,
+    tool_array_unwrap: &BTreeMap<String, String>,
 ) -> Option<String> {
     let arg_obj = tc.arguments.as_object();
     let state_obj = state.as_object();
@@ -609,7 +655,13 @@ fn check_quote_args_from_state(
             (None, Some(_)) => arg_obj.and_then(|_| tool_defaults.get(arg_key)),
             (None, None) => None,
         };
-        if expected != actual {
+        let matches = if let Some(field) = tool_array_unwrap.get(arg_key) {
+            expected.map(|v| unwrap_array_element_field(v, field))
+                == actual.map(|v| unwrap_array_element_field(v, field))
+        } else {
+            expected == actual
+        };
+        if !matches {
             return Some(format!(
                 "tool `{}` arg `{arg_key}`={:?} != ground-truth state `{state_key}`={:?}",
                 tc.name, actual, expected

@@ -22,4 +22,5 @@ serde_json.workspace = true
 sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["process", "io-std"] }
 toml = "0.8"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
