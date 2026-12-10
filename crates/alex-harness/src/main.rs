@@ -12,7 +12,8 @@ use alex_agentd::alex_llm::{
 };
 use alex_agentd::auth::{
     DEFAULT_PORTAL_URL, DeviceLoginError, DeviceLoginOptions, clear_credentials, credentials_path,
-    load_credentials, mask_secret, portal_token_instructions, run_device_login, save_config_api_base,
+    load_credentials, mask_secret, portal_token_instructions, resolve_base_url, run_device_login,
+    save_config_api_base,
     save_credentials, save_direct_api_key,
 };
 use alex_agentd::updater::{UpdateChannel, UpdateOptions, run_update};
@@ -328,12 +329,7 @@ struct HeadlessArgs {
 }
 
 fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
-    let env_base = std::env::var("ALEX_BASE_URL")
-        .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
-        .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let env_base = resolve_base_url(None);
     let env_model = std::env::var("ALEX_MODEL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -528,11 +524,7 @@ async fn run_login(raw: &[String]) -> Result<()> {
 }
 
 fn run_whoami(raw: &[String]) -> Result<()> {
-    let mut base_url = std::env::var("ALEX_BASE_URL")
-        .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let mut base_url = resolve_base_url(None);
     let mut as_json = false;
     let mut i = 0;
     while i < raw.len() {
@@ -840,12 +832,7 @@ async fn run_plugin_subcommand(cmd: &str, args: &[String]) -> Result<()> {
 }
 
 async fn run_models(raw: &[String]) -> Result<()> {
-    let mut base_url = std::env::var("ALEX_BASE_URL")
-        .or_else(|_| std::env::var("AUTOMAGIK_LLM_BASE_URL"))
-        .or_else(|_| std::env::var("AUTOMAGIK_LLM_GATEWAY_URL"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    let mut base_url = resolve_base_url(None);
     let mut as_json = false;
     let mut i = 0;
     while i < raw.len() {
