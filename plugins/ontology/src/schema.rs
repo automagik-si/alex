@@ -1208,6 +1208,7 @@ pub fn parse_guard_rules_csv(
 ) -> Vec<GuardRuleSpec> {
     let mut out = Vec::new();
     let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut header_scope_col: Option<usize> = None;
 
     for (idx, raw_line) in csv_or_lines.lines().enumerate() {
         let line = raw_line.trim();
@@ -1218,16 +1219,26 @@ pub fn parse_guard_rules_csv(
         if cols.is_empty() || cols.iter().all(|c| c.is_empty()) {
             continue;
         }
-        // Skip header row if present.
+        // Skip header row if present, recording any explicit `role_scope` column index.
         if idx == 0 {
             let c0 = cols[0].to_ascii_lowercase();
             let c1 = cols.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             if matches!(c0.as_str(), "kind" | "tipo" | "term" | "termo")
                 && (cols.len() == 1 || matches!(c1.as_str(), "term" | "termo" | "label" | "rotulo"))
             {
+                header_scope_col = cols.iter().position(|c| {
+                    matches!(
+                        c.to_ascii_lowercase().as_str(),
+                        "role_scope" | "scope" | "escopo" | "papel"
+                    )
+                });
                 continue;
             }
         }
+
+        let explicit_header_scope = header_scope_col
+            .and_then(|pos| cols.get(pos))
+            .and_then(|raw| RoleScope::parse(raw));
 
         let (kind, term, label, description, role_scope) = match cols.as_slice() {
             [term] => (
@@ -1275,15 +1286,23 @@ pub fn parse_guard_rules_csv(
                     } else {
                         c2.clone()
                     };
-                    let mut desc = String::new();
-                    let mut scope = RoleScope::Any;
-                    for extra in rest {
-                        if let Some(parsed_scope) = RoleScope::parse(extra) {
-                            scope = parsed_scope;
-                        } else if desc.is_empty() {
-                            desc = extra.clone();
-                        }
-                    }
+                    // Preserve legacy `kind,term,label,description` position; read `role_scope`
+                    // ONLY from an explicit header-named column or the 5th column (`rest[1]`).
+                    let (desc, scope) = if let Some(scope_pos) = header_scope_col {
+                        let desc_val = if scope_pos == 3 {
+                            String::new()
+                        } else {
+                            rest.first().cloned().unwrap_or_default()
+                        };
+                        (desc_val, explicit_header_scope.unwrap_or(RoleScope::Any))
+                    } else {
+                        let desc_val = rest.first().cloned().unwrap_or_default();
+                        let scope_val = rest
+                            .get(1)
+                            .and_then(|s| RoleScope::parse(s))
+                            .unwrap_or(RoleScope::Any);
+                        (desc_val, scope_val)
+                    };
                     (parsed_kind, c1.clone(), lbl, desc, scope)
                 } else {
                     let lbl = if c1.is_empty() {
@@ -1291,15 +1310,21 @@ pub fn parse_guard_rules_csv(
                     } else {
                         c1.clone()
                     };
-                    let (desc, scope) = if let Some(parsed_scope) = RoleScope::parse(c2) {
-                        (rest.first().cloned().unwrap_or_default(), parsed_scope)
+                    // Preserve legacy `term,label,description` position (`c2`); read `role_scope`
+                    // ONLY from an explicit header-named column or the 4th column (`rest[0]`).
+                    let (desc, scope) = if let Some(scope_pos) = header_scope_col {
+                        let desc_val = if scope_pos == 2 {
+                            String::new()
+                        } else {
+                            c2.clone()
+                        };
+                        (desc_val, explicit_header_scope.unwrap_or(RoleScope::Any))
                     } else {
-                        (
-                            c2.clone(),
-                            rest.first()
-                                .and_then(|s| RoleScope::parse(s))
-                                .unwrap_or(RoleScope::Any),
-                        )
+                        let scope_val = rest
+                            .first()
+                            .and_then(|s| RoleScope::parse(s))
+                            .unwrap_or(RoleScope::Any);
+                        (c2.clone(), scope_val)
                     };
                     (default_kind, c0.clone(), lbl, desc, scope)
                 }
@@ -1626,5 +1651,25 @@ source = "manual"
         assert!(!RoleScope::AssistantOnly.matches_role("user"));
         assert!(RoleScope::UserOnly.matches_role("user"));
         assert!(!RoleScope::UserOnly.matches_role("assistant"));
+
+        // CSV importer keeps legacy description positions untouched and reads role_scope only
+        // from an explicit column (never misclassifying description `"assistant"` as scope).
+        let legacy_csv = "kind,term,label,description\nground_from_tool,mensalidade,Mensalidade,assistant\n";
+        let legacy_rows = parse_guard_rules_csv(legacy_csv, GuardRuleKind::Preserve);
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].description, "assistant");
+        assert_eq!(legacy_rows[0].role_scope, RoleScope::Any);
+
+        let scoped_csv = "kind,term,label,description,role_scope\npreserve,Clara,Persona,assistant,assistant_only\n";
+        let scoped_rows = parse_guard_rules_csv(scoped_csv, GuardRuleKind::Preserve);
+        assert_eq!(scoped_rows.len(), 1);
+        assert_eq!(scoped_rows[0].description, "assistant");
+        assert_eq!(scoped_rows[0].role_scope, RoleScope::AssistantOnly);
+
+        let default_kind_csv = "Clara,Customer Name,assistant,user_only\n";
+        let dk_rows = parse_guard_rules_csv(default_kind_csv, GuardRuleKind::Redact);
+        assert_eq!(dk_rows.len(), 1);
+        assert_eq!(dk_rows[0].description, "assistant");
+        assert_eq!(dk_rows[0].role_scope, RoleScope::UserOnly);
     }
 }
