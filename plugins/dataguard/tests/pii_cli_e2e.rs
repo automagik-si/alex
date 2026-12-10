@@ -75,6 +75,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     fs::create_dir_all(&tmp).unwrap();
     let store_dir = tmp.join("store");
     let external_key_file = tmp.join("external_master.key");
+    let external_hwm_file = tmp.join("external_reveal.hwm.json");
     let conv = "conv_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
 
     // 0. Manifest advertises `pii` and its subcommands
@@ -92,6 +93,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "reveal",
         "purge-expired",
         "audit-verify",
+        "rebaseline-hwm",
     ] {
         assert!(pii_subs.iter().any(|v| v == expected));
     }
@@ -131,7 +133,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "pii init with --key-file inside --store MUST fail"
     );
 
-    // 1. pii init with explicit external --key-file outside store_dir
+    // 1. pii init with explicit external --key-file and --high-water-file outside store_dir
     let init = Command::new(bin())
         .args([
             "pii",
@@ -142,6 +144,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "tenant-cli",
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -162,10 +166,21 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     )
     .unwrap();
 
-    // 2. pii register-viewer (Ed25519)
+    // 2. B1b: pii register-viewer MUST fail closed without --high-water-file / env var, AND MUST
+    //    still fail closed even with `--no-high-water-mark` because the store is HWM-bound!
     let kp = Ed25519KeyPair::generate().unwrap();
     let viewer_pk_file = tmp.join("viewer_ed25519.pk");
     fs::write(&viewer_pk_file, B64.encode(kp.public_key().as_ref())).unwrap();
+
+    for extra_args in [&[][..], &["--no-high-water-mark"][..]] {
+        let refused = Command::new(bin())
+            .env_remove("ALEX_DATAGUARD_PII_HWM_FILE")
+            .args(["pii", "register-viewer", "--store", store_dir.to_str().unwrap(), "--sub", "automagik|cli-reviewer-01", "--alg", "ed25519", "--pubkey-file", viewer_pk_file.to_str().unwrap(), "--tenants", "tenant-cli", "--max-ttl", "90", "--key-file", external_key_file.to_str().unwrap()])
+            .args(extra_args)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "B1b: register-viewer without HWM ({extra_args:?}) MUST fail closed on bound store");
+    }
 
     let reg = Command::new(bin())
         .args([
@@ -185,6 +200,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "90",
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -198,8 +215,9 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     let viewer_fp = reg_json["viewer_fingerprint"].as_str().unwrap().to_string();
     assert!(viewer_fp.starts_with("aid1:"));
 
-    // 3. pii scrub
+    // 3. pii scrub (exercises ALEX_DATAGUARD_PII_HWM_FILE env var auto-attach)
     let scrub = Command::new(bin())
+        .env("ALEX_DATAGUARD_PII_HWM_FILE", &external_hwm_file)
         .args([
             "pii",
             "scrub",
@@ -260,6 +278,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             req_file.to_str().unwrap(),
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -279,22 +299,50 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     assert!(vals.contains(&"529.982.247-25"));
     assert!(vals.contains(&"cli.user@example.org"));
 
-    // 5. Replaying exact same signed request exits non-zero (ReplayDetected)
-    let replay = Command::new(bin())
+    // 5. Replaying exact same signed request twice exits non-zero (ReplayDetected) and emits
+    //    at most ONE denial receipt (E3)!
+    for _ in 0..2 {
+        let replay = Command::new(bin())
+            .args([
+                "pii",
+                "reveal",
+                "--store",
+                store_dir.to_str().unwrap(),
+                "--request",
+                req_file.to_str().unwrap(),
+                "--key-file",
+                external_key_file.to_str().unwrap(),
+                "--high-water-file",
+                external_hwm_file.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!replay.status.success(), "replayed reveal must fail");
+    }
+
+    // 5b. rebaseline-hwm writes signed `pii.hwm_rebaseline` receipt and updates external HWM
+    let rebaseline = Command::new(bin())
         .args([
             "pii",
-            "reveal",
+            "rebaseline-hwm",
             "--store",
             store_dir.to_str().unwrap(),
-            "--request",
-            req_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
+            "--reason",
+            "OPS_SUPPORT:OPS-1001 post-restore baseline verification",
             "--key-file",
             external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
         .unwrap();
-    assert!(!replay.status.success(), "replayed reveal must fail");
+    assert!(
+        rebaseline.status.success(),
+        "rebaseline-hwm failed: {}",
+        String::from_utf8_lossy(&rebaseline.stderr)
+    );
 
     // 6. pii purge-expired
     let purge = Command::new(bin())
@@ -307,6 +355,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "tenant-cli",
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -317,8 +367,15 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         String::from_utf8_lossy(&purge.stderr)
     );
 
-    // 6b. P1-2: pii revoke-viewer logs signed `pii.viewer_revoke` receipt and revokes access
+    // 6b. P1-2 + B1b: pii revoke-viewer refuses without HWM, then succeeds with env var HWM
+    let revoke_no_hwm = Command::new(bin())
+        .env_remove("ALEX_DATAGUARD_PII_HWM_FILE")
+        .args(["pii", "revoke-viewer", "--store", store_dir.to_str().unwrap(), "--fingerprint", &viewer_fp, "--key-file", external_key_file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!revoke_no_hwm.status.success(), "B1b: revoke-viewer without HWM MUST fail closed");
     let revoke = Command::new(bin())
+        .env("ALEX_DATAGUARD_PII_HWM_FILE", &external_hwm_file)
         .args([
             "pii",
             "revoke-viewer",
@@ -495,6 +552,28 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         !bad_device_init.status.success(),
         "--device-key-file without --passphrase-env MUST fail"
     );
+
+    // 7e. B1b: Explicit `--no-high-water-mark` works ONLY on an unbound store, and omitting both
+    //     `--high-water-file` and `--no-high-water-mark` still fails closed.
+    let (unbound_dir, unbound_key) = (tmp.join("unbound-store"), tmp.join("unbound_master.key"));
+    let unbound_init = Command::new(bin())
+        .env_remove("ALEX_DATAGUARD_PII_HWM_FILE")
+        .args(["pii", "init", "--store", unbound_dir.to_str().unwrap(), "--tenant", "tenant-unbound", "--key-file", unbound_key.to_str().unwrap(), "--no-high-water-mark"])
+        .output()
+        .unwrap();
+    assert!(unbound_init.status.success(), "unbound init failed: {}", String::from_utf8_lossy(&unbound_init.stderr));
+    let unbound_reg_missing = Command::new(bin())
+        .env_remove("ALEX_DATAGUARD_PII_HWM_FILE")
+        .args(["pii", "register-viewer", "--store", unbound_dir.to_str().unwrap(), "--sub", "automagik|unbound-viewer", "--alg", "ed25519", "--pubkey-file", viewer_pk_file.to_str().unwrap(), "--tenants", "tenant-unbound", "--key-file", unbound_key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!unbound_reg_missing.status.success(), "register-viewer without HWM or --no-high-water-mark MUST fail");
+    let unbound_reg_explicit = Command::new(bin())
+        .env_remove("ALEX_DATAGUARD_PII_HWM_FILE")
+        .args(["pii", "register-viewer", "--store", unbound_dir.to_str().unwrap(), "--sub", "automagik|unbound-viewer", "--alg", "ed25519", "--pubkey-file", viewer_pk_file.to_str().unwrap(), "--tenants", "tenant-unbound", "--key-file", unbound_key.to_str().unwrap(), "--no-high-water-mark"])
+        .output()
+        .unwrap();
+    assert!(unbound_reg_explicit.status.success(), "unbound explicit --no-high-water-mark failed: {}", String::from_utf8_lossy(&unbound_reg_explicit.stderr));
 
     // 8. P2-2: Verify raw free-text reason NEVER entered the immutable ledger, and tamper 1 char ->
     //    audit-verify with pinned key MUST exit non-zero!

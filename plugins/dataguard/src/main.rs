@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
                     "init", "validate", "eval", "canary", "digest", "promote", "bench"
                 ],
                 "pii_subcommands": [
-                    "init", "register-viewer", "revoke-viewer", "scrub", "reveal", "purge-expired", "audit-verify"
+                    "init", "register-viewer", "revoke-viewer", "scrub", "reveal", "purge-expired", "audit-verify", "rebaseline-hwm"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
@@ -1265,21 +1265,57 @@ fn run_pii(args: &[String]) -> Result<()> {
         Some("reveal") => run_pii_reveal(&args[1..]),
         Some("purge-expired") => run_pii_purge_expired(&args[1..]),
         Some("audit-verify") => run_pii_audit_verify(&args[1..]),
+        Some("rebaseline-hwm") => run_pii_rebaseline_hwm(&args[1..]),
         None | Some("-h") | Some("--help") | Some("help") => {
             println!(
                 "USAGE:\n  \
-                 alex-dataguard pii init --store DIR --tenant ID (--key-file EXTERNAL_PATH | --passphrase-env VAR) [--device-key-file EXTERNAL_PATH] [--json]\n  \
-                 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii revoke-viewer --store DIR --fingerprint AID1 (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) [--json]\n  \
-                 alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--json]"
+                 alex-dataguard pii init --store DIR --tenant ID (--key-file EXTERNAL_PATH | --passphrase-env VAR) [--device-key-file EXTERNAL_PATH] (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii revoke-viewer --store DIR --fingerprint AID1 (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii reveal --store DIR --request FILE (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii purge-expired --store DIR --tenant ID (--key-file PATH | --passphrase-env VAR) (--high-water-file EXTERNAL_PATH | --no-high-water-mark) [--json]\n  \
+                 alex-dataguard pii audit-verify --store DIR (--pubkey-file PATH | --expected-signing-pks-hash HEX | --allow-self-attested-key) [--expected-seq N --expected-head HEX] [--json]\n  \
+                 alex-dataguard pii rebaseline-hwm --store DIR --high-water-file EXTERNAL_PATH --reason TEXT (--key-file PATH | --passphrase-env VAR) [--json]"
             );
             Ok(())
         }
         Some(other) => bail!(
-            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `revoke-viewer`, `scrub`, `reveal`, `purge-expired`, or `audit-verify`)"
+            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `revoke-viewer`, `scrub`, `reveal`, `purge-expired`, `audit-verify`, or `rebaseline-hwm`)"
+        ),
+    }
+}
+
+fn resolve_cli_hwm_path(flag: Option<PathBuf>) -> Option<PathBuf> {
+    flag.or_else(|| {
+        std::env::var_os("ALEX_DATAGUARD_PII_HWM_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+/// B1b (fail-closed HWM CLI guard): require `--high-water-file PATH` or
+/// `ALEX_DATAGUARD_PII_HWM_FILE` on every mutating/reveal CLI command unless the operator
+/// explicitly passes `--no-high-water-mark` (and stores already bound via `hwm_bound = true` in
+/// signed `ledger.head.json` still refuse fail-closed in `PiiStore` even with `--no-high-water-mark`).
+fn resolve_required_cli_hwm_path(
+    flag: Option<PathBuf>,
+    no_high_water_mark: bool,
+    subcommand: &str,
+) -> Result<Option<PathBuf>> {
+    if no_high_water_mark {
+        if flag.is_some() {
+            bail!(
+                "`--high-water-file` and `--no-high-water-mark` cannot be combined on `pii {subcommand}`"
+            );
+        }
+        return Ok(None);
+    }
+    match resolve_cli_hwm_path(flag) {
+        Some(path) => Ok(Some(path)),
+        None => bail!(
+            "`pii {subcommand}` requires --high-water-file EXTERNAL_PATH (or ALEX_DATAGUARD_PII_HWM_FILE) \
+             (pass --no-high-water-mark explicitly for unbound local stores; HWM-bound stores always fail closed)"
         ),
     }
 }
@@ -1289,9 +1325,10 @@ fn open_pii_store_cli(
     key_file: Option<&Path>,
     passphrase_env: Option<&str>,
     device_key_file: Option<&Path>,
+    high_water_file: Option<&Path>,
 ) -> Result<pii_store::PiiStore> {
     let meta = pii_store::read_store_meta(store_dir)?;
-    match meta.key_mode {
+    let mut store = match meta.key_mode {
         pii_store::MasterKeyMode::PassphraseKdf { .. } => {
             let env_var = passphrase_env.unwrap_or("ALEX_DATAGUARD_PII_PASSPHRASE");
             let pass = zeroize::Zeroizing::new(std::env::var(env_var).with_context(|| {
@@ -1312,7 +1349,7 @@ fn open_pii_store_cli(
                 pass.as_bytes(),
                 df.as_deref().map(Vec::as_slice),
             )
-            .map_err(|e| anyhow!("{e}"))
+            .map_err(|e| anyhow!("{e}"))?
         }
         pii_store::MasterKeyMode::KeyFile => {
             if device_key_file.is_some() {
@@ -1323,9 +1360,14 @@ fn open_pii_store_cli(
             })?;
             pii_store::ensure_key_file_outside_store_dir(store_dir, kf)?;
             let key = pii_store::read_master_key_file(kf)?;
-            pii_store::PiiStore::open_with_master_key(store_dir, key).map_err(|e| anyhow!("{e}"))
+            pii_store::PiiStore::open_with_master_key(store_dir, key)
+                .map_err(|e| anyhow!("{e}"))?
         }
+    };
+    if let Some(hwm) = high_water_file {
+        store.sync_high_water_mark(hwm)?;
     }
+    Ok(store)
 }
 
 fn run_pii_init(args: &[String]) -> Result<()> {
@@ -1334,6 +1376,8 @@ fn run_pii_init(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1373,6 +1417,13 @@ fn run_pii_init(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1381,6 +1432,8 @@ fn run_pii_init(args: &[String]) -> Result<()> {
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
     let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+    let high_water_file =
+        resolve_required_cli_hwm_path(high_water_file, no_high_water_mark, "init")?;
     if !store_dir.join("store.meta.json").exists()
         && device_key_file.is_some()
         && passphrase_env.is_none()
@@ -1388,12 +1441,13 @@ fn run_pii_init(args: &[String]) -> Result<()> {
         bail!("--device-key-file requires --passphrase-env when initializing a new store");
     }
 
-    let (store, created_store, resolved_key_file) = if store_dir.join("store.meta.json").exists() {
+    let (mut store, created_store, resolved_key_file) = if store_dir.join("store.meta.json").exists() {
         let mut s = open_pii_store_cli(
             &store_dir,
             key_file.as_deref(),
             passphrase_env.as_deref(),
             device_key_file.as_deref(),
+            high_water_file.as_deref().filter(|p| p.exists()),
         )?;
         s.provision_tenant(&tenant)?;
         (s, false, key_file)
@@ -1434,6 +1488,14 @@ fn run_pii_init(args: &[String]) -> Result<()> {
         (s, true, Some(kf))
     };
 
+    if let Some(ref hwm_path) = high_water_file {
+        if hwm_path.exists() {
+            store.sync_high_water_mark(hwm_path)?;
+        } else {
+            store.init_high_water_mark(hwm_path)?;
+        }
+    }
+
     if as_json {
         println!(
             "{}",
@@ -1471,6 +1533,8 @@ fn run_pii_register_viewer(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1540,6 +1604,14 @@ fn run_pii_register_viewer(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1575,11 +1647,17 @@ fn run_pii_register_viewer(args: &[String]) -> Result<()> {
     };
 
     let pk_b64 = pii_store::load_viewer_pubkey_b64(&pubkey_file, alg)?;
+    let high_water_file = resolve_required_cli_hwm_path(
+        high_water_file,
+        no_high_water_mark,
+        "register-viewer",
+    )?;
     let mut store = open_pii_store_cli(
         &store_dir,
         key_file.as_deref(),
         passphrase_env.as_deref(),
         device_key_file.as_deref(),
+        high_water_file.as_deref(),
     )?;
     let viewer = store.register_viewer_at(
         pii_store::now_unix(),
@@ -1612,6 +1690,8 @@ fn run_pii_revoke_viewer(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1651,6 +1731,14 @@ fn run_pii_revoke_viewer(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1659,11 +1747,14 @@ fn run_pii_revoke_viewer(args: &[String]) -> Result<()> {
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
     let fingerprint = fingerprint.ok_or_else(|| anyhow!("--fingerprint AID1 is required"))?;
+    let high_water_file =
+        resolve_required_cli_hwm_path(high_water_file, no_high_water_mark, "revoke-viewer")?;
     let mut store = open_pii_store_cli(
         &store_dir,
         key_file.as_deref(),
         passphrase_env.as_deref(),
         device_key_file.as_deref(),
+        high_water_file.as_deref(),
     )?;
     let report = store.revoke_viewer_at(pii_store::now_unix(), &fingerprint)?;
 
@@ -1695,6 +1786,8 @@ fn run_pii_scrub(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1772,6 +1865,14 @@ fn run_pii_scrub(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1801,11 +1902,14 @@ fn run_pii_scrub(args: &[String]) -> Result<()> {
         (dg.canonical_guard_set(), dg.custom, heuristic_names_flag)
     };
 
+    let high_water_file =
+        resolve_required_cli_hwm_path(high_water_file, no_high_water_mark, "scrub")?;
     let mut store = open_pii_store_cli(
         &store_dir,
         key_file.as_deref(),
         passphrase_env.as_deref(),
         device_key_file.as_deref(),
+        high_water_file.as_deref(),
     )?;
     let summary = store.scrub_text_at(
         pii_store::now_unix(),
@@ -1834,6 +1938,8 @@ fn run_pii_reveal(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1871,6 +1977,13 @@ fn run_pii_reveal(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1884,13 +1997,19 @@ fn run_pii_reveal(args: &[String]) -> Result<()> {
     let req: pii_store::SignedRevealRequest =
         serde_json::from_str(&raw).context("failed parsing SignedRevealRequest JSON")?;
 
+    let high_water_file =
+        resolve_required_cli_hwm_path(high_water_file, no_high_water_mark, "reveal")?;
     let mut store = open_pii_store_cli(
         &store_dir,
         key_file.as_deref(),
         passphrase_env.as_deref(),
         device_key_file.as_deref(),
+        high_water_file.as_deref(),
     )?;
-    let resp = store.reveal_now(&req)?;
+    let resp = match high_water_file.as_deref() {
+        Some(hwm) => store.reveal_now_with_hwm(&req, hwm)?,
+        None => store.reveal_now(&req)?,
+    };
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -1915,6 +2034,8 @@ fn run_pii_purge_expired(args: &[String]) -> Result<()> {
     let mut key_file: Option<PathBuf> = None;
     let mut passphrase_env: Option<String> = None;
     let mut device_key_file: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut no_high_water_mark = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1950,6 +2071,14 @@ fn run_pii_purge_expired(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
                 ));
             }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--no-high-water-mark" => no_high_water_mark = true,
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
@@ -1958,11 +2087,14 @@ fn run_pii_purge_expired(args: &[String]) -> Result<()> {
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
     let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+    let high_water_file =
+        resolve_required_cli_hwm_path(high_water_file, no_high_water_mark, "purge-expired")?;
     let mut store = open_pii_store_cli(
         &store_dir,
         key_file.as_deref(),
         passphrase_env.as_deref(),
         device_key_file.as_deref(),
+        high_water_file.as_deref(),
     )?;
     let report = store.purge_expired_at(pii_store::now_unix(), &tenant)?;
 
@@ -2110,6 +2242,91 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
         bail!(
             "PII audit verification failed: {}",
             report.error.unwrap_or_else(|| "invalid ledger".into())
+        );
+    }
+    Ok(())
+}
+
+fn run_pii_rebaseline_hwm(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut high_water_file: Option<PathBuf> = None;
+    let mut reason: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--high-water-file" => {
+                i += 1;
+                high_water_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--high-water-file needs a path"))?,
+                ));
+            }
+            "--reason" => {
+                i += 1;
+                reason = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--reason needs a justification string"))?
+                        .clone(),
+                );
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let high_water_file = resolve_cli_hwm_path(high_water_file)
+        .ok_or_else(|| anyhow!("--high-water-file PATH (outside --store) is required"))?;
+    let reason = reason.ok_or_else(|| anyhow!("--reason TEXT is required"))?;
+
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+        None,
+    )?;
+    let hwm = store.rebaseline_high_water_mark_at(pii_store::now_unix(), &high_water_file, &reason)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&hwm)?);
+    } else {
+        println!(
+            "Re-baselined high-water mark at {} (seq={}, reviewers_gen={}, blind_gen={})",
+            high_water_file.display(),
+            hwm.seq,
+            hwm.reviewers_gen,
+            hwm.blind_gen,
         );
     }
     Ok(())
