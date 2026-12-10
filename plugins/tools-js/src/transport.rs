@@ -19,6 +19,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -309,12 +310,247 @@ pub trait HttpTransport: Send + Sync {
     fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a>;
 }
 
+/// Network-layer Shadow Mode safety policy: blocks non-`GET`/`HEAD` HTTP methods AND any
+/// explicitly configured side-effecting URL path prefixes (even on `GET`/`HEAD`) BEFORE DNS
+/// lookup, TCP connect, or secret resolution so Shadow traffic can never mutate external state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShadowNetworkPolicy {
+    /// When `true`, block all non-`GET`/`HEAD` requests matching `blocked_hosts` (or ALL hosts
+    /// when `blocked_hosts` is empty — fail-closed default).
+    pub block_non_get: bool,
+    /// Optional normalized lowercase host rules: exact FQDN (`api.example.com`) or leading-dot
+    /// suffix (`.example.com`, matching both `example.com` and `*.example.com`).
+    pub blocked_hosts: Vec<String>,
+    /// Optional normalized lowercase URL path prefixes (e.g. `/v2/payment-module/load-bill/`)
+    /// that are blocked for EVERY HTTP method (INCLUDING `GET`/`HEAD`) before the method check.
+    pub blocked_path_prefixes: Vec<String>,
+}
+
+fn percent_decode_ascii_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl ShadowNetworkPolicy {
+    /// Fail-closed Shadow policy blocking ALL non-`GET`/`HEAD` HTTP requests to every host.
+    pub fn block_all_non_get() -> Self {
+        Self {
+            block_non_get: true,
+            blocked_hosts: Vec::new(),
+            blocked_path_prefixes: Vec::new(),
+        }
+    }
+
+    /// Build a Shadow policy from CLI flags and environment variables:
+    /// - `ALEX_TOOLS_JS_SHADOW_MODE=1|true|yes` (or `--shadow-mode`) enables `block_non_get`.
+    /// - `ALEX_TOOLS_JS_SHADOW_BLOCK_HOSTS=host1,.suffix2` (or `--shadow-block-hosts`) scopes
+    ///   blocked hosts and automatically enables `block_non_get` (never fails open).
+    /// - `ALEX_TOOLS_JS_SHADOW_BLOCK_PATHS=/path/a,/path/b` (or `--shadow-block-paths`) blocks
+    ///   matching URL path prefixes for ALL methods (INCLUDING `GET`/`HEAD`) before method check.
+    pub fn from_env_and_flags(
+        cli_shadow_mode: bool,
+        cli_hosts_csv: Option<&str>,
+        cli_paths_csv: Option<&str>,
+    ) -> Result<Self> {
+        let env_shadow = std::env::var("ALEX_TOOLS_JS_SHADOW_MODE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let raw_hosts = cli_hosts_csv
+            .map(str::to_string)
+            .or_else(|| std::env::var("ALEX_TOOLS_JS_SHADOW_BLOCK_HOSTS").ok());
+        let mut blocked_hosts = Vec::new();
+        if let Some(csv) = raw_hosts {
+            for entry in csv.split(',') {
+                let norm = entry.trim().to_ascii_lowercase();
+                let norm = norm.trim_end_matches('.').to_string();
+                if norm.is_empty() {
+                    continue;
+                }
+                let bare = norm.strip_prefix('.').unwrap_or(&norm);
+                if bare.is_empty()
+                    || bare.contains('/')
+                    || bare.contains(':')
+                    || bare.contains('*')
+                    || bare.chars().any(char::is_whitespace)
+                {
+                    bail!(
+                        "invalid shadow host rule `{entry}` (expected lowercase FQDN or `.suffix`)"
+                    );
+                }
+                blocked_hosts.push(norm);
+            }
+        }
+        let raw_paths = cli_paths_csv
+            .map(str::to_string)
+            .or_else(|| std::env::var("ALEX_TOOLS_JS_SHADOW_BLOCK_PATHS").ok());
+        let mut blocked_path_prefixes = Vec::new();
+        if let Some(csv) = raw_paths {
+            for entry in csv.split(',') {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !trimmed.starts_with('/')
+                    || trimmed.contains('?')
+                    || trimmed.contains('#')
+                    || trimmed.chars().any(char::is_whitespace)
+                {
+                    bail!(
+                        "invalid shadow path prefix `{entry}` (must start with `/` and contain no query/fragment/whitespace)"
+                    );
+                }
+                blocked_path_prefixes.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        let block_non_get = cli_shadow_mode || env_shadow || !blocked_hosts.is_empty();
+        Ok(Self {
+            block_non_get,
+            blocked_hosts,
+            blocked_path_prefixes,
+        })
+    }
+
+    fn host_in_scope(&self, host: &str) -> bool {
+        if self.blocked_hosts.is_empty() {
+            return true;
+        }
+        let norm_host = host.trim().to_ascii_lowercase();
+        let norm_host = norm_host.trim_end_matches('.');
+        self.blocked_hosts.iter().any(|rule| {
+            if let Some(suffix) = rule.strip_prefix('.') {
+                norm_host == suffix
+                    || (norm_host.len() > suffix.len()
+                        && norm_host.ends_with(suffix)
+                        && norm_host.as_bytes()[norm_host.len() - suffix.len() - 1] == b'.')
+            } else {
+                norm_host == rule.as_str()
+            }
+        })
+    }
+
+    /// Returns `true` if `path` on `host` matches a configured side-effecting blocked path prefix
+    /// (applies to ALL HTTP methods, including `GET` and `HEAD`).
+    pub fn should_block_path(&self, host: &str, path: &str) -> bool {
+        if self.blocked_path_prefixes.is_empty() || !self.host_in_scope(host) {
+            return false;
+        }
+        let raw_lower = path.to_ascii_lowercase();
+        let decoded_lower = percent_decode_ascii_lossy(path).to_ascii_lowercase();
+        self.blocked_path_prefixes.iter().any(|prefix| {
+            raw_lower.starts_with(prefix.as_str()) || decoded_lower.starts_with(prefix.as_str())
+        })
+    }
+
+    /// Returns `true` if `method` to `host` MUST be blocked at the network layer.
+    pub fn should_block(&self, method: &str, host: &str) -> bool {
+        if !self.block_non_get {
+            return false;
+        }
+        let upper = method.trim().to_ascii_uppercase();
+        if matches!(upper.as_str(), "GET" | "HEAD") {
+            return false;
+        }
+        self.host_in_scope(host)
+    }
+
+    /// Enforce policy on a raw [`HttpRequestSpec`] BEFORE DNS lookup, socket connect, or secret
+    /// resolution. Blocked path prefixes are checked BEFORE the `GET`/`HEAD` pass-through so
+    /// side-effecting `GET` endpoints are blocked fail-closed.
+    pub fn check_request(&self, req: &HttpRequestSpec, tool_name: &str) -> Result<()> {
+        if !self.block_non_get && self.blocked_path_prefixes.is_empty() {
+            return Ok(());
+        }
+        let method = req.method.trim().to_ascii_uppercase();
+        let parsed = Url::parse(req.url.trim())
+            .with_context(|| format!("invalid HTTP URL `{}`", req.url))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| anyhow!("HTTP URL `{}` missing host", req.url))?
+            .to_ascii_lowercase();
+        let path = parsed.path();
+        // 1. Check side-effecting path blocklist FIRST (applies even to GET/HEAD!).
+        if self.should_block_path(&host, path) {
+            bail!(
+                "SHADOW_NETWORK_WRITE_BLOCKED: shadow mode blocked path `{path}` on `{host}` (`{method}`) from tool `{tool_name}` (zero bytes sent)"
+            );
+        }
+        // 2. Allow remaining read-only GET/HEAD; block non-GET writes in scope.
+        if matches!(method.as_str(), "GET" | "HEAD") {
+            return Ok(());
+        }
+        if self.should_block(&method, &host) {
+            bail!(
+                "SHADOW_NETWORK_WRITE_BLOCKED: shadow mode blocked non-GET HTTP `{method}` from tool `{tool_name}` to host `{host}` (zero bytes sent)"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Transport wrapper enforcing [`ShadowNetworkPolicy`] at the network boundary before any inner
+/// transport runs (tracks `blocked_count` for telemetry & tests).
+pub struct ShadowGuardTransport<T: HttpTransport> {
+    inner: T,
+    policy: ShadowNetworkPolicy,
+    blocked_count: Arc<AtomicU64>,
+}
+
+impl<T: HttpTransport> ShadowGuardTransport<T> {
+    pub fn new(inner: T, policy: ShadowNetworkPolicy) -> Self {
+        Self {
+            inner,
+            policy,
+            blocked_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn blocked_count(&self) -> u64 {
+        self.blocked_count.load(Ordering::Relaxed)
+    }
+}
+
+impl<T: HttpTransport> HttpTransport for ShadowGuardTransport<T> {
+    fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
+        Box::pin(async move {
+            if let Err(err) = self.policy.check_request(req, &meta.name) {
+                self.blocked_count.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
+            self.inner.execute(req, meta).await
+        })
+    }
+}
+
 /// Production PQ TLS 1.3 (`aws-lc-rs`, `X25519MLKEM768`) HTTP transport with zero redirects
 /// and blind `/run/arca-secrets/<lower_name>` header injection.
 pub struct LiveHttpTransport {
     client: reqwest::Client,
     resolver: SecretResolver,
     allow_loopback_http: bool,
+    shadow_policy: ShadowNetworkPolicy,
+    shadow_blocked_count: Arc<AtomicU64>,
 }
 
 impl LiveHttpTransport {
@@ -323,6 +559,14 @@ impl LiveHttpTransport {
     }
 
     pub fn new_with_loopback(resolver: SecretResolver, allow_loopback_http: bool) -> Result<Self> {
+        Self::new_with_options(resolver, allow_loopback_http, ShadowNetworkPolicy::default())
+    }
+
+    pub fn new_with_options(
+        resolver: SecretResolver,
+        allow_loopback_http: bool,
+        shadow_policy: ShadowNetworkPolicy,
+    ) -> Result<Self> {
         install_pq_provider();
         let tls = rustls::ClientConfig::builder()
             .with_platform_verifier()
@@ -338,13 +582,29 @@ impl LiveHttpTransport {
             client,
             resolver,
             allow_loopback_http,
+            shadow_policy,
+            shadow_blocked_count: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn with_shadow_policy(mut self, shadow_policy: ShadowNetworkPolicy) -> Self {
+        self.shadow_policy = shadow_policy;
+        self
+    }
+
+    pub fn shadow_blocked_count(&self) -> u64 {
+        self.shadow_blocked_count.load(Ordering::Relaxed)
     }
 }
 
 impl HttpTransport for LiveHttpTransport {
     fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
         Box::pin(async move {
+            // Network-layer Shadow Safety Lock: block non-GET BEFORE secret resolution, DNS, or TCP connect!
+            if let Err(err) = self.shadow_policy.check_request(req, &meta.name) {
+                self.shadow_blocked_count.fetch_add(1, Ordering::Relaxed);
+                return Err(err);
+            }
             let prep = prepare_egress_request(req, meta, &self.resolver, self.allow_loopback_http)?;
             let method = reqwest::Method::from_bytes(prep.method.as_bytes())
                 .context("invalid HTTP method")?;

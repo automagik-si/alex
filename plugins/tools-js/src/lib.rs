@@ -7,5 +7,6 @@
 //! capability gating.
 
 pub mod contract;
+pub mod guard;
 pub mod runtime;
 pub mod transport;
