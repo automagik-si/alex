@@ -120,6 +120,16 @@ pub fn build_tls_acceptor(
         return Ok(RevealTlsAcceptor::InsecureLoopbackHttp);
     };
 
+    // Require mTLS (--tls-client-ca) on every non-loopback bind so client_key is cryptographically
+    // bound to a verified client certificate rather than a network address.
+    if !cfg.bind_addr.ip().is_loopback() && tls.client_ca_pem_path.is_none() {
+        bail!(
+            "non-loopback bind address {} requires mTLS (--tls-client-ca PEM) so client_key is \
+             bound to a verified client certificate",
+            cfg.bind_addr
+        );
+    }
+
     // Refuse storing the TLS private key inside store_dir (or via symlink/hardlink).
     ensure_key_file_outside_store_dir(store_dir, &tls.key_pem_path)
         .map_err(|e| anyhow!("invalid --tls-key path: {e}"))?;
@@ -176,7 +186,8 @@ pub fn build_tls_acceptor(
 
 /// Derive a non-rotatable rate-limit key strictly from authenticated transport identity:
 /// - When mTLS is active: SHA-256 hex digest of the verified leaf client certificate DER bytes.
-/// - Otherwise: canonical TCP peer IP (ephemeral port stripped; IPv4-mapped IPv6 normalized).
+/// - Otherwise: canonical TCP peer IP (ephemeral port stripped; IPv4-mapped IPv6 normalized;
+///   non-loopback IPv6 masked to `/64` so host-bit rotation cannot evade rate limits).
 /// HTTP headers (`X-Forwarded-For`, `X-Real-IP`, etc.) are NEVER consulted.
 pub fn derive_client_key(
     peer_addr: SocketAddr,
@@ -191,7 +202,15 @@ pub fn derive_client_key(
         }
         format!("mtls:sha256:{hex}")
     } else {
-        format!("peer:{}", peer_addr.ip().to_canonical())
+        match peer_addr.ip().to_canonical() {
+            IpAddr::V4(v4) => format!("peer:{v4}"),
+            IpAddr::V6(v6) if v6.is_loopback() => format!("peer:{v6}"),
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                let prefix = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+                format!("peer:{prefix}/64")
+            }
+        }
     }
 }
 
@@ -381,6 +400,10 @@ where
     let request_line = lines
         .next()
         .ok_or(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None))?;
+    // Reject bare CR/LF and any ASCII CTL / DEL bytes in the request line (RFC 9112 smuggling guard).
+    if request_line.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None));
+    }
 
     let mut parts = request_line.split(' ');
     let method = parts
@@ -418,10 +441,17 @@ where
         if line.is_empty() {
             continue;
         }
+        // Reject bare CR/LF and all CTL/DEL bytes except HTAB (0x09) inside header lines.
+        if line
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None));
+        }
         let Some((raw_name, raw_val)) = line.split_once(':') else {
             return Err(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None));
         };
-        if raw_name.is_empty() || raw_name.bytes().any(|b| b.is_ascii_whitespace()) {
+        if raw_name.is_empty() || !raw_name.bytes().all(is_http_token_byte) {
             return Err(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None));
         }
         let val = raw_val.trim();
@@ -662,6 +692,15 @@ where
         cur.read_exact_into(&mut body, chunk_len).await?;
         cur.expect_crlf().await?;
     }
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+                | b'`' | b'|' | b'~'
+        )
 }
 
 fn find_crlf_crlf(bytes: &[u8]) -> Option<usize> {
@@ -966,6 +1005,37 @@ mod tests {
         };
         assert!(build_tls_acceptor(&store_dir, &cfg_non_loopback).is_err());
 
+        // 2b. Non-loopback TLS WITHOUT mTLS (--tls-client-ca) MUST fail closed!
+        let cfg_non_loopback_no_mtls = RevealTransportConfig {
+            bind_addr: "0.0.0.0:8443".parse().unwrap(),
+            tls: Some(RevealTlsConfig {
+                cert_pem_path: pki.server_cert_pem_path.clone(),
+                key_pem_path: pki.server_key_pem_path.clone(),
+                client_ca_pem_path: None,
+            }),
+            ..Default::default()
+        };
+        assert!(build_tls_acceptor(&store_dir, &cfg_non_loopback_no_mtls).is_err());
+
+        // 2c. Non-loopback IPv6 peers in the same /64 collapse to one rate-limit key, while
+        //     loopback ::1 and IPv4-mapped IPv6 normalize cleanly.
+        assert_eq!(
+            derive_client_key("[2001:db8:abcd:1234::1]:40001".parse().unwrap(), None),
+            "peer:2001:db8:abcd:1234::/64"
+        );
+        assert_eq!(
+            derive_client_key("[2001:db8:abcd:1234:feed:face:cafe:beef]:50002".parse().unwrap(), None),
+            "peer:2001:db8:abcd:1234::/64"
+        );
+        assert_eq!(
+            derive_client_key("[::1]:51234".parse().unwrap(), None),
+            "peer:::1"
+        );
+        assert_eq!(
+            derive_client_key("[::ffff:192.0.2.10]:51234".parse().unwrap(), None),
+            "peer:192.0.2.10"
+        );
+
         // 3. TLS key placed inside store_dir MUST fail closed!
         let key_inside_store = store_dir.join("server.key");
         fs::copy(&pki.server_key_pem_path, &key_inside_store).unwrap();
@@ -1168,10 +1238,14 @@ mod tests {
             );
         }
 
-        // 3. Anti-smuggling (CL + TE together) -> 400, wrong path -> 404, wrong method -> 405,
-        //    oversized headers (> 8 KiB) -> 431, all opaque with no-store.
+        // 3. Anti-smuggling (CL + TE together, bare LF/CR or CTL bytes in headers) -> 400,
+        //    wrong path -> 404, wrong method -> 405, oversized headers (> 8 KiB) -> 431, all opaque.
         let smuggle = "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(exchange_raw_tls(addr, &connector, smuggle.as_bytes()).await.starts_with("HTTP/1.1 400 "));
+        let bare_lf = "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\nX-Injected: 1\r\nContent-Length: 0\r\n\r\n";
+        assert!(exchange_raw_tls(addr, &connector, bare_lf.as_bytes()).await.starts_with("HTTP/1.1 400 "));
+        let ctl_hdr = b"POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nX-Bad: a\x00b\r\nContent-Length: 0\r\n\r\n";
+        assert!(exchange_raw_tls(addr, &connector, ctl_hdr).await.starts_with("HTTP/1.1 400 "));
         let wrong_path = "POST /api/pii/reveal?debug=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
         assert!(exchange_raw_tls(addr, &connector, wrong_path.as_bytes()).await.starts_with("HTTP/1.1 404 "));
         let wrong_method = "GET /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\n\r\n";
