@@ -37,6 +37,10 @@ use alex_harness::compaction::{
 };
 use alex_harness::multimodal::{load_local_media_part, parse_codex_user_inputs};
 use alex_harness::tools::{ToolContext, tool_definitions};
+use crate::expression::{
+    Expression, ExpressionInertia, ExpressionSource, ExpressionUpdate,
+    classify_reply_expression_radix_fork, looks_dry_technical_reply,
+};
 use crate::live_voice::{LiveVoiceConfig, is_safe_voice_id, run_live_voice_session};
 
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
@@ -88,6 +92,8 @@ struct ThreadState {
     model: String,
     thinking: ThinkingLevel,
     ephemeral: bool,
+    expressions: bool,
+    expression_inertia: ExpressionInertia,
     archived: bool,
     preview: String,
     created_at: i64,
@@ -124,6 +130,7 @@ impl ThreadState {
             "name": self.name,
             "preview": self.preview,
             "ephemeral": self.ephemeral,
+            "expressions": self.expressions,
             "modelProvider": "alex",
             "model": self.model,
             "reasoningEffort": self.thinking.as_str(),
@@ -484,6 +491,7 @@ impl CodexRpcServer {
             .and_then(|s| ThinkingLevel::parse(s).ok())
             .unwrap_or(cfg.thinking);
         let ephemeral = params.get("ephemeral").and_then(Value::as_bool).unwrap_or(false);
+        let expressions = params.get("expressions").and_then(Value::as_bool).unwrap_or(false);
 
         let mut system_prompt = resolve_system_prompt(
             &cwd,
@@ -523,6 +531,8 @@ impl CodexRpcServer {
             model: model.clone(),
             thinking,
             ephemeral,
+            expressions,
+            expression_inertia: ExpressionInertia::default(),
             archived: false,
             preview: String::new(),
             created_at: now_s,
@@ -645,6 +655,8 @@ impl CodexRpcServer {
             model: sg.model.clone(),
             thinking: sg.thinking,
             ephemeral: false,
+            expressions: sg.expressions,
+            expression_inertia: sg.expression_inertia.clone(),
             archived: false,
             preview: sg.preview.clone(),
             created_at: now_s,
@@ -915,6 +927,44 @@ impl CodexRpcServer {
                     json!({ "threadId": tid_bg }),
                 );
             }
+            "expression.updated" => {
+                let expr = ev
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .and_then(Expression::parse);
+                let enabled = {
+                    let mut g = thread_bg.lock().await;
+                    if g.expressions {
+                        g.expression_inertia.record_settled(expr);
+                    }
+                    g.expressions
+                };
+                if enabled {
+                    let intensity = ev
+                        .get("intensity")
+                        .and_then(Value::as_f64)
+                        .map(|v| (v as f32).clamp(0.0, 1.0));
+                    let source = ev
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .and_then(ExpressionSource::parse)
+                        .unwrap_or(ExpressionSource::Voice);
+                    let reason = ev
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mut update = match expr {
+                        Some(e) => ExpressionUpdate::some(e, intensity, source),
+                        None => ExpressionUpdate::none(source, None),
+                    };
+                    if let Some(r) = reason {
+                        update = update.with_reason(r);
+                    }
+                    self.emit("thread/expression/updated", update.to_codex_params(tid_bg));
+                }
+            }
             "turn.done" => {
                 let role = ev
                     .get("turn")
@@ -1141,9 +1191,13 @@ impl CodexRpcServer {
             .cloned()
             .unwrap_or_else(|| json!([]));
 
+        let enable_expressions = params.get("expressions").and_then(Value::as_bool);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
         {
             let mut g = thread.lock().await;
+            if let Some(flag) = enable_expressions {
+                g.expressions = flag;
+            }
             if let Some(old) = g.realtime.take() {
                 let _ = old.outbound_tx.send(json!({ "type": "session.close" }));
             }
@@ -1501,14 +1555,18 @@ impl CodexRpcServer {
         };
         let initial_turn_json = initial_turn.to_json();
 
-        {
+        let expressions_enabled = {
             let mut g = thread.lock().await;
             if g.preview.is_empty() && !preview.is_empty() {
                 g.preview = preview.chars().take(120).collect();
             }
             g.messages.push(ChatMessage::user_parts(parts));
             g.turns.push(initial_turn);
-        }
+            if g.expressions {
+                g.expression_inertia.record_working(Expression::Focused);
+            }
+            g.expressions
+        };
 
         // Emit standard Codex turn-start lifecycle notifications.
         self.emit(
@@ -1516,6 +1574,14 @@ impl CodexRpcServer {
             json!({ "threadId": tid, "status": { "type": "active", "activeFlags": [] } }),
         );
         self.emit("turn/started", json!({ "threadId": tid, "turn": initial_turn_json }));
+        if expressions_enabled {
+            // Layer 1 lifecycle signal (0 ms, 0 tokens): active turn -> focused.
+            self.emit(
+                "thread/expression/updated",
+                ExpressionUpdate::some(Expression::Focused, None, ExpressionSource::Lifecycle)
+                    .to_codex_params(&tid),
+            );
+        }
         let now_ms = utc_ms() as i64;
         self.emit(
             "item/started",
@@ -2043,7 +2109,7 @@ impl CodexRpcServer {
 
     #[allow(clippy::too_many_arguments)]
     async fn finish_turn(
-        &self,
+        self: &Arc<Self>,
         tid: &str,
         turn_id: &str,
         thread: &Arc<Mutex<ThreadState>>,
@@ -2063,14 +2129,14 @@ impl CodexRpcServer {
             })
         });
 
-        let turn_json = {
+        let (turn_json, expressions_enabled, thread_model, ctx_window, live_messages_snap, last_expr, dwell_secs) = {
             let mut g = thread.lock().await;
             g.messages = messages;
             g.status = "idle".into();
             g.active_turn_id = None;
             g.cancel_tx = None;
             g.updated_at = now_s;
-            if let Some(rec) = g.turns.iter_mut().rev().find(|t| t.id == turn_id) {
+            let tj = if let Some(rec) = g.turns.iter_mut().rev().find(|t| t.id == turn_id) {
                 rec.status = status.to_string();
                 rec.items.extend(new_items);
                 rec.completed_at = Some(now_s);
@@ -2086,9 +2152,17 @@ impl CodexRpcServer {
                     "durationMs": dur_ms,
                     "error": error_json,
                 })
-            }
+            };
+            let snap = if g.expressions {
+                Some(g.messages.clone())
+            } else {
+                None
+            };
+            let (last_expr, dwell_secs) = g.expression_inertia.snapshot();
+            (tj, g.expressions, g.model.clone(), g.context_window, snap, last_expr, dwell_secs)
         };
 
+        let is_error = error_json.is_some() || status == "failed";
         if let Some(err) = error_json {
             self.emit(
                 "error",
@@ -2105,6 +2179,90 @@ impl CodexRpcServer {
             "thread/status/changed",
             json!({ "threadId": tid, "status": { "type": "idle" } }),
         );
+
+        if expressions_enabled {
+            if is_error {
+                // Layer 1 lifecycle signal (0 ms, 0 tokens): error turn -> sad.
+                thread.lock().await.expression_inertia.record_settled(Some(Expression::Sad));
+                self.emit(
+                    "thread/expression/updated",
+                    ExpressionUpdate::some(Expression::Sad, None, ExpressionSource::Lifecycle)
+                        .to_codex_params(tid),
+                );
+            } else if status != "completed" {
+                // Layer 1 lifecycle signal (0 ms, 0 tokens): interrupted/idle -> calm.
+                thread.lock().await.expression_inertia.record_settled(Some(Expression::Calm));
+                self.emit(
+                    "thread/expression/updated",
+                    ExpressionUpdate::some(Expression::Calm, None, ExpressionSource::Lifecycle)
+                        .to_codex_params(tid),
+                );
+            } else {
+                let final_reply = extract_turn_item_text(&turn_json, "agentMessage");
+                if final_reply.trim().is_empty() {
+                    thread.lock().await.expression_inertia.record_settled(Some(Expression::Calm));
+                    self.emit(
+                        "thread/expression/updated",
+                        ExpressionUpdate::some(Expression::Calm, None, ExpressionSource::Lifecycle)
+                            .to_codex_params(tid),
+                    );
+                } else if looks_dry_technical_reply(&final_reply) {
+                    // Consciously emit null (0 ms, 0 tokens) for dry JSON/code/tables — no forced emotion.
+                    thread.lock().await.expression_inertia.record_settled(None);
+                    self.emit(
+                        "thread/expression/updated",
+                        ExpressionUpdate::none(ExpressionSource::Reply, None)
+                            .to_codex_params(tid),
+                    );
+                } else if let Some(live_messages) = live_messages_snap {
+                    // Layer 3 opt-in Shared-KV RadixAttention Prefix Fork + Rolling Inertia:
+                    // forks the exact live `thread.messages` + `tools` + `session_id` (~99% KV hit)
+                    // with one temporary `[expression-tick]` prompt (never stored in `thread.messages`).
+                    let srv = Arc::clone(self);
+                    let tid_bg = tid.to_string();
+                    let turn_id_bg = turn_id.to_string();
+                    let thread_bg = Arc::clone(thread);
+                    tokio::spawn(async move {
+                        let cfg = srv.cfg.lock().await.clone();
+                        let Ok(client) =
+                            srv.build_client(&cfg, &thread_model, ThinkingLevel::Off, ctx_window)
+                        else {
+                            return;
+                        };
+                        let tools = if cfg.enable_tools {
+                            tool_definitions(false)
+                        } else {
+                            vec![]
+                        };
+                        let decision = classify_reply_expression_radix_fork(
+                            &client,
+                            &live_messages,
+                            &tools,
+                            &tid_bg,
+                            last_expr,
+                            dwell_secs,
+                        )
+                        .await;
+                        // Race guard: do not overwrite if a newer turn has already started.
+                        let maybe_update = {
+                            let mut g = thread_bg.lock().await;
+                            let still_latest = g.active_turn_id.is_none()
+                                && g.turns.last().map(|t| t.id.as_str())
+                                    == Some(turn_id_bg.as_str());
+                            if !still_latest {
+                                None
+                            } else {
+                                g.expression_inertia
+                                    .apply_tick(decision, ExpressionSource::Reply)
+                            }
+                        };
+                        if let Some(update) = maybe_update {
+                            srv.emit("thread/expression/updated", update.to_codex_params(&tid_bg));
+                        }
+                    });
+                }
+            }
+        }
     }
 
     async fn handle_fuzzy_file_search(&self, params: &Value) -> Value {
@@ -2635,6 +2793,35 @@ fn chunk_utf8_max_bytes(text: &str, max_bytes: usize) -> Vec<&str> {
     out
 }
 
+fn extract_turn_item_text(turn_json: &Value, item_type: &str) -> String {
+    turn_json
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|it| it.get("type").and_then(Value::as_str) == Some(item_type))
+                .filter_map(|it| {
+                    if let Some(txt) = it.get("text").and_then(Value::as_str) {
+                        return Some(txt.to_string());
+                    }
+                    it.get("content")
+                        .and_then(Value::as_array)
+                        .map(|parts| {
+                            parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2992,6 +3179,329 @@ mod tests {
         let _ = rpc
             .handle_message(json!({ "id": 3, "method": "thread/realtime/stop", "params": { "threadId": tid } }))
             .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conscious_expression_opt_in_lifecycle_voice_and_reply_side_pass() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // Mock OpenAI server:
+        // - Streaming requests (`"stream":true`) return either warm prose or dry JSON depending on user text.
+        // - Classifier side-pass requests (`"max_tokens":24`) assert `enable_thinking:false` and return `{"expression":"delighted"}`.
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let classifier_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let classifier_hits_bg = Arc::clone(&classifier_hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let ch = Arc::clone(&classifier_hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                        if let Some(he) = header_end
+                            && buf.len() >= he + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body_str = header_end
+                        .map(|he| String::from_utf8_lossy(&buf[he..]).to_string())
+                        .unwrap_or_default();
+                    let req_json: Value = serde_json::from_str(&body_str).unwrap_or_default();
+                    let msgs = req_json["messages"].as_array().cloned().unwrap_or_default();
+                    let last_text = msgs
+                        .last()
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+
+                    if last_text.starts_with("[expression-tick]") {
+                        // Layer 3 Shared-KV RadixAttention prefix-fork assertions:
+                        assert_eq!(req_json["max_tokens"], 32);
+                        assert_eq!(req_json["chat_template_kwargs"]["enable_thinking"], false);
+                        assert!(
+                            msgs.len() >= 4,
+                            "shared-KV fork must carry full live prefix [system, user, assistant, tick], got {}",
+                            msgs.len()
+                        );
+                        assert_eq!(msgs[0]["role"], "system");
+                        // Earlier turns must NEVER contain persisted [expression-tick] messages.
+                        for m in &msgs[..msgs.len() - 1] {
+                            let c = m.get("content").and_then(Value::as_str).unwrap_or("");
+                            assert!(
+                                !c.contains("[expression-tick]"),
+                                "temporary [expression-tick] leaked into live history"
+                            );
+                        }
+                        let hit_idx = ch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let reply = if hit_idx == 0 {
+                            assert!(
+                                last_text.contains("Current expression: none (held 0s)"),
+                                "first tick must see initial none state: {last_text}"
+                            );
+                            "{\"expression\":\"delighted\",\"hold\":false}"
+                        } else {
+                            assert!(
+                                msgs.len() >= 6,
+                                "second tick must fork full 2-turn history (6+ msgs), got {}",
+                                msgs.len()
+                            );
+                            assert!(
+                                last_text.contains("Current expression: delighted (held "),
+                                "second tick must carry rolling inertia state: {last_text}"
+                            );
+                            "{\"expression\":null,\"hold\":true}"
+                        };
+                        let chunk1 = format!(
+                            "data: {}\n\n",
+                            json!({ "choices": [{ "delta": { "content": reply }, "finish_reason": Value::Null }] })
+                        );
+                        let chunk2 = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })
+                        );
+                        let sse = format!("{chunk1}{chunk2}");
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    } else if body_str.contains("TRIGGER_ERR") {
+                        let err_body = "{\"error\":\"bad request\"}";
+                        let http = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err_body.len(),
+                            err_body
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    } else {
+                        // Normal live turns must NEVER contain temporary [expression-tick] messages.
+                        assert!(
+                            !body_str.contains("[expression-tick]"),
+                            "live turn leaked temporary [expression-tick] prompt"
+                        );
+                        let reply = if body_str.contains("RETURN_JSON") {
+                            "{\"status\":\"ok\",\"count\":3}"
+                        } else if body_str.contains("FOLLOW_UP_HOLD") {
+                            "Got it, checking the next file quietly now."
+                        } else {
+                            "Wonderful news — everything passed cleanly on the first run!"
+                        };
+                        let chunk1 = format!(
+                            "data: {}\n\n",
+                            json!({ "choices": [{ "delta": { "content": reply }, "finish_reason": Value::Null }] })
+                        );
+                        let chunk2 = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })
+                        );
+                        let sse = format!("{chunk1}{chunk2}");
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(http.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("alex-expr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpc = CodexRpcServer::new(CodexRpcConfig {
+            cwd: dir.clone(),
+            data_dir: dir.join("data"),
+            base_url: format!("http://{llm_addr}/v1"),
+            model: "alex".into(),
+            thinking: ThinkingLevel::Off,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: None,
+            max_turns: 2,
+            enable_tools: false,
+            allow_unauthenticated: true,
+        });
+        let mut rx = rpc.subscribe();
+
+        // 1) Opt-out by default: thread without `expressions: true` emits ZERO expression notifications.
+        let thr_off = rpc
+            .handle_message(json!({ "id": 1, "method": "thread/start", "params": {} }))
+            .await
+            .unwrap();
+        let tid_off = thr_off["result"]["thread"]["id"].as_str().unwrap().to_string();
+        let _ = rpc
+            .handle_message(json!({
+                "id": 2,
+                "method": "turn/start",
+                "params": { "threadId": tid_off, "input": [{ "type": "text", "text": "Hello" }] }
+            }))
+            .await
+            .unwrap();
+        let mut saw_off_done = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !saw_off_done {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                assert_ne!(
+                    ev["method"], "thread/expression/updated",
+                    "default thread without expressions:true must never emit expression notifications"
+                );
+                if ev["method"] == "turn/completed" && ev["params"]["threadId"] == tid_off {
+                    saw_off_done = true;
+                }
+            }
+        }
+        assert!(saw_off_done);
+        assert_eq!(classifier_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2) Opt-in thread (`expressions: true`):
+        //    a) Warm reply -> lifecycle `focused`, then Shared-KV fork `[expression-tick]` -> `delighted`.
+        let thr_on = rpc
+            .handle_message(json!({
+                "id": 3,
+                "method": "thread/start",
+                "params": { "expressions": true }
+            }))
+            .await
+            .unwrap();
+        let tid_on = thr_on["result"]["thread"]["id"].as_str().unwrap().to_string();
+        let _ = rpc
+            .handle_message(json!({
+                "id": 4,
+                "method": "turn/start",
+                "params": { "threadId": tid_on, "input": [{ "type": "text", "text": "Did everything pass?" }] }
+            }))
+            .await
+            .unwrap();
+
+        let mut events_a = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && events_a.len() < 2 {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                && ev["method"] == "thread/expression/updated"
+                && ev["params"]["threadId"] == tid_on
+            {
+                events_a.push(ev["params"].clone());
+            }
+        }
+        assert_eq!(events_a.len(), 2, "expected lifecycle focused + reply delighted: {events_a:?}");
+        assert_eq!(events_a[0]["expression"], "focused");
+        assert_eq!(events_a[0]["source"], "lifecycle");
+        assert_eq!(events_a[1]["expression"], "delighted");
+        assert_eq!(events_a[1]["source"], "reply");
+        assert_eq!(classifier_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        //    b) Follow-up turn -> Shared-KV fork sees full history + `delighted (held ...s)` and
+        //       returns `hold: true` -> restores `delighted` (`reason: "hold"`) with zero clown flip!
+        let _ = rpc
+            .handle_message(json!({
+                "id": 5,
+                "method": "turn/start",
+                "params": { "threadId": tid_on, "input": [{ "type": "text", "text": "FOLLOW_UP_HOLD" }] }
+            }))
+            .await
+            .unwrap();
+        let mut events_hold = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && events_hold.len() < 2 {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                && ev["method"] == "thread/expression/updated"
+                && ev["params"]["threadId"] == tid_on
+            {
+                events_hold.push(ev["params"].clone());
+            }
+        }
+        assert_eq!(events_hold.len(), 2, "expected focused + held delighted: {events_hold:?}");
+        assert_eq!(events_hold[0]["expression"], "focused");
+        assert_eq!(events_hold[1]["expression"], "delighted");
+        assert_eq!(events_hold[1]["source"], "reply");
+        assert_eq!(events_hold[1]["reason"], "hold");
+        assert_eq!(classifier_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        //    c) Dry JSON reply -> lifecycle `focused`, then conscious `null` (0 extra classifier calls!).
+        let _ = rpc
+            .handle_message(json!({
+                "id": 6,
+                "method": "turn/start",
+                "params": { "threadId": tid_on, "input": [{ "type": "text", "text": "RETURN_JSON" }] }
+            }))
+            .await
+            .unwrap();
+        let mut events_b = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && events_b.len() < 2 {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                && ev["method"] == "thread/expression/updated"
+                && ev["params"]["threadId"] == tid_on
+            {
+                events_b.push(ev["params"].clone());
+            }
+        }
+        assert_eq!(events_b.len(), 2, "expected focused + null reply: {events_b:?}");
+        assert_eq!(events_b[0]["expression"], "focused");
+        assert_eq!(events_b[1]["expression"], Value::Null);
+        assert_eq!(events_b[1]["source"], "reply");
+        assert_eq!(
+            classifier_hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "dry JSON reply must return null via 0-token prefilter without calling classifier"
+        );
+
+        //    d) Failed turn -> lifecycle `focused`, then lifecycle `sad`.
+        let _ = rpc
+            .handle_message(json!({
+                "id": 7,
+                "method": "turn/start",
+                "params": { "threadId": tid_on, "input": [{ "type": "text", "text": "TRIGGER_ERR" }] }
+            }))
+            .await
+            .unwrap();
+        let mut events_c = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && events_c.len() < 2 {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+                && ev["method"] == "thread/expression/updated"
+                && ev["params"]["threadId"] == tid_on
+            {
+                events_c.push(ev["params"].clone());
+            }
+        }
+        assert_eq!(events_c.len(), 2, "expected focused + sad: {events_c:?}");
+        assert_eq!(events_c[0]["expression"], "focused");
+        assert_eq!(events_c[1]["expression"], "sad");
+        assert_eq!(events_c[1]["source"], "lifecycle");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

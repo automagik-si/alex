@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod anthropic_bridge;
 pub mod codex_rpc;
 pub mod daemon;
+pub mod expression;
 pub mod fractal_cx;
 pub mod live_voice;
 pub mod tls_doctor;
