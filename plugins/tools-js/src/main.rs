@@ -15,15 +15,19 @@ use std::time::Duration;
 use alex_tools_js::contract::{
     HostSessionContext, render_tail_tool_disclosure, static_dispatcher_tools,
 };
-use alex_tools_js::runtime::{
-    DEFAULT_TOOL_TIMEOUT_MS, ToolExecutionOutcome, ToolRegistry, execute_tool_js_with_context,
+use alex_tools_js::guard::{
+    ToolExecutionGuard, ToolGuardConfig, parse_idempotency_key_from_meta, validate_idempotency_key,
 };
+use alex_tools_js::runtime::{DEFAULT_TOOL_TIMEOUT_MS, ToolExecutionOutcome, ToolRegistry};
 use alex_tools_js::transport::{
-    FixtureTransport, HttpTransport, LiveHttpTransport, SecretResolver, install_pq_provider,
+    FixtureTransport, HttpTransport, LiveHttpTransport, SecretResolver, ShadowGuardTransport,
+    ShadowNetworkPolicy, install_pq_provider,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -70,8 +74,8 @@ fn print_help() {
            alex-tools-js list [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js schema <TOOL> [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js disclose [--dir PATH] [--locked] [--json]\n  \
-           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--json]\n  \
-           alex-tools-js serve-mcp [--dir PATH] [--locked] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON]",
+           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--idempotency-key KEY] [--no-idempotency] [--json]\n  \
+           alex-tools-js serve-mcp [--dir PATH] [--locked] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--no-idempotency]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -208,6 +212,16 @@ fn parse_host_context_flag(raw: &str) -> Result<HostSessionContext> {
     Ok(parsed.normalized())
 }
 
+fn outcome_to_payload(outcome: &ToolExecutionOutcome, idempotent_replay: bool) -> Result<Value> {
+    let mut val = serde_json::to_value(outcome)?;
+    if idempotent_replay
+        && let Some(obj) = val.as_object_mut()
+    {
+        obj.insert("idempotentReplay".to_string(), json!(true));
+    }
+    Ok(val)
+}
+
 async fn run_call(args: &[String]) -> Result<()> {
     let mut dir = std::env::current_dir().context("current dir")?;
     let mut locked = false;
@@ -217,6 +231,12 @@ async fn run_call(args: &[String]) -> Result<()> {
     let mut timeout_ms = DEFAULT_TOOL_TIMEOUT_MS;
     let mut tool_name: Option<String> = None;
     let mut cli_host_ctx = HostSessionContext::default();
+    let mut shadow_mode = false;
+    let mut shadow_block_hosts: Option<String> = None;
+    let mut idempotency_dir: Option<PathBuf> = None;
+    let mut idempotency_ttl_secs: Option<u64> = None;
+    let mut idempotency_key: Option<String> = None;
+    let mut no_idempotency = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -274,6 +294,37 @@ async fn run_call(args: &[String]) -> Result<()> {
                 )?;
                 cli_host_ctx = cli_host_ctx.with_overrides(&parsed);
             }
+            "--shadow-mode" => shadow_mode = true,
+            "--shadow-block-hosts" => {
+                i += 1;
+                shadow_block_hosts = Some(
+                    args.get(i)
+                        .context("--shadow-block-hosts requires a comma-separated host list")?
+                        .clone(),
+                );
+            }
+            "--idempotency-dir" => {
+                i += 1;
+                idempotency_dir = Some(PathBuf::from(
+                    args.get(i).context("--idempotency-dir requires a path")?,
+                ));
+            }
+            "--idempotency-ttl-secs" => {
+                i += 1;
+                idempotency_ttl_secs = Some(
+                    args.get(i)
+                        .context("--idempotency-ttl-secs requires a number")?
+                        .parse::<u64>()
+                        .context("parsing --idempotency-ttl-secs")?,
+                );
+            }
+            "--idempotency-key" => {
+                i += 1;
+                idempotency_key = Some(validate_idempotency_key(
+                    args.get(i).context("--idempotency-key requires a value")?,
+                )?);
+            }
+            "--no-idempotency" => no_idempotency = true,
             "--json" => {}
             other if other.starts_with('-') => bail!("unknown flag `{other}`"),
             other => {
@@ -286,6 +337,14 @@ async fn run_call(args: &[String]) -> Result<()> {
         }
         i += 1;
     }
+
+    let shadow_policy =
+        ShadowNetworkPolicy::from_env_and_flags(shadow_mode, shadow_block_hosts.as_deref())?;
+    let guard = ToolExecutionGuard::new(ToolGuardConfig::from_env_and_flags(
+        no_idempotency,
+        idempotency_dir,
+        idempotency_ttl_secs,
+    ));
 
     let name = tool_name.context("call requires <TOOL>")?;
     let reg = ToolRegistry::load(&dir, locked)?;
@@ -306,27 +365,37 @@ async fn run_call(args: &[String]) -> Result<()> {
                 .find(|e| e.name == ex_name)
                 .ok_or_else(|| anyhow!("tool `{name}` has no inline example `{ex_name}`"))?;
             (
-                Arc::new(FixtureTransport::new(ex.fixtures.clone(), resolver)),
+                Arc::new(ShadowGuardTransport::new(
+                    FixtureTransport::new(ex.fixtures.clone(), resolver),
+                    shadow_policy,
+                )),
                 ex.host_context.clone().unwrap_or_default(),
             )
         } else {
             (
-                Arc::new(LiveHttpTransport::new(resolver)?),
+                Arc::new(LiveHttpTransport::new_with_options(
+                    resolver,
+                    false,
+                    shadow_policy,
+                )?),
                 host_session_from_env(),
             )
         };
     let effective_host_ctx = example_host_ctx.with_overrides(&cli_host_ctx);
 
-    let outcome = execute_tool_js_with_context(
-        tool,
-        input_args,
-        &effective_host_ctx,
-        transport,
-        Duration::from_millis(timeout_ms),
-    )
-    .await?;
-    println!("{}", serde_json::to_string_pretty(&outcome)?);
-    if matches!(outcome, ToolExecutionOutcome::Failed { .. }) {
+    let guarded = guard
+        .execute(
+            tool,
+            input_args,
+            &effective_host_ctx,
+            idempotency_key.as_deref(),
+            transport,
+            Duration::from_millis(timeout_ms),
+        )
+        .await?;
+    let payload = outcome_to_payload(&guarded.outcome, guarded.idempotent_replay)?;
+    println!("{}", serde_json::to_string_pretty(&payload)?);
+    if matches!(guarded.outcome, ToolExecutionOutcome::Failed { .. }) {
         std::process::exit(1);
     }
     Ok(())
@@ -334,10 +403,18 @@ async fn run_call(args: &[String]) -> Result<()> {
 
 /// Static MCP JSON-RPC 2.0 stdio server (`initialize`, `tools/list`, `tools/call`).
 /// Block 0 `tools/list` ALWAYS returns the 4 static dispatcher tools — NEVER mutating on hot-load!
+/// Concurrent `tools_js_call` requests dispatch in parallel across distinct sessions while
+/// `ToolExecutionGuard` enforces per-session single-flight locking and write-tool idempotency.
 async fn run_serve_mcp(args: &[String]) -> Result<()> {
     let mut dir = std::env::current_dir().context("current dir")?;
     let mut locked = false;
     let mut cli_host_ctx = HostSessionContext::default();
+    let mut shadow_mode = false;
+    let mut shadow_block_hosts: Option<String> = None;
+    let mut idempotency_dir: Option<PathBuf> = None;
+    let mut idempotency_ttl_secs: Option<u64> = None;
+    let mut no_idempotency = false;
+
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -373,23 +450,63 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
                 )?;
                 cli_host_ctx = cli_host_ctx.with_overrides(&parsed);
             }
+            "--shadow-mode" => shadow_mode = true,
+            "--shadow-block-hosts" => {
+                i += 1;
+                shadow_block_hosts = Some(
+                    args.get(i)
+                        .context("--shadow-block-hosts requires a comma-separated host list")?
+                        .clone(),
+                );
+            }
+            "--idempotency-dir" => {
+                i += 1;
+                idempotency_dir = Some(PathBuf::from(
+                    args.get(i).context("--idempotency-dir requires a path")?,
+                ));
+            }
+            "--idempotency-ttl-secs" => {
+                i += 1;
+                idempotency_ttl_secs = Some(
+                    args.get(i)
+                        .context("--idempotency-ttl-secs requires a number")?
+                        .parse::<u64>()
+                        .context("parsing --idempotency-ttl-secs")?,
+                );
+            }
+            "--no-idempotency" => no_idempotency = true,
             "--json" => {}
             other if other.starts_with('-') => {
-                bail!("unknown flag `{other}` (expected: --dir | --locked | --session-phone | --session-id | --principal | --channel | --host-context)")
+                bail!(
+                    "unknown flag `{other}` (expected: --dir | --locked | --session-phone | --session-id | --principal | --channel | --host-context | --shadow-mode | --shadow-block-hosts | --idempotency-dir | --idempotency-ttl-secs | --no-idempotency)"
+                )
             }
             other => bail!("unexpected positional argument for `serve-mcp`: `{other}`"),
         }
         i += 1;
     }
     let pinned_host_ctx = host_session_from_env().with_overrides(&cli_host_ctx);
-    let mut reg = ToolRegistry::load(&dir, locked)?;
-    let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new(SecretResolver::default())?);
+    let shadow_policy =
+        ShadowNetworkPolicy::from_env_and_flags(shadow_mode, shadow_block_hosts.as_deref())?;
+    let reg = Arc::new(RwLock::new(ToolRegistry::load(&dir, locked)?));
+    let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new_with_options(
+        SecretResolver::default(),
+        false,
+        shadow_policy,
+    )?);
+    let guard = Arc::new(ToolExecutionGuard::new(ToolGuardConfig::from_env_and_flags(
+        no_idempotency,
+        idempotency_dir,
+        idempotency_ttl_secs,
+    )));
 
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(stdin).lines();
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
+        while in_flight.try_join_next().is_some() {}
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -402,7 +519,7 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
                     "id": null,
                     "error": { "code": -32700, "message": format!("parse error: {e}") }
                 });
-                write_json_line(&mut stdout, &err_resp).await?;
+                write_json_line(&stdout, &err_resp).await?;
                 continue;
             }
         };
@@ -413,6 +530,67 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
         // JSON-RPC notifications have no `id`; acknowledge silently.
         if req.get("id").is_none() {
             continue;
+        }
+
+        if method == "tools/call" {
+            let call_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let call_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let effective_host_ctx = HostSessionContext::from_mcp_meta(params.get("_meta"))
+                .and_then(|meta_ctx| {
+                    HostSessionContext::merge_with_pinned(&pinned_host_ctx, &meta_ctx)
+                });
+            let idempotency_key = parse_idempotency_key_from_meta(params.get("_meta"));
+            match (effective_host_ctx, idempotency_key) {
+                (Err(e), _) => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("invalid host session metadata: {e:#}") }
+                    });
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+                (_, Err(e)) => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("invalid idempotency metadata: {e:#}") }
+                    });
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+                (Ok(host_ctx), Ok(explicit_idem_key)) => {
+                    if call_name == "tools_js_call" {
+                        let reg_task = Arc::clone(&reg);
+                        let transport_task = Arc::clone(&transport);
+                        let guard_task = Arc::clone(&guard);
+                        let stdout_task = Arc::clone(&stdout);
+                        in_flight.spawn(async move {
+                            let call_result = handle_tools_js_call(
+                                reg_task,
+                                transport_task,
+                                guard_task,
+                                call_args,
+                                &host_ctx,
+                                explicit_idem_key.as_deref(),
+                            )
+                            .await;
+                            let resp = dispatcher_result_to_rpc(id, call_result);
+                            let _ = write_json_line(&stdout_task, &resp).await;
+                        });
+                        continue;
+                    }
+                    let call_result =
+                        handle_meta_dispatcher_call(&reg, &call_name, call_args).await;
+                    let resp = dispatcher_result_to_rpc(id, call_result);
+                    write_json_line(&stdout, &resp).await?;
+                    continue;
+                }
+            }
         }
 
         let resp = match method {
@@ -430,67 +608,54 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
                 "id": id,
                 "result": { "tools": static_dispatcher_tools() }
             }),
-            "tools/call" => {
-                let call_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let call_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let effective_host_ctx = HostSessionContext::from_mcp_meta(params.get("_meta"))
-                    .and_then(|meta_ctx| {
-                        HostSessionContext::merge_with_pinned(&pinned_host_ctx, &meta_ctx)
-                    });
-                match effective_host_ctx {
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": format!("invalid host session metadata: {e:#}") }
-                    }),
-                    Ok(host_ctx) => {
-                        let call_result = handle_dispatcher_call(
-                            &mut reg,
-                            Arc::clone(&transport),
-                            call_name,
-                            call_args,
-                            &host_ctx,
-                        )
-                        .await;
-                        match call_result {
-                            Ok((payload, is_error)) => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "content": [{ "type": "text", "text": serde_json::to_string(&payload)? }],
-                                    "isError": is_error
-                                }
-                            }),
-                            Err(e) => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32603, "message": format!("{e:#}") }
-                            }),
-                        }
-                    }
-                }
-            }
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": { "code": -32601, "message": format!("unknown method `{method}`") }
             }),
         };
-        write_json_line(&mut stdout, &resp).await?;
+        write_json_line(&stdout, &resp).await?;
     }
+
+    // Drain every in-flight `tools_js_call` before shutting down on EOF.
+    while in_flight.join_next().await.is_some() {}
     Ok(())
 }
 
-async fn handle_dispatcher_call(
-    reg: &mut ToolRegistry,
-    transport: Arc<dyn HttpTransport>,
+fn dispatcher_result_to_rpc(id: Value, call_result: Result<(Value, bool)>) -> Value {
+    match call_result {
+        Ok((payload, is_error)) => match serde_json::to_string(&payload) {
+            Ok(text) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": is_error
+                }
+            }),
+            Err(e) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32603, "message": format!("serializing tool result: {e:#}") }
+            }),
+        },
+        Err(e) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": format!("{e:#}") }
+        }),
+    }
+}
+
+async fn handle_meta_dispatcher_call(
+    reg: &RwLock<ToolRegistry>,
     call_name: &str,
     call_args: Value,
-    host_ctx: &HostSessionContext,
 ) -> Result<(Value, bool)> {
     match call_name {
         "tools_js_list" => {
-            let items: Vec<Value> = reg
+            let guard = reg.read().await;
+            let items: Vec<Value> = guard
                 .list()
                 .into_iter()
                 .map(|t| {
@@ -502,14 +667,18 @@ async fn handle_dispatcher_call(
                     })
                 })
                 .collect();
-            Ok((json!({ "generation": reg.generation(), "tools": items }), false))
+            Ok((
+                json!({ "generation": guard.generation(), "tools": items }),
+                false,
+            ))
         }
         "tools_js_schema" => {
             let name = call_args
                 .get("name")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("tools_js_schema requires `name`"))?;
-            let tool = reg
+            let guard = reg.read().await;
+            let tool = guard
                 .get(name)
                 .ok_or_else(|| anyhow!("unknown tool `{name}`"))?;
             Ok((
@@ -525,37 +694,54 @@ async fn handle_dispatcher_call(
             ))
         }
         "tools_js_reload" => {
-            let report = reg.reload()?;
+            let mut guard = reg.write().await;
+            let report = guard.reload()?;
             Ok((serde_json::to_value(report)?, false))
-        }
-        "tools_js_call" => {
-            let name = call_args
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("tools_js_call requires `name`"))?;
-            let args = call_args.get("args").cloned().unwrap_or_else(|| json!({}));
-            let tool = reg
-                .get(name)
-                .ok_or_else(|| anyhow!("unknown tool `{name}`"))?;
-            let outcome = execute_tool_js_with_context(
-                tool,
-                args,
-                host_ctx,
-                transport,
-                Duration::from_millis(DEFAULT_TOOL_TIMEOUT_MS),
-            )
-            .await?;
-            let is_err = matches!(outcome, ToolExecutionOutcome::Failed { .. });
-            Ok((serde_json::to_value(outcome)?, is_err))
         }
         other => bail!("unknown dispatcher tool `{other}`"),
     }
 }
 
-async fn write_json_line(stdout: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
+async fn handle_tools_js_call(
+    reg: Arc<RwLock<ToolRegistry>>,
+    transport: Arc<dyn HttpTransport>,
+    guard: Arc<ToolExecutionGuard>,
+    call_args: Value,
+    host_ctx: &HostSessionContext,
+    explicit_idempotency_key: Option<&str>,
+) -> Result<(Value, bool)> {
+    let name = call_args
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("tools_js_call requires `name`"))?;
+    let args = call_args.get("args").cloned().unwrap_or_else(|| json!({}));
+    let tool = {
+        let reg_guard = reg.read().await;
+        reg_guard
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown tool `{name}`"))?
+    };
+    let guarded = guard
+        .execute(
+            &tool,
+            args,
+            host_ctx,
+            explicit_idempotency_key,
+            transport,
+            Duration::from_millis(DEFAULT_TOOL_TIMEOUT_MS),
+        )
+        .await?;
+    let is_err = matches!(guarded.outcome, ToolExecutionOutcome::Failed { .. });
+    let payload = outcome_to_payload(&guarded.outcome, guarded.idempotent_replay)?;
+    Ok((payload, is_err))
+}
+
+async fn write_json_line(stdout: &AsyncMutex<tokio::io::Stdout>, v: &Value) -> Result<()> {
     let mut line = serde_json::to_string(v)?;
     line.push('\n');
-    stdout.write_all(line.as_bytes()).await?;
-    stdout.flush().await?;
+    let mut out = stdout.lock().await;
+    out.write_all(line.as_bytes()).await?;
+    out.flush().await?;
     Ok(())
 }

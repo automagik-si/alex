@@ -1303,3 +1303,455 @@ export default async function run(args, ctx) {{
     let _ = mcp.wait().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cli_and_mcp_shadow_mode_blocks_non_get_at_network_layer() {
+    let dir = unique_tmp("tools-js-shadow-e2e");
+    fs::create_dir_all(dir.join("tools")).unwrap();
+
+    // Write tool attempting HTTPS POST with a secret that does NOT exist on disk/env:
+    // Shadow mode MUST block BEFORE secret resolution, DNS lookup, or TCP connect!
+    let submit_src = r#"
+export const meta = {
+  name: "submit_order",
+  description: "Submits an order via HTTP POST.",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["orderId"],
+    properties: { orderId: { type: "string" } }
+  },
+  egressHosts: ["api.example.com"],
+  secrets: ["UNSET_SHADOW_SECRET"],
+  httpWrite: true,
+  allowPiiUnscrub: false
+};
+export const examples = [
+  {
+    name: "ok_write",
+    args: { orderId: "ord-1" },
+    fixtures: [
+      {
+        method: "POST",
+        url: "https://api.example.com/v1/orders",
+        status: 201,
+        json: { created: true }
+      }
+    ],
+    expect: { ok: true }
+  }
+];
+export default async function run(args, ctx) {
+  const res = await ctx.http({
+    method: "POST",
+    url: "https://api.example.com/v1/orders",
+    headers: { Authorization: `Bearer ${ctx.secret("UNSET_SHADOW_SECRET")}` },
+    body: { orderId: args.orderId }
+  });
+  return { created: res.json.created };
+}
+"#;
+    fs::write(dir.join("tools/submit_order.js"), submit_src).unwrap();
+    let parsed_submit =
+        alex_tools_js::contract::parse_tool_source("tools/submit_order.js", submit_src).unwrap();
+    let att_payload = alex_tools_js::contract::ToolAttestPayload::build(
+        "abcdefgh",
+        "svc-test",
+        "tools/submit_order.js",
+        &parsed_submit.sha256_raw,
+        &parsed_submit.meta,
+    )
+    .unwrap();
+    let att_rec = alex_tools_js::contract::ToolAttestationRecord {
+        args_digest: att_payload.args_digest(),
+        payload: att_payload,
+        passkey_receipt: Some("passkey-test-receipt".into()),
+    };
+    fs::create_dir_all(dir.join(".alex/attestations")).unwrap();
+    fs::write(
+        dir.join(".alex/attestations/submit_order.tool_attest.json"),
+        serde_json::to_string_pretty(&att_rec).unwrap(),
+    )
+    .unwrap();
+
+    // Read-only GET tool MUST still work under --shadow-mode.
+    fs::write(
+        dir.join("tools/fetch_catalog.js"),
+        r#"
+export const meta = {
+  name: "fetch_catalog",
+  description: "Fetches read-only catalog via HTTP GET.",
+  parameters: { type: "object", additionalProperties: false, properties: {} },
+  egressHosts: ["api.example.com"],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false
+};
+export const examples = [
+  {
+    name: "ok_get",
+    args: {},
+    fixtures: [
+      {
+        method: "GET",
+        url: "https://api.example.com/v1/catalog",
+        status: 200,
+        json: { items: ["plan-a"] }
+      }
+    ],
+    expect: { ok: true }
+  }
+];
+export default async function run(_args, ctx) {
+  const res = await ctx.http({
+    method: "GET",
+    url: "https://api.example.com/v1/catalog"
+  });
+  return { items: res.json.items };
+}
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+
+    // 1. CLI `call --fixture-example ok_write --shadow-mode` MUST block the POST!
+    let blocked_cli = Command::new(bin)
+        .args([
+            "call",
+            "submit_order",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--fixture-example",
+            "ok_write",
+            "--args",
+            r#"{"orderId":"ord-1"}"#,
+            "--shadow-mode",
+        ])
+        .output()
+        .await
+        .expect("run call --shadow-mode");
+    assert!(!blocked_cli.status.success(), "shadow mode must block POST");
+    let blocked_json: Value = serde_json::from_slice(&blocked_cli.stdout).unwrap();
+    assert_eq!(blocked_json["status"], "failed");
+    assert_eq!(blocked_json["code"], "SHADOW_NETWORK_WRITE_BLOCKED");
+
+    // 2. CLI `call --fixture-example ok_get --shadow-mode` MUST allow GET!
+    let allowed_cli = Command::new(bin)
+        .args([
+            "call",
+            "fetch_catalog",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--fixture-example",
+            "ok_get",
+            "--args",
+            "{}",
+            "--shadow-mode",
+        ])
+        .output()
+        .await
+        .expect("run GET under --shadow-mode");
+    assert!(
+        allowed_cli.status.success(),
+        "GET must succeed in shadow mode: stderr={}",
+        String::from_utf8_lossy(&allowed_cli.stderr)
+    );
+    let allowed_json: Value = serde_json::from_slice(&allowed_cli.stdout).unwrap();
+    assert_eq!(allowed_json["status"], "ok");
+    assert_eq!(allowed_json["output"]["items"], json!(["plan-a"]));
+
+    // 3. Live `serve-mcp` with `ALEX_TOOLS_JS_SHADOW_MODE=1` blocks POST BEFORE secret lookup or DNS!
+    let mut mcp = Command::new(bin)
+        .args(["serve-mcp", "--dir", dir.to_str().unwrap()])
+        .env("ALEX_TOOLS_JS_SHADOW_MODE", "1")
+        .env_remove("UNSET_SHADOW_SECRET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-mcp shadow");
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp.stdout.take().unwrap()).lines();
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "tools_js_call",
+            "arguments": { "name": "submit_order", "args": { "orderId": "ord-shadow" } },
+            "_meta": { "session": { "sessionId": "shadow-sess-1" } }
+        }
+    });
+    let mut line = serde_json::to_string(&req).unwrap();
+    line.push('\n');
+    mcp_in.write_all(line.as_bytes()).await.unwrap();
+    mcp_in.flush().await.unwrap();
+    let resp_line = mcp_out.next_line().await.unwrap().unwrap();
+    let resp: Value = serde_json::from_str(&resp_line).unwrap();
+    assert_eq!(resp["result"]["isError"], json!(true));
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["status"], "failed");
+    assert_eq!(payload["code"], "SHADOW_NETWORK_WRITE_BLOCKED");
+
+    drop(mcp_in);
+    let _ = mcp.wait().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn serve_mcp_persistent_write_idempotency_and_meta_validation_e2e() {
+    let dir = unique_tmp("tools-js-idem-e2e");
+    let idem_dir = dir.join("idem-store");
+    fs::create_dir_all(dir.join("tools")).unwrap();
+
+    // Pure-JS `httpWrite: true` tool emitting a fresh random token per actual execution.
+    // Replays MUST return the exact cached token + `idempotentReplay: true`.
+    let create_src = r#"
+export const meta = {
+  name: "create_record",
+  description: "Creates a record (write-idempotent).",
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["a", "b"],
+    properties: { a: { type: "number" }, b: { type: "number" } }
+  },
+  egressHosts: [],
+  secrets: [],
+  httpWrite: true,
+  allowPiiUnscrub: false
+};
+export default async function run(args, ctx) {
+  return {
+    token: `${Math.random().toString(16).slice(2)}-${Date.now()}`,
+    sum: args.a + args.b,
+    sessionId: ctx.session.id
+  };
+}
+"#;
+    fs::write(dir.join("tools/create_record.js"), create_src).unwrap();
+    let parsed_create =
+        alex_tools_js::contract::parse_tool_source("tools/create_record.js", create_src).unwrap();
+    let create_att_payload = alex_tools_js::contract::ToolAttestPayload::build(
+        "abcdefgh",
+        "svc-test",
+        "tools/create_record.js",
+        &parsed_create.sha256_raw,
+        &parsed_create.meta,
+    )
+    .unwrap();
+    let create_att_rec = alex_tools_js::contract::ToolAttestationRecord {
+        args_digest: create_att_payload.args_digest(),
+        payload: create_att_payload,
+        passkey_receipt: Some("passkey-test-receipt".into()),
+    };
+    fs::create_dir_all(dir.join(".alex/attestations")).unwrap();
+    fs::write(
+        dir.join(".alex/attestations/create_record.tool_attest.json"),
+        serde_json::to_string_pretty(&create_att_rec).unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alex-tools-js");
+
+    async fn rpc(
+        stdin: &mut tokio::process::ChildStdin,
+        stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        req: Value,
+    ) -> Value {
+        let mut s = serde_json::to_string(&req).unwrap();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+        let line = stdout.next_line().await.unwrap().expect("mcp response");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    // Server instance 1
+    let mut s1 = Command::new(bin)
+        .args([
+            "serve-mcp",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--idempotency-dir",
+            idem_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-mcp s1");
+    let mut in1 = s1.stdin.take().unwrap();
+    let mut out1 = BufReader::new(s1.stdout.take().unwrap()).lines();
+
+    // 1. First write for session-A executes live.
+    let r1 = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "b": 2, "a": 1 } },
+                "_meta": { "session": { "sessionId": "session-A" } }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r1["result"]["isError"], json!(false));
+    let p1: Value =
+        serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p1["status"], "ok");
+    assert!(p1.get("idempotentReplay").is_none());
+    let token1 = p1["output"]["token"].as_str().unwrap().to_string();
+
+    // 2. Retry for session-A with reordered JSON keys replays cached token1!
+    let r2 = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 1, "b": 2 } },
+                "_meta": { "session": { "sessionId": "session-A" } }
+            }
+        }),
+    )
+    .await;
+    let p2: Value =
+        serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["status"], "ok");
+    assert_eq!(p2["idempotentReplay"], json!(true));
+    assert_eq!(p2["output"]["token"], json!(token1));
+
+    // 3. Same args on session-B MUST execute freshly (distinct session scope).
+    let r3 = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 1, "b": 2 } },
+                "_meta": { "session": { "sessionId": "session-B" } }
+            }
+        }),
+    )
+    .await;
+    let p3: Value =
+        serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p3["status"], "ok");
+    assert!(p3.get("idempotentReplay").is_none());
+    assert_ne!(p3["output"]["token"], json!(token1));
+
+    // 4. Explicit `_meta.idempotencyKey` deduplicates even with different args.
+    let r4a = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 10, "b": 20 } },
+                "_meta": { "session": { "sessionId": "session-A" }, "idempotencyKey": "req-42" }
+            }
+        }),
+    )
+    .await;
+    let p4a: Value =
+        serde_json::from_str(r4a["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let token4 = p4a["output"]["token"].as_str().unwrap().to_string();
+
+    let r4b = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 99, "b": 1 } },
+                "_meta": { "session": { "sessionId": "session-A" }, "idempotencyKey": "req-42" }
+            }
+        }),
+    )
+    .await;
+    let p4b: Value =
+        serde_json::from_str(r4b["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p4b["idempotentReplay"], json!(true));
+    assert_eq!(p4b["output"]["token"], json!(token4));
+    assert_eq!(p4b["output"]["sum"], json!(30));
+
+    // 5. Invalid `_meta.idempotencyKey` (control char / non-string) fails closed with -32602.
+    let r5 = rpc(
+        &mut in1,
+        &mut out1,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 1, "b": 2 } },
+                "_meta": { "session": { "sessionId": "session-A" }, "idempotencyKey": "bad\nkey" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(r5["error"]["code"], json!(-32602));
+
+    drop(in1);
+    let _ = s1.wait().await;
+
+    // Server instance 2 (fresh process pointing at same `--idempotency-dir`) MUST still replay token1!
+    let mut s2 = Command::new(bin)
+        .args([
+            "serve-mcp",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--idempotency-dir",
+            idem_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn serve-mcp s2");
+    let mut in2 = s2.stdin.take().unwrap();
+    let mut out2 = BufReader::new(s2.stdout.take().unwrap()).lines();
+
+    let r_restart = rpc(
+        &mut in2,
+        &mut out2,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "tools_js_call",
+                "arguments": { "name": "create_record", "args": { "a": 1, "b": 2 } },
+                "_meta": { "session": { "sessionId": "session-A" } }
+            }
+        }),
+    )
+    .await;
+    let p_restart: Value =
+        serde_json::from_str(r_restart["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p_restart["status"], "ok");
+    assert_eq!(p_restart["idempotentReplay"], json!(true));
+    assert_eq!(p_restart["output"]["token"], json!(token1));
+
+    drop(in2);
+    let _ = s2.wait().await;
+    let _ = fs::remove_dir_all(&dir);
+}

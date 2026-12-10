@@ -209,7 +209,9 @@ pub async fn execute_tool_js_with_context(
                                     .unwrap_or_default(),
                                     Err(err) => {
                                         let msg = format!("{err:#}");
-                                        let code = if msg.contains("capability violation") {
+                                        let code = if msg.contains("SHADOW_NETWORK_WRITE_BLOCKED") {
+                                            "SHADOW_NETWORK_WRITE_BLOCKED"
+                                        } else if msg.contains("capability violation") {
                                             "CAPABILITY_VIOLATION"
                                         } else if msg.contains("egress denied") {
                                             "EGRESS_DENIED"
