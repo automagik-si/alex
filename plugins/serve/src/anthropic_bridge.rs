@@ -364,11 +364,11 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
 
     let requested_model = body.get("model").and_then(Value::as_str);
     let alex_model = resolve_alex_model(requested_model, &cfg.default_model);
-    let response_model = requested_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&alex_model)
-        .to_string();
+    let requested_model_trimmed = requested_model.map(str::trim).filter(|s| !s.is_empty());
+    let actual_model_hdr = sanitize_header_value(&alex_model);
+    let requested_model_hdr = requested_model_trimmed
+        .filter(|req| *req != alex_model.as_str())
+        .map(sanitize_header_value);
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     let ctx_window = cfg
@@ -397,7 +397,13 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
     let msg_id = format!("msg_alex_{}", utc_ms());
 
     if want_stream {
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let mut headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Alex-Actual-Model: {actual_model_hdr}\r\n"
+        );
+        if let Some(ref req_hdr) = requested_model_hdr {
+            headers.push_str(&format!("X-Alex-Requested-Model: {req_hdr}\r\n"));
+        }
+        headers.push_str("Connection: close\r\n\r\n");
         if stream.write_all(headers.as_bytes()).await.is_err() {
             return;
         }
@@ -408,7 +414,7 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
                 "id": msg_id,
                 "type": "message",
                 "role": "assistant",
-                "model": response_model,
+                "model": alex_model,
                 "content": [],
                 "stop_reason": Value::Null,
                 "stop_sequence": Value::Null,
@@ -563,6 +569,25 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
         match client_fut.await {
             Ok(Ok(turn)) => {
                 for tc in &turn.tool_calls {
+                    if let Err(reason) = parse_anthropic_tool_input(&tc.arguments) {
+                        let _ = write_sse_event(
+                            stream,
+                            "error",
+                            &json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "api_error",
+                                    "message": format!("upstream returned invalid JSON arguments for tool `{}`: {reason}", tc.name)
+                                }
+                            }),
+                        )
+                        .await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                }
+                for tc in &turn.tool_calls {
                     let idx = next_block_idx;
                     next_block_idx += 1;
                     let _ = write_sse_event(
@@ -659,7 +684,22 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
                 content_blocks.push(json!({ "type": "text", "text": turn.content }));
             }
             for tc in &turn.tool_calls {
-                let parsed_input: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let parsed_input = match parse_anthropic_tool_input(&tc.arguments) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        let _ = write_anthropic_error(
+                            stream,
+                            502,
+                            "api_error",
+                            &format!(
+                                "upstream returned invalid JSON arguments for tool `{}`: {reason}",
+                                tc.name
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                };
                 content_blocks.push(json!({
                     "type": "tool_use",
                     "id": tc.id,
@@ -672,13 +712,17 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
                 "id": msg_id,
                 "type": "message",
                 "role": "assistant",
-                "model": response_model,
+                "model": alex_model,
                 "content": content_blocks,
                 "stop_reason": stop_reason,
                 "stop_sequence": Value::Null,
                 "usage": anthropic_usage_json(&turn.usage),
             });
-            let _ = write_http_json(stream, 200, &resp).await;
+            let mut extra_headers = vec![("X-Alex-Actual-Model", actual_model_hdr.as_str())];
+            if let Some(ref req_hdr) = requested_model_hdr {
+                extra_headers.push(("X-Alex-Requested-Model", req_hdr.as_str()));
+            }
+            let _ = write_http_json_with_headers(stream, 200, &resp, &extra_headers).await;
         }
         Err(e) => {
             let _ = write_anthropic_error(stream, 502, "api_error", &format!("{e:#}")).await;
@@ -720,10 +764,39 @@ async fn write_sse_event<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(128)
+        .collect()
+}
+
+/// Strictly parse tool arguments JSON for Anthropic `tool_use.input` (must be a valid JSON object;
+/// empty/whitespace maps to `{}` for zero-argument tools, malformed JSON returns `Err`).
+fn parse_anthropic_tool_input(raw: &str) -> Result<Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let val: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if !val.is_object() {
+        return Err("tool arguments must be a JSON object".into());
+    }
+    Ok(val)
+}
+
 async fn write_http_json<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u16,
     body: &Value,
+) -> std::io::Result<()> {
+    write_http_json_with_headers(stream, code, body, &[]).await
+}
+
+async fn write_http_json_with_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
 ) -> std::io::Result<()> {
     let reason = match code {
         200 => "OK",
@@ -734,10 +807,16 @@ async fn write_http_json<S: AsyncWrite + Unpin>(
         _ => "Error",
     };
     let payload = serde_json::to_vec(body).unwrap_or_default();
-    let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
+    let mut header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
     );
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    ));
     stream.write_all(header.as_bytes()).await?;
     stream.write_all(&payload).await?;
     stream.flush().await?;
@@ -829,5 +908,101 @@ mod tests {
             ChatMessage::Tool { tool_call_id, name, content }
             if tool_call_id == "toolu_1" && name == "read_file" && content.contains("0.4.0")
         ));
+    }
+
+    #[tokio::test]
+    async fn reports_actual_alex_model_and_rejects_malformed_tool_json_with_502() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = upstream.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut s, _) = upstream.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let sse = match idx {
+                    0 => "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n",
+                    1 => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"unterminated\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+                    _ => "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = AnthropicBridgeConfig {
+            base_url: format!("http://{up_addr}/v1"),
+            default_model: "alex".into(),
+            default_thinking: ThinkingLevel::Off,
+            api_key_env: None,
+            max_tokens: None,
+            context_window: Some(32_000),
+        };
+
+        // 1. Non-streaming remapped `claude-opus-4-6` reports actual `"model": "alex"` + headers.
+        let body1 = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let mut out1 = Vec::new();
+        handle_anthropic_messages(&cfg, &body1, &mut out1).await;
+        let text1 = String::from_utf8(out1).unwrap();
+        assert!(text1.starts_with("HTTP/1.1 200 OK\r\n"), "{text1}");
+        assert!(text1.contains("X-Alex-Actual-Model: alex\r\n"), "{text1}");
+        assert!(text1.contains("X-Alex-Requested-Model: claude-opus-4-6\r\n"), "{text1}");
+        let json1: Value = serde_json::from_str(text1.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(json1["model"], "alex", "must report actual executed model, not claude-*");
+
+        // 2. Non-streaming malformed tool JSON returns HTTP 502 error (never HTTP 200 with {}).
+        let body2 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "run tool"}]
+        }))
+        .unwrap();
+        let mut out2 = Vec::new();
+        handle_anthropic_messages(&cfg, &body2, &mut out2).await;
+        let text2 = String::from_utf8(out2).unwrap();
+        assert!(text2.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text2}");
+        let json2: Value = serde_json::from_str(text2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(json2["type"], "error");
+        assert!(
+            json2["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid JSON arguments")
+        );
+
+        // 3. Streaming remapped `claude-sonnet-4-6` emits actual `"model": "alex"` in message_start.
+        let body3 = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream"}]
+        }))
+        .unwrap();
+        let mut out3 = Vec::new();
+        handle_anthropic_messages(&cfg, &body3, &mut out3).await;
+        let text3 = String::from_utf8(out3).unwrap();
+        assert!(text3.starts_with("HTTP/1.1 200 OK\r\n"), "{text3}");
+        assert!(text3.contains("X-Alex-Actual-Model: alex\r\n"), "{text3}");
+        assert!(
+            text3.contains("\"model\":\"alex\""),
+            "SSE message_start must report actual executed model: {text3}"
+        );
+        assert!(
+            !text3.contains("\"model\":\"claude-sonnet-4-6\""),
+            "SSE must never echo remapped claude-* as executed model: {text3}"
+        );
+
+        srv.await.unwrap();
     }
 }
