@@ -37,11 +37,19 @@ pub struct SimWorldConfig {
     /// Optional tool-scoped default values applied ONLY when an optional argument key is omitted
     /// from a tool call's raw JSON object during fixture matching and `quote_args_from_state`
     /// evaluation (explicit values, including explicit `null`, always take precedence; raw recorded
-    /// arguments and `tool_called.required_arg_keys` remain untouched).
+    /// arguments remain untouched).
     ///
     /// Shape: `tool_name -> { arg_key -> default_json_value }`.
     #[serde(default)]
     pub tool_arg_defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    /// When `true`, an omitted argument key in `tool_called.required_arg_keys` is satisfied if
+    /// `[tool_arg_defaults.<tool>]` (project or scenario) declares a non-null default for that
+    /// key. Explicit `null` values, wrong explicit values, and non-defaulted missing keys STILL
+    /// fail closed, and raw recorded trajectory arguments remain unmutated.
+    ///
+    /// Defaults to `false` (strict raw-wire `required_arg_keys`) so existing suites are unchanged.
+    #[serde(default)]
+    pub tool_arg_defaults_satisfy_required_arg_keys: bool,
 }
 
 impl Default for SimWorldConfig {
@@ -55,6 +63,7 @@ impl Default for SimWorldConfig {
             external_rpc: None,
             actors: vec![ActorConfig::default()],
             tool_arg_defaults: BTreeMap::new(),
+            tool_arg_defaults_satisfy_required_arg_keys: false,
         }
     }
 }
