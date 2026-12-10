@@ -87,6 +87,8 @@ const REVIEWERS_FILE: &str = "reviewers.json";
 const NONCES_FILE: &str = "nonces.json";
 const RECEIPTS_FILE: &str = "pii_receipts.jsonl";
 const HEAD_FILE: &str = "ledger.head.json";
+const HEAD_PENDING_FILE: &str = "ledger.head.pending.json";
+const PURGE_INTENT_FILE: &str = "purge.intent.json";
 const LOCK_FILE: &str = "store.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -687,6 +689,10 @@ pub struct PiiAuditVerifyReport {
     pub entries: usize,
     pub scrub_events: usize,
     pub reveal_events: usize,
+    /// Reveal authorizations recorded before decryption that were aborted before releasing any
+    /// plaintext (e.g. `MAPPING_EXPIRED_BEFORE_DECRYPT`).
+    #[serde(default)]
+    pub aborted_reveal_events: usize,
     pub denied_events: usize,
     pub purge_events: usize,
     pub pii_leak_findings: usize,
@@ -748,8 +754,26 @@ fn head_anchor_path_for(receipts_path: &Path) -> PathBuf {
         .join(HEAD_FILE)
 }
 
-/// Cross-process advisory exclusive file lock (`store.lock`) serializing nonce checks,
-/// mapping updates, and ledger tail verification/append.
+fn head_pending_path_for(receipts_path: &Path) -> PathBuf {
+    receipts_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(HEAD_PENDING_FILE)
+}
+
+/// Durable intent written before mutating `mappings.json` during `purge-expired` so a crash or
+/// transient ledger failure can be resumed cleanly without double-counting or losing the count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PurgeIntent {
+    tenant_id: String,
+    ts: u64,
+    targets: Vec<(String, String)>,
+    category_counts: BTreeMap<String, u64>,
+    purged_tags: Vec<String>,
+}
+
+/// Cross-process advisory file lock (`store.lock`) serializing nonce checks,
+/// mapping updates, ledger tail verification/append, and live audit snapshots.
 struct StoreLockGuard {
     #[cfg(unix)]
     file: File,
@@ -784,6 +808,33 @@ impl StoreLockGuard {
         {
             let _ = store_dir;
             Ok(Self {})
+        }
+    }
+
+    /// Best-effort shared snapshot lock for live-store `audit-verify` reads so `ledger.head.json`
+    /// and `pii_receipts.jsonl` are read from the same committed state without blocking offline or
+    /// read-only directories where `store.lock` cannot be opened.
+    fn try_acquire_shared(store_dir: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let lock_path = store_dir.join(LOCK_FILE);
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let file = opts.open(&lock_path).ok()?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = store_dir;
+            Some(Self {})
         }
     }
 }
@@ -909,12 +960,18 @@ fn canonical_pii_receipt_bytes(
 pub struct PiiAuditLedger {
     path: PathBuf,
     head_path: PathBuf,
+    pending_head_path: PathBuf,
 }
 
 impl PiiAuditLedger {
     pub fn new(path: PathBuf) -> Self {
         let head_path = head_anchor_path_for(&path);
-        Self { path, head_path }
+        let pending_head_path = head_pending_path_for(&path);
+        Self {
+            path,
+            head_path,
+            pending_head_path,
+        }
     }
 
     #[allow(dead_code)]
@@ -931,9 +988,10 @@ impl PiiAuditLedger {
     }
 
     /// Fail-closed O(1) append (caller must hold `StoreLockGuard`): validates metadata for raw PII,
-    /// verifies the signed `ledger.head.json` anchor and trailing ledger line + newline delimiter,
-    /// signs the next `SHA3-512` + `ML-DSA-87` (`SigDomain::PiiReceipt`) receipt, durably appends +
-    /// `fsync`s `pii_receipts.jsonl` (+ parent dir on creation), and updates `ledger.head.json`.
+    /// verifies the signed `ledger.head.json` anchor (recovering any interrupted `ledger.head.pending.json`
+    /// commit cleanly), verifies trailing ledger line + newline delimiter, stages a signed
+    /// `ledger.head.pending.json` intent, durably appends + `fsync`s `pii_receipts.jsonl`, promotes
+    /// `ledger.head.json`, and removes the pending intent.
     fn append_signed(
         &self,
         signing_pks: &PqcSigningPublicKeys,
@@ -1006,22 +1064,34 @@ impl PiiAuditLedger {
             )));
         }
 
-        append_private_line(&self.path, &record)?;
+        // Write authenticated commit intent BEFORE appending the receipt so a crash between
+        // receipt fsync and head promotion is unambiguously recoverable on the next operation.
         let next_anchor = sign_ledger_head(signing_sk, next_seq, &event_hash)?;
+        write_json_private(&self.pending_head_path, &next_anchor).map_err(|e| {
+            PiiStoreError::AuditWriteFailed(format!("stage pending ledger head anchor: {e}"))
+        })?;
+
+        if let Err(e) = append_private_line(&self.path, &record) {
+            let _ = fs::remove_file(&self.pending_head_path);
+            return Err(e);
+        }
+
         write_json_private(&self.head_path, &next_anchor)
             .map_err(|e| PiiStoreError::AuditWriteFailed(format!("update ledger head anchor: {e}")))?;
+        let _ = fs::remove_file(&self.pending_head_path);
+        let _ = sync_parent_dir(&self.pending_head_path);
         Ok(record)
     }
 
-    fn read_verified_head_anchor(
-        &self,
+    fn read_verified_head_anchor_at(
+        path: &Path,
         ml_dsa_87_pk_b64: &str,
     ) -> Result<Option<LedgerHeadAnchor>, PiiStoreError> {
-        match fs::read_to_string(&self.head_path) {
+        match fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(PiiStoreError::AuditWriteFailed(format!(
                 "read ledger head anchor {}: {e}",
-                self.head_path.display()
+                path.display()
             ))),
             Ok(raw) => {
                 let anchor: LedgerHeadAnchor = serde_json::from_str(&raw).map_err(|e| {
@@ -1034,8 +1104,28 @@ impl PiiAuditLedger {
         }
     }
 
+    fn read_verified_head_anchor(
+        &self,
+        ml_dsa_87_pk_b64: &str,
+    ) -> Result<Option<LedgerHeadAnchor>, PiiStoreError> {
+        let anchor = Self::read_verified_head_anchor_at(&self.head_path, ml_dsa_87_pk_b64)?;
+        if anchor.is_none()
+            && self
+                .path
+                .parent()
+                .is_some_and(|p| p.join(META_FILE).exists())
+        {
+            return Err(PiiStoreError::AuditWriteFailed(
+                "signed ledger head anchor (ledger.head.json) missing for initialized store; refusing to append"
+                    .into(),
+            ));
+        }
+        Ok(anchor)
+    }
+
     fn verified_tail(&self, ml_dsa_87_pk_b64: &str) -> Result<(String, u64), PiiStoreError> {
         let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
+        let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
 
         let meta = match fs::symlink_metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1046,6 +1136,9 @@ impl PiiAuditLedger {
                         "ledger file missing while signed head anchor records seq={}",
                         a.seq
                     )));
+                }
+                if pending.is_some() {
+                    let _ = fs::remove_file(&self.pending_head_path);
                 }
                 return Ok((GENESIS_HASH.to_string(), 1));
             }
@@ -1080,6 +1173,9 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
+            if pending.is_some() {
+                let _ = fs::remove_file(&self.pending_head_path);
+            }
             return Ok((GENESIS_HASH.to_string(), 1));
         }
 
@@ -1100,6 +1196,9 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
+            if pending.is_some() {
+                let _ = fs::remove_file(&self.pending_head_path);
+            }
             return Ok((GENESIS_HASH.to_string(), 1));
         };
 
@@ -1109,13 +1208,33 @@ impl PiiAuditLedger {
         verify_single_receipt_integrity(&rec, ml_dsa_87_pk_b64)
             .map_err(|e| PiiStoreError::AuditWriteFailed(format!("tail receipt invalid: {e}")))?;
 
-        if let Some(ref a) = anchor
-            && (rec.seq != a.seq || rec.event_hash != a.head_hash)
-        {
-            return Err(PiiStoreError::AuditWriteFailed(format!(
-                "ledger tail (seq={}) diverged from signed head anchor (seq={})",
-                rec.seq, a.seq
-            )));
+        if let Some(ref a) = anchor {
+            if rec.seq == a.seq && rec.event_hash == a.head_hash {
+                // Ledger is at committed head; any leftover pending intent was interrupted before append.
+                if pending.is_some() {
+                    let _ = fs::remove_file(&self.pending_head_path);
+                }
+            } else if let Some(ref p) = pending
+                && rec.seq == a.seq + 1
+                && rec.prev_hash == a.head_hash
+                && p.seq == rec.seq
+                && p.head_hash == rec.event_hash
+            {
+                // Interrupted between receipt fsync and head promotion: finish promoting the
+                // verified signed pending head anchor cleanly!
+                write_json_private(&self.head_path, p).map_err(|e| {
+                    PiiStoreError::AuditWriteFailed(format!(
+                        "recover pending ledger head anchor: {e}"
+                    ))
+                })?;
+                let _ = fs::remove_file(&self.pending_head_path);
+                let _ = sync_parent_dir(&self.pending_head_path);
+            } else {
+                return Err(PiiStoreError::AuditWriteFailed(format!(
+                    "ledger tail (seq={}) diverged from signed head anchor (seq={})",
+                    rec.seq, a.seq
+                )));
+            }
         }
 
         Ok((rec.event_hash, rec.seq + 1))
@@ -1193,11 +1312,12 @@ fn read_last_non_empty_line_o1(path: &Path) -> Result<(Option<String>, bool), Pi
         .map_err(|e| PiiStoreError::AuditWriteFailed(format!("read {}: {e}", path.display())))?;
     let ends_with_newline = last_byte[0] == b'\n';
 
-    // Read backwards in 16 KiB chunks (ML-DSA-87 receipts are ~4–5 KiB) until we find a full
-    // non-empty line or reach byte 0.
+    // Read backwards in 16 KiB chunks (ML-DSA-87 receipts are ~4–5 KiB) without quadratic copying.
     const CHUNK: u64 = 16 * 1024;
     let mut end_pos = file_len;
-    let mut tail_bytes: Vec<u8> = Vec::new();
+    let mut chunks_rev: Vec<Vec<u8>> = Vec::new();
+    let mut found_non_ws = false;
+
     while end_pos > 0 {
         let start_pos = end_pos.saturating_sub(CHUNK);
         let to_read = (end_pos - start_pos) as usize;
@@ -1206,37 +1326,51 @@ fn read_last_non_empty_line_o1(path: &Path) -> Result<(Option<String>, bool), Pi
             .map_err(|e| PiiStoreError::AuditWriteFailed(format!("seek {}: {e}", path.display())))?;
         file.read_exact(&mut buf)
             .map_err(|e| PiiStoreError::AuditWriteFailed(format!("read {}: {e}", path.display())))?;
-        buf.extend_from_slice(&tail_bytes);
-        tail_bytes = buf;
         end_pos = start_pos;
 
-        // Trim trailing newlines/spaces to locate the end of the last non-empty line.
-        let mut trim_end = tail_bytes.len();
-        while trim_end > 0
-            && matches!(tail_bytes[trim_end - 1], b'\n' | b'\r' | b' ' | b'\t')
-        {
-            trim_end -= 1;
-        }
-        if trim_end == 0 {
-            if end_pos == 0 {
-                return Ok((None, ends_with_newline));
+        let scan_end = if !found_non_ws {
+            let mut trim_end = buf.len();
+            while trim_end > 0 && matches!(buf[trim_end - 1], b'\n' | b'\r' | b' ' | b'\t') {
+                trim_end -= 1;
             }
-            continue;
-        }
-        if let Some(nl_idx) = tail_bytes[..trim_end].iter().rposition(|&b| b == b'\n') {
-            let line = String::from_utf8(tail_bytes[nl_idx + 1..trim_end].to_vec()).map_err(|e| {
+            if trim_end == 0 {
+                continue;
+            }
+            buf.truncate(trim_end);
+            found_non_ws = true;
+            trim_end
+        } else {
+            buf.len()
+        };
+
+        if let Some(nl_idx) = buf[..scan_end].iter().rposition(|&b| b == b'\n') {
+            let tail_part = buf[nl_idx + 1..scan_end].to_vec();
+            let total_len: usize =
+                tail_part.len() + chunks_rev.iter().map(Vec::len).sum::<usize>();
+            let mut line_bytes = Vec::with_capacity(total_len);
+            line_bytes.extend_from_slice(&tail_part);
+            for chunk in chunks_rev.into_iter().rev() {
+                line_bytes.extend_from_slice(&chunk);
+            }
+            let line = String::from_utf8(line_bytes).map_err(|e| {
                 PiiStoreError::AuditWriteFailed(format!("tail receipt invalid UTF-8 ({e})"))
             })?;
             return Ok((Some(line), ends_with_newline));
-        } else if end_pos == 0 {
-            let line = String::from_utf8(tail_bytes[..trim_end].to_vec()).map_err(|e| {
-                PiiStoreError::AuditWriteFailed(format!("tail receipt invalid UTF-8 ({e})"))
-            })?;
-            return Ok((Some(line), ends_with_newline));
         }
+        chunks_rev.push(buf);
     }
 
-    Ok((None, ends_with_newline))
+    if !found_non_ws {
+        return Ok((None, ends_with_newline));
+    }
+    let total_len: usize = chunks_rev.iter().map(Vec::len).sum();
+    let mut line_bytes = Vec::with_capacity(total_len);
+    for chunk in chunks_rev.into_iter().rev() {
+        line_bytes.extend_from_slice(&chunk);
+    }
+    let line = String::from_utf8(line_bytes)
+        .map_err(|e| PiiStoreError::AuditWriteFailed(format!("tail receipt invalid UTF-8 ({e})")))?;
+    Ok((Some(line), ends_with_newline))
 }
 
 fn verify_single_receipt_integrity(
@@ -1335,6 +1469,7 @@ pub fn audit_verify_with_expected_head(
         entries: 0,
         scrub_events: 0,
         reveal_events: 0,
+        aborted_reveal_events: 0,
         denied_events: 0,
         purge_events: 0,
         pii_leak_findings: 0,
@@ -1343,10 +1478,25 @@ pub fn audit_verify_with_expected_head(
         error: None,
     };
 
-    // Inspect sibling signed head anchor (`ledger.head.json`).
+    // Take a lock-consistent snapshot of `ledger.head.json`, `ledger.head.pending.json`, and
+    // `pii_receipts.jsonl` when inspecting a live store directory.
     let parent_dir = receipts_path.parent().unwrap_or_else(|| Path::new("."));
     let head_path = head_anchor_path_for(receipts_path);
-    let head_anchor: Option<LedgerHeadAnchor> = match fs::read_to_string(&head_path) {
+    let pending_head_path = head_pending_path_for(receipts_path);
+    let (head_raw, pending_raw, body_res) = {
+        let _shared_lock = if parent_dir.join(META_FILE).exists() {
+            StoreLockGuard::try_acquire_shared(parent_dir)
+        } else {
+            None
+        };
+        (
+            fs::read_to_string(&head_path),
+            fs::read_to_string(&pending_head_path),
+            fs::read_to_string(receipts_path),
+        )
+    };
+
+    let head_anchor: Option<LedgerHeadAnchor> = match head_raw {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // If this is an initialized store directory (store.meta.json exists), a missing
             // `ledger.head.json` must fail closed instead of silently trusting a prefix/empty dir.
@@ -1377,8 +1527,14 @@ pub fn audit_verify_with_expected_head(
             }
         },
     };
+    let pending_anchor: Option<LedgerHeadAnchor> = match pending_raw {
+        Ok(raw) => serde_json::from_str::<LedgerHeadAnchor>(&raw)
+            .ok()
+            .filter(|a| verify_ledger_head(a, ml_dsa_87_pk_b64).is_ok()),
+        Err(_) => None,
+    };
 
-    let body = match fs::read_to_string(receipts_path) {
+    let body = match body_res {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some((exp_seq, exp_hash)) = expected_head
@@ -1448,7 +1604,12 @@ pub fn audit_verify_with_expected_head(
         match rec.event_type.as_str() {
             EVENT_SCRUB => report.scrub_events += 1,
             EVENT_REVEAL => report.reveal_events += 1,
-            EVENT_REVEAL_DENIED => report.denied_events += 1,
+            EVENT_REVEAL_DENIED => {
+                report.denied_events += 1;
+                if rec.denial_code.as_deref() == Some("MAPPING_EXPIRED_BEFORE_DECRYPT") {
+                    report.aborted_reveal_events += 1;
+                }
+            }
             EVENT_PURGE => report.purge_events += 1,
             other => {
                 report.head_hash = expected_prev;
@@ -1490,9 +1651,18 @@ pub fn audit_verify_with_expected_head(
 
     report.head_hash = expected_prev;
 
-    // 6. Completeness check against signed `ledger.head.json` and optional out-of-band expected head.
+    // 6. Completeness check against signed `ledger.head.json` (or an interrupted
+    //    `ledger.head.pending.json` exactly one validly signed step ahead) and optional out-of-band
+    //    expected head.
     if let Some(ref anchor) = head_anchor {
-        if report.entries as u64 != anchor.seq || report.head_hash != anchor.head_hash {
+        let matches_committed =
+            report.entries as u64 == anchor.seq && report.head_hash == anchor.head_hash;
+        let matches_pending = pending_anchor.as_ref().is_some_and(|p| {
+            p.seq == anchor.seq + 1
+                && report.entries as u64 == p.seq
+                && report.head_hash == p.head_hash
+        });
+        if !matches_committed && !matches_pending {
             report.error = Some(format!(
                 "ledger truncated or diverged from signed head anchor (found seq={}, expected seq={})",
                 report.entries, anchor.seq
@@ -1836,22 +2006,68 @@ pub fn read_master_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, PiiStore
     Ok(key)
 }
 
-/// Generate a fresh 32-byte master custody key and persist it atomically (`0600`) to `path`.
+/// Generate a fresh 32-byte master custody key and publish it atomically (`0600`) to `path`
+/// WITHOUT replacing an existing key file (fails with `Io` if `path` already exists).
 pub fn generate_and_write_master_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, PiiStoreError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let existed = parent.exists();
-        fs::create_dir_all(parent)
-            .map_err(|e| PiiStoreError::Io(format!("create key dir {}: {e}", parent.display())))?;
-        if !existed {
-            set_dir_mode_0700(parent);
-        }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existed = parent.exists();
+    fs::create_dir_all(parent)
+        .map_err(|e| PiiStoreError::Io(format!("create key dir {}: {e}", parent.display())))?;
+    if !existed {
+        set_dir_mode_0700(parent);
     }
+
     let key = random_bytes_32();
     let hex = Zeroizing::new(format!("{}\n", hex_lower(key.as_ref())));
-    write_private_atomic(path, hex.as_bytes())
-        .map_err(|e| PiiStoreError::Io(format!("write master key {}: {e}", path.display())))?;
-    sync_parent_dir(path)?;
-    Ok(key)
+
+    let tmp_name = format!(
+        ".key-tmp-{}-{}",
+        std::process::id(),
+        hex_lower(&random_bytes_32()[..8])
+    );
+    let tmp_path = parent.join(tmp_name);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| {
+            PiiStoreError::Io(format!("create temp key {}: {e}", tmp_path.display()))
+        })?;
+        f.write_all(hex.as_bytes()).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PiiStoreError::Io(format!("write temp key {}: {e}", tmp_path.display()))
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            PiiStoreError::Io(format!("fsync temp key {}: {e}", tmp_path.display()))
+        })?;
+    }
+
+    // Atomic no-replace publication via POSIX hard_link; never overwrites an existing key.
+    let link_res = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => {
+            sync_parent_dir(path)?;
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(PiiStoreError::Io(format!(
+            "master key file already exists at {} (refusing to overwrite)",
+            path.display()
+        ))),
+        Err(e) => Err(PiiStoreError::Io(format!(
+            "publish master key {}: {e}",
+            path.display()
+        ))),
+    }
 }
 
 pub fn default_key_file_path(store_dir: &Path) -> PathBuf {
@@ -1956,6 +2172,12 @@ impl PiiStore {
             .map_err(|e| PiiStoreError::Io(format!("create store dir {}: {e}", store_dir.display())))?;
         set_dir_mode_0700(store_dir);
         let lock = StoreLockGuard::acquire(store_dir)?;
+        // Authoritative existence check under `store.lock` so concurrent initializers never race.
+        if store_dir.join(META_FILE).exists() {
+            return Err(PiiStoreError::StoreAlreadyExists(
+                store_dir.display().to_string(),
+            ));
+        }
 
         let store_id = store_id_override
             .unwrap_or_else(|| format!("piis_{}", hex_lower(&random_bytes_32()[..16])));
@@ -2278,13 +2500,28 @@ impl PiiStore {
             .is_ok()
             {
                 // If this reuse covers additional overlapping categories not yet bound to the
-                // incumbent entry, re-seal with the union of covered categories so narrow ACLs
-                // can never reveal overlapping sensitive data.
+                // incumbent entry, authenticate and re-seal the ORIGINAL incumbent plaintext with
+                // the expanded category list so earlier scrub output never silently changes spelling.
                 if !extra_cats.is_empty()
                     && extra_cats
                         .iter()
                         .any(|c| !existing.covered_categories.contains(c))
                 {
+                    let old_aad = mapping_entry_aad(
+                        tenant_id,
+                        conversation_hmac,
+                        &base_tag,
+                        &existing.category,
+                        existing.expires_at_unix,
+                        &existing.covered_categories,
+                    );
+                    let inc_bytes = aead_open(&tenant_keys.aes_key, &old_aad, &existing.sealed_value)
+                        .map_err(|e| PiiStoreError::Crypto(format!("re-seal incumbent plaintext: {e}")))?;
+                    let inc_text = Zeroizing::new(
+                        String::from_utf8(inc_bytes.to_vec()).map_err(|e| {
+                            PiiStoreError::Format(format!("incumbent plaintext invalid UTF-8: {e}"))
+                        })?,
+                    );
                     let mut merged_cats = existing.covered_categories.clone();
                     merged_cats.extend(extra_cats);
                     merged_cats.sort();
@@ -2299,7 +2536,7 @@ impl PiiStore {
                         existing.created_at_unix,
                         existing.expires_at_unix,
                         existing.value_mac_hex.clone(),
-                        value,
+                        &inc_text,
                     )?;
                     conv_map.insert(base_tag.clone(), updated);
                 }
@@ -2333,6 +2570,28 @@ impl PiiStore {
                                 .iter()
                                 .any(|c| !slot.covered_categories.contains(c))
                         {
+                            let old_aad = mapping_entry_aad(
+                                tenant_id,
+                                conversation_hmac,
+                                &candidate_tag,
+                                &slot.category,
+                                slot.expires_at_unix,
+                                &slot.covered_categories,
+                            );
+                            let inc_bytes =
+                                aead_open(&tenant_keys.aes_key, &old_aad, &slot.sealed_value)
+                                    .map_err(|e| {
+                                        PiiStoreError::Crypto(format!(
+                                            "re-seal collision incumbent plaintext: {e}"
+                                        ))
+                                    })?;
+                            let inc_text = Zeroizing::new(
+                                String::from_utf8(inc_bytes.to_vec()).map_err(|e| {
+                                    PiiStoreError::Format(format!(
+                                        "collision incumbent plaintext invalid UTF-8: {e}"
+                                    ))
+                                })?,
+                            );
                             let mut merged_cats = slot.covered_categories.clone();
                             merged_cats.extend(extra_cats);
                             merged_cats.sort();
@@ -2347,7 +2606,7 @@ impl PiiStore {
                                 slot.created_at_unix,
                                 slot.expires_at_unix,
                                 slot.value_mac_hex.clone(),
-                                value,
+                                &inc_text,
                             )?;
                             conv_map.insert(candidate_tag.clone(), updated);
                         }
@@ -2995,9 +3254,13 @@ impl PiiStore {
         })
     }
 
-    /// Purge all expired mappings for `tenant_id` at timestamp `now` and write a signed `pii.purge`
-    /// receipt BEFORE persisting deletions so a read-only/failing ledger never loses the original
-    /// purge count across retries.
+    /// Purge all expired mappings for `tenant_id` at timestamp `now` using a durable
+    /// `purge.intent.json` journal:
+    /// 1. If a previous purge for `tenant_id` was interrupted (e.g. unwritable ledger or crash
+    ///    mid-deletion), resume that exact intent without losing or double-counting its deletions.
+    /// 2. Otherwise collect expired targets and persist `purge.intent.json` (`0600` + fsync) FIRST.
+    /// 3. Delete targets from `mappings.json` and persist durably.
+    /// 4. Append + fsync signed `pii.purge` completion receipt, then remove `purge.intent.json`.
     pub fn purge_expired_at(
         &mut self,
         now: u64,
@@ -3009,40 +3272,88 @@ impl PiiStore {
             return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
         }
 
-        let mut expired_targets: Vec<(String, String)> = Vec::new();
-        let mut category_counts: BTreeMap<String, u64> = BTreeMap::new();
-        let mut purged_tags: Vec<String> = Vec::new();
+        let intent_path = self.store_dir.join(PURGE_INTENT_FILE);
+        let intent: PurgeIntent = match fs::read_to_string(&intent_path) {
+            Ok(raw) => {
+                let pending: PurgeIntent = serde_json::from_str(&raw).map_err(|e| {
+                    PiiStoreError::Format(format!("parse {}: {e}", intent_path.display()))
+                })?;
+                if pending.tenant_id != tenant_id {
+                    return Err(PiiStoreError::Io(format!(
+                        "pending purge intent exists for tenant `{}`; finish purging `{}` first",
+                        pending.tenant_id, pending.tenant_id
+                    )));
+                }
+                pending
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut targets: Vec<(String, String)> = Vec::new();
+                let mut category_counts: BTreeMap<String, u64> = BTreeMap::new();
+                let mut purged_tags: Vec<String> = Vec::new();
 
-        if let Some(convs) = self.mappings.tenants.get(tenant_id) {
-            for (conv_hmac, entries) in convs {
-                for (key, entry) in entries {
-                    if entry.is_expired_at(now) {
-                        expired_targets.push((conv_hmac.clone(), key.clone()));
-                        *category_counts.entry(entry.category.clone()).or_insert(0) += 1;
-                        if is_valid_pii_tag(&entry.tag) {
-                            purged_tags.push(entry.tag.clone());
+                if let Some(convs) = self.mappings.tenants.get(tenant_id) {
+                    for (conv_hmac, entries) in convs {
+                        for (key, entry) in entries {
+                            if entry.is_expired_at(now) {
+                                targets.push((conv_hmac.clone(), key.clone()));
+                                *category_counts.entry(entry.category.clone()).or_insert(0) += 1;
+                                if is_valid_pii_tag(&entry.tag) {
+                                    purged_tags.push(entry.tag.clone());
+                                }
+                            }
                         }
                     }
                 }
+                let created = PurgeIntent {
+                    tenant_id: tenant_id.to_string(),
+                    ts: now,
+                    targets,
+                    category_counts,
+                    purged_tags,
+                };
+                write_json_private(&intent_path, &created)?;
+                created
             }
-        }
-        let purged_count = expired_targets.len() as u64;
+            Err(e) => {
+                return Err(PiiStoreError::Io(format!(
+                    "read {}: {e}",
+                    intent_path.display()
+                )));
+            }
+        };
 
-        // Fail-closed: record and fsync the signed `pii.purge` receipt BEFORE deleting mappings
-        // on disk so an unwritable ledger leaves mappings intact for an exact retry.
+        let purged_count = intent.targets.len() as u64;
+
+        // Apply deletions to mappings.json first (idempotent across retries because the exact
+        // target list and original counts are durably recorded in `purge.intent.json`).
+        if !intent.targets.is_empty()
+            && let Some(convs) = self.mappings.tenants.get_mut(tenant_id)
+        {
+            for (conv_hmac, key) in &intent.targets {
+                if let Some(entries) = convs.get_mut(conv_hmac) {
+                    entries.remove(key);
+                }
+            }
+            convs.retain(|_, entries| !entries.is_empty());
+        }
+        self.save_mappings()?;
+
+        // Record signed completion receipt ONLY AFTER deletion committed; if the ledger is
+        // currently unwritable, `purge.intent.json` stays on disk so the next retry records the
+        // exact original deletion count without losing it or double-counting.
         let receipt = self.ledger.append_signed(
             &self.meta.signing_pks,
             &self.signing_sk,
             ReceiptDraft {
-                ts: now,
+                ts: intent.ts,
                 event_type: EVENT_PURGE.to_string(),
                 tenant_id: tenant_id.to_string(),
                 conversation_hmac: "tenant_purge".to_string(),
                 policy_version: None,
                 viewer_automagik_sub: None,
                 viewer_automagik_id_fingerprint: None,
-                category_counts: category_counts.clone(),
-                tags: purged_tags,
+                category_counts: intent.category_counts.clone(),
+                tags: intent.purged_tags,
                 unmatched_tags: Vec::new(),
                 collision_flags: Vec::new(),
                 reason: None,
@@ -3054,22 +3365,13 @@ impl PiiStore {
             },
         )?;
 
-        if !expired_targets.is_empty()
-            && let Some(convs) = self.mappings.tenants.get_mut(tenant_id)
-        {
-            for (conv_hmac, key) in expired_targets {
-                if let Some(entries) = convs.get_mut(&conv_hmac) {
-                    entries.remove(&key);
-                }
-            }
-            convs.retain(|_, entries| !entries.is_empty());
-        }
-        self.save_mappings()?;
+        let _ = fs::remove_file(&intent_path);
+        let _ = sync_parent_dir(&intent_path);
 
         Ok(PurgeReport {
             tenant_id: tenant_id.to_string(),
             purged_count,
-            category_counts,
+            category_counts: intent.category_counts,
             receipt_seq: receipt.seq,
             receipt_hash: receipt.event_hash,
         })
@@ -3332,7 +3634,10 @@ fn merge_overlapping_detections_for_pii_store(raw_dets: Vec<Detection>) -> Vec<M
             let mut covered: BTreeSet<String> = BTreeSet::new();
             for m in &members {
                 let m_cat = canonical_category(&m.label).to_ascii_lowercase();
-                if m_cat != winner_cat && pii_category_priority(&m.label) >= winner_prio {
+                let exact_same_span_lower_prio = m.start == cluster_start
+                    && m.end == cluster_end
+                    && pii_category_priority(&m.label) < winner_prio;
+                if m_cat != winner_cat && !exact_same_span_lower_prio {
                     covered.insert(m_cat);
                 }
             }
@@ -5119,6 +5424,7 @@ mod tests {
         let audit = store.audit_verify();
         assert!(audit.valid, "audit error: {:?}", audit.error);
         assert_eq!(audit.denied_events, 1);
+        assert_eq!(audit.aborted_reveal_events, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5150,16 +5456,22 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Make ledger read-only -> purge MUST fail AND leave expired mappings untouched on disk!
+        // 1. Force a permission-independent ledger failure by moving pii_receipts.jsonl aside and
+        //    placing a directory at its path -> purge MUST fail and persist `purge.intent.json`!
         let rpath = store.receipts_path().to_path_buf();
-        fs::set_permissions(&rpath, fs::Permissions::from_mode(0o400)).unwrap();
+        let rpath_bak = dir.join("pii_receipts.jsonl.bak");
+        fs::rename(&rpath, &rpath_bak).unwrap();
+        fs::create_dir(&rpath).unwrap();
         let purge_err = store.purge_expired_at(now + 60, "tenant-a").unwrap_err();
         assert!(matches!(purge_err, PiiStoreError::AuditWriteFailed(_)));
+        assert!(dir.join(PURGE_INTENT_FILE).exists());
 
-        // Restore write permission -> retry MUST recover and purge the original 2 mappings!
-        fs::set_permissions(&rpath, fs::Permissions::from_mode(0o600)).unwrap();
+        // Restore original ledger -> retry MUST resume the intent and record exact original 2 deletions!
+        fs::remove_dir(&rpath).unwrap();
+        fs::rename(&rpath_bak, &rpath).unwrap();
         let report = store.purge_expired_at(now + 60, "tenant-a").unwrap();
         assert_eq!(report.purged_count, 2);
+        assert!(!dir.join(PURGE_INTENT_FILE).exists());
 
         // 2. Tail truncation detection: remove last line from pii_receipts.jsonl -> audit_verify FAILS!
         let full_ledger = fs::read_to_string(&rpath).unwrap();
@@ -5180,6 +5492,8 @@ mod tests {
         fs::write(&rpath, full_ledger.trim_end_matches('\n')).unwrap();
         let nl_err = store.purge_expired_at(now + 120, "tenant-a").unwrap_err();
         assert!(matches!(nl_err, PiiStoreError::AuditWriteFailed(_)));
+        // Clean up the pending purge intent created for now+120 before restoring full ledger
+        let _ = fs::remove_file(dir.join(PURGE_INTENT_FILE));
 
         // Restore full ledger with newline -> valid again, and out-of-band expected_head works.
         fs::write(&rpath, &full_ledger).unwrap();
@@ -5192,17 +5506,239 @@ mod tests {
         );
         assert!(!bad_oob.valid);
 
-        // 4. Existing external key directory preserves its permissions (0755 -> stays 0755).
+        // 4. Existing external key directory preserves its permissions (0755 -> stays 0755),
+        //    AND attempting to generate over an existing key file MUST fail without overwriting it.
         let shared_dir = temp_store_dir("shared-key-dir");
         fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let ext_key = shared_dir.join("master.key");
-        let _ = generate_and_write_master_key_file(&ext_key).unwrap();
+        let first_key = generate_and_write_master_key_file(&ext_key).unwrap();
         let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777;
         let key_mode = fs::metadata(&ext_key).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o755, "existing external dir mode must be preserved");
         assert_eq!(key_mode, 0o600, "master key file itself must be 0600");
+        let overwrite_err = generate_and_write_master_key_file(&ext_key).err().unwrap();
+        assert!(matches!(overwrite_err, PiiStoreError::Io(_)));
+        assert_eq!(*read_master_key_file(&ext_key).unwrap(), *first_key);
 
         let _ = fs::remove_dir_all(&shared_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_head_fails_append_and_pending_head_recovers_interrupted_commit() {
+        let dir = temp_store_dir("pending-head-recovery");
+        let key = random_bytes_32();
+        let now = 1_770_002_600u64;
+        let conv = "conv_11112222333344445555666677778888";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let head_path = dir.join(HEAD_FILE);
+        let pending_path = dir.join(HEAD_PENDING_FILE);
+
+        // Save genesis head anchor before first scrub
+        let genesis_head_raw = fs::read_to_string(&head_path).unwrap();
+
+        let sum1 = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum1.receipt_seq, 1);
+        assert!(!pending_path.exists());
+        let seq1_head_raw = fs::read_to_string(&head_path).unwrap();
+
+        // 1. Missing ledger.head.json on initialized store MUST fail closed on append!
+        fs::remove_file(&head_path).unwrap();
+        let miss_err = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(miss_err, PiiStoreError::AuditWriteFailed(_)));
+
+        // 2. Simulate crash between receipt #1 fsync and head promotion:
+        //    ledger.head.json still has genesis (seq=0), ledger.head.pending.json has seq=1.
+        fs::write(&head_path, &genesis_head_raw).unwrap();
+        fs::write(&pending_path, &seq1_head_raw).unwrap();
+        assert!(store.audit_verify().valid);
+
+        // Next scrub MUST recover pending head -> promote to seq=1 -> append seq=2 cleanly!
+        let sum2 = store
+            .scrub_text_at(
+                now + 2,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum2.receipt_seq, 2);
+        assert!(!pending_path.exists());
+        let final_audit = store.audit_verify();
+        assert!(final_audit.valid && final_audit.entries == 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subspan_category_retained_and_incumbent_plaintext_preserved_on_category_expansion() {
+        let dir = temp_store_dir("subspan-and-incumbent-case");
+        let key = random_bytes_32();
+        let now = 1_770_002_700u64;
+        let conv = "conv_99998888777766665555444433332222";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key, Some("tenant-a")).unwrap();
+        let (kp_email, pk_email) = gen_ed25519_viewer();
+        let v_email = store
+            .register_viewer_at(
+                now,
+                "automagik|email-only-sub",
+                ViewerKeyAlg::Ed25519,
+                &pk_email,
+                vec!["tenant-a".into()],
+                vec!["email".into()],
+                60,
+            )
+            .unwrap();
+        let (kp_all, pk_all) = gen_ed25519_viewer();
+        let v_all = store
+            .register_viewer_at(
+                now,
+                "automagik|all-cats-sub",
+                ViewerKeyAlg::Ed25519,
+                &pk_all,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        // 1. Email containing a Brazilian phone number in its local part:
+        //    email-only viewer MUST be denied because phone sub-span is covered!
+        let guard_ep: HashSet<String> = ["email", "phone"].into_iter().map(String::from).collect();
+        let sum_ep = store
+            .scrub_text_at(
+                now,
+                "tenant-a",
+                conv,
+                "Contato 11987654321@example.org",
+                &guard_ep,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum_ep.tag_count, 1);
+        let req_email_denied = make_signed_ed25519_request(
+            &kp_email,
+            &v_email.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_ep.tags.clone(),
+            "Subspan phone inside email ACL check #1",
+            60,
+            "operator_inspection",
+            "nonce_subspan_denied_0001",
+            now,
+        );
+        assert!(matches!(
+            store.reveal_at(now, &req_email_denied).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        // 2. Incumbent plaintext spelling preserved when expanding covered_categories:
+        //    First scrub stores uppercase `ALICE@EXAMPLE.ORG`; second scrub has lowercase
+        //    `alice@example.org` with overlapping custom literal -> tag reused, category expanded,
+        //    and reveal MUST still return original `ALICE@EXAMPLE.ORG`!
+        let guard_e: HashSet<String> = ["email"].into_iter().map(String::from).collect();
+        let sum_upper = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "Email ALICE@EXAMPLE.ORG",
+                &guard_e,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let sum_lower_custom = store
+            .scrub_text_at(
+                now + 2,
+                "tenant-a",
+                conv,
+                "Email alice@example.org",
+                &guard_e,
+                &["alice".to_string()],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sum_upper.tags, sum_lower_custom.tags);
+        // Verify email-only viewer is NOW denied because `custom` was added to `covered_categories`!
+        let req_email_after_expand = make_signed_ed25519_request(
+            &kp_email,
+            &v_email.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_upper.tags.clone(),
+            "Verify expanded custom category blocks email-only #2a",
+            60,
+            "operator_inspection",
+            "nonce_expand_blocks_email_0002a",
+            now + 2,
+        );
+        assert!(matches!(
+            store.reveal_at(now + 2, &req_email_after_expand).unwrap_err(),
+            PiiStoreError::CategoryForbidden { .. }
+        ));
+
+        let req_all = make_signed_ed25519_request(
+            &kp_all,
+            &v_all.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            sum_upper.tags,
+            "Verify incumbent spelling preserved #2",
+            60,
+            "operator_inspection",
+            "nonce_incumbent_case_0002",
+            now + 2,
+        );
+        let resp = store.reveal_at(now + 2, &req_all).unwrap();
+        assert_eq!(resp.spans[0].value, "ALICE@EXAMPLE.ORG");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

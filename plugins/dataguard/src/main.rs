@@ -128,7 +128,7 @@ fn print_help() {
            alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--json]\n  \
            alex-dataguard pii reveal --store DIR --request FILE [--json]\n  \
            alex-dataguard pii purge-expired --store DIR --tenant ID [--json]\n  \
-           alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--json]\n  \
+           alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
@@ -1271,7 +1271,7 @@ fn run_pii(args: &[String]) -> Result<()> {
                  alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
                  alex-dataguard pii reveal --store DIR --request FILE [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
                  alex-dataguard pii purge-expired --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
-                 alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--json]"
+                 alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]"
             );
             Ok(())
         }

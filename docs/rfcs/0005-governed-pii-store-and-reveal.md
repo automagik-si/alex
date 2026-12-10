@@ -77,18 +77,18 @@ Every `SignedRevealRequest` carries:
    - Verify requested tags exist and are unexpired in the specified `(tenant_id, conversation_hmac)`.
    - **Persist consumed nonce (`0600` + `fsync` + parent-dir `fsync`) and atomically append + `fsync` `RevealReceipt` to `pii_receipts.jsonl` FIRST** (holding `store.lock`).
    - **ONLY after `fsync` succeeds**, re-check live expiry and decrypt the requested tags into `Zeroizing<String>` spans and return the ephemeral `RevealSessionResponse`.
-   - If the ledger append or `fsync` fails for any reason, decryption is **aborted** and zero plaintext is released. Likewise, `purge-expired` appends and `fsync`s `pii.purge` **before** persisting deletions to `mappings.json`.
-3. **`alex-dataguard pii audit-verify`:** Independently walks genesis → head verifying monotonic `seq`, `prev_hash`, recomputed `SHA3-512` `event_hash`, every `ML-DSA-87` signature against the store's signing public key, signed `ledger.head.json` completeness (detecting tail truncation or deleted ledger), AND runs deterministic PII canary detection over every serialized receipt row (failing if any raw PII appears in the ledger).
+   - If the ledger append or `fsync` fails for any reason, decryption is **aborted** and zero plaintext is released. Likewise, `purge-expired` persists a durable `purge.intent.json` before deleting expired mappings, completes deletion, records and `fsync`s `pii.purge`, and removes the intent file so crashes or unwritable-ledger retries neither double-count nor lose deletion counts.
+3. **`alex-dataguard pii audit-verify`:** Independently walks genesis → head (taking a lock-consistent snapshot on live stores) verifying monotonic `seq`, `prev_hash`, recomputed `SHA3-512` `event_hash`, every `ML-DSA-87` signature against the store's signing public key, signed `ledger.head.json` completeness (detecting tail truncation or deleted ledger), AND runs deterministic PII canary detection over every serialized receipt row (failing if any raw PII appears in the ledger). Note that `ledger.head.json` alone cannot detect a full backup restore that rolls both `pii_receipts.jsonl` and `ledger.head.json` back to an identical earlier signed state; for restored stores, retain `(seq, head_hash)` out of band and pass `--expected-seq N --expected-head HEX`.
 
 ## 3. CLI Surface (`alex-dataguard pii ...`)
 
 ```text
-alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]
+alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--device-key-file PATH] [--json]
 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] [--json]
 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--json]
 alex-dataguard pii reveal --store DIR --request FILE [--json]
 alex-dataguard pii purge-expired --store DIR --tenant ID [--json]
-alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--json]
+alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--expected-seq N --expected-head HEX] [--json]
 ```
 
 ## 4. Web UI Post-v1 Governed Reveal Seam (Not Enabled on Blind Queues)
