@@ -1388,6 +1388,26 @@ impl PiiAuditLedger {
         &self,
         ml_dsa_87_pk_b64: &str,
     ) -> Result<(String, u64, u64, u64), PiiStoreError> {
+        self.inspect_tail(ml_dsa_87_pk_b64, true)
+    }
+
+    /// Read-only O(1) ledger tail verification for `LOCK_SH` callers (R1-bis): verifies the
+    /// actual ledger tail receipt against `ledger.head.json` / `ledger.head.pending.json` without
+    /// mutating disk and returns `(reviewers_gen, blind_gen)` for the ONLY anchor matching the
+    /// verified ledger tail.
+    fn verified_tail_generations_readonly(
+        &self,
+        ml_dsa_87_pk_b64: &str,
+    ) -> Result<(u64, u64), PiiStoreError> {
+        let (_, _, rev_gen, blind_gen) = self.inspect_tail(ml_dsa_87_pk_b64, false)?;
+        Ok((rev_gen, blind_gen))
+    }
+
+    fn inspect_tail(
+        &self,
+        ml_dsa_87_pk_b64: &str,
+        promote_pending: bool,
+    ) -> Result<(String, u64, u64, u64), PiiStoreError> {
         let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
         let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
         let base_rev_gen = anchor.as_ref().map_or(0, |a| a.reviewers_gen);
@@ -1403,7 +1423,7 @@ impl PiiAuditLedger {
                         a.seq
                     )));
                 }
-                if pending.is_some() {
+                if promote_pending && pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
                 return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1439,7 +1459,7 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
-            if pending.is_some() {
+            if promote_pending && pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
             return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1462,7 +1482,7 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
-            if pending.is_some() {
+            if promote_pending && pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
             return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1479,7 +1499,7 @@ impl PiiAuditLedger {
         if let Some(ref a) = anchor {
             if rec.seq == a.seq && rec.event_hash == a.head_hash {
                 // Ledger is at committed head; any leftover pending intent was interrupted before append.
-                if pending.is_some() {
+                if promote_pending && pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
             } else if let Some(ref p) = pending
@@ -1489,14 +1509,16 @@ impl PiiAuditLedger {
                 && p.head_hash == rec.event_hash
             {
                 // Interrupted between receipt fsync and head promotion: finish promoting the
-                // verified signed pending head anchor cleanly!
-                write_json_private(&self.head_path, p).map_err(|e| {
-                    PiiStoreError::AuditWriteFailed(format!(
-                        "recover pending ledger head anchor: {e}"
-                    ))
-                })?;
-                let _ = fs::remove_file(&self.pending_head_path);
-                let _ = sync_parent_dir(&self.pending_head_path);
+                // verified signed pending head anchor cleanly when holding `LOCK_EX`.
+                if promote_pending {
+                    write_json_private(&self.head_path, p).map_err(|e| {
+                        PiiStoreError::AuditWriteFailed(format!(
+                            "recover pending ledger head anchor: {e}"
+                        ))
+                    })?;
+                    let _ = fs::remove_file(&self.pending_head_path);
+                    let _ = sync_parent_dir(&self.pending_head_path);
+                }
                 rev_gen = p.reviewers_gen;
                 blind_gen = p.blind_gen;
             } else {
@@ -2789,7 +2811,7 @@ impl PiiStore {
         meta: StoreMeta,
         master_key: Zeroizing<[u8; 32]>,
     ) -> Result<Self, PiiStoreError> {
-        let _lock = StoreLockGuard::acquire(store_dir)?;
+        let lock = StoreLockGuard::acquire(store_dir)?;
         let signer_aad = ledger_signer_aad(&meta.store_id, &meta.signing_pks);
         let signing_json = aead_open(&master_key, &signer_aad, &meta.sealed_signing_sk)
             .map_err(|e| PiiStoreError::Crypto(format!("unseal ledger signing key failed: {e}")))?;
@@ -2813,40 +2835,29 @@ impl PiiStore {
             consumed_nonces,
             ledger: PiiAuditLedger::new(receipts_file_path(store_dir)),
         };
-        store.verify_state_macs()?;
+        store.verify_state_macs_under_lock(&lock)?;
         Ok(store)
     }
 
-    fn verify_state_macs(&self) -> Result<(), PiiStoreError> {
-        // R1: Verify MAC freshness against signed `ledger.head.json` generation counters so
-        // restoring an older validly-MACed `reviewers.json` or `mappings.json` blind set fails closed.
-        let head_anchor = self
+    fn verify_state_macs_under_lock(&self, _lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
+        // R1 + R1-bis: Under `LOCK_EX`, run `verified_tail` FIRST (recovering/promoting any
+        // pending head anchor matching the actual ledger tail) and require STRICT equality
+        // against the single anchor that equals the verified ledger tail — never accepting
+        // an unverified `ledger.head.json` when the actual tail has already moved to `pending`.
+        let (_, _, tail_rev_gen, tail_blind_gen) = self
             .ledger
-            .read_verified_head_anchor(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-        let pending_anchor = PiiAuditLedger::read_verified_head_anchor_at(
-            &self.ledger.pending_head_path,
-            &self.meta.signing_pks.ml_dsa_87_pk_b64,
-        )?;
-        if let Some(ref anchor) = head_anchor {
-            let valid_pending = pending_anchor
-                .as_ref()
-                .filter(|p| p.seq == anchor.seq + 1);
-            let rev_matches = self.reviewers.generation == anchor.reviewers_gen
-                || valid_pending.is_some_and(|p| self.reviewers.generation == p.reviewers_gen);
-            if !rev_matches {
-                return Err(PiiStoreError::Crypto(format!(
-                    "viewer registry generation {} does not match signed ledger head generation {} (possible rollback or interrupted revoke)",
-                    self.reviewers.generation, anchor.reviewers_gen
-                )));
-            }
-            let blind_matches = self.mappings.blind_generation == anchor.blind_gen
-                || valid_pending.is_some_and(|p| self.mappings.blind_generation == p.blind_gen);
-            if !blind_matches {
-                return Err(PiiStoreError::Crypto(format!(
-                    "blind calibration set generation {} does not match signed ledger head generation {} (possible rollback)",
-                    self.mappings.blind_generation, anchor.blind_gen
-                )));
-            }
+            .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+        if self.reviewers.generation != tail_rev_gen {
+            return Err(PiiStoreError::Crypto(format!(
+                "viewer registry generation {} does not match verified ledger tail generation {} (possible rollback or interrupted revoke)",
+                self.reviewers.generation, tail_rev_gen
+            )));
+        }
+        if self.mappings.blind_generation != tail_blind_gen {
+            return Err(PiiStoreError::Crypto(format!(
+                "blind calibration set generation {} does not match verified ledger tail generation {} (possible rollback)",
+                self.mappings.blind_generation, tail_blind_gen
+            )));
         }
 
         let expected_rev = compute_reviewers_mac_hex(
@@ -2882,7 +2893,7 @@ impl PiiStore {
         Ok(())
     }
 
-    fn reload_state_under_lock(&mut self, _lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
+    fn reload_state_under_lock(&mut self, lock: &StoreLockGuard) -> Result<(), PiiStoreError> {
         let disk_meta = read_store_meta(&self.store_dir)?;
         if disk_meta.store_id != self.meta.store_id {
             return Err(PiiStoreError::Format(
@@ -2893,7 +2904,7 @@ impl PiiStore {
         self.mappings = read_json_required(&self.store_dir.join(MAPPINGS_FILE))?;
         self.reviewers = read_json_required(&self.store_dir.join(REVIEWERS_FILE))?;
         self.consumed_nonces = read_json_required(&self.store_dir.join(NONCES_FILE))?;
-        self.verify_state_macs()?;
+        self.verify_state_macs_under_lock(lock)?;
         Ok(())
     }
 
@@ -3659,34 +3670,23 @@ impl PiiStore {
     }
 
     /// Phase-1 pre-lock authenticated viewer lookup: acquires at most a shared lock (`LOCK_SH`),
-    /// verifies `reviewers.json` generation freshness against signed `ledger.head.json` (R1) and
-    /// its master-derived MAC, and looks up `fingerprint` without touching `LOCK_EX` or the
-    /// immutable audit ledger (P2-1).
+    /// verifies `reviewers.json` generation freshness strictly against the anchor matching the
+    /// actual verified ledger tail (R1 + R1-bis) and its master-derived MAC, and looks up
+    /// `fingerprint` without touching `LOCK_EX` or the immutable audit ledger (P2-1).
     fn load_verified_viewer_prelock(
         &self,
         fingerprint: &str,
     ) -> Result<ViewerRecord, PiiStoreError> {
         let _shared = StoreLockGuard::try_acquire_shared(&self.store_dir);
-        let head_anchor = self
+        let (tail_rev_gen, _) = self
             .ledger
-            .read_verified_head_anchor(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
-        let pending_anchor = PiiAuditLedger::read_verified_head_anchor_at(
-            &self.ledger.pending_head_path,
-            &self.meta.signing_pks.ml_dsa_87_pk_b64,
-        )?;
+            .verified_tail_generations_readonly(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let reviewers: ReviewerRegistry = read_json_required(&self.store_dir.join(REVIEWERS_FILE))?;
-        if let Some(ref anchor) = head_anchor {
-            let valid_pending = pending_anchor
-                .as_ref()
-                .filter(|p| p.seq == anchor.seq + 1);
-            let rev_matches = reviewers.generation == anchor.reviewers_gen
-                || valid_pending.is_some_and(|p| reviewers.generation == p.reviewers_gen);
-            if !rev_matches {
-                return Err(PiiStoreError::Crypto(format!(
-                    "viewer registry generation {} does not match signed ledger head generation {} (possible rollback or interrupted revoke)",
-                    reviewers.generation, anchor.reviewers_gen
-                )));
-            }
+        if reviewers.generation != tail_rev_gen {
+            return Err(PiiStoreError::Crypto(format!(
+                "viewer registry generation {} does not match verified ledger tail generation {} (possible rollback or interrupted revoke)",
+                reviewers.generation, tail_rev_gen
+            )));
         }
         let expected_rev = compute_reviewers_mac_hex(
             &self.master_key,
@@ -6409,16 +6409,16 @@ mod tests {
             .unwrap();
 
         // 1. Force a permission-independent ledger failure by moving pii_receipts.jsonl aside and
-        //    placing a directory at its path -> purge MUST fail and persist `purge.intent.json`!
+        //    placing a directory at its path -> purge MUST fail closed in `reload_state_under_lock`
+        //    (before touching `mappings.json`), preserving mappings for exact retry once restored!
         let rpath = store.receipts_path().to_path_buf();
         let rpath_bak = dir.join("pii_receipts.jsonl.bak");
         fs::rename(&rpath, &rpath_bak).unwrap();
         fs::create_dir(&rpath).unwrap();
         let purge_err = store.purge_expired_at(now + 60, "tenant-a").unwrap_err();
         assert!(matches!(purge_err, PiiStoreError::AuditWriteFailed(_)));
-        assert!(dir.join(PURGE_INTENT_FILE).exists());
 
-        // Restore original ledger -> retry MUST resume the intent and record exact original 2 deletions!
+        // Restore original ledger -> retry MUST delete and record exact original 2 deletions!
         fs::remove_dir(&rpath).unwrap();
         fs::rename(&rpath_bak, &rpath).unwrap();
         let report = store.purge_expired_at(now + 60, "tenant-a").unwrap();
@@ -7452,6 +7452,138 @@ mod tests {
         assert!(matches!(blind_rollback_err, PiiStoreError::Crypto(_)));
 
         // Restore valid blind_gen=1 `mappings.json`; audit & reopen succeed.
+        fs::write(&mappings_path, &post_blind_mappings).unwrap();
+        let store3 = PiiStore::open_with_master_key(&dir, key).unwrap();
+        assert!(store3.audit_verify().valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_bis_pending_anchor_swap_cannot_revive_revoked_viewer_or_unblind() {
+        let dir = temp_store_dir("r1-bis-pending-swap");
+        let key = random_bytes_32();
+        let now = 1_770_006_200u64;
+        let conv = "conv_ffffffffffffffffffffffffffffffff";
+        let conv_blind = "conv_12121212121212121212121212121212";
+
+        let mut store = PiiStore::init_with_master_key(&dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|reviewer-r1bis",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+
+        // Snapshot committed head (seq=N, rev_gen=1) and validly-MACed `reviewers.json` (gen=1)
+        // immediately BEFORE revoking the viewer.
+        let head_path = dir.join(HEAD_FILE);
+        let pending_path = dir.join(HEAD_PENDING_FILE);
+        let reviewers_path = dir.join(REVIEWERS_FILE);
+        let pre_revoke_head = fs::read(&head_path).unwrap();
+        let pre_revoke_reviewers = fs::read(&reviewers_path).unwrap();
+
+        // Revoke viewer -> tail receipt is now seq=N+1, `ledger.head.json` is (seq=N+1, rev_gen=2).
+        store
+            .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
+            .unwrap();
+        let post_revoke_head = fs::read(&head_path).unwrap();
+        let post_revoke_reviewers = fs::read(&reviewers_path).unwrap();
+
+        // Exact R1-bis 3-file-write attack (T-write without keys, also matches crash between
+        // revoke receipt fsync and head promotion):
+        //   1. Copy post-revoke head (N+1, gen 2) into `ledger.head.pending.json`
+        //   2. Restore pre-revoke head (N, gen 1) into `ledger.head.json`
+        //   3. Restore pre-revoke `reviewers.json` (gen 1)
+        fs::write(&pending_path, &post_revoke_head).unwrap();
+        fs::write(&head_path, &pre_revoke_head).unwrap();
+        fs::write(&reviewers_path, &pre_revoke_reviewers).unwrap();
+
+        // Reveal MUST fail closed with ZERO plaintext and ZERO reveal receipt appended!
+        let reveal_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag],
+            "INCIDENT:INC-6200 pending anchor swap attempt",
+            60,
+            "operator_inspection",
+            "nonce_r1bis_revoke_swap_0001",
+            now + 3,
+        );
+        let err = store
+            .reveal_at(now + 3, &reveal_req)
+            .expect_err("R1-bis pending-anchor swap MUST NOT reveal plaintext to revoked viewer");
+        assert!(matches!(err, PiiStoreError::Crypto(_)));
+
+        // Re-open MUST ALSO fail closed (promoting pending to seq=N+1 gen=2, then rejecting gen=1)!
+        let reopen_err = PiiStore::open_with_master_key(&dir, key.clone())
+            .err()
+            .expect("reopen under R1-bis pending-anchor swap MUST fail closed");
+        assert!(matches!(reopen_err, PiiStoreError::Crypto(_)));
+
+        // Verify zero reveal receipt was written and restore valid gen=2 reviewers.json.
+        let audit_after = store.audit_verify();
+        assert!(audit_after.valid, "audit error: {:?}", audit_after.error);
+        assert_eq!(audit_after.reveal_events, 0);
+        fs::write(&reviewers_path, &post_revoke_reviewers).unwrap();
+        let mut store2 = PiiStore::open_with_master_key(&dir, key.clone()).unwrap();
+
+        // Mirror R1-bis attack on `blind_conversations` in `mappings.json`:
+        let mappings_path = dir.join(MAPPINGS_FILE);
+        let pre_blind_head = fs::read(&head_path).unwrap();
+        let pre_blind_mappings = fs::read(&mappings_path).unwrap();
+
+        store2
+            .scrub_text_at(
+                now + 4,
+                "tenant-a",
+                conv_blind,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                true,
+            )
+            .unwrap();
+        let post_blind_head = fs::read(&head_path).unwrap();
+        let post_blind_mappings = fs::read(&mappings_path).unwrap();
+
+        fs::write(&pending_path, &post_blind_head).unwrap();
+        fs::write(&head_path, &pre_blind_head).unwrap();
+        fs::write(&mappings_path, &pre_blind_mappings).unwrap();
+
+        let blind_err = PiiStore::open_with_master_key(&dir, key.clone())
+            .err()
+            .expect("R1-bis pending-anchor swap on blind set MUST fail closed");
+        assert!(matches!(blind_err, PiiStoreError::Crypto(_)));
+
         fs::write(&mappings_path, &post_blind_mappings).unwrap();
         let store3 = PiiStore::open_with_master_key(&dir, key).unwrap();
         assert!(store3.audit_verify().valid);
