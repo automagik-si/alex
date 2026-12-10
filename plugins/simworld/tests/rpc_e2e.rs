@@ -16,7 +16,8 @@ use alex_protocol::evolution::{
     HealthzReport, ResourceSnapshot,
 };
 use alex_protocol::simworld::{
-    AgentToolCall, RolloutOutcome, ScenarioSplit, WorldRpcRequest, WorldRpcResponse,
+    AgentToolCall, RolloutOutcome, ScenarioSplit, TrajectoryTurn, WorldRpcRequest,
+    WorldRpcResponse, WorldTrajectory,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1463,6 +1464,145 @@ dependents = []
             .any(|s| s.oracle_id == "child-quote-state" && !s.passed),
         "omitted non-default child composition must fail quote_args_from_state"
     );
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn simworld_toml_opt_in_tool_arg_defaults_satisfy_required_arg_keys_e2e() {
+    let tmp = temp_dir("defaults-satisfy-req");
+    fs::create_dir_all(tmp.join(".alex/simworld/scenarios")).unwrap();
+    fs::write(
+        tmp.join(".alex/simworld.toml"),
+        r#"
+enabled = true
+backend = "hybrid"
+scenarios_dir = ".alex/simworld/scenarios"
+holdout_lock = ".alex/simworld/holdout.lock.json"
+max_turns = 4
+tool_arg_defaults_satisfy_required_arg_keys = true
+
+[tool_arg_defaults."pricing.quote"]
+holder_count = 1
+dependents = []
+copay = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.join(".alex/simworld/scenarios/opt-in-req.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "opt-in-req",
+            "title": "Opt-in defaults satisfy required_arg_keys",
+            "split": "train",
+            "initial_user_message": "Quote for Recife age 35.",
+            "persona": { "id": "buyer", "patience": 4, "scripted_turns": ["ok"] },
+            "initial_state": { "city": "Recife", "age": 35, "holder_count": 1, "dependents": [], "copay": true },
+            "fixtures": [
+                {
+                    "tool": "pricing.quote",
+                    "match_args": { "city": "Recife", "age": 35, "holder_count": 1, "dependents": [], "copay": true },
+                    "ok": true,
+                    "payload": { "price_brl": 289.0 }
+                }
+            ],
+            "hard_oracles": [
+                {
+                    "kind": "tool_called",
+                    "id": "quote-required-keys",
+                    "tool": "pricing.quote",
+                    "min_calls": 1,
+                    "required_arg_keys": ["city", "age", "holder_count", "dependents", "copay"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(simworld_bin())
+        .args(["serve-rpc", "--dir", tmp.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn alex-simworld serve-rpc");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |req: WorldRpcRequest| -> WorldRpcResponse {
+        let line = serde_json::to_string(&req).unwrap();
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).unwrap();
+        assert!(n > 0);
+        serde_json::from_str(resp.trim()).unwrap()
+    };
+
+    let sid = match rpc(WorldRpcRequest::Reset {
+        scenario_id: "opt-in-req".into(),
+        seed: 1,
+        config: json!({}),
+    }) {
+        WorldRpcResponse::ResetResult { session_id, .. } => session_id,
+        other => panic!("expected ResetResult, got {other:?}"),
+    };
+    let WorldRpcResponse::StepResult { tool_results, .. } = rpc(WorldRpcRequest::Step {
+        session_id: sid.clone(),
+        agent_reply: "Price is R$ 289,00.".into(),
+        tool_calls: vec![AgentToolCall {
+            id: "q1".into(),
+            name: "pricing.quote".into(),
+            arguments: json!({"city": "Recife", "age": 35}),
+        }],
+        latency_ms: Some(12),
+        kv_hit_rate: None,
+    })
+    else {
+        panic!("expected StepResult");
+    };
+    assert!(tool_results[0].ok);
+
+    let WorldRpcResponse::ScoreResult {
+        hard_pass,
+        pass_all,
+        hard_oracles,
+        ..
+    } = rpc(WorldRpcRequest::Score {
+        session_id: Some(sid),
+        trajectory: WorldTrajectory {
+            scenario_id: "opt-in-req".into(),
+            seed: 1,
+            split: ScenarioSplit::Train,
+            actor_model: None,
+            turns: vec![TrajectoryTurn {
+                turn: 1,
+                observation: alex_protocol::simworld::WorldObservation {
+                    role: "user".into(),
+                    content: "Quote for Recife age 35.".into(),
+                    metadata: Default::default(),
+                },
+                agent_reply: "Price is R$ 289,00.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "q1".into(),
+                    name: "pricing.quote".into(),
+                    arguments: json!({"city": "Recife", "age": 35}),
+                }],
+                tool_results,
+                latency_ms: Some(12),
+                kv_hit_rate: None,
+            }],
+            final_state: json!({}),
+            outcome: Some(RolloutOutcome::Success),
+        },
+    })
+    else {
+        panic!("expected ScoreResult");
+    };
+    assert!(hard_pass, "opt-in defaults should satisfy required_arg_keys: {hard_oracles:?}");
+    assert!(pass_all);
 
     drop(stdin);
     let _ = child.wait();

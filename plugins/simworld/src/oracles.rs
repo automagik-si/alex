@@ -185,10 +185,28 @@ pub fn evaluate_trajectory_oracles(
 }
 
 /// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory using project + scenario
-/// tool-scoped optional-argument defaults.
+/// tool-scoped optional-argument defaults (strict raw-wire `required_arg_keys`).
 pub fn evaluate_trajectory_oracles_with_defaults(
     scenario: &ScenarioSpec,
     config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    trajectory: &WorldTrajectory,
+    step_forbidden_failures: &[OracleSignal],
+) -> Vec<OracleSignal> {
+    evaluate_trajectory_oracles_with_options(
+        scenario,
+        config_tool_defaults,
+        false,
+        trajectory,
+        step_forbidden_failures,
+    )
+}
+
+/// Evaluate ALL scenario hard zero-LLM oracles over a complete trajectory using project + scenario
+/// tool-scoped optional-argument defaults and optional `tool_arg_defaults_satisfy_required_arg_keys`.
+pub fn evaluate_trajectory_oracles_with_options(
+    scenario: &ScenarioSpec,
+    config_tool_defaults: &BTreeMap<String, BTreeMap<String, Value>>,
+    defaults_satisfy_required_arg_keys: bool,
     trajectory: &WorldTrajectory,
     step_forbidden_failures: &[OracleSignal],
 ) -> Vec<OracleSignal> {
@@ -232,11 +250,27 @@ pub fn evaluate_trajectory_oracles_with_defaults(
                 {
                     err = Some(format!("tool `{tool}` called {count} times (max {max})"));
                 } else if !required_arg_keys.is_empty() {
+                    let tool_defaults = if defaults_satisfy_required_arg_keys {
+                        effective_defaults_for_tool(
+                            config_tool_defaults,
+                            &scenario.tool_arg_defaults,
+                            tool,
+                        )
+                    } else {
+                        BTreeMap::new()
+                    };
                     let has_all_keys = matching.iter().any(|tc| {
-                        required_arg_keys.iter().all(|k| {
-                            tc.arguments
-                                .as_object()
-                                .is_some_and(|obj| obj.get(k).is_some_and(|v| !v.is_null()))
+                        tc.arguments.as_object().is_some_and(|obj| {
+                            required_arg_keys.iter().all(|k| match obj.get(k) {
+                                // Explicit value on the wire: MUST be non-null (explicit `null` fails closed).
+                                Some(v) => !v.is_null(),
+                                // Omitted key: satisfied ONLY when opt-in mode is enabled AND a non-null
+                                // tool-scoped default exists for `k`.
+                                None => {
+                                    defaults_satisfy_required_arg_keys
+                                        && tool_defaults.get(k).is_some_and(|v| !v.is_null())
+                                }
+                            })
                         })
                     });
                     if !has_all_keys {

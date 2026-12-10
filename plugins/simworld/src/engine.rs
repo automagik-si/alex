@@ -16,7 +16,7 @@ use crate::config::{
     merge_tool_arg_defaults,
 };
 use crate::oracles::{
-    evaluate_step_oracles_with_defaults, evaluate_trajectory_oracles_with_defaults,
+    evaluate_step_oracles_with_defaults, evaluate_trajectory_oracles_with_options,
 };
 use crate::util::{SplitMix64, stable_str_seed};
 
@@ -207,9 +207,12 @@ impl SimWorldEngine {
         }) = (local_score_ctx, &mut resp)
             && let Some(loaded) = self.workspace.scenarios.get(&traj.scenario_id)
         {
-            let local_signals = evaluate_trajectory_oracles_with_defaults(
+            let local_signals = evaluate_trajectory_oracles_with_options(
                 &loaded.spec,
                 &self.workspace.config.tool_arg_defaults,
+                self.workspace
+                    .config
+                    .tool_arg_defaults_satisfy_required_arg_keys,
                 &traj,
                 &[],
             );
@@ -512,9 +515,12 @@ impl SimWorldEngine {
             .map(|s| s.step_forbidden_failures.as_slice())
             .unwrap_or(&[]);
 
-        let hard_oracles = evaluate_trajectory_oracles_with_defaults(
+        let hard_oracles = evaluate_trajectory_oracles_with_options(
             &loaded.spec,
             &self.workspace.config.tool_arg_defaults,
+            self.workspace
+                .config
+                .tool_arg_defaults_satisfy_required_arg_keys,
             trajectory,
             step_forbidden,
         );
@@ -1156,6 +1162,237 @@ mod tests {
             sig_bad.iter().filter(|s| s.oracle_id == "quote-grounded" && !s.passed).count(),
             2,
             "both explicit null and wrong value must fail quote_args_from_state: {sig_bad:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_arg_defaults_satisfy_required_arg_keys_opt_in_is_fail_closed() {
+        let mut config = SimWorldConfig::default();
+        config.tool_arg_defaults_satisfy_required_arg_keys = true;
+        config.tool_arg_defaults.insert(
+            "quote.lookup".into(),
+            BTreeMap::from([
+                ("holder_count".into(), json!(1)),
+                ("dependents".into(), json!([])),
+                ("nullable_default".into(), json!(null)),
+            ]),
+        );
+
+        let scenario = ScenarioSpec {
+            id: "defaults-req-opt-in".into(),
+            title: "Opt-in effective defaults satisfy required_arg_keys".into(),
+            split: ScenarioSplit::Train,
+            tags: vec!["pricing".into()],
+            initial_user_message: "Quote for Recife, age 32.".into(),
+            initial_state: json!({
+                "city": "Recife",
+                "age": 32,
+                "holder_count": 1,
+                "dependents": []
+            }),
+            max_turns: Some(3),
+            persona: PersonaSpec {
+                id: "buyer".into(),
+                patience: 3,
+                scripted_turns: vec!["ok".into()],
+                ..PersonaSpec::default()
+            },
+            fixtures: vec![FixtureToolRule {
+                tool: "quote.lookup".into(),
+                match_args: BTreeMap::from([
+                    ("city".into(), json!("Recife")),
+                    ("age".into(), json!(32)),
+                    ("holder_count".into(), json!(1)),
+                    ("dependents".into(), json!([])),
+                ]),
+                absent_args: Vec::new(),
+                ok: true,
+                payload: json!({"plan": "Basic", "price_brl": 299.0}),
+                error: None,
+                set_state: BTreeMap::new(),
+            }],
+            tool_arg_defaults: BTreeMap::new(),
+            hard_oracles: vec![
+                OracleSpec::ToolCalled {
+                    id: "req-keys".into(),
+                    tool: "quote.lookup".into(),
+                    min_calls: 1,
+                    max_calls: None,
+                    required_arg_keys: vec![
+                        "city".into(),
+                        "age".into(),
+                        "holder_count".into(),
+                        "dependents".into(),
+                    ],
+                },
+                OracleSpec::QuoteArgsFromState {
+                    id: "quote-grounded".into(),
+                    tool: "quote.lookup".into(),
+                    mappings: BTreeMap::from([
+                        ("city".into(), "city".into()),
+                        ("age".into(), "age".into()),
+                        ("holder_count".into(), "holder_count".into()),
+                        ("dependents".into(), "dependents".into()),
+                    ]),
+                },
+            ],
+            min_rubric_score: None,
+            is_compliance: false,
+        };
+
+        let mut scenarios = BTreeMap::new();
+        scenarios.insert(
+            scenario.id.clone(),
+            LoadedScenario {
+                spec: scenario,
+                source_path: PathBuf::from("defaults-req-opt-in.json"),
+                raw_sha256: "sha256:test".into(),
+            },
+        );
+        let mut engine = SimWorldEngine::new(ResolvedSimWorld {
+            project_root: PathBuf::from("."),
+            config,
+            scenarios,
+            holdout_lock: None,
+        })
+        .unwrap();
+
+        // 1. Omitted non-null defaulted keys PASS `required_arg_keys` while raw trajectory args stay unmutated!
+        let WorldRpcResponse::ResetResult { session_id, .. } = engine
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "defaults-req-opt-in".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        let WorldRpcResponse::CheckpointResult { checkpoint_id } = engine
+            .handle(WorldRpcRequest::Checkpoint {
+                session_id: session_id.clone(),
+                label: Some("start".into()),
+            })
+            .await
+        else {
+            panic!("expected CheckpointResult");
+        };
+        engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Plan is R$ 299,00.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "q-omitted".into(),
+                    name: "quote.lookup".into(),
+                    arguments: json!({"city": "Recife", "age": 32}),
+                }],
+                latency_ms: Some(10),
+                kv_hit_rate: None,
+            })
+            .await;
+        let traj_ok = engine.session_trajectory(&session_id).unwrap();
+        assert_eq!(
+            traj_ok.turns[0].tool_calls[0].arguments,
+            json!({"city": "Recife", "age": 32}),
+            "raw recorded wire arguments must remain unmutated"
+        );
+        let WorldRpcResponse::ScoreResult {
+            hard_pass,
+            hard_oracles,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id.clone()),
+                trajectory: traj_ok,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(hard_pass, "omitted non-null defaulted keys should pass: {hard_oracles:?}");
+
+        // 2. Explicit `null` on a defaulted key MUST STILL FAIL CLOSED!
+        engine
+            .handle(WorldRpcRequest::Restore {
+                session_id: session_id.clone(),
+                checkpoint_id: checkpoint_id.clone(),
+            })
+            .await;
+        engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Checking.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "q-explicit-null".into(),
+                    name: "quote.lookup".into(),
+                    arguments: json!({"city": "Recife", "age": 32, "holder_count": null}),
+                }],
+                latency_ms: Some(10),
+                kv_hit_rate: None,
+            })
+            .await;
+        let traj_null = engine.session_trajectory(&session_id).unwrap();
+        let WorldRpcResponse::ScoreResult {
+            hard_pass: null_pass,
+            hard_oracles: null_oracles,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id.clone()),
+                trajectory: traj_null,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(!null_pass);
+        assert!(
+            null_oracles
+                .iter()
+                .any(|s| s.oracle_id == "req-keys" && !s.passed),
+            "explicit null MUST still fail required_arg_keys: {null_oracles:?}"
+        );
+
+        // 3. Omitting a NON-defaulted key (`city`) MUST STILL FAIL CLOSED!
+        engine
+            .handle(WorldRpcRequest::Restore {
+                session_id: session_id.clone(),
+                checkpoint_id,
+            })
+            .await;
+        engine
+            .handle(WorldRpcRequest::Step {
+                session_id: session_id.clone(),
+                agent_reply: "Checking.".into(),
+                tool_calls: vec![AgentToolCall {
+                    id: "q-missing-nondefault".into(),
+                    name: "quote.lookup".into(),
+                    arguments: json!({"age": 32}),
+                }],
+                latency_ms: Some(10),
+                kv_hit_rate: None,
+            })
+            .await;
+        let traj_miss = engine.session_trajectory(&session_id).unwrap();
+        let WorldRpcResponse::ScoreResult {
+            hard_pass: miss_pass,
+            hard_oracles: miss_oracles,
+            ..
+        } = engine
+            .handle(WorldRpcRequest::Score {
+                session_id: Some(session_id),
+                trajectory: traj_miss,
+            })
+            .await
+        else {
+            panic!("expected ScoreResult");
+        };
+        assert!(!miss_pass);
+        assert!(
+            miss_oracles
+                .iter()
+                .any(|s| s.oracle_id == "req-keys" && !s.passed),
+            "non-defaulted missing key MUST still fail required_arg_keys: {miss_oracles:?}"
         );
     }
 }
