@@ -956,7 +956,17 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         }
         std::fs::write(&path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
+    if exit_code_for_headless_status(&report.status) != 0 {
+        bail!("alex run ended with non-completed status `{}`", report.status);
+    }
     Ok(())
+}
+
+fn exit_code_for_headless_status(status: &str) -> i32 {
+    match status {
+        "completed" | "ok" => 0,
+        _ => 1,
+    }
 }
 
 fn run_stop_cmd() -> Result<()> {
@@ -1109,5 +1119,15 @@ mod cli_tests {
 
         let unknown = render_help(&["does", "not", "exist"]);
         assert!(unknown.contains("Available topics:"));
+    }
+
+    #[test]
+    fn headless_exit_code_is_nonzero_on_llm_error_and_spiral_exhausted() {
+        assert_eq!(exit_code_for_headless_status("completed"), 0);
+        assert_eq!(exit_code_for_headless_status("ok"), 0);
+        assert_eq!(exit_code_for_headless_status("llm_error"), 1);
+        assert_eq!(exit_code_for_headless_status("spiral_exhausted"), 1);
+        assert_eq!(exit_code_for_headless_status("gate_failed"), 1);
+        assert_eq!(exit_code_for_headless_status("max_turns_reached"), 1);
     }
 }

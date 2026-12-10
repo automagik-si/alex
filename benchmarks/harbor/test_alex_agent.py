@@ -612,6 +612,48 @@ def test_explicit_local_mcp_bin_and_skip_install_configure_path() -> None:
             pass
 
 
+def test_artifact_download_and_json_errors_are_logged_and_recorded() -> None:
+    import logging
+
+    class _FailingDownloadEnv(_FakeEnvironment):
+        async def download_file(self, source_path: str, target_path: Path | str) -> None:
+            raise RuntimeError(f"download failed for {source_path}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        logs_dir = Path(tmp) / "logs"
+        logs_dir.mkdir()
+        agent = AlexHarnessAgent(logs_dir=logs_dir, model_name="openai/alex")
+
+        records: list[logging.LogRecord] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        harbor_logger = logging.getLogger("benchmarks.harbor.alex_agent")
+        handler = _Capture()
+        harbor_logger.addHandler(handler)
+        try:
+            # 1) Remote download failures must be logged and recorded in context.metadata.
+            ctx = AgentContext()
+            asyncio.run(agent._collect_artifacts_and_context(_FailingDownloadEnv(), ctx, "test"))
+            assert ctx.metadata is not None
+            errors = ctx.metadata.get("alex_artifact_errors") or []
+            assert any("download /logs/agent/alex-report.json" in e for e in errors)
+            assert any("download /tmp/alex-harbor-report.json" in e for e in errors)
+
+            # 2) Corrupt local alex-report.json must be logged and recorded instead of silently swallowed.
+            (logs_dir / "alex-report.json").write_text("{corrupt json", encoding="utf-8")
+            ctx2 = AgentContext()
+            agent.populate_context_post_run(ctx2)
+            assert ctx2.metadata is not None
+            errors2 = ctx2.metadata.get("alex_artifact_errors") or []
+            assert any("parse alex-report.json" in e for e in errors2)
+            assert any("Failed to parse local report" in r.getMessage() for r in records)
+        finally:
+            harbor_logger.removeHandler(handler)
+
+
 if __name__ == "__main__":
     test_atif_conversion_produces_valid_harbor_trajectory()
     test_agent_instantiation_and_options()
@@ -624,4 +666,5 @@ if __name__ == "__main__":
     test_remote_mcp_plugin_unlock_when_no_local_mcp_bin_exists()
     test_vanilla_task_without_skills_or_mcp_has_zero_extra_overhead()
     test_explicit_local_mcp_bin_and_skip_install_configure_path()
+    test_artifact_download_and_json_errors_are_logged_and_recorded()
     print("OK: all Harbor 0.28+ AlexHarnessAgent ATIF, Skills, MCP & Final-Answer Unslop tests passed")
