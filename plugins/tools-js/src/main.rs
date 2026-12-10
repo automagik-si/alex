@@ -26,8 +26,10 @@ use alex_tools_js::transport::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore};
 use tokio::task::JoinSet;
+
+const MAX_CONCURRENT_MCP_CALLS: usize = 64;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -74,8 +76,8 @@ fn print_help() {
            alex-tools-js list [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js schema <TOOL> [--dir PATH] [--locked] [--json]\n  \
            alex-tools-js disclose [--dir PATH] [--locked] [--json]\n  \
-           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--idempotency-key KEY] [--no-idempotency] [--json]\n  \
-           alex-tools-js serve-mcp [--dir PATH] [--locked] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--no-idempotency]",
+           alex-tools-js call <TOOL> --args JSON [--dir PATH] [--locked] [--fixture-example NAME] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--shadow-block-paths CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--idempotency-key KEY] [--no-idempotency] [--json]\n  \
+           alex-tools-js serve-mcp [--dir PATH] [--locked] [--session-phone PHONE] [--session-id ID] [--principal ID] [--channel NAME] [--host-context JSON] [--shadow-mode] [--shadow-block-hosts CSV] [--shadow-block-paths CSV] [--idempotency-dir PATH] [--idempotency-ttl-secs N] [--no-idempotency]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -233,6 +235,7 @@ async fn run_call(args: &[String]) -> Result<()> {
     let mut cli_host_ctx = HostSessionContext::default();
     let mut shadow_mode = false;
     let mut shadow_block_hosts: Option<String> = None;
+    let mut shadow_block_paths: Option<String> = None;
     let mut idempotency_dir: Option<PathBuf> = None;
     let mut idempotency_ttl_secs: Option<u64> = None;
     let mut idempotency_key: Option<String> = None;
@@ -303,6 +306,14 @@ async fn run_call(args: &[String]) -> Result<()> {
                         .clone(),
                 );
             }
+            "--shadow-block-paths" => {
+                i += 1;
+                shadow_block_paths = Some(
+                    args.get(i)
+                        .context("--shadow-block-paths requires a comma-separated path prefix list")?
+                        .clone(),
+                );
+            }
             "--idempotency-dir" => {
                 i += 1;
                 idempotency_dir = Some(PathBuf::from(
@@ -338,8 +349,11 @@ async fn run_call(args: &[String]) -> Result<()> {
         i += 1;
     }
 
-    let shadow_policy =
-        ShadowNetworkPolicy::from_env_and_flags(shadow_mode, shadow_block_hosts.as_deref())?;
+    let shadow_policy = ShadowNetworkPolicy::from_env_and_flags(
+        shadow_mode,
+        shadow_block_hosts.as_deref(),
+        shadow_block_paths.as_deref(),
+    )?;
     let guard = ToolExecutionGuard::new(ToolGuardConfig::from_env_and_flags(
         no_idempotency,
         idempotency_dir,
@@ -411,6 +425,7 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
     let mut cli_host_ctx = HostSessionContext::default();
     let mut shadow_mode = false;
     let mut shadow_block_hosts: Option<String> = None;
+    let mut shadow_block_paths: Option<String> = None;
     let mut idempotency_dir: Option<PathBuf> = None;
     let mut idempotency_ttl_secs: Option<u64> = None;
     let mut no_idempotency = false;
@@ -459,6 +474,14 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
                         .clone(),
                 );
             }
+            "--shadow-block-paths" => {
+                i += 1;
+                shadow_block_paths = Some(
+                    args.get(i)
+                        .context("--shadow-block-paths requires a comma-separated path prefix list")?
+                        .clone(),
+                );
+            }
             "--idempotency-dir" => {
                 i += 1;
                 idempotency_dir = Some(PathBuf::from(
@@ -478,7 +501,7 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
             "--json" => {}
             other if other.starts_with('-') => {
                 bail!(
-                    "unknown flag `{other}` (expected: --dir | --locked | --session-phone | --session-id | --principal | --channel | --host-context | --shadow-mode | --shadow-block-hosts | --idempotency-dir | --idempotency-ttl-secs | --no-idempotency)"
+                    "unknown flag `{other}` (expected: --dir | --locked | --session-phone | --session-id | --principal | --channel | --host-context | --shadow-mode | --shadow-block-hosts | --shadow-block-paths | --idempotency-dir | --idempotency-ttl-secs | --no-idempotency)"
                 )
             }
             other => bail!("unexpected positional argument for `serve-mcp`: `{other}`"),
@@ -486,8 +509,11 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
         i += 1;
     }
     let pinned_host_ctx = host_session_from_env().with_overrides(&cli_host_ctx);
-    let shadow_policy =
-        ShadowNetworkPolicy::from_env_and_flags(shadow_mode, shadow_block_hosts.as_deref())?;
+    let shadow_policy = ShadowNetworkPolicy::from_env_and_flags(
+        shadow_mode,
+        shadow_block_hosts.as_deref(),
+        shadow_block_paths.as_deref(),
+    )?;
     let reg = Arc::new(RwLock::new(ToolRegistry::load(&dir, locked)?));
     let transport: Arc<dyn HttpTransport> = Arc::new(LiveHttpTransport::new_with_options(
         SecretResolver::default(),
@@ -502,6 +528,7 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
 
     let stdin = tokio::io::stdin();
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
+    let call_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CALLS));
     let mut lines = BufReader::new(stdin).lines();
     let mut in_flight: JoinSet<()> = JoinSet::new();
 
@@ -565,11 +592,16 @@ async fn run_serve_mcp(args: &[String]) -> Result<()> {
                 }
                 (Ok(host_ctx), Ok(explicit_idem_key)) => {
                     if call_name == "tools_js_call" {
+                        let permit = Arc::clone(&call_sem)
+                            .acquire_owned()
+                            .await
+                            .context("acquiring concurrent MCP call permit")?;
                         let reg_task = Arc::clone(&reg);
                         let transport_task = Arc::clone(&transport);
                         let guard_task = Arc::clone(&guard);
                         let stdout_task = Arc::clone(&stdout);
                         in_flight.spawn(async move {
+                            let _permit = permit;
                             let call_result = handle_tools_js_call(
                                 reg_task,
                                 transport_task,

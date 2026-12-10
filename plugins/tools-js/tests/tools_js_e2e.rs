@@ -1461,6 +1461,32 @@ export default async function run(_args, ctx) {
     assert_eq!(allowed_json["status"], "ok");
     assert_eq!(allowed_json["output"]["items"], json!(["plan-a"]));
 
+    // 2b. CLI `call --fixture-example ok_get --shadow-mode --shadow-block-paths /v1/catalog` MUST block even GET!
+    let blocked_get_cli = Command::new(bin)
+        .args([
+            "call",
+            "fetch_catalog",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--fixture-example",
+            "ok_get",
+            "--args",
+            "{}",
+            "--shadow-mode",
+            "--shadow-block-paths",
+            "/v1/catalog",
+        ])
+        .output()
+        .await
+        .expect("run GET under --shadow-block-paths");
+    assert!(
+        !blocked_get_cli.status.success(),
+        "shadow-block-paths must block matching GET"
+    );
+    let blocked_get_json: Value = serde_json::from_slice(&blocked_get_cli.stdout).unwrap();
+    assert_eq!(blocked_get_json["status"], "failed");
+    assert_eq!(blocked_get_json["code"], "SHADOW_NETWORK_WRITE_BLOCKED");
+
     // 3. Live `serve-mcp` with `ALEX_TOOLS_JS_SHADOW_MODE=1` blocks POST BEFORE secret lookup or DNS!
     let mut mcp = Command::new(bin)
         .args(["serve-mcp", "--dir", dir.to_str().unwrap()])

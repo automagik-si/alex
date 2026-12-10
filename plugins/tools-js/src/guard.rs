@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -388,6 +388,31 @@ impl ToolExecutionGuard {
         now.saturating_sub(created_at_unix) < self.config.idempotency_ttl_secs
     }
 
+    fn insert_bounded(
+        &self,
+        map: &mut HashMap<String, CachedWriteEntry>,
+        key: String,
+        entry: CachedWriteEntry,
+        now: u64,
+    ) {
+        let cap = self.config.idempotency_max_entries.max(1);
+        if map.len() >= cap && !map.contains_key(&key) {
+            map.retain(|_, e| now.saturating_sub(e.created_at_unix) < self.config.idempotency_ttl_secs);
+            while map.len() >= cap {
+                if let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, e)| e.created_at_unix)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_k);
+                } else {
+                    break;
+                }
+            }
+        }
+        map.insert(key, entry);
+    }
+
     fn lookup_cached(
         &self,
         key: &str,
@@ -409,7 +434,7 @@ impl ToolExecutionGuard {
         }
         if let Some(ref dir) = self.config.store_dir {
             let path = dir.join("entries").join(format!("{key}.json"));
-            match fs::read_to_string(&path) {
+            match read_private_no_follow(&path) {
                 Ok(raw) => {
                     if let Ok(entry) = serde_json::from_str::<CachedWriteEntry>(&raw) {
                         if self.is_fresh(entry.created_at_unix, now)
@@ -418,7 +443,7 @@ impl ToolExecutionGuard {
                         {
                             let outcome = entry.outcome.clone();
                             let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                            map.insert(key.to_string(), entry);
+                            self.insert_bounded(&mut map, key.to_string(), entry, now);
                             return Ok(Some(outcome));
                         }
                         let _ = fs::remove_file(&path);
@@ -452,22 +477,23 @@ impl ToolExecutionGuard {
             write_private_json(&dir.join("entries").join(format!("{key}.json")), &entry)?;
         }
         let mut map = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= self.config.idempotency_max_entries {
-            map.retain(|_, e| now.saturating_sub(e.created_at_unix) < self.config.idempotency_ttl_secs);
-            if map.len() >= self.config.idempotency_max_entries {
-                // Evict oldest entry when still full.
-                if let Some(oldest_k) = map
-                    .iter()
-                    .min_by_key(|(_, e)| e.created_at_unix)
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_k);
-                }
-            }
-        }
-        map.insert(key.to_string(), entry);
+        self.insert_bounded(&mut map, key.to_string(), entry, now);
         Ok(())
     }
+}
+
+fn read_private_no_follow(path: &Path) -> std::io::Result<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)?;
+    Ok(raw)
 }
 
 fn write_private_json<T: Serialize>(path: &Path, val: &T) -> Result<()> {
@@ -725,6 +751,7 @@ export default async function run(args, ctx) {{
         let scoped = ShadowNetworkPolicy::from_env_and_flags(
             false,
             Some(".prod.internal,writes.example.org"),
+            Some("/v2/billing/load-bill/"),
         )
         .unwrap();
         assert!(scoped.block_non_get);
@@ -735,6 +762,45 @@ export default async function run(args, ctx) {{
         assert!(!scoped.should_block("HEAD", "api.prod.internal"));
         assert!(!scoped.should_block("POST", "evil-prod.internal"));
         assert!(!scoped.should_block("POST", "staging.example.org"));
+
+        // 4. Side-effecting GET path blocklist runs BEFORE GET/HEAD pass-through (incl. %xx decoding)!
+        assert!(scoped.should_block_path("api.prod.internal", "/v2/billing/load-bill/123/15"));
+        assert!(scoped.should_block_path("api.prod.internal", "/v2/billing/%6coad-bill/123/15"));
+        assert!(!scoped.should_block_path("api.prod.internal", "/v2/billing/catalog"));
+        assert!(!scoped.should_block_path("staging.example.org", "/v2/billing/load-bill/123/15"));
+
+        // Real TCP loopback proof: blocked GET path NEVER opens a socket!
+        let path_policy = ShadowNetworkPolicy::from_env_and_flags(
+            true,
+            None,
+            Some("/catalog"),
+        )
+        .unwrap();
+        let path_transport = Arc::new(
+            LiveHttpTransport::new_with_options(SecretResolver::default(), true, path_policy)
+                .unwrap(),
+        );
+        let before_accepts = accepts.load(Ordering::SeqCst);
+        let blocked_get = guard
+            .execute(
+                reg.get("read_catalog").unwrap(),
+                json!({}),
+                &host,
+                None,
+                Arc::clone(&path_transport) as Arc<dyn HttpTransport>,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            blocked_get.outcome,
+            ToolExecutionOutcome::Failed { ref code, .. } if code == "SHADOW_NETWORK_WRITE_BLOCKED"
+        ));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            before_accepts,
+            "ZERO sockets may open for shadow-blocked GET path"
+        );
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
@@ -856,6 +922,38 @@ export default async function run(args, ctx) {{
             .unwrap();
         assert!(!res_b.idempotent_replay);
         assert_eq!(posts.load(Ordering::SeqCst), 2);
+
+        // 4. Unix O_NOFOLLOW check: replacing an entry file with a symlink fails closed on lookup!
+        #[cfg(unix)]
+        {
+            let target_file = dir.join("decoy.json");
+            fs::write(&target_file, "{}").unwrap();
+            let key_a = compute_write_idempotency_key("sid:sess-A", "create_ticket", None, &json!({"a": 1, "b": 2})).unwrap();
+            let entry_path = idem_dir.join("entries").join(format!("{key_a}.json"));
+            fs::remove_file(&entry_path).unwrap();
+            std::os::unix::fs::symlink(&target_file, &entry_path).unwrap();
+            let guard_sym = ToolExecutionGuard::new(ToolGuardConfig {
+                idempotency_enabled: true,
+                idempotency_ttl_secs: 3600,
+                idempotency_max_entries: 1,
+                store_dir: Some(idem_dir.clone()),
+            });
+            let err = guard_sym
+                .execute(
+                    &tool,
+                    json!({"a": 1, "b": 2}),
+                    &host_a,
+                    None,
+                    Arc::clone(&transport),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("reading idempotency entry"),
+                "symlinked entry must fail closed with O_NOFOLLOW: {err:#}"
+            );
+        }
 
         server.abort();
         let _ = fs::remove_dir_all(&dir);
