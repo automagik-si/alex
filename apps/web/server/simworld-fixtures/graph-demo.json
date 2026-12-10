@@ -1,0 +1,380 @@
+{
+  "default": {
+    "schema": "ontology.graph/v1",
+    "specialist_id": "atendimento",
+    "ontology_semver": "1.1.0",
+    "graph_id": "main",
+    "small_sample_min": 30,
+    "nodes": [
+      { "id": "recebido", "label": "Recebido" },
+      { "id": "entendido", "label": "Entendido" },
+      { "id": "opcoes", "label": "Opções" },
+      { "id": "esclarecimento", "label": "Esclarecimento" },
+      {
+        "id": "confirmacao",
+        "label": "Confirmação",
+        "boundary_before": { "id": "equipe_conclusao", "label": "Atendimento → Conclusão" },
+        "subgraph_id": "sub_confirmacao"
+      },
+      { "id": "concluido", "label": "Concluído" }
+    ],
+    "lanes": [
+      { "id": "lane_transferido", "label": "Transferido" },
+      { "id": "lane_encerrado", "label": "Encerrado" }
+    ],
+    "bins": [
+      {
+        "id": "bin_concluido",
+        "label": "Concluído",
+        "kind": "won",
+        "better": "more",
+        "value": {
+          "metric_id": "valor_simulado",
+          "label": "valor simulado",
+          "unit": "money",
+          "currency": "BRL"
+        }
+      },
+      { "id": "bin_revisao", "label": "Em revisão", "kind": "open", "better": "neutral" },
+      { "id": "bin_transferido", "label": "Transferido", "kind": "handoff", "better": "less" },
+      { "id": "bin_falha", "label": "Falha do agente", "kind": "gap", "better": "less" }
+    ],
+    "forks": [
+      {
+        "id": "fork_concluir",
+        "kind": "finish",
+        "label": "Concluiu atendimento",
+        "from": ["concluido"],
+        "to": { "bin": "bin_concluido" }
+      },
+      {
+        "id": "fork_pular_esclarecimento",
+        "kind": "skip",
+        "label": "Seguiu direto para confirmação",
+        "from": ["opcoes"],
+        "to": { "node": "confirmacao" }
+      },
+      {
+        "id": "fork_pular_entendido",
+        "kind": "skip",
+        "label": "Avançou direto para opções",
+        "from": ["recebido"],
+        "to": { "node": "opcoes" }
+      },
+      {
+        "id": "fork_volta_opcoes",
+        "kind": "back",
+        "label": "Voltou para opções",
+        "from": ["esclarecimento", "confirmacao"],
+        "to": { "node": "opcoes" }
+      },
+      {
+        "id": "fork_volta_entendido",
+        "kind": "back",
+        "label": "Voltou para entendimento",
+        "from": ["opcoes", "esclarecimento", "confirmacao"],
+        "to": { "node": "entendido" }
+      },
+      {
+        "id": "fork_transferir",
+        "kind": "exit",
+        "label": "Transferido",
+        "from": "*",
+        "to": { "bin": "bin_transferido" },
+        "lane": "lane_transferido",
+        "reasons": [
+          { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" },
+          { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" },
+          { "id": "politica_seguranca", "label": "Regra de segurança", "attribution": "safety" },
+          { "id": "solicitacao_humano", "label": "Pediu especialista humano", "attribution": "customer" },
+          { "id": "indisponibilidade", "label": "Serviço indisponível", "attribution": "infra" }
+        ]
+      },
+      {
+        "id": "fork_encerrar",
+        "kind": "exit",
+        "label": "Encerrado",
+        "from": "*",
+        "to": { "bin": "bin_revisao" },
+        "lane": "lane_encerrado",
+        "reasons": [
+          { "id": "cliente_adiou", "label": "Pediu retorno depois", "attribution": "customer" },
+          { "id": "sem_resposta", "label": "Sem resposta", "attribution": "customer" }
+        ]
+      },
+      {
+        "id": "fork_falha_agente",
+        "kind": "exit",
+        "label": "Falha do agente",
+        "from": "*",
+        "to": { "bin": "bin_falha" },
+        "lane": "lane_encerrado",
+        "reasons": [
+          { "id": "inventou_dado", "label": "Inventou dado", "attribution": "agent_gap" },
+          { "id": "quebrou_regra", "label": "Quebrou regra", "attribution": "agent_gap" },
+          { "id": "nao_escutou", "label": "Não escutou", "attribution": "agent_gap" },
+          { "id": "tom_errado", "label": "Tom errado", "attribution": "agent_gap" }
+        ]
+      }
+    ],
+    "prev_bins": {
+      "bin_concluido": { "version": "1.0.2", "pct": 33.3 },
+      "bin_revisao": { "version": "1.0.2", "pct": 22.9 },
+      "bin_transferido": { "version": "1.0.2", "pct": 25.0 },
+      "bin_falha": { "version": "1.0.2", "pct": 18.8 }
+    }
+  },
+  "subgraphs": {
+    "sub_confirmacao": {
+      "schema": "ontology.graph/v1",
+      "specialist_id": "atendimento",
+      "ontology_semver": "1.1.0",
+      "graph_id": "sub_confirmacao",
+      "parent": { "graph_id": "main", "node_id": "confirmacao" },
+      "small_sample_min": 30,
+      "nodes": [
+        { "id": "dados_basicos", "label": "Dados básicos" },
+        { "id": "validacao_docs", "label": "Validação de documentos" },
+        { "id": "resumo_final", "label": "Resumo final" }
+      ],
+      "lanes": [
+        { "id": "lane_transferido", "label": "Transferido" },
+        { "id": "lane_encerrado", "label": "Encerrado" }
+      ],
+      "bins": [
+        {
+          "id": "bin_concluido",
+          "label": "Concluído",
+          "kind": "won",
+          "better": "more",
+          "value": {
+            "metric_id": "valor_simulado",
+            "label": "valor simulado",
+            "unit": "money",
+            "currency": "BRL"
+          }
+        },
+        { "id": "bin_revisao", "label": "Em revisão", "kind": "open", "better": "neutral" },
+        { "id": "bin_transferido", "label": "Transferido", "kind": "handoff", "better": "less" },
+        { "id": "bin_falha", "label": "Falha do agente", "kind": "gap", "better": "less" }
+      ],
+      "forks": [
+        {
+          "id": "fork_sub_concluir",
+          "kind": "finish",
+          "label": "Confirmou envio final",
+          "from": ["resumo_final"],
+          "to": { "bin": "bin_concluido" }
+        },
+        {
+          "id": "fork_sub_volta_dados",
+          "kind": "back",
+          "label": "Corrigiu dados básicos",
+          "from": ["validacao_docs", "resumo_final"],
+          "to": { "node": "dados_basicos" }
+        },
+        {
+          "id": "fork_sub_transferir",
+          "kind": "exit",
+          "label": "Transferido",
+          "from": "*",
+          "to": { "bin": "bin_transferido" },
+          "lane": "lane_transferido",
+          "reasons": [
+            { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" },
+            { "id": "indisponibilidade", "label": "Serviço indisponível", "attribution": "infra" }
+          ]
+        },
+        {
+          "id": "fork_sub_encerrar",
+          "kind": "exit",
+          "label": "Encerrado",
+          "from": "*",
+          "to": { "bin": "bin_revisao" },
+          "lane": "lane_encerrado",
+          "reasons": [
+            { "id": "cliente_adiou", "label": "Pediu retorno depois", "attribution": "customer" }
+          ]
+        },
+        {
+          "id": "fork_sub_falha",
+          "kind": "exit",
+          "label": "Falha do agente",
+          "from": "*",
+          "to": { "bin": "bin_falha" },
+          "lane": "lane_encerrado",
+          "reasons": [
+            { "id": "quebrou_regra", "label": "Quebrou regra", "attribution": "agent_gap" }
+          ]
+        }
+      ]
+    }
+  },
+  "variants": {
+    "stress-11": {
+      "schema": "ontology.graph/v1",
+      "specialist_id": "atendimento",
+      "ontology_semver": "1.1.0",
+      "graph_id": "stress-11",
+      "small_sample_min": 30,
+      "nodes": [
+        { "id": "s01_recebido", "label": "Recebido no canal" },
+        { "id": "s02_triagem", "label": "Triagem inicial" },
+        { "id": "s03_contexto", "label": "Contexto do pedido" },
+        { "id": "s04_elegibilidade", "label": "Verificação detalhada de requisitos base" },
+        { "id": "s05_alternativas", "label": "Levantamento de alternativas" },
+        { "id": "s06_comparacao", "label": "Comparação direta" },
+        {
+          "id": "s07_revisao_tecnica",
+          "label": "Revisão de condições gerais",
+          "boundary_before": { "id": "equipe_conclusao", "label": "Atendimento → Conclusão" }
+        },
+        { "id": "s08_cadastro", "label": "Cadastro de informações" },
+        { "id": "s09_documentos", "label": "Conferência de anexos" },
+        { "id": "s10_confirmacao", "label": "Confirmação final" },
+        { "id": "s11_concluido", "label": "Concluído com protocolo" }
+      ],
+      "lanes": [
+        { "id": "lane_transferido", "label": "Transferido" },
+        { "id": "lane_encerrado", "label": "Encerrado" }
+      ],
+      "bins": [
+        {
+          "id": "bin_concluido",
+          "label": "Concluído",
+          "kind": "won",
+          "better": "more",
+          "value": {
+            "metric_id": "valor_simulado",
+            "label": "valor simulado",
+            "unit": "money",
+            "currency": "BRL"
+          }
+        },
+        { "id": "bin_revisao", "label": "Em revisão", "kind": "open", "better": "neutral" },
+        { "id": "bin_transferido", "label": "Transferido", "kind": "handoff", "better": "less" },
+        { "id": "bin_encerrado_longo", "label": "Encerramento automático por falta de uso", "kind": "closed", "better": "neutral" },
+        { "id": "bin_falha", "label": "Falha do agente", "kind": "gap", "better": "less" }
+      ],
+      "forks": [
+        {
+          "id": "fork_s11_concluir",
+          "kind": "finish",
+          "label": "Concluiu com protocolo",
+          "from": ["s11_concluido"],
+          "to": { "bin": "bin_concluido" }
+        },
+        {
+          "id": "fork_s11_volta",
+          "kind": "back",
+          "label": "Voltou para alternativas",
+          "from": ["s06_comparacao", "s07_revisao_tecnica", "s08_cadastro"],
+          "to": { "node": "s05_alternativas" }
+        },
+        {
+          "id": "fork_s11_pulo_1",
+          "kind": "skip",
+          "label": "Seguiu direto para verificação",
+          "from": ["s01_recebido"],
+          "to": { "node": "s04_elegibilidade" }
+        },
+        {
+          "id": "fork_s11_pulo_2",
+          "kind": "skip",
+          "label": "Avançou para revisão técnica",
+          "from": ["s04_elegibilidade"],
+          "to": { "node": "s07_revisao_tecnica" }
+        },
+        {
+          "id": "fork_s11_pulo",
+          "kind": "skip",
+          "label": "Avançou direto ao cadastro",
+          "from": ["s05_alternativas"],
+          "to": { "node": "s08_cadastro" }
+        },
+        {
+          "id": "fork_s11_pulo_3",
+          "kind": "skip",
+          "label": "Concluiu após revisão",
+          "from": ["s07_revisao_tecnica", "s08_cadastro"],
+          "to": { "node": "s11_concluido" }
+        },
+        {
+          "id": "fork_s11_transferir",
+          "kind": "exit",
+          "label": "Transferido",
+          "from": "*",
+          "to": { "bin": "bin_transferido" },
+          "lane": "lane_transferido",
+          "reasons": [
+            { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" },
+            { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" }
+          ]
+        },
+        {
+          "id": "fork_s11_encerrar",
+          "kind": "exit",
+          "label": "Encerrado",
+          "from": "*",
+          "to": { "bin": "bin_encerrado_longo" },
+          "lane": "lane_encerrado",
+          "reasons": [
+            { "id": "sem_resposta", "label": "Sem resposta", "attribution": "customer" }
+          ]
+        },
+        {
+          "id": "fork_s11_falha",
+          "kind": "exit",
+          "label": "Falha do agente",
+          "from": "*",
+          "to": { "bin": "bin_falha" },
+          "lane": "lane_encerrado",
+          "reasons": [
+            { "id": "inventou_dado", "label": "Inventou dado", "attribution": "agent_gap" }
+          ]
+        }
+      ],
+      "prev_bins": {
+        "bin_concluido": { "version": "1.0.2", "pct": 29.2 },
+        "bin_revisao": { "version": "1.0.2", "pct": 18.8 },
+        "bin_transferido": { "version": "1.0.2", "pct": 22.9 },
+        "bin_encerrado_longo": { "version": "1.0.2", "pct": 14.6 },
+        "bin_falha": { "version": "1.0.2", "pct": 14.5 }
+      }
+    },
+    "linear-0": {
+      "schema": "ontology.graph/v1",
+      "specialist_id": "atendimento",
+      "ontology_semver": "1.1.0",
+      "graph_id": "linear-0",
+      "small_sample_min": 30,
+      "nodes": [
+        { "id": "recebido", "label": "Recebido" },
+        { "id": "opcoes", "label": "Opções" },
+        { "id": "concluido", "label": "Concluído" }
+      ],
+      "lanes": [],
+      "bins": [
+        { "id": "bin_concluido", "label": "Concluído", "kind": "won", "better": "more" },
+        { "id": "bin_revisao", "label": "Em revisão", "kind": "open", "better": "neutral" },
+        { "id": "bin_falha", "label": "Falha do agente", "kind": "gap", "better": "less" }
+      ],
+      "forks": [
+        {
+          "id": "fork_linear_concluir",
+          "kind": "finish",
+          "label": "Concluiu atendimento",
+          "from": ["concluido"],
+          "to": { "bin": "bin_concluido" }
+        },
+        {
+          "id": "fork_linear_volta",
+          "kind": "back",
+          "label": "Voltou para opções",
+          "from": ["concluido"],
+          "to": { "node": "opcoes" }
+        }
+      ]
+    }
+  }
+}

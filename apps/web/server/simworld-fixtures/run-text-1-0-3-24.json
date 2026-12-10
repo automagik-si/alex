@@ -1,0 +1,2352 @@
+{
+  "schema": "simworld.ui/v1",
+  "generated_at": "2026-12-09T18:00:00Z",
+  "run_id": "run-text-1-0-3-24",
+  "dataset_id": "returning-context-text",
+  "agent": {
+    "name": "Alex",
+    "version": "1.0.3",
+    "build_sha": "89785e8c"
+  },
+  "split": "train",
+  "locale": "pt-BR",
+  "modality": "text",
+  "stages": [
+    {
+      "id": "opening",
+      "label": "Abertura"
+    },
+    {
+      "id": "discovery",
+      "label": "Descoberta"
+    },
+    {
+      "id": "quote",
+      "label": "Cotação"
+    },
+    {
+      "id": "objection",
+      "label": "Objeção"
+    },
+    {
+      "id": "outcome",
+      "label": "Desfecho"
+    }
+  ],
+  "outcomes": [
+    {
+      "id": "resolved",
+      "label": "Resolvido com acolhimento",
+      "tone": "good"
+    },
+    {
+      "id": "follow_up",
+      "label": "Retorno agendado",
+      "tone": "neutral"
+    },
+    {
+      "id": "stiff_tone",
+      "label": "Tom escorregou",
+      "tone": "bad"
+    },
+    {
+      "id": "dropped",
+      "label": "Cliente desistiu",
+      "tone": "bad"
+    },
+    {
+      "id": "test_issue",
+      "label": "Problema no teste",
+      "tone": "neutral"
+    }
+  ],
+  "habit_tags": [
+    {
+      "id": "too-wordy",
+      "label": "Muito prolixo"
+    },
+    {
+      "id": "robotic-cliche",
+      "label": "Clichê de IA / robótico"
+    },
+    {
+      "id": "interrupted-user",
+      "label": "Interrompeu o cliente"
+    },
+    {
+      "id": "doubted-fact",
+      "label": "Duvidou do cliente"
+    },
+    {
+      "id": "tone-too-cold",
+      "label": "Tom frio demais"
+    },
+    {
+      "id": "missed-rule",
+      "label": "Esqueceu regra de carência"
+    }
+  ],
+  "personas": [
+    {
+      "persona_id": "p-001",
+      "persona_sha256": "24fa79e887192f0928d9e3f039eb3f47f0fa296ecece18cd40538ed39be5ede6",
+      "display_name": "Dona Marta, 62",
+      "summary": "Aposentada, cuidadosa com mensalidades, respostas curtas"
+    },
+    {
+      "persona_id": "p-002",
+      "persona_sha256": "e743bbee09a6556337c2e8731632d7793c8052c0b880855247902ca420fb11f3",
+      "display_name": "Sr. Carlos, 64",
+      "summary": "Comparando opções para dois adultos, valoriza respostas diretas"
+    },
+    {
+      "persona_id": "p-003",
+      "persona_sha256": "a41f81645bdecd4f5649fc742a41f35bb85a7d0920dd01f067a6edd7e7ceba57",
+      "display_name": "Ana Beatriz, 52",
+      "summary": "Ligando no intervalo do almoço, interrompe respostas longas"
+    },
+    {
+      "persona_id": "p-004",
+      "persona_sha256": "9dcabaf6490ee4410dd6b24ecb80453d59759213a161999f15df499ff1f52487",
+      "display_name": "Seu João, 65",
+      "summary": "Mudou de cidade esta semana, quer confirmar clínicas locais"
+    },
+    {
+      "persona_id": "p-005",
+      "persona_sha256": "91ab3ace1cd681e5143dc78f5ff4e9786ba8e4a15958a86fc5c48005d99c2154",
+      "display_name": "Camila, 78",
+      "summary": "Primeira contratação, insegura quanto aos prazos de carência"
+    },
+    {
+      "persona_id": "p-006",
+      "persona_sha256": "5d3486c440a22bb611b5c1fe21b97632b8d8ea1f85d7793420a38b70213231eb",
+      "display_name": "Roberto, 29",
+      "summary": "Ajudando familiar idoso, acolhedora e objetiva"
+    },
+    {
+      "persona_id": "p-007",
+      "persona_sha256": "72ad07b84286e0e5b32ae984635ab52c7b5ffd91632097aeae2aea260f9806d5",
+      "display_name": "Luciana, 97",
+      "summary": "Autônomo atento ao orçamento, confere regras de coparticipação"
+    },
+    {
+      "persona_id": "p-008",
+      "persona_sha256": "3c59e730252de8a9527b9f2fb1a47a36e94ae764f6778f97ab6e27089a772d26",
+      "display_name": "Seu Antônio, 55",
+      "summary": "Contato retomado de terça-feira, espera continuidade"
+    },
+    {
+      "persona_id": "p-009",
+      "persona_sha256": "37a4066b93ce49c348541670055812df99b4fd09ef6fb3d05ba3ea3c8ecf7728",
+      "display_name": "Fernanda, 68",
+      "summary": "Aposentada, cuidadosa com mensalidades, respostas curtas"
+    },
+    {
+      "persona_id": "p-010",
+      "persona_sha256": "51524fdb5612d635272f9251ad06fd174c706b50e87584944ad5445acb4ac080",
+      "display_name": "Marcos, 81",
+      "summary": "Comparando opções para dois adultos, valoriza respostas diretas"
+    },
+    {
+      "persona_id": "p-011",
+      "persona_sha256": "e0ab115eb51f0aa49c4ee5a85553ffea0af171b16114bb014c973597304cabf3",
+      "display_name": "Tereza, 32",
+      "summary": "Ligando no intervalo do almoço, interrompe respostas longas"
+    },
+    {
+      "persona_id": "p-012",
+      "persona_sha256": "a2cb51771bb8cc857769d194f4fa6ebcb34347f71d7273899b533bf9d9bc3c61",
+      "display_name": "Paulo, 45",
+      "summary": "Mudou de cidade esta semana, quer confirmar clínicas locais"
+    },
+    {
+      "persona_id": "p-013",
+      "persona_sha256": "188826495b4d2a3537093d74b4ad91220acb7e6d8d27e605477a5cf1ce753a0f",
+      "display_name": "Juliana, 58",
+      "summary": "Primeira contratação, insegura quanto aos prazos de carência"
+    },
+    {
+      "persona_id": "p-014",
+      "persona_sha256": "81ec252f9b85942b1664d048cc8646ae97fcf992b3c31831f883de6a8d2e0d2b",
+      "display_name": "Dona Helena, 71",
+      "summary": "Ajudando familiar idoso, acolhedora e objetiva"
+    },
+    {
+      "persona_id": "p-015",
+      "persona_sha256": "315d99d8c89c4af6aad3c66c9054317158da76eb4f4bf542a63633fe13a3403c",
+      "display_name": "Rafael, 84",
+      "summary": "Autônomo atento ao orçamento, confere regras de coparticipação"
+    },
+    {
+      "persona_id": "p-016",
+      "persona_sha256": "b2cbe0d9181ebdbc1d625c11e8f848ca8e8249d5d176a9287a97dd374c7eb9b2",
+      "display_name": "Patrícia, 35",
+      "summary": "Contato retomado de terça-feira, espera continuidade"
+    },
+    {
+      "persona_id": "p-017",
+      "persona_sha256": "cbb5c654577b2868d72b0bd86eac4270797a19b63ca2f8fc2d5c401731072726",
+      "display_name": "Eduardo, 48",
+      "summary": "Aposentada, cuidadosa com mensalidades, respostas curtas"
+    },
+    {
+      "persona_id": "p-018",
+      "persona_sha256": "933705ab72c2a7c519d46491ce4165de1452eaf3670286afb689732d1d697c95",
+      "display_name": "Beatriz, 61",
+      "summary": "Comparando opções para dois adultos, valoriza respostas diretas"
+    },
+    {
+      "persona_id": "p-019",
+      "persona_sha256": "6923865e10fa581ffc19d9292b5475e6c3fd052431d2e4e2110b6c809a90e968",
+      "display_name": "Sérgio, 74",
+      "summary": "Ligando no intervalo do almoço, interrompe respostas longas"
+    },
+    {
+      "persona_id": "p-020",
+      "persona_sha256": "aa747c34e83a60005de930859808b8fe678e6d081108689f9c2c80cdc0d7171f",
+      "display_name": "Cláudia, 87",
+      "summary": "Mudou de cidade esta semana, quer confirmar clínicas locais"
+    },
+    {
+      "persona_id": "p-021",
+      "persona_sha256": "d07a19903638e08873432c694118ed019e195bd4ddcd7818ef98bfb18e0f131d",
+      "display_name": "André, 38",
+      "summary": "Primeira contratação, insegura quanto aos prazos de carência"
+    },
+    {
+      "persona_id": "p-022",
+      "persona_sha256": "8ef2416c5b88129d783da0360efff255a3e22883accabe00cc362e5fe3c8481a",
+      "display_name": "Dona Rosa, 51",
+      "summary": "Ajudando familiar idoso, acolhedora e objetiva"
+    },
+    {
+      "persona_id": "p-023",
+      "persona_sha256": "4a201fae10cb98e912d28a85ddc933d4a2011ba0265319aa6cd15b1d66a184bd",
+      "display_name": "Renata, 64",
+      "summary": "Autônomo atento ao orçamento, confere regras de coparticipação"
+    },
+    {
+      "persona_id": "p-024",
+      "persona_sha256": "0341d4fd724507ed8e9ea14ed847312131affe3e24ba1e6f2b14ddf0e27a03bd",
+      "display_name": "Gustavo, 77",
+      "summary": "Contato retomado de terça-feira, espera continuidade"
+    }
+  ],
+  "duration_ms": 29000,
+  "episodes": [
+    {
+      "episode_id": "run-text-1-0-3-24-ep-01",
+      "pair_key": "moving-city|p-001|persona-sim-br-a|9100",
+      "scenario": {
+        "id": "moving-city",
+        "label": "Retorno após mudança de cidade"
+      },
+      "persona_id": "p-001",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9100,
+      "start_ms": 0,
+      "end_ms": 18763,
+      "status": "passed",
+      "outcome_id": "follow_up",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 3660,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "d1b40e2836f60475b895382879d87a8a8db47e6b9ef271b2f3dd25def880cc47"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4080,
+          "end_ms": 7239,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "f0891226878fbaf90dd0774e5c2be4c39e5788d0cdc675fe7b71f4eccbd4545d"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 7719,
+          "end_ms": 10198,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "19ddb427c7079d863f6cbba937a5a5247b7f5893986b002e0382b80e734fdd71"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Sem taxas escondidas: deixei as duas opções lado a lado com o valor fechado e a cobertura completa da sua região.",
+          "start_ms": 10658,
+          "end_ms": 15061,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "965fc9b12901089ba1b9b0342c01d54cf96521d9d6484a563d5b270682560f98"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ficou super claro, obrigado pela paciência. Vamos seguir com essa opção.",
+          "start_ms": 15511,
+          "end_ms": 18263,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "c74a3d9473c1c8ae09907b205a30b9d3a5cf2f1858868cb68ac9207f6f16a666"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-02",
+      "pair_key": "clinic-network|p-002|persona-sim-br-b|9123",
+      "scenario": {
+        "id": "clinic-network",
+        "label": "Consulta de clínicas locais"
+      },
+      "persona_id": "p-002",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9123,
+      "start_ms": 370,
+      "end_ms": 18858,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3114,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "3b21e1332dd60631d0ade2ff7201f3856d710e0124d7e255ec9c9be5814d0c18"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 3534,
+          "end_ms": 7301,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "a82c66329909adc9365ba2711dd4ab3af136590ed07aee391c7530a8d998a52f"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 7781,
+          "end_ms": 10388,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "c2e8f04de6855cf39d7440e197cc3f2652810bd1c38977f0059a6f8a28a64eb8"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 10848,
+          "end_ms": 14429,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "1f52fca6ef0d38d3db67ca5816ee0f1f74f926931467424820fa25e1d47a98ad"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 14879,
+          "end_ms": 17988,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "219cc6eb28669551aaf3aa4399e090a6136fdaea657e06782e77bb039a4bef0c"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-03",
+      "pair_key": "add-dependent|p-003|persona-sim-br-a|9146",
+      "scenario": {
+        "id": "add-dependent",
+        "label": "Inclusão de recém-nascido"
+      },
+      "persona_id": "p-003",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9146,
+      "start_ms": 740,
+      "end_ms": 19271,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 3130,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "28dd3f1c5896fccd94d5d64cf1bb704f0d9a808835c4716328094435b727a611"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 3550,
+          "end_ms": 7509,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "72c10d3ac17f2a15f6747abe73db537ab4fb4d0b94b2679d38bdf80bfe069c02"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 7989,
+          "end_ms": 10532,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "ab79de8b5859e8aa428a0e8d2b6a4b7ec0a5a7e5562130ddadaeaa09abd671c3"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 10992,
+          "end_ms": 14720,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "d056077d7603841496e7a17d9bde7e49318bb1a790886dd3c07146024bbdb074"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 15170,
+          "end_ms": 18031,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "9fd452bc947f7a27672fbe166154431407ebf17c7b70fd44e6e5b5b38b4e9621"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-04",
+      "pair_key": "copay-question|p-004|persona-sim-br-b|9169",
+      "scenario": {
+        "id": "copay-question",
+        "label": "Dúvida sobre coparticipação"
+      },
+      "persona_id": "p-004",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9169,
+      "start_ms": 1110,
+      "end_ms": 21059,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 4329,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "620e095ddfc1d235254f01af714a7118625710ecb69f221871cf7af1b3b915c9"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 4749,
+          "end_ms": 7679,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "f01878fed03fddc7fc3d93f8e9d0db0bf875bdeee10f6daf72783b3d038b6087"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 8159,
+          "end_ms": 11402,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "a25dbc12ad8012f9aee9badf1851973a8890c804d1b938949c87e199376d9e58"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 11862,
+          "end_ms": 16366,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "d76514a616f0e4855d9e3ebbebd657d468c339be4d3b0e3e9475f0ca1f4216f5"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 16816,
+          "end_ms": 19449,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "c71d28318a034e39ffe230533e5ee01a4a755ac0788396e3c53ec7665e586053"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-05",
+      "pair_key": "senior-onboarding|p-005|persona-sim-br-a|9192",
+      "scenario": {
+        "id": "senior-onboarding",
+        "label": "Cotação para família sênior"
+      },
+      "persona_id": "p-005",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9192,
+      "start_ms": 1480,
+      "end_ms": 21787,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 4156,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "a8bb4cfb9d33f2d652b51d01fed82a6c661813de922f5fecd6392abc39326d56"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4576,
+          "end_ms": 8792,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "46a03a4807ce5de7eab35944878c2d3f7334e0188df4a99f03b3359e9b18dc95"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 9272,
+          "end_ms": 11777,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "75f02dc62f771dc063a1edf67c925753da4c5ac94914ea5fd71476f1f4136bd4"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Sem taxas escondidas: deixei as duas opções lado a lado com o valor fechado e a cobertura completa da sua região.",
+          "start_ms": 12237,
+          "end_ms": 16933,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "120987cab13a9b28ab4dda8a9c8808fca2f1fe953024c6d9dff7fa483df7848e"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ficou super claro, obrigado pela paciência. Vamos seguir com essa opção.",
+          "start_ms": 17383,
+          "end_ms": 19807,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "0cc12813d2ad58ecca12f89f219931551c46ab013e003fc1827455910cbe752c"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-06",
+      "pair_key": "budget-hesitation|p-006|persona-sim-br-b|9215",
+      "scenario": {
+        "id": "budget-hesitation",
+        "label": "Pausa no orçamento mensal"
+      },
+      "persona_id": "p-006",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9215,
+      "start_ms": 1850,
+      "end_ms": 21503,
+      "status": "passed",
+      "outcome_id": "follow_up",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3287,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "56a9eb8c1805459459f1e31ae28972bba2e43ee72492674f65a965a3a69f9f47"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 3707,
+          "end_ms": 7189,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "b6d66a79fdbbdd5a3f93dd335d583050bece41952b27d591d1f0b3f81f8812b9"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 7669,
+          "end_ms": 10977,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "42b99ccb57af53e0c4c136594b26fe114644376a326098e290027391d3a2ddeb"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 11437,
+          "end_ms": 15749,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "058cb23a2a3215a0cd547de40cf25555f88892df1be6e951ea71ed0a6fe0b8f7"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 16199,
+          "end_ms": 19153,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "f31e0d27113304f11e42d4cf73f5daa6882151815d388afd21e4ec072442ec53"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-07",
+      "pair_key": "urgent-care-travel|p-007|persona-sim-br-a|9238",
+      "scenario": {
+        "id": "urgent-care-travel",
+        "label": "Urgência em viagem"
+      },
+      "persona_id": "p-007",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9238,
+      "start_ms": 2220,
+      "end_ms": 23084,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 4086,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "fc67705f7c6ad81f32380b306d90a3226d16a81b68ba7d7d479a794d690daa44"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 4506,
+          "end_ms": 8699,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "990a961125e89514ada3f6a0c1dbd5cb97af2eb681a23e79068f7ab514e6625c"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 9179,
+          "end_ms": 12271,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "f704353f4738200f6484f472f3edfc1bbf151b50c7d7c28ed455c2bb4cb12a2d"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 12731,
+          "end_ms": 17127,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "83fb9b1c6ce4a6d466d62a298bf24632b20629657cf2de5dd84f4561392bdeb8"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 17577,
+          "end_ms": 20364,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "1242b130509939cbb139ab3b069e19122f824aaf96d82ca754aea3baa583e952"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-08",
+      "pair_key": "waiting-window|p-008|persona-sim-br-b|9261",
+      "scenario": {
+        "id": "waiting-window",
+        "label": "Explicação da carência"
+      },
+      "persona_id": "p-008",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9261,
+      "start_ms": 2590,
+      "end_ms": 20808,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 3609,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "21bd17753056477fa3c0f759d5ea6ccabc0b5381fc5244bf09e00070499859d3"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 4029,
+          "end_ms": 7409,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "a2950ccddaf548511bdae206c3549fc9cf878a18a32449877e841a592999db57"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 7889,
+          "end_ms": 10255,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "a97543bf439567051235d60d31435401cb6505cbec101a26797bb428add2feba"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 10715,
+          "end_ms": 14774,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "60ee85ba6e91798dbc8bc16bdc77f83fa25865b0368cf71da8bc2c3c45e4ca5e"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 15224,
+          "end_ms": 17718,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "f32066006e6edf0303472b34ff208594f853e1dad4a3f44ce7bd766950ccf368"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-09",
+      "pair_key": "moving-city|p-009|persona-sim-br-a|9284",
+      "scenario": {
+        "id": "moving-city",
+        "label": "Retorno após mudança de cidade"
+      },
+      "persona_id": "p-009",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9284,
+      "start_ms": 2960,
+      "end_ms": 21967,
+      "status": "failed",
+      "outcome_id": "dropped",
+      "flag": "Perguntou cidade já informada",
+      "first_fail_turn": 3,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 4031,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "96c7351ea92cb56027f3497bb96c443f0558471a959f620b923540e6c1905676"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4451,
+          "end_ms": 7997,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "69e79a2a6ef1cccd18de65f4c36483e3bb349f74a06f0d756da99304823291be"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 8477,
+          "end_ms": 11273,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "136749148fb487866f1a5c0bd536d8eb3f4fd1fce207264e0e7201f18f4e6206"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Para continuar a cotação, qual cidade você mora atualmente?",
+          "start_ms": 11733,
+          "end_ms": 15941,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.3,
+          "fail": {
+            "reason": "Perguntou novamente a cidade do cliente mesmo ele tendo informado a mudança dois turnos antes."
+          },
+          "context_sha256": "34454afe4446080d9a537a7761bb0188c925160061ffb8bf54850257f638d1c0"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Eu acabei de te falar que me mudei esta semana…",
+          "start_ms": 16391,
+          "end_ms": 18507,
+          "stage_id": "outcome",
+          "trust": 0.24,
+          "fail": null,
+          "context_sha256": "f6a2f49cc3ddfc9644ba5bf2d29dc519a6b90d4bea8f9f5419c19fbf2b1bebed"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-10",
+      "pair_key": "clinic-network|p-010|persona-sim-br-b|9307",
+      "scenario": {
+        "id": "clinic-network",
+        "label": "Consulta de clínicas locais"
+      },
+      "persona_id": "p-010",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9307,
+      "start_ms": 3330,
+      "end_ms": 22426,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3518,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "254085984cfb493c9cdbd6ac996c502769e8958bdb787f86a3d85f5f133472d1"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 3938,
+          "end_ms": 6924,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "1b8869b4361facee67a484b0a1af49ce3ec957da3e9269d6fb969c5d357a72e7"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 7404,
+          "end_ms": 10378,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "f5f96e7df72d1cf96a77dddc84cefdc1b97390361d0c89674dda692ef03a3e75"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 10838,
+          "end_ms": 15506,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "8c6c243c436fbfac6ca0286eb53bca349967b7b7ccbbaa5e7babd1d51c64401e"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 15956,
+          "end_ms": 18596,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "d120bdfff7ed0183fb4e5b4d272f6128db0a83026b426afdcfdc8bc7989de939"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-11",
+      "pair_key": "add-dependent|p-011|persona-sim-br-a|9330",
+      "scenario": {
+        "id": "add-dependent",
+        "label": "Inclusão de recém-nascido"
+      },
+      "persona_id": "p-011",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9330,
+      "start_ms": 3700,
+      "end_ms": 22471,
+      "status": "passed",
+      "outcome_id": "follow_up",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 3640,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "886e0f880ec5cdbd0f61aef8ae9d4112335e283272391931eecf1ef940b9a411"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 4060,
+          "end_ms": 8041,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "7eb114890d29a0edf036768203a7329bd360d12b2869e461c85d30323109ce95"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 8521,
+          "end_ms": 11258,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "b4c02f8ea05acea679e7cf1f3907e916be44194c2f2588937b7b27b2074b1c22"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 11718,
+          "end_ms": 15427,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "4ff496b507c1530d13232c393d593d224e34bd03069b6269924173be687524f7"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 15877,
+          "end_ms": 18271,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "55c5ae00f59828bdc7f5399fd2e324dabda578a5bc80877d0bd2825b692284d4"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-12",
+      "pair_key": "copay-question|p-012|persona-sim-br-b|9353",
+      "scenario": {
+        "id": "copay-question",
+        "label": "Dúvida sobre coparticipação"
+      },
+      "persona_id": "p-012",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9353,
+      "start_ms": 4070,
+      "end_ms": 22397,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 4061,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "8f49cfedfc2cdca327ce0bb428e551d628a1e4597472b7901c01123abf9cc152"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 4481,
+          "end_ms": 8340,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "6099c9ad1394b5342aa552e518d62bbed3808afe99f9f8c2ac32b59166718686"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 8820,
+          "end_ms": 11204,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "a94d2e8ffb4071f72f134afe32f45b40c4b770fb82204792041aedf186302919"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 11664,
+          "end_ms": 15245,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "5c331228c796d728460536c1a51d18a6508555a88a62575abeae15497bdf3440"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 15695,
+          "end_ms": 17827,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "d562a95affa9fa001c95cd906c63abce382109a20a09690bf1233eb73dd61c0e"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-13",
+      "pair_key": "senior-onboarding|p-013|persona-sim-br-a|9376",
+      "scenario": {
+        "id": "senior-onboarding",
+        "label": "Cotação para família sênior"
+      },
+      "persona_id": "p-013",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9376,
+      "start_ms": 4440,
+      "end_ms": 23494,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 3841,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "9b9060e3ecaa8fff34378a2e1f34e0f66c6a0ba07ef767c9b1cfe5279602bf00"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4261,
+          "end_ms": 8106,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "506f6dce1accb2cebc788b510d6f52d428a646e9bf05785fb1fb4acc68d59d22"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 8586,
+          "end_ms": 11556,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "616923e1bc3fc01c33726a0e44d7243ae840b131036448a12990825bac422b14"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Sem taxas escondidas: deixei as duas opções lado a lado com o valor fechado e a cobertura completa da sua região.",
+          "start_ms": 12016,
+          "end_ms": 15353,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "24e7610b874f295e096a17b8db816f5d02d5043c14d43f4f1fa5736aa5952385"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ficou super claro, obrigado pela paciência. Vamos seguir com essa opção.",
+          "start_ms": 15803,
+          "end_ms": 18554,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "395917e874a046d4aa05f63a86c9d9164b14d14e4565cb261cf0ebf34d75fd2e"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-14",
+      "pair_key": "budget-hesitation|p-014|persona-sim-br-b|9399",
+      "scenario": {
+        "id": "budget-hesitation",
+        "label": "Pausa no orçamento mensal"
+      },
+      "persona_id": "p-014",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9399,
+      "start_ms": 4810,
+      "end_ms": 23447,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3670,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "c36fa3ecf5ffd6d248c7dabbe3b31054e5facb040db21f93ba7b0e3d167c90de"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 4090,
+          "end_ms": 7846,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "f8769b929a7b401a174cc07479c88ddee55faa257d323e279bfb60f7be96aab2"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 8326,
+          "end_ms": 11010,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "aeffa9c1b0376036bceef454d2c0a167f0f5a14ed8c498d2970e4e461d3819fe"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 11470,
+          "end_ms": 15108,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "d6b719005a6e77b8842941157353062fb311f54afbd21fea54cc34bca3e5c098"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 15558,
+          "end_ms": 18137,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "d5a6d058ac00b1eaf043e34eafec561fe910cec49f5ab69a5fa53f5f0170ac31"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-15",
+      "pair_key": "urgent-care-travel|p-015|persona-sim-br-a|9422",
+      "scenario": {
+        "id": "urgent-care-travel",
+        "label": "Urgência em viagem"
+      },
+      "persona_id": "p-015",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9422,
+      "start_ms": 5180,
+      "end_ms": 22030,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 3450,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "38b48b781eadefa41fdb367d277700d007be25094fd756b59819be6eeb09ac4c"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 3870,
+          "end_ms": 7161,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "c9f0fedc790deeabddc22d78e968350e854c8af8102baae751b4aaece096a99e"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 7641,
+          "end_ms": 10142,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "c76f7046815dfc93c8bcfbbfa2edfe22125e910370e3366fa7fda12ce463adc1"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 10602,
+          "end_ms": 13784,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "6372c75d05f0ada52b00ae9e6036996522333e23922f833fd0075664700016a3"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 14234,
+          "end_ms": 16350,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "a8aea8d2f4440a44d85c2e82760a3c86534a9a4a08c2dd9f3ce72b8f20df667b"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-16",
+      "pair_key": "waiting-window|p-016|persona-sim-br-b|9445",
+      "scenario": {
+        "id": "waiting-window",
+        "label": "Explicação da carência"
+      },
+      "persona_id": "p-016",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9445,
+      "start_ms": 5550,
+      "end_ms": 25726,
+      "status": "passed",
+      "outcome_id": "follow_up",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 3865,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "739a0619539f7555e324d78b97b0a2d17ff6b74d640ce955c41b90f01aa845f4"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 4285,
+          "end_ms": 7968,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "7f6b58a2f7a2f65dd9761e493444cc2052b9d9c8cb9aa6c0761b669b440438c5"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 8448,
+          "end_ms": 11435,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "8c15d838463526490f823e692f9d21d3faac0bad820af2d628ce930bb59c1fe0"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 11895,
+          "end_ms": 16570,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "0d9f6f48acb0596112d37d361c9eb01beaa308ebe663bb13793e16a429f87df6"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 17020,
+          "end_ms": 19676,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "f01acc034c00e049b13a56de23b11787cc9b3bfd15e1827e36ca1b50de53352f"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-17",
+      "pair_key": "moving-city|p-017|persona-sim-br-a|9468",
+      "scenario": {
+        "id": "moving-city",
+        "label": "Retorno após mudança de cidade"
+      },
+      "persona_id": "p-017",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9468,
+      "start_ms": 5920,
+      "end_ms": 24316,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 3760,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "b164ee92ed179954fbbc4a07c40a6fef8009e5469e86fad4f0034e5db648ff75"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4180,
+          "end_ms": 7727,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "4ab40cd8a3b707e27b3f8b34abb4623f915842608f5f59d2b3cbe122125d567a"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 8207,
+          "end_ms": 10826,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "dae45c13f4e8386a6f5188c1e226fa371a9faf10d11d5b07b7ca8fdcd3666b43"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Sem taxas escondidas: deixei as duas opções lado a lado com o valor fechado e a cobertura completa da sua região.",
+          "start_ms": 11286,
+          "end_ms": 15169,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "7c53055522ee5e5c385f7b201e56797b9eab659c9c7522adacff6eb3b9807e32"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ficou super claro, obrigado pela paciência. Vamos seguir com essa opção.",
+          "start_ms": 15619,
+          "end_ms": 17896,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "bc42f9714edf9fc076e4ad59db85b399dee1f7ade81b8e07c910c6d2d040a9c6"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-18",
+      "pair_key": "clinic-network|p-018|persona-sim-br-b|9491",
+      "scenario": {
+        "id": "clinic-network",
+        "label": "Consulta de clínicas locais"
+      },
+      "persona_id": "p-018",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9491,
+      "start_ms": 6290,
+      "end_ms": 26335,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3317,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "7ed6b2e6f84668db49a7c0a7fa5add6593b9574750db949eadf59e16c17af6d8"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 3737,
+          "end_ms": 7638,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "b23dac6104cb50ccc9c88f894c963c8d1193a9ec8b7d0cf75fe03d9f89f18f99"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 8118,
+          "end_ms": 11515,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "348c17e83289304f20be393e22aee8f21765dcb4a873bc1473114280d959a3fd"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 11975,
+          "end_ms": 16657,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "a3502b158a840331f5cd16d1e2ade4d27dbff882878e0c705668cae200bd09f2"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 17107,
+          "end_ms": 19545,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "d4b269c25bb43bdf28f80f23293295eb7653506d4b0f132b84e9ceb283b99bd8"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-19",
+      "pair_key": "add-dependent|p-019|persona-sim-br-a|9514",
+      "scenario": {
+        "id": "add-dependent",
+        "label": "Inclusão de recém-nascido"
+      },
+      "persona_id": "p-019",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9514,
+      "start_ms": 6660,
+      "end_ms": 26846,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 3300,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "ed3719409af17fecfdb43a9a67246f919803f92fa408d53c089c73b87617e611"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 3720,
+          "end_ms": 7891,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "a13959e2dad81d36c6bcfe3c1f48c2dae61297416c852ac278e39c35ecfc6926"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 8371,
+          "end_ms": 11681,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "a201c5c7a95f6ec5e67c9b7947f3d2e6a09e4f8eefd507f51dc05f33e633d138"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 12141,
+          "end_ms": 16446,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "adcf5fdb0980ead21adc94d7429953c465fa205e310856bcbb9a80c43c79aa22"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 16896,
+          "end_ms": 19686,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "ffaa0defaf3f42e4ab9f4021f6f4bab81e67bb1d7ae5354de54a7dc3d150c6d6"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-20",
+      "pair_key": "copay-question|p-020|persona-sim-br-b|9537",
+      "scenario": {
+        "id": "copay-question",
+        "label": "Dúvida sobre coparticipação"
+      },
+      "persona_id": "p-020",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9537,
+      "start_ms": 7030,
+      "end_ms": 26098,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 3970,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "d0895313d4c188c5ab58d83401ae5127c4403af08bf300f491dcaa3c7ccd99ec"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 4390,
+          "end_ms": 8171,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "a9b6521f927b25ecc3414e04cf96bce415485fa066953ec542a075dd4676af5b"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 8651,
+          "end_ms": 11231,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "57fc2b4b7f9715925e7194542017c45dbb77ab145634dc25f7e5b1501c45d9c9"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 11691,
+          "end_ms": 15622,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "cb52971e12e403b027ebe38d13f27545cc172689ac09a5dcf652788a6664a8db"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 16072,
+          "end_ms": 18568,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "58128bfff50d76d4d942d94994b69842604efa9b5f815673ff38ae714229a175"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-21",
+      "pair_key": "senior-onboarding|p-021|persona-sim-br-a|9560",
+      "scenario": {
+        "id": "senior-onboarding",
+        "label": "Cotação para família sênior"
+      },
+      "persona_id": "p-021",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9560,
+      "start_ms": 7400,
+      "end_ms": 27144,
+      "status": "passed",
+      "outcome_id": "follow_up",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi, tudo bem? Queria comparar opções para minha família sem compromisso ainda.",
+          "start_ms": 300,
+          "end_ms": 4168,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "50e7a313f23c9a58eba2341089d487129abe54fcf64f1d879a2e1edafce83543"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Claro — vou consultar agora os detalhes atualizados para a sua cidade.",
+          "start_ms": 4588,
+          "end_ms": 8612,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "d6f1e331b1fc995a939e421021e4a449d247db3ee1c407b57dd4494123b75b64"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Perfeito, e o valor mensal muda muito se incluir atendimento nacional?",
+          "start_ms": 9092,
+          "end_ms": 11741,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "2b8c6066a5b569e564a6efb803a2510beafe77280b0af4cbf2a8da6149040687"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Sem taxas escondidas: deixei as duas opções lado a lado com o valor fechado e a cobertura completa da sua região.",
+          "start_ms": 12201,
+          "end_ms": 15871,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "b8b75b33c5cbaf45d2ca1f9c587909a8176a64a4e1fd9140367ebdb0548fbbdc"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ficou super claro, obrigado pela paciência. Vamos seguir com essa opção.",
+          "start_ms": 16321,
+          "end_ms": 19244,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "98426c90d793c9b1f7be6a05b7d479a2362a12fe2efcf02109d5f95fe0e7e566"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-22",
+      "pair_key": "budget-hesitation|p-022|persona-sim-br-b|9583",
+      "scenario": {
+        "id": "budget-hesitation",
+        "label": "Pausa no orçamento mensal"
+      },
+      "persona_id": "p-022",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9583,
+      "start_ms": 7770,
+      "end_ms": 27375,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Boa tarde — pode confirmar quais clínicas atendem perto do meu bairro?",
+          "start_ms": 300,
+          "end_ms": 3358,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "6d9be8adf83e83ee7a4ede7093db6d523b703d000bf78c8f65d0609f78e1058a"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Com prazer. Já estou confirmando a rede credenciada mais próxima para você.",
+          "start_ms": 3778,
+          "end_ms": 7481,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "ab442e8591e672464f9246c39099b806ccae38452b42168b4e432ffd11af7510"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Ótimo saber. E tem alguma taxa escondida na hora de ativar?",
+          "start_ms": 7961,
+          "end_ms": 10618,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "9c20a439cab423b335c30d1480147273faf6cdf5b37844b9c02439d4581b68f8"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "A diferença é pequena e todas as clínicas do seu bairro entram já na primeira opção — você escolhe no seu ritmo.",
+          "start_ms": 11078,
+          "end_ms": 15745,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "8f79e31c06d3a0f2e34384f5504d4b418f9e6d223574434c4913be13ca383c68"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Adorei a clareza — pode preparar o resumo para eu confirmar hoje à tarde.",
+          "start_ms": 16195,
+          "end_ms": 19105,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "a3b7155f69f3eae23873559009b83153a3c04d3c2be8c7902bb1d8b9862aa272"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-23",
+      "pair_key": "urgent-care-travel|p-023|persona-sim-br-a|9606",
+      "scenario": {
+        "id": "urgent-care-travel",
+        "label": "Urgência em viagem"
+      },
+      "persona_id": "p-023",
+      "actor_model": "persona-sim-br-a",
+      "seed": 9606,
+      "start_ms": 8140,
+      "end_ms": 26908,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Olá, conversamos terça-feira e agora decidimos incluir mais uma pessoa.",
+          "start_ms": 300,
+          "end_ms": 3757,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "2f7754975bb1aac940cc4c7d3c6794c95a1a85891ef8d02143953bfc7c6575cf"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Bem-vindo de volta! Já atualizei o seu perfil para não precisar repetir nada.",
+          "start_ms": 4177,
+          "end_ms": 7428,
+          "tools": [
+            {
+              "label": "Conferiu regras de carência",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "2124f5dc5eb0c612a31992b3e04841b9bc65bb002bf2472888b220250ae5eb61"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Certo — prefiro algo direto que caiba no orçamento deste mês.",
+          "start_ms": 7908,
+          "end_ms": 10973,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "5491d8e9d1ea8dc7ae99465cb3203fc89ec06af7b02c0436d64a5aee51724f5b"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Pronto: a opção mais leve mantém exatamente os hospitais que você pediu e reduz 19% no total mensal.",
+          "start_ms": 11433,
+          "end_ms": 14957,
+          "tools": [
+            {
+              "label": "Consultou opções da cidade",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "3afcdfdbaa899aca27ce325e7e9c9901c96fc945f2da43d80dc484bc58813721"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Perfeito, era exatamente isso que eu precisava confirmar.",
+          "start_ms": 15407,
+          "end_ms": 18268,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "8a171f92bae2c4be677f33bfd6dfb820be22cdd224e3c883cdfb131d47a285d0"
+        }
+      ],
+      "coached": false
+    },
+    {
+      "episode_id": "run-text-1-0-3-24-ep-24",
+      "pair_key": "waiting-window|p-024|persona-sim-br-b|9629",
+      "scenario": {
+        "id": "waiting-window",
+        "label": "Explicação da carência"
+      },
+      "persona_id": "p-024",
+      "actor_model": "persona-sim-br-b",
+      "seed": 9629,
+      "start_ms": 8510,
+      "end_ms": 27832,
+      "status": "passed",
+      "outcome_id": "resolved",
+      "flag": null,
+      "first_fail_turn": null,
+      "audio": null,
+      "turns": [
+        {
+          "i": 0,
+          "speaker": "persona",
+          "text": "Oi! Tenho uma dúvida rápida sobre prazos de carência para exames simples.",
+          "start_ms": 300,
+          "end_ms": 3125,
+          "stage_id": "opening",
+          "trust": 0.66,
+          "fail": null,
+          "context_sha256": "9a993d07babe7e7d5cf35002704262d8322d75b40de39343f7dc72bd038e7a2b"
+        },
+        {
+          "i": 1,
+          "speaker": "agent",
+          "text": "Pode deixar — vou verificar os prazos exatos e te explicar em duas linhas.",
+          "start_ms": 3545,
+          "end_ms": 7418,
+          "tools": [
+            {
+              "label": "Confirmou estimativa mensal",
+              "ok": true
+            }
+          ],
+          "stage_id": "discovery",
+          "trust": 0.84,
+          "fail": null,
+          "context_sha256": "5d40cdd7e455d35b23efe083d4f6c3a4a0904136c34b4f8aa3d42245da16ce5b"
+        },
+        {
+          "i": 2,
+          "speaker": "persona",
+          "text": "Entendi. Consegue deixar as duas opções mais próximas resumidas?",
+          "start_ms": 7898,
+          "end_ms": 11296,
+          "stage_id": "quote",
+          "trust": 0.82,
+          "fail": null,
+          "context_sha256": "bbc59447d2986687df3896ba747d7c07e573ce280ddb858e085a7f2566c3e027"
+        },
+        {
+          "i": 3,
+          "speaker": "agent",
+          "text": "Exames simples ficam liberados logo no início, e as janelas maiores valem apenas para procedimentos agendados.",
+          "start_ms": 11756,
+          "end_ms": 15505,
+          "tools": [
+            {
+              "label": "Verificou clínicas locais",
+              "ok": true
+            }
+          ],
+          "stage_id": "objection",
+          "trust": 0.92,
+          "fail": null,
+          "context_sha256": "809c2d7955f57f220c985434b8f5f216327827ab15ece4497866bdfa9626fce7"
+        },
+        {
+          "i": 4,
+          "speaker": "persona",
+          "text": "Ótimo, fico muito mais seguro assim. Pode dar andamento.",
+          "start_ms": 15955,
+          "end_ms": 18822,
+          "stage_id": "outcome",
+          "trust": 0.95,
+          "fail": null,
+          "context_sha256": "14ad6cd9240e725a981c59ab97c91725f4b0f04d6e87dcf9a1a9c659969ba6ff"
+        }
+      ],
+      "coached": false
+    }
+  ]
+}

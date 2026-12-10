@@ -1,0 +1,1457 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { JsonPatch, Spec } from '@json-render/core';
+import type { WizardOutcome } from '../components/ConnectWizard';
+import { formatExtractSpokenStatus, formatExtractSummaryHeadline } from '../components/ExtractProgressCard';
+import type { MarkId } from '../components/Mark';
+import { planPluginsForSelection, planSealPlugins, planSshBootstrapPlugins, type PluginPlan } from '../data/plugins';
+import { getPurpose, isWired, PURPOSE_IDS, type PurposeId } from '../data/purposes';
+import { asSourceId, connectOpener, listPhrase, originName, SOURCES, type SourceId } from '../data/sources';
+import type { AlexActions } from '../jsonRender/registry';
+import {
+  chipTakenPatches,
+  connectChipPatches,
+  connectFoldPatches,
+  connectSettlePatches,
+  connectWizardPatches,
+  discoveredSelectPatches,
+  discoveredSettlePatches,
+  exploreCollapsePatches,
+  exploreDonePatches,
+  exploreErrorPatches,
+  explorePathsPatches,
+  exploreStepsPatch,
+  exploreTaskPatches,
+  extractProgressPatches,
+  extractSummaryPatches,
+  extractTaskPatches,
+  originChosenPatches,
+  originFoldPatches,
+  originPickerPatches,
+  purposeChoicesPatches,
+  receiptOpenPatches,
+  sshStartFoldPatches,
+  sshStartPatches,
+  stepThreePatches,
+  toolCallCollapsePatches,
+  toolCallDonePatches,
+  toolCallErrorPatches,
+  toolCallStartPatches,
+  toolRowPatch,
+  vaultSealBusyPatches,
+  vaultSealDonePatches,
+  vaultSealErrorPatches,
+  vaultSealFoldPatches,
+  vaultSealPatches,
+} from '../jsonRender/specs';
+import { createSpecChannel, toJsonl, type SpecChannel } from '../jsonRender/stream';
+import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
+import { subscribeExtractEvents, type ExtractProgressEvent, type ExtractSummaryEvent } from '../lib/extract';
+import { CANCELLED, createRunner, reduceMotion, type Run } from '../lib/motion';
+import { DEFAULT_MODEL, fetchEnergyNote, isModelId, RuntimeError, streamChat, type ChatMessage, type ModelId, type RuntimeStatus } from '../lib/runtime';
+import {
+  clearCachedSession,
+  fetchServerSession,
+  newClientSessionId,
+  normalizeRestoredTurns,
+  readCachedSession,
+  resetServerSession,
+  saveServerSession,
+  writeCachedSession,
+  type PersistedUiSession,
+} from '../lib/session';
+import { readStoredRoom, writeStoredRoom, type RoomId } from '../lib/studio';
+import type { TurnTelemetry } from '../lib/telemetry';
+import { connectTally, type ConnectApi, type SshFound } from './useConnect';
+
+export interface UserTurn {
+  id: string;
+  role: 'user';
+  text: string;
+  /** A purpose chosen by tap rather than typed. */
+  purpose?: PurposeId;
+  mark?: MarkId;
+  /** Any other tapped step: carries the one small lit point. */
+  seed?: boolean;
+}
+export interface AlexTurn {
+  id: string;
+  role: 'alex';
+  act?: { numeral: string; title: string };
+  /** Shimmering line shown until Alex has something to say. */
+  wait: string | null;
+  prose: string;
+  typing: boolean;
+  /** json-render spec for this turn, built by patches. */
+  spec: Spec | null;
+  drawing: boolean;
+  meta: string[];
+  /** What a reply streamed from the runtime really cost: speed, energy, dollars. */
+  telemetry?: TurnTelemetry;
+  /** Alex's one closing sentence about that cost; arrives after the reply, or never. */
+  energyNote?: string | null;
+}
+export type Turn = UserTurn | AlexTurn;
+/** One applied patch, serialized at the moment it was applied. */
+export interface WireLine { n: number; op: string; path: string; value?: string }
+/** ready is calm; thinking waits on the runtime; streaming is Alex answering or drawing. */
+export type FlowPhase = 'ready' | 'thinking' | 'streaming';
+export interface Presence { phase: FlowPhase; label: string }
+/** Where Step II stands: never opened, open in a wizard, finished with something connected, or left for later. */
+type StepTwo = 'none' | 'open' | 'done' | 'later';
+type Tally = ReturnType<typeof connectTally>;
+
+const READY: Presence = { phase: 'ready', label: '' };
+const WIRE_LIMIT = 260;
+const HISTORY_LIMIT = 12;
+
+const SYSTEM_NOTE =
+  'Você é o Alex, dentro do aplicativo Alexandria: uma conversa calma e atenta com a pessoa que está configurando você. ' +
+  'Você acabou de despertar no seu próprio motor e tem curiosidade sobre com quem está falando. ' +
+  'Fale em português do Brasil natural, acolhedor e objetivo, sem jargões técnicos a menos que perguntem. ' +
+  'Responda em uma a três frases curtas de prosa simples, sem listas, sem títulos, sem markdown e sem emojis. ' +
+  'Suas palavras podem ser lidas em voz alta, então escreva como soa naturalmente na fala.';
+
+const purposeNote = (label: string): string =>
+  `A pessoa acabou de escolher seu propósito: ${label}. Seja sincero nesta prévia: apenas os caminhos de Atendimento (CX) e Código estão conectados de ponta a ponta hoje. ` +
+  `Para ${label} ainda não há nada conectado, então não diga que tem acesso a repositórios, agendas, colegas, arquivos ou ferramentas. ` +
+  'Receba a escolha com cordialidade, diga com suas próprias palavras o que você faria por ela e faça uma pergunta simples sobre o que ela quer primeiro.';
+
+const CONNECT_NOTE =
+  'A Etapa II deste aplicativo (Conectar somente leitura) segue um fluxo progressivo: conectar SSH somente leitura com sua própria chave de sandbox, executar uma tarefa Explorar ao vivo para descobrir serviços ativos (Omni, Agno, Postgres, NATS, LangWatch, GitHub), deixar a pessoa escolher quais serviços conectar, habilitar apenas os módulos necessários ao vivo e selar as credenciais selecionadas direto do servidor no cofre pós-quântico Alex Vault (alex-pqc-v1) neste dispositivo com consentimento explícito — sem nunca expor segredos no chat ou no contexto do modelo.';
+
+const CONNECT_INTENT = /\b(?:connect(?:ion|ed|ing)?|step\s*(?:ii|2|two)|vault|seal|repos?|repositor(?:y|ies)|api[\s_-]?keys?|secrets?)\b|\.env\b/i;
+
+const EXPLORE_INTENT =
+  /\b(?:inspect|explore|scan|discover|investigate|check\s+(?:the\s+)?(?:vm|server|host|ssh|machine|services)|what(?:'s| is)\s+running|find\s+(?:all\s+)?(?:the\s+)?services|extract\s+(?:the\s+)?(?:creds?|credentials?|secrets?)|get\s+(?:all\s+)?(?:the\s+)?(?:creds?|credentials?)|seal\s+(?:all\s+)?(?:the\s+)?(?:creds?|credentials?|services))\b/i;
+
+const SERVICE_MENTION_PATTERNS: Array<[SourceId, RegExp]> = [
+  ['omni', /\bomni\b/i],
+  ['agno', /\bagno\b/i],
+  ['postgres', /\b(?:postgres(?:ql)?|pg|db|database)\b/i],
+  ['nats', /\bnats\b/i],
+  ['langwatch', /\b(?:langwatch|langfuse)\b/i],
+  ['github', /\b(?:github|repos?)\b/i],
+];
+
+function extractMentionedServices(text: string): SourceId[] {
+  const out: SourceId[] = [];
+  for (const [id, re] of SERVICE_MENTION_PATTERNS) {
+    if (re.test(text) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+function hasConnectedSsh(state: ConnectState | null): boolean {
+  if (!state) return false;
+  return Boolean(state.host.sshTarget || (state.host.connectedSources ?? []).some((s) => s.id === 'ssh'));
+}
+
+function liveTopologyContext(state: ConnectState | null): string {
+  if (!state) return '';
+  const parts: string[] = [];
+  const ssh = (state.host.connectedSources ?? []).find((s) => s.id === 'ssh');
+  if (ssh) parts.push(`Connected read-only SSH host: ${ssh.host ?? state.host.sshTarget ?? 'connected'}.`);
+  const rep = state.host.lastExplore;
+  if (rep && rep.services.length) {
+    const summary = rep.services
+      .map((s) => `${s.label}${s.ports.length ? ` (:${s.ports.slice(0, 2).join(', :')})` : ''}`)
+      .join(', ');
+    parts.push(`Last Explore mapped on ${rep.hostname}: ${summary}.`);
+  }
+  const sealed = (state.host.connectedSources ?? []).filter((s) => s.id !== 'ssh');
+  if (sealed.length) {
+    parts.push(`Sealed read-only in Alex Vault (${state.vault.suite}): ${sealed.map((s) => s.label).join(', ')}.`);
+  }
+  return parts.length ? ` Live host state (metadata only, zero secrets): ${parts.join(' ')}` : '';
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+const sourceName = (id: SourceId, t: Tally): string =>
+  id === 'github' && t.repos.length ? `GitHub (${plural(t.repos.length, 'repositório')})` : SOURCES[id].name;
+
+const SHADOW = 'A seguir vem a Observação e Guardião: acompanho o trabalho real em silêncio antes de agir.';
+
+function closingNote(connected: string[], skipped: string[], sealedAny: boolean, t: Tally, spotted: string): string {
+  if (!connected.length) {
+    const kept = t.ready ? ' O que já estava conectado continua somente leitura neste dispositivo.' : '';
+    return `Sem pressa — nada novo conectado, nada novo selado.${kept} Você pode editar as conexões quando quiser que eu comece a ler. ${SHADOW}`;
+  }
+  const sealed = sealedAny ? ' Cada credencial fica selada com proteção pós-quântica neste dispositivo.' : '';
+  const later = skipped.length ? ` Deixei ${listPhrase(skipped)} para depois — edite as conexões quando quiser.` : '';
+  return `Conectado. Agora posso ler ${listPhrase(connected)} — somente leitura, nada do que faço escreve de volta.${sealed}${spotted}${later} ${SHADOW}`;
+}
+
+function spottedNote(found: SshFound | null, connected: SourceId[]): string {
+  const rest = (found?.discovered ?? []).filter((id) => !connected.includes(id)).map((id) => SOURCES[id].name);
+  return found && rest.length ? ` Em ${found.hostname} também identifiquei ${listPhrase(rest)}.` : '';
+}
+
+function guidance(err: unknown, purpose: PurposeId | null, originChosen: boolean, stepTwo: StepTwo): string {
+  const kind = err instanceof RuntimeError ? err.kind : 'unreachable';
+  const why =
+    kind === 'unreachable' ? 'Não estou conseguindo alcançar meu motor daqui agora, então estou respondendo da memória local.'
+    : kind === 'refused' ? 'Meu motor está no ar, mas ainda não há um modelo configurado para pensar, então estou respondendo da memória local.'
+    : 'Meu motor respondeu vazio, então estou respondendo da memória local.';
+  const next =
+    stepTwo === 'done' ? 'A Etapa II já foi concluída; Observação e Guardião é o próximo passo quando você quiser.'
+    : stepTwo === 'open' ? 'O cartão Conectar acima está aberto: escolha o que devo ler ou pule por enquanto.'
+    : !purpose ? 'Comece escolhendo para que vou servir — toque em um propósito e eu sigo daqui.'
+    : !isWired(purpose) ? 'Me diga o que você gostaria primeiro. Quando quiser ver um fluxo completo de ponta a ponta, Atendimento (CX) e Código já estão prontos.'
+    : !originChosen ? 'O seletor acima ainda está aberto: escolha por onde devo começar.'
+    : 'A conexão está pronta quando você quiser — eu faço apenas leitura.';
+  return `${why} ${next}`;
+}
+
+function isServerOrigin(origin: string, purpose: PurposeId | null): boolean {
+  return origin === 'khal' || (purpose === 'cx' && origin !== 'github');
+}
+
+export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
+  const boot = useMemo(() => {
+    const cached = readCachedSession();
+    if (!cached) return null;
+    return { ...cached, turns: normalizeRestoredTurns(cached.turns) };
+  }, []);
+
+  const [turns, setTurns] = useState<Turn[]>(() => boot?.turns ?? []);
+  const [presence, setPresence] = useState<Presence>(READY);
+  const [purpose, setPurpose] = useState<PurposeId | null>(() => (boot?.purpose ?? null));
+  const [wire, setWire] = useState<WireLine[]>(() => boot?.wire ?? []);
+  const [shimmer, setShimmer] = useState(0);
+  const [model, setModelState] = useState<ModelId>(() =>
+    boot?.model && isModelId(boot.model) ? boot.model : DEFAULT_MODEL,
+  );
+  const [room, setRoomState] = useState<RoomId>(() => boot?.room ?? readStoredRoom());
+
+  const live = useRef({
+    turns,
+    purpose,
+    runtime,
+    connect,
+    model,
+    room,
+    notes: new Set<AbortController>(),
+    originChosen: boot?.originChosen ?? false,
+    origin: boot?.origin ?? null as string | null,
+    stepTwo: (boot?.stepTwo ?? 'none') as StepTwo,
+    invites: new Map<string, JsonPatch[]>(),
+    wizards: boot?.wizards ? [...boot.wizards] : [] as string[],
+    activeCards: boot?.activeCards ? [...boot.activeCards] : [] as Array<{ turn: string; kind: 'ssh-start' | 'discovered' | 'vault-seal' }>,
+    sshPluginShown: boot?.sshPluginShown ?? false,
+    extractTurns: new Map<string, { turnId: string; label: string | null }>(
+      (boot?.extractTurns ?? []).map((e) => [e.jobId, { turnId: e.turnId, label: e.label }]),
+    ),
+  });
+  live.current.turns = turns;
+  live.current.purpose = purpose;
+  live.current.runtime = runtime;
+  live.current.connect = connect;
+  live.current.model = model;
+  live.current.room = room;
+
+  const runner = useMemo(createRunner, []);
+  const initialChannels = useMemo(() => {
+    const map = new Map<string, SpecChannel>();
+    if (boot) {
+      for (const t of boot.turns) {
+        if (t.role === 'alex' && t.spec) {
+          map.set(t.id, createSpecChannel(t.spec));
+          const oc = t.spec.elements?.['open-connect'];
+          if (oc && oc.props?.done === false) {
+            live.current.invites.set(t.id, chipTakenPatches());
+          }
+        }
+      }
+    }
+    return map;
+  }, [boot]);
+  const channels = useRef<Map<string, SpecChannel>>(initialChannels);
+
+  const counters = useRef({
+    turn: boot?.counters.turn ?? 0,
+    wire: boot?.counters.wire ?? 0,
+    busy: false,
+    reset: 0,
+  });
+
+  const sessionMeta = useRef({
+    sessionId: boot?.sessionId ?? newClientSessionId(),
+    rev: boot?.rev ?? 0,
+    hydrated: false,
+    lastSavedKey: '',
+    saveTimer: null as number | null,
+  });
+
+  const buildSnapshot = useCallback((): PersistedUiSession => ({
+    schema: 'alex.ui.session.v1',
+    sessionId: sessionMeta.current.sessionId,
+    rev: sessionMeta.current.rev,
+    updatedAt: new Date().toISOString(),
+    purpose: live.current.purpose,
+    origin: live.current.origin,
+    originChosen: live.current.originChosen,
+    stepTwo: live.current.stepTwo,
+    room: live.current.room,
+    model: live.current.model,
+    sshPluginShown: live.current.sshPluginShown,
+    activeCards: live.current.activeCards.slice(-16),
+    wizards: live.current.wizards.slice(-16),
+    extractTurns: [...live.current.extractTurns.entries()].map(([jobId, v]) => ({
+      jobId,
+      turnId: v.turnId,
+      label: v.label,
+    })),
+    counters: { turn: counters.current.turn, wire: counters.current.wire },
+    turns: live.current.turns,
+    wire: wire,
+  }), [wire]);
+
+  const setModel = useCallback((next: string) => {
+    if (!isModelId(next)) return;
+    live.current.model = next;
+    setModelState(next);
+  }, []);
+
+  const setRoom = useCallback((next: RoomId) => {
+    live.current.room = next;
+    writeStoredRoom(next);
+    setRoomState(next);
+  }, []);
+
+  // --- writers -------------------------------------------------------------
+  const push = useCallback((turn: Turn) => setTurns((all) => [...all, turn]), []);
+  const patch = useCallback((id: string, change: Partial<AlexTurn>) => {
+    setTurns((all) => all.map((t) => (t.id === id && t.role === 'alex' ? { ...t, ...change } : t)));
+  }, []);
+  const nextId = (role: string) => `${role}-${++counters.current.turn}`;
+
+  const log = useCallback((patches: JsonPatch[]) => {
+    if (!patches.length) return;
+    const lines = patches.map((p): WireLine => ({
+      n: ++counters.current.wire,
+      op: JSON.stringify(p.op),
+      path: JSON.stringify(p.path),
+      value: 'value' in p ? JSON.stringify(p.value) : undefined,
+    }));
+    setWire((all) => [...all, ...lines].slice(-WIRE_LIMIT));
+  }, []);
+
+  const userTurn = (turn: Omit<UserTurn, 'id' | 'role'>) => push({ id: nextId('user'), role: 'user', ...turn });
+  const alexTurn = (wait: string, act?: AlexTurn['act']): string => {
+    const id = nextId('alex');
+    push({ id, role: 'alex', act, wait, prose: '', typing: false, spec: null, drawing: false, meta: [] });
+    setPresence({ phase: 'thinking', label: wait });
+    return id;
+  };
+
+  const say = async (run: Run, id: string, text: string) => {
+    setPresence({ phase: 'streaming', label: 'Respondendo' });
+    if (reduceMotion()) { patch(id, { wait: null, prose: text }); return; }
+    patch(id, { wait: null, typing: true });
+    let shown = '';
+    for (const word of text.match(/\S+\s*|\s+/g) ?? []) {
+      shown += word;
+      patch(id, { prose: shown });
+      await run.sleep(20);
+    }
+    patch(id, { typing: false });
+  };
+
+  const ensureChannel = useCallback((id: string): SpecChannel => {
+    let channel = channels.current.get(id);
+    if (!channel) {
+      channel = createSpecChannel();
+      channels.current.set(id, channel);
+    }
+    return channel;
+  }, []);
+
+  const draw = async (run: Run, id: string, patches: JsonPatch[]) => {
+    const channel = ensureChannel(id);
+    setPresence({ phase: 'streaming', label: 'Desenhando' });
+    for (const line of patches) {
+      log(channel.write(toJsonl(line)));
+      patch(id, { wait: null, spec: channel.spec(), drawing: true });
+      await run.sleep(42);
+    }
+    patch(id, { drawing: false });
+  };
+
+  const amend = useCallback((id: string, patches: JsonPatch[]) => {
+    if (!patches.length) return;
+    const channel = ensureChannel(id);
+    log(channel.apply(patches));
+    patch(id, { wait: null, spec: channel.spec() });
+  }, [ensureChannel, log, patch]);
+
+  // Authoritative single-immutable-session hydration + live zero-PII extraction stream.
+  // 1) Reconcile with ~/.alex/live-runtime/ui-session.json first so browser refresh,
+  //    another device/tab, or a server restart resumes the EXACT live screen.
+  // 2) Connect to /_alex/connect/extract/events right after hydration so live or
+  //    persisted extraction cards patch seamlessly in place with zero duplicates.
+  useEffect(() => {
+    let cancelled = false;
+    let unsubExtract: (() => void) | null = null;
+
+    const hydrateFromServer = (s: PersistedUiSession) => {
+      const normalizedTurns = normalizeRestoredTurns(s.turns);
+      const map = new Map<string, SpecChannel>();
+      const invites = new Map<string, JsonPatch[]>();
+      let maxTurnNum = s.counters.turn;
+      for (const t of normalizedTurns) {
+        const m = /-(\d+)$/.exec(t.id);
+        if (m) maxTurnNum = Math.max(maxTurnNum, Number(m[1]));
+        if (t.role === 'alex' && t.spec) {
+          map.set(t.id, createSpecChannel(t.spec));
+          const oc = t.spec.elements?.['open-connect'];
+          if (oc && oc.props?.done === false) {
+            invites.set(t.id, chipTakenPatches());
+          }
+        }
+      }
+      const maxWireNum = s.wire.reduce((hi, w) => Math.max(hi, w.n), s.counters.wire);
+
+      channels.current = map;
+      counters.current.turn = maxTurnNum;
+      counters.current.wire = maxWireNum;
+      sessionMeta.current.sessionId = s.sessionId;
+      sessionMeta.current.rev = s.rev;
+
+      live.current.turns = normalizedTurns;
+      live.current.purpose = s.purpose;
+      live.current.origin = s.origin;
+      live.current.originChosen = s.originChosen;
+      live.current.stepTwo = s.stepTwo;
+      live.current.sshPluginShown = s.sshPluginShown;
+      live.current.activeCards = [...s.activeCards];
+      live.current.wizards = [...s.wizards];
+      live.current.invites = invites;
+      live.current.extractTurns = new Map(
+        s.extractTurns.map((e) => [e.jobId, { turnId: e.turnId, label: e.label }]),
+      );
+      if (isModelId(s.model)) {
+        live.current.model = s.model;
+        setModelState(s.model);
+      }
+      if (s.room) {
+        live.current.room = s.room;
+        writeStoredRoom(s.room);
+        setRoomState(s.room);
+      }
+
+      const restored: PersistedUiSession = { ...s, turns: normalizedTurns };
+      writeCachedSession(restored);
+      sessionMeta.current.lastSavedKey = JSON.stringify({
+        turns: normalizedTurns,
+        wire: s.wire,
+        purpose: s.purpose,
+        origin: s.origin,
+        originChosen: s.originChosen,
+        stepTwo: s.stepTwo,
+        room: s.room ?? live.current.room,
+        model: live.current.model,
+        sshPluginShown: s.sshPluginShown,
+        activeCards: s.activeCards,
+        wizards: s.wizards,
+      });
+
+      setTurns(normalizedTurns);
+      setWire(s.wire);
+      setPurpose(s.purpose);
+    };
+
+    const upsertJob = (
+      progress: ExtractProgressEvent,
+      label: string | null,
+      summary: ExtractSummaryEvent | null,
+    ) => {
+      const existing = live.current.extractTurns.get(progress.jobId);
+      const tierMeta =
+        progress.tier === 'tier_a_replica_or_snapshot' ? 'De cópia de segurança' : 'Leitura leve direto da origem';
+      const meta = summary
+        ? [tierMeta, `${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Pronto para estudo']
+        : [
+            tierMeta,
+            progress.status === 'COMPLETED'
+              ? 'Concluído'
+              : progress.status === 'PAUSED_PROTECTING_VM'
+                ? 'Poupando servidor'
+                : progress.status === 'THROTTLED'
+                  ? 'Ritmo suave'
+                  : progress.status === 'FAILED'
+                    ? 'Interrompido com segurança'
+                    : 'Lendo com cuidado',
+          ];
+      const spoken = formatExtractSpokenStatus(progress, summary);
+
+      if (!existing) {
+        const id = `alex-${++counters.current.turn}`;
+        live.current.extractTurns.set(progress.jobId, { turnId: id, label });
+        const channel = ensureChannel(id);
+        log(channel.apply(extractTaskPatches(progress.jobId, label, progress, summary)));
+        push({
+          id,
+          role: 'alex',
+          act: live.current.turns.length > 0 ? { numeral: 'III', title: 'Observação e Guardião' } : undefined,
+          wait: null,
+          prose: spoken,
+          typing: false,
+          spec: channel.spec(),
+          drawing: false,
+          meta,
+        });
+        return;
+      }
+
+      const nextLabel = label && label !== existing.label ? label : null;
+      if (nextLabel) existing.label = nextLabel;
+      amend(existing.turnId, [
+        ...extractProgressPatches(progress, nextLabel),
+        ...(summary ? extractSummaryPatches(summary) : []),
+      ]);
+      patch(existing.turnId, {
+        meta,
+        prose: spoken,
+      });
+    };
+
+    void (async () => {
+      const server = await fetchServerSession();
+      if (cancelled) return;
+
+      if (server.ok) {
+        if (server.session) {
+          const sameSession = server.session.sessionId === sessionMeta.current.sessionId;
+          const serverAhead = !sameSession || server.session.rev > sessionMeta.current.rev || live.current.turns.length === 0;
+          if (serverAhead) {
+            hydrateFromServer(server.session);
+          }
+        } else if (live.current.turns.length > 0) {
+          // Server was explicitly reset via Start over: clear stale browser cache.
+          clearCachedSession();
+          channels.current.clear();
+          live.current.turns = [];
+          live.current.purpose = null;
+          live.current.origin = null;
+          live.current.originChosen = false;
+          live.current.stepTwo = 'none';
+          live.current.invites.clear();
+          live.current.wizards = [];
+          live.current.activeCards = [];
+          live.current.sshPluginShown = false;
+          live.current.extractTurns.clear();
+          counters.current.turn = 0;
+          counters.current.wire = 0;
+          sessionMeta.current.sessionId = newClientSessionId();
+          sessionMeta.current.rev = 0;
+          sessionMeta.current.lastSavedKey = '';
+          setTurns([]);
+          setWire([]);
+          setPurpose(null);
+        }
+      }
+
+      sessionMeta.current.hydrated = true;
+
+      unsubExtract = subscribeExtractEvents({
+        onSnapshot: (jobs) => {
+          for (const j of jobs) {
+            upsertJob(j.progress, j.label, j.summary);
+          }
+        },
+        onProgress: (progress, meta) => {
+          upsertJob(progress, meta.label, null);
+        },
+        onSummary: (jobId, summary) => {
+          const existing = live.current.extractTurns.get(jobId);
+          if (!existing) return;
+          amend(existing.turnId, extractSummaryPatches(summary));
+          patch(existing.turnId, {
+            prose: formatExtractSummaryHeadline(summary),
+            meta: [`${summary.clean_written.toLocaleString('pt-BR')} limpas salvas`, 'Amostra privada pronta'],
+          });
+        },
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubExtract?.();
+    };
+  }, [amend, ensureChannel, log, patch, push]);
+
+  // Persist the single immutable session atomically to ~/.alex/live-runtime/ui-session.json
+  // + localStorage cache whenever settled state advances, plus best-effort flush on pagehide.
+  useEffect(() => {
+    if (!sessionMeta.current.hydrated) return;
+    if (turns.length === 0 && room === 'conversation') return;
+
+    const animBusy = turns.some((t) => t.role === 'alex' && (t.typing || t.drawing));
+    const key = JSON.stringify({
+      turns,
+      wire,
+      purpose,
+      origin: live.current.origin,
+      originChosen: live.current.originChosen,
+      stepTwo: live.current.stepTwo,
+      room,
+      model,
+      sshPluginShown: live.current.sshPluginShown,
+      activeCards: live.current.activeCards,
+      wizards: live.current.wizards,
+    });
+    if (key === sessionMeta.current.lastSavedKey) return;
+
+    const commit = (keepalive = false) => {
+      sessionMeta.current.rev += 1;
+      sessionMeta.current.lastSavedKey = key;
+      const snap = buildSnapshot();
+      writeCachedSession(snap);
+      void saveServerSession(snap, { keepalive }).then((res) => {
+        if (res.ok && res.session) {
+          sessionMeta.current.sessionId = res.session.sessionId;
+          sessionMeta.current.rev = Math.max(sessionMeta.current.rev, res.session.rev);
+          writeCachedSession(res.session);
+        } else if (res.conflict && res.session && !keepalive) {
+          // Another tab advanced the single immutable session ahead of us: heal from server.
+          sessionMeta.current.sessionId = res.session.sessionId;
+          sessionMeta.current.rev = res.session.rev;
+          writeCachedSession(res.session);
+          if (res.session.turns.length >= live.current.turns.length) {
+            const normalized = normalizeRestoredTurns(res.session.turns);
+            const map = new Map<string, SpecChannel>();
+            for (const t of normalized) {
+              if (t.role === 'alex' && t.spec) map.set(t.id, createSpecChannel(t.spec));
+            }
+            channels.current = map;
+            live.current.turns = normalized;
+            live.current.purpose = res.session.purpose;
+            live.current.origin = res.session.origin;
+            live.current.originChosen = res.session.originChosen;
+            live.current.stepTwo = res.session.stepTwo;
+            live.current.sshPluginShown = res.session.sshPluginShown;
+            live.current.activeCards = [...res.session.activeCards];
+            live.current.wizards = [...res.session.wizards];
+            live.current.extractTurns = new Map(
+              res.session.extractTurns.map((e) => [e.jobId, { turnId: e.turnId, label: e.label }]),
+            );
+            counters.current.turn = Math.max(counters.current.turn, res.session.counters.turn);
+            counters.current.wire = Math.max(counters.current.wire, res.session.counters.wire);
+            sessionMeta.current.lastSavedKey = JSON.stringify({
+              turns: normalized,
+              wire: res.session.wire,
+              purpose: res.session.purpose,
+              origin: res.session.origin,
+              originChosen: res.session.originChosen,
+              stepTwo: res.session.stepTwo,
+              room: res.session.room ?? live.current.room,
+              model: res.session.model,
+              sshPluginShown: res.session.sshPluginShown,
+              activeCards: res.session.activeCards,
+              wizards: res.session.wizards,
+            });
+            setTurns(normalized);
+            setWire(res.session.wire);
+            setPurpose(res.session.purpose);
+          }
+        }
+      });
+    };
+
+    if (sessionMeta.current.saveTimer !== null) {
+      window.clearTimeout(sessionMeta.current.saveTimer);
+      sessionMeta.current.saveTimer = null;
+    }
+
+    if (animBusy) {
+      sessionMeta.current.saveTimer = window.setTimeout(() => {
+        sessionMeta.current.saveTimer = null;
+        commit(false);
+      }, 300);
+    } else {
+      commit(false);
+    }
+
+    const onHide = () => {
+      if (sessionMeta.current.saveTimer !== null) {
+        window.clearTimeout(sessionMeta.current.saveTimer);
+        sessionMeta.current.saveTimer = null;
+      }
+      if (key !== sessionMeta.current.lastSavedKey) commit(true);
+    };
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      if (sessionMeta.current.saveTimer !== null) {
+        window.clearTimeout(sessionMeta.current.saveTimer);
+        sessionMeta.current.saveTimer = null;
+      }
+    };
+  }, [buildSnapshot, model, purpose, room, turns, wire]);
+
+  const sequence = (script: (run: Run) => Promise<void>): boolean => {
+    if (counters.current.busy) return false;
+    counters.current.busy = true;
+    const run = runner.run();
+    script(run)
+      .catch((err: unknown) => {
+        if (err !== CANCELLED && run.alive()) console.error(err);
+      })
+      .finally(() => {
+        if (!run.alive()) return;
+        counters.current.busy = false;
+        setPresence(READY);
+      });
+    return true;
+  };
+
+  const runtimeMeta = (): string => {
+    const rt = live.current.runtime;
+    return rt.state === 'live' || rt.state === 'degraded' ? `Motor · ${rt.health.gen_id}` : 'Motor · desconectado';
+  };
+
+  const dropNotes = () => {
+    for (const note of live.current.notes) note.abort();
+    live.current.notes.clear();
+  };
+
+  const reflect = (reply: string, telemetry: TurnTelemetry) => {
+    const controller = new AbortController();
+    const generation = counters.current.reset;
+    live.current.notes.add(controller);
+    void fetchEnergyNote(telemetry, controller.signal).then((note) => {
+      live.current.notes.delete(controller);
+      if (controller.signal.aborted || generation !== counters.current.reset) return;
+      patch(reply, { energyNote: note });
+    });
+  };
+
+  const answer = async (run: Run, reply: string, messages: ChatMessage[]) => {
+    let streaming = false;
+    dropNotes();
+    try {
+      const result = await streamChat({
+        messages,
+        model: live.current.model,
+        signal: run.signal,
+        onReasoning: () => {
+          if (!run.alive() || streaming) return;
+          patch(reply, { wait: 'Pensando na melhor resposta' });
+          setPresence({ phase: 'thinking', label: 'Pensando na melhor resposta' });
+        },
+        onText: (soFar) => {
+          if (!run.alive()) return;
+          if (!streaming) { streaming = true; setPresence({ phase: 'streaming', label: 'Respondendo' }); }
+          patch(reply, { wait: null, prose: soFar, typing: true });
+        },
+      });
+      if (!run.alive()) throw CANCELLED;
+      patch(reply, { wait: null, prose: result.text.trim(), typing: false, telemetry: result.telemetry, meta: [runtimeMeta(), result.model] });
+      reflect(reply, result.telemetry);
+    } catch (err) {
+      if (err === CANCELLED || !run.alive()) throw CANCELLED;
+      patch(reply, { prose: '', typing: false });
+      const { purpose: p, originChosen, stepTwo } = live.current;
+      await say(run, reply, guidance(err, p, originChosen, stepTwo));
+      patch(reply, { meta: ['Orientação local', err instanceof Error ? err.message : 'motor indisponível'] });
+    }
+  };
+
+  const history = (): ChatMessage[] =>
+    live.current.turns
+      .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.prose }))
+      .filter((m) => m.content)
+      .slice(-HISTORY_LIMIT);
+
+  const retireInvites = () => {
+    for (const [turn, patches] of live.current.invites) amend(turn, patches);
+    live.current.invites.clear();
+  };
+
+  const wizardOpen = (turn: string): boolean => {
+    const wizard = channels.current.get(turn)?.spec().elements.wizard;
+    return Boolean(wizard && wizard.props.folded === false && wizard.props.settled === 'open');
+  };
+
+  const collapseTool = (turn: string): JsonPatch[] =>
+    channels.current.get(turn)?.spec().elements.tune ? toolCallCollapsePatches() : [];
+
+  const collapseExplore = (turn: string): JsonPatch[] =>
+    channels.current.get(turn)?.spec().elements.explore ? exploreCollapsePatches() : [];
+
+  const foldOpenWizards = async (run: Run) => {
+    const openWizards = live.current.wizards.filter(wizardOpen);
+    live.current.wizards = [];
+    for (const t of openWizards) amend(t, [...connectSettlePatches('skipped'), ...collapseTool(t), ...connectFoldPatches('Conectar', 'Continuado abaixo')]);
+
+    const openCards = live.current.activeCards;
+    live.current.activeCards = [];
+    for (const item of openCards) {
+      const elems = channels.current.get(item.turn)?.spec().elements;
+      if (!elems) continue;
+      if (item.kind === 'ssh-start' && elems['ssh-start'] && elems['ssh-start'].props.folded === false) {
+        amend(item.turn, sshStartFoldPatches());
+      } else if (item.kind === 'discovered' && elems.discovered && elems.discovered.props.folded === false) {
+        amend(item.turn, [...discoveredSettlePatches('skipped'), ...collapseExplore(item.turn)]);
+      } else if (item.kind === 'vault-seal' && elems['vault-seal'] && elems['vault-seal'].props.folded === false && elems['vault-seal'].props.status !== 'done') {
+        amend(item.turn, [...vaultSealFoldPatches(), ...collapseTool(item.turn)]);
+      }
+    }
+
+    if (openWizards.length) {
+      await run.sleep(40);
+      for (const t of openWizards) amend(t, receiptOpenPatches());
+    }
+  };
+
+  /**
+   * Run `runtime.enable_plugins` live and render the `ToolCallCard` inside `turn`.
+   * Reusable for Beat 1 (1 plugin: `alex-mcp`) and Beat 4 (`alex-vault` + guard + connectors).
+   */
+  const runPluginCard = async (
+    turn: string,
+    plan: PluginPlan,
+    opts: { title: string; origin: string | null; sources: SourceId[]; collapseAfter?: boolean },
+  ): Promise<void> => {
+    const channel = ensureChannel(turn);
+    const spec = channel.spec();
+    const hasRoot = Boolean(spec.root && spec.elements.root);
+    const exists = Boolean(spec.elements.tune);
+    const quiet = reduceMotion();
+    const pause = (ms: number) => (quiet ? Promise.resolve() : new Promise<void>((done) => window.setTimeout(done, ms)));
+    const stillHere = () => channels.current.get(turn) === channel;
+
+    if (!hasRoot) {
+      amend(turn, [{ op: 'add', path: '/elements/root', value: { type: 'Stack', props: {}, children: [] } }, { op: 'add', path: '/root', value: 'root' }]);
+    }
+
+    amend(turn, toolCallStartPatches(exists, {
+      tool: 'runtime.enable_plugins',
+      title: opts.title,
+      args: { plugins: plan.plugins, origin: opts.origin, sources: opts.sources },
+    }));
+    const t0 = performance.now();
+    try {
+      const result = await live.current.connect.enablePlugins({
+        plugins: plan.plugins,
+        origin: opts.origin ?? undefined,
+        sources: opts.sources,
+        reasons: plan.reasons,
+      });
+      await pause(Math.max(0, 620 - (performance.now() - t0)));
+      if (!stillHere()) return;
+      amend(turn, toolCallDonePatches(result.elapsedMs));
+      for (const r of result.enabled) {
+        await pause(95);
+        if (!stillHere()) return;
+        amend(turn, [toolRowPatch({
+          id: r.id,
+          name: r.name,
+          kind: r.kind === 'skill' ? 'skill' : 'plugin',
+          sizeLabel: r.sizeLabel,
+          reason: r.reason,
+          status: r.status === 'ready' ? 'ready' : 'active',
+          elapsedMs: r.elapsedMs,
+          detail: r.detail,
+        })]);
+      }
+      setShimmer((n) => n + 1);
+      await pause(260);
+      if (opts.collapseAfter && stillHere()) {
+        amend(turn, toolCallCollapsePatches());
+      }
+    } catch (err) {
+      if (!stillHere()) return;
+      amend(turn, toolCallErrorPatches(err instanceof Error && err.message ? err.message : 'O motor não respondeu.'));
+      await pause(500);
+    }
+  };
+
+  /** Usado pelos slides manuais do `ConnectWizard` ao percorrer fontes manuais. */
+  const tunePlugins = async (turn: string, sources: SourceId[]): Promise<void> => {
+    const channel = channels.current.get(turn);
+    const wizard = channel?.spec().elements.wizard;
+    if (!channel || !wizard || !sources.length) return;
+    const origin = typeof wizard.props.origin === 'string' ? wizard.props.origin : live.current.origin ?? '';
+    const p = wizard.props.purpose;
+    const purposeId = PURPOSE_IDS.find((id) => id === p) ?? live.current.purpose;
+    const plan = planPluginsForSelection(origin, purposeId, sources);
+    await runPluginCard(turn, plan, {
+      title: `Ajustando motor para ${originName(origin)} · ${plural(sources.length, 'fonte')}`,
+      origin: origin || null,
+      sources,
+    });
+  };
+
+  /**
+   * Beat 2: Run the live read-only SSH Explore task inline in `turn`, streaming
+   * every real SSE step into `ExploreTaskCard`. Returns the ExploreReport or null on error.
+   */
+  const runExploreInTurn = async (
+    run: Run,
+    turn: string,
+    opts: { target?: string; depth?: 'standard' | 'deep' },
+  ): Promise<ExploreReport | null> => {
+    const channel = ensureChannel(turn);
+    const spec = channel.spec();
+    const hasRoot = Boolean(spec.root && spec.elements.root);
+    const exists = Boolean(spec.elements.explore);
+    const depth = opts.depth ?? 'standard';
+    const curState = live.current.connect.current();
+    const fallbackTarget = opts.target || curState?.host.sshTarget || curState?.host.lastExplore?.target || '';
+    const existingHost = curState?.host.lastExplore?.hostname || (curState?.host.connectedSources ?? []).find((s) => s.id === 'ssh')?.host || null;
+
+    setPresence({ phase: 'streaming', label: depth === 'deep' ? 'Investigando mais fundo no servidor' : 'Explorando servidor' });
+    amend(turn, exploreTaskPatches(hasRoot, exists, {
+      turn,
+      target: fallbackTarget,
+      hostname: existingHost,
+      depth,
+    }));
+
+    const stepMap = new Map<string, ExploreStep>();
+    const orderedIds = ['handshake', 'runtime', 'services', 'credentials'];
+    const snapshotSteps = (): ExploreStep[] => {
+      const list: ExploreStep[] = [];
+      for (const id of orderedIds) {
+        const s = stepMap.get(id);
+        if (s) list.push(s);
+      }
+      for (const [id, s] of stepMap) {
+        if (!orderedIds.includes(id)) list.push(s);
+      }
+      return list;
+    };
+
+    try {
+      const res = await live.current.connect.exploreSsh({
+        target: opts.target,
+        depth,
+        signal: run.signal,
+        onStep: (step) => {
+          if (!run.alive()) return;
+          stepMap.set(step.id, step);
+          amend(turn, exploreStepsPatch(snapshotSteps()));
+        },
+      });
+      if (!run.alive()) throw CANCELLED;
+      amend(turn, exploreDonePatches(res.report.hostname, res.report.elapsedMs, snapshotSteps()));
+      setShimmer((n) => n + 1);
+      return res.report;
+    } catch (err) {
+      if (err === CANCELLED || !run.alive()) throw CANCELLED;
+      const msg = err instanceof Error && err.message ? err.message : 'A exploração SSH não foi concluída.';
+      amend(turn, exploreErrorPatches(msg, snapshotSteps()));
+      return null;
+    }
+  };
+
+  /** Mount `DiscoveredSelectCard` right below `ExploreTaskCard` in `turn`. */
+  const mountDiscoveredSelect = (turn: string, hostname: string, preselected: SourceId[] = []) => {
+    const channel = ensureChannel(turn);
+    const hasRoot = Boolean(channel.spec().root && channel.spec().elements.root);
+    amend(turn, discoveredSelectPatches(hasRoot, turn, hostname, preselected));
+    live.current.activeCards.push({ turn, kind: 'discovered' });
+  };
+
+  /**
+   * Act II · Connect (progressive disclosure).
+   * - Server origins (CX / KHAL): SSH first (or live Explore immediately when SSH is already linked).
+   * - Editing connections: always opens a live interactive selector / re-explore flow (never frozen!).
+   * - Coding / GitHub origin: keeps the sleek slidy ConnectWizard.
+   */
+  const connectTurn = async (run: Run, origin: string, wait: string, editing = false) => {
+    live.current.stepTwo = 'open';
+    const turn = alexTurn(wait, { numeral: 'II', title: 'Conectar' });
+    const state = (await live.current.connect.refresh()) ?? live.current.connect.current();
+    if (!run.alive()) throw CANCELLED;
+
+    if (!isServerOrigin(origin, live.current.purpose)) {
+      live.current.wizards.push(turn);
+      await say(run, turn, connectOpener(origin));
+      await draw(run, turn, connectWizardPatches(turn, origin, live.current.purpose));
+      patch(turn, { meta: ['Ponte de conexão', state ? 'Somente leitura' : 'Ponte indisponível'] });
+      return;
+    }
+
+    const sshLinked = hasConnectedSsh(state);
+    const existingExplore = state?.host.lastExplore ?? null;
+    const sshHost = existingExplore?.hostname || (state?.host.connectedSources ?? []).find((s) => s.id === 'ssh')?.host || 'seu servidor';
+
+    if (!sshLinked) {
+      await say(
+        run,
+        turn,
+        `${originName(origin)} roda no seu servidor. Me dê acesso SSH somente leitura primeiro e eu mapeio cada serviço ativo antes de tocar em qualquer credencial.`,
+      );
+      await draw(run, turn, sshStartPatches(turn, origin));
+      live.current.activeCards.push({ turn, kind: 'ssh-start' });
+      patch(turn, { meta: ['Ponte de conexão', 'Somente leitura · SSH primeiro'] });
+      return;
+    }
+
+    if (editing && existingExplore && existingExplore.services.length > 0) {
+      await say(
+        run,
+        turn,
+        `Conectado somente leitura em ${sshHost}. Escolha os serviços descobertos para selar no Alex Vault, reexplore o servidor ou adicione ferramentas externas manualmente.`,
+      );
+      mountDiscoveredSelect(turn, existingExplore.hostname, []);
+      patch(turn, { meta: ['Ponte de conexão', `Somente leitura · ${existingExplore.hostname}`] });
+      return;
+    }
+
+    await say(
+      run,
+      turn,
+      `Sua ponte SSH somente leitura com ${sshHost} está pronta. Vou executar uma tarefa de exploração agora para mapear cada serviço ativo e onde estão as credenciais.`,
+    );
+    if (!live.current.sshPluginShown) {
+      live.current.sshPluginShown = true;
+      await runPluginCard(turn, planSshBootstrapPlugins(), {
+        title: 'Ativando ponte SSH somente leitura',
+        origin,
+        sources: ['ssh'],
+        collapseAfter: true,
+      });
+    }
+    const report = await runExploreInTurn(run, turn, { depth: 'standard' });
+    if (report) {
+      mountDiscoveredSelect(turn, report.hostname, []);
+      patch(turn, { meta: ['Ponte de conexão', `Somente leitura · ${report.hostname}`] });
+    } else {
+      await draw(run, turn, sshStartPatches(turn, origin));
+      live.current.activeCards.push({ turn, kind: 'ssh-start' });
+      patch(turn, { meta: ['Ponte de conexão', 'Verificação SSH necessária'] });
+    }
+  };
+
+  // --- sequences -----------------------------------------------------------
+  const choosePurpose = (id: PurposeId): boolean => {
+    const chosen = getPurpose(id);
+    if (!chosen) return false;
+    return sequence(async (run) => {
+      const past = history();
+      live.current.purpose = id;
+      live.current.originChosen = false;
+      setPurpose(id);
+      userTurn({ text: chosen.label, purpose: id });
+      await run.sleep(reduceMotion() ? 0 : 400);
+      if (isWired(id)) {
+        const turn = alexTurn(chosen.thinking, chosen.act);
+        await run.sleep(700);
+        await say(run, turn, chosen.intro);
+        await draw(run, turn, originPickerPatches(turn, chosen));
+        return;
+      }
+      const reply = alexTurn(chosen.thinking);
+      await answer(run, reply, [
+        { role: 'system', content: `${SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
+        ...past,
+        { role: 'user', content: `Quero que você atue como ${chosen.label.toLowerCase()}.` },
+      ]);
+      await draw(run, reply, explorePathsPatches());
+    });
+  };
+
+  const chooseOrigin = (turn: string, purposeId: PurposeId, originId: string): boolean => {
+    const origin = getPurpose(purposeId)?.origins.find((o) => o.id === originId);
+    const channel = channels.current.get(turn);
+    if (!origin || !channel) return false;
+    const tiles = channel.spec().elements.tiles;
+    if (!tiles || tiles.props.locked === true) return false;
+    return sequence(async (run) => {
+      live.current.originChosen = true;
+      live.current.origin = origin.id;
+      amend(turn, originChosenPatches(origin));
+      await run.sleep(380);
+      amend(turn, originFoldPatches(origin));
+      await run.sleep(40);
+      amend(turn, receiptOpenPatches());
+      setShimmer((n) => n + 1);
+      await run.sleep(480);
+      userTurn({ text: origin.name, mark: origin.mark });
+      retireInvites();
+      await foldOpenWizards(run);
+      await connectTurn(run, origin.id, 'Verificando conexão do servidor', false);
+    });
+  };
+
+  const openConnect = (): boolean =>
+    sequence(async (run) => {
+      retireInvites();
+      await foldOpenWizards(run);
+      const editing = live.current.stepTwo === 'done' || live.current.stepTwo === 'later';
+      const origin = live.current.origin ?? (live.current.purpose === 'coding' ? 'github' : 'khal');
+      userTurn({ text: editing ? 'Editar conexões' : 'Conectar somente leitura', seed: true });
+      await run.sleep(reduceMotion() ? 0 : 320);
+      await connectTurn(run, origin, 'Lendo conexões ativas', editing);
+    });
+
+  const startSshExplore = (turn: string, target: string): boolean =>
+    sequence(async (run) => {
+      amend(turn, sshStartFoldPatches());
+      live.current.activeCards = live.current.activeCards.filter((c) => !(c.turn === turn && c.kind === 'ssh-start'));
+      if (!live.current.sshPluginShown) {
+        live.current.sshPluginShown = true;
+        await runPluginCard(turn, planSshBootstrapPlugins(), {
+          title: 'Ativando ponte SSH somente leitura',
+          origin: live.current.origin,
+          sources: ['ssh'],
+          collapseAfter: true,
+        });
+      }
+      const report = await runExploreInTurn(run, turn, { target, depth: 'standard' });
+      if (report) {
+        mountDiscoveredSelect(turn, report.hostname, []);
+        patch(turn, { meta: ['Ponte de conexão', `Somente leitura · ${report.hostname}`] });
+      } else {
+        amend(turn, [{ op: 'replace', path: '/elements/ssh-start/props/folded', value: false }]);
+        live.current.activeCards.push({ turn, kind: 'ssh-start' });
+      }
+    });
+
+  const runExplore = (opts?: { target?: string; depth?: 'standard' | 'deep'; turn?: string }): boolean =>
+    sequence(async (run) => {
+      if (opts?.depth === 'deep' && opts.turn && channels.current.get(opts.turn)?.spec().elements.explore) {
+        await runExploreInTurn(run, opts.turn, { target: opts.target, depth: 'deep' });
+        return;
+      }
+      retireInvites();
+      await foldOpenWizards(run);
+      userTurn({ text: 'Inspecionar servidor', seed: true });
+      const turn = alexTurn('Delegando tarefa de exploração');
+      const state = (await live.current.connect.refresh()) ?? live.current.connect.current();
+      if (!run.alive()) throw CANCELLED;
+
+      if (!hasConnectedSsh(state) && !opts?.target) {
+        await say(run, turn, 'Conecte o SSH somente leitura primeiro — assim que seu servidor aceitar minha chave, mapeio todos os serviços ativos imediatamente.');
+        await draw(run, turn, sshStartPatches(turn, live.current.origin ?? 'khal'));
+        live.current.activeCards.push({ turn, kind: 'ssh-start' });
+        return;
+      }
+
+      if (!live.current.sshPluginShown) {
+        live.current.sshPluginShown = true;
+        await runPluginCard(turn, planSshBootstrapPlugins(), {
+          title: 'Ativando ponte SSH somente leitura',
+          origin: live.current.origin,
+          sources: ['ssh'],
+          collapseAfter: true,
+        });
+      }
+
+      const report = await runExploreInTurn(run, turn, { target: opts?.target, depth: opts?.depth ?? 'standard' });
+      if (report) {
+        const names = report.services.map((s) => s.label);
+        await say(
+          run,
+          turn,
+          names.length
+            ? `Mapeamento de ${report.hostname}: encontrei ${listPhrase(names)} (apenas metadados — nenhum segredo foi lido). Escolha abaixo o que deseja conectar.`
+            : `Alcancei ${report.hostname}, mas nenhum serviço padrão correspondeu ainda. Você pode investigar mais de perto ou adicionar serviços manualmente abaixo.`,
+        );
+        mountDiscoveredSelect(turn, report.hostname, []);
+        patch(turn, { meta: ['task.explore', `${report.hostname} · somente leitura`] });
+      }
+    });
+
+  const confirmDiscovered = (turn: string, services: SourceId[]): boolean => {
+    if (!services.length) return false;
+    return sequence(async (run) => {
+      const names = services.map((id) => SOURCES[id].name);
+      amend(turn, [...discoveredSettlePatches('done', 'Selecionados', names.join(' · ')), ...collapseExplore(turn)]);
+      await run.sleep(40);
+      amend(turn, receiptOpenPatches());
+      live.current.activeCards = live.current.activeCards.filter((c) => !(c.turn === turn && c.kind === 'discovered'));
+
+      userTurn({ text: `Conectar ${listPhrase(names)}`, seed: true });
+      const vaultTurn = alexTurn('Destrancando módulos e Alex Vault');
+      const origin = live.current.origin ?? 'khal';
+      const hostname = live.current.connect.lastExplore()?.hostname || (live.current.connect.current()?.host.connectedSources ?? []).find((s) => s.id === 'ssh')?.host || 'seu servidor';
+
+      const plan = planSealPlugins(origin, live.current.purpose, services);
+      await runPluginCard(vaultTurn, plan, {
+        title: `Ativando módulos para ${listPhrase(names, 'e')}`,
+        origin,
+        sources: services,
+        collapseAfter: false,
+      });
+
+      await say(
+        run,
+        vaultTurn,
+        `Ativei os módulos para ${listPhrase(names)} — incluindo o Alex Vault, nosso cofre pós-quântico criptografado neste dispositivo. Confirme abaixo e eu selo as credenciais escolhidas direto de ${hostname} para o cofre sem nunca trazer segredos para este chat.`,
+      );
+      const hasRoot = Boolean(channels.current.get(vaultTurn)?.spec().root);
+      amend(vaultTurn, vaultSealPatches(hasRoot, vaultTurn, hostname, services));
+      live.current.activeCards.push({ turn: vaultTurn, kind: 'vault-seal' });
+      patch(vaultTurn, { meta: ['Alex Vault', 'alex-pqc-v1 · aguardando consentimento'] });
+    });
+  };
+
+  const sealIntoVault = (turn: string, services: SourceId[]): boolean =>
+    sequence(async (run) => {
+      if (!services.length) return;
+      amend(turn, vaultSealBusyPatches());
+      setPresence({ phase: 'streaming', label: 'Selando credenciais no Alex Vault' });
+      try {
+        const res = await live.current.connect.sealDiscovered(services);
+        if (!run.alive()) throw CANCELLED;
+        const needsManual = res.needsManual
+          .map(asSourceId)
+          .filter((id): id is SourceId => id !== null);
+        amend(turn, [...vaultSealDonePatches(res.sealed, needsManual), ...collapseTool(turn)]);
+        live.current.activeCards = live.current.activeCards.filter((c) => !(c.turn === turn && c.kind === 'vault-seal'));
+        setShimmer((n) => n + 1);
+        live.current.stepTwo = 'done';
+        patch(turn, { meta: ['Alex Vault', `${res.vault.suite} · ${res.vault.entryCount} selada(s)`] });
+
+        const sealedNames = res.sealed.map((s) => s.label);
+        const manualNames = needsManual.map((id) => SOURCES[id].name);
+        const reply = alexTurn('Concluindo Etapa II');
+        await run.sleep(360);
+        const tail = manualNames.length
+          ? ` ${listPhrase(manualNames)} não tinha(m) chaves de ambiente locais — use Concluir manualmente acima ou Editar conexões quando quiser.`
+          : '';
+        await say(
+          run,
+          reply,
+          sealedNames.length
+            ? `Selado e conectado. Agora posso ler ${listPhrase(sealedNames)} — somente leitura, com cada segredo criptografado com segurança pós-quântica (${res.vault.suite}) neste dispositivo e nunca exposto no chat.${tail} ${SHADOW}`
+            : `Nada foi selado automaticamente para esses serviços — use Concluir manualmente acima para inserir as credenciais direto no Alex Vault.`,
+        );
+        await draw(run, reply, stepThreePatches(true));
+        patch(reply, { meta: [runtimeMeta(), 'Etapa II concluída'] });
+      } catch (err) {
+        if (err === CANCELLED || !run.alive()) throw CANCELLED;
+        const msg = err instanceof Error && err.message ? err.message : 'Não foi possível selar as credenciais no Alex Vault.';
+        amend(turn, vaultSealErrorPatches(msg));
+      }
+    });
+
+  const openManualWizard = (opts?: { turn?: string; origin?: string; preselected?: SourceId[] }): boolean =>
+    sequence(async (run) => {
+      retireInvites();
+      await foldOpenWizards(run);
+      const origin = opts?.origin ?? live.current.origin ?? 'khal';
+      userTurn({ text: opts?.preselected?.length ? 'Informar credenciais manualmente' : 'Adicionar serviços manualmente', seed: true });
+      const turn = alexTurn('Abrindo conexão manual');
+      live.current.stepTwo = 'open';
+      live.current.wizards.push(turn);
+      await say(run, turn, 'Escolha qualquer serviço que deseja conectar manualmente — cada credencial informada vai direto para o Alex Vault, nunca para o chat.');
+      await draw(run, turn, connectWizardPatches(turn, origin, live.current.purpose));
+      patch(turn, { meta: ['Ponte de conexão', 'Manual · somente leitura'] });
+    });
+
+  const skipConnectCard = (turn: string): boolean =>
+    sequence(async (run) => {
+      const elems = channels.current.get(turn)?.spec().elements;
+      if (elems?.['ssh-start']) amend(turn, sshStartFoldPatches());
+      if (elems?.discovered) {
+        amend(turn, [...discoveredSettlePatches('skipped', 'Conectar', 'Deixado para depois'), ...collapseExplore(turn)]);
+        await run.sleep(40);
+        amend(turn, receiptOpenPatches());
+      }
+      live.current.activeCards = live.current.activeCards.filter((c) => c.turn !== turn);
+      const state = live.current.connect.current();
+      const tally = connectTally(state);
+      live.current.stepTwo = tally.ready ? 'done' : 'later';
+      userTurn({ text: 'Pular por enquanto', seed: true });
+      const reply = alexTurn('Deixando a porta aberta');
+      await run.sleep(360);
+      await say(run, reply, closingNote([], [], false, tally, ''));
+      await draw(run, reply, stepThreePatches(hasConnectedSsh(state)));
+      patch(reply, { meta: [runtimeMeta(), tally.ready ? 'Etapa II pronta' : 'Etapa II para depois'] });
+    });
+
+  const finishConnect = (turn: string, outcome: WizardOutcome): boolean => {
+    if (!wizardOpen(turn)) return false;
+    return sequence(async (run) => {
+      live.current.wizards = live.current.wizards.filter((t) => t !== turn);
+      const state = live.current.connect.current();
+      const tally = connectTally(state);
+      const connected = outcome.connected.map((id) => sourceName(id, tally));
+      const skipped = outcome.skipped.map((id) => SOURCES[id].name);
+      const any = connected.length > 0;
+      live.current.stepTwo = any ? 'done' : 'later';
+      amend(turn, [...connectSettlePatches(any ? 'done' : 'skipped'), ...collapseTool(turn)]);
+      await run.sleep(360);
+      amend(turn, any ? connectFoldPatches('Conectado', connected.join(' · ')) : connectFoldPatches('Conectar', 'Deixado para depois'));
+      await run.sleep(40);
+      amend(turn, receiptOpenPatches());
+      setShimmer((n) => n + 1);
+      await run.sleep(480);
+      userTurn({ text: outcome.how === 'skip' ? 'Pular por enquanto' : any ? `Conectar ${listPhrase(connected)}` : 'Deixar para depois', seed: true });
+      const reply = alexTurn(any ? 'Fazendo o balanço' : 'Deixando a porta aberta');
+      await run.sleep(560);
+      const sealedAny = outcome.connected.some((id) => id !== 'github');
+      const spotted = outcome.connected.includes('ssh') ? spottedNote(live.current.connect.found(), outcome.connected) : '';
+      await say(run, reply, closingNote(connected, skipped, sealedAny, tally, spotted));
+      await draw(run, reply, stepThreePatches(hasConnectedSsh(state)));
+      patch(reply, { meta: [runtimeMeta(), any ? 'Etapa II concluída' : 'Etapa II para depois'] });
+    });
+  };
+
+  const send = (text: string): boolean => {
+    const message = text.trim();
+    if (!message) return false;
+    return sequence(async (run) => {
+      const past = history();
+      const mentioned = extractMentionedServices(message);
+      const wantsExplore = EXPLORE_INTENT.test(message) || (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message));
+
+      userTurn({ text: message });
+
+      if (wantsExplore) {
+        const reply = alexTurn('Delegando tarefa de exploração');
+        const state = live.current.connect.current() ?? (await live.current.connect.refresh());
+        if (!run.alive()) throw CANCELLED;
+
+        if (!hasConnectedSsh(state)) {
+          await say(
+            run,
+            reply,
+            'Posso inspecionar seu servidor em modo somente leitura e selar as credenciais que você escolher no Alex Vault — comece autorizando minha chave SSH abaixo.',
+          );
+          await draw(run, reply, sshStartPatches(reply, live.current.origin ?? 'khal'));
+          live.current.activeCards.push({ turn: reply, kind: 'ssh-start' });
+          patch(reply, { meta: ['Ponte de conexão', 'SSH primeiro'] });
+          return;
+        }
+
+        if (!live.current.sshPluginShown) {
+          live.current.sshPluginShown = true;
+          await runPluginCard(reply, planSshBootstrapPlugins(), {
+            title: 'Ativando ponte SSH somente leitura',
+            origin: live.current.origin ?? 'khal',
+            sources: ['ssh'],
+            collapseAfter: true,
+          });
+        }
+
+        const report = await runExploreInTurn(run, reply, { depth: 'standard' });
+        if (report) {
+          const foundNames = report.services.map((s) => `${s.label}${s.ports[0] ? ` (:${s.ports[0]})` : ''}`);
+          const credCount = report.services.reduce((n, s) => n + new Set(s.credentialSources.flatMap((cs) => cs.keys)).size, 0);
+          await say(
+            run,
+            reply,
+            foundNames.length
+              ? `Dei uma olhada silenciosa em ${report.hostname} e encontrei ${listPhrase(foundNames)} — identifiquei onde estão ${credCount} chaves sem ler nenhuma ainda. Escolha abaixo o que deseja conectar para selar com segurança no Alex Vault.`
+              : `Dei uma olhada silenciosa em ${report.hostname}, mas nada correspondeu automaticamente ainda. Você pode investigar mais de perto ou adicionar serviços manualmente abaixo.`,
+          );
+          mountDiscoveredSelect(reply, report.hostname, mentioned);
+          patch(reply, { meta: ['task.explore', `${report.hostname} · somente leitura`] });
+        }
+        return;
+      }
+
+      const state = live.current.connect.current();
+      const wantsConnect = CONNECT_INTENT.test(message) && live.current.stepTwo !== 'open';
+      const reply = alexTurn('Alcançando meu motor');
+      const systemPrompt = `${SYSTEM_NOTE}${liveTopologyContext(state)}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`;
+      await answer(run, reply, [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]);
+      if (wantsConnect) {
+        await draw(run, reply, connectChipPatches(reply));
+        live.current.invites.set(reply, chipTakenPatches());
+      } else if (!live.current.purpose) {
+        await draw(run, reply, purposeChoicesPatches());
+      }
+    });
+  };
+
+  const stop = () => {
+    if (!counters.current.busy) return;
+    runner.cancel();
+    counters.current.busy = false;
+    setPresence(READY);
+    setTurns((all) => all.map((t) => {
+      if (t.role !== 'alex' || !(t.wait || t.typing || t.drawing)) return t;
+      return { ...t, wait: null, typing: false, drawing: false, meta: [...t.meta.filter((m) => m !== 'Interrompido'), 'Interrompido'] };
+    }));
+  };
+
+  const startOver = () => {
+    runner.cancel();
+    counters.current.reset++;
+    dropNotes();
+    channels.current.clear();
+    counters.current.busy = false;
+    counters.current.turn = 0;
+    counters.current.wire = 0;
+    live.current.purpose = null;
+    live.current.originChosen = false;
+    live.current.origin = null;
+    live.current.stepTwo = 'none';
+    live.current.invites.clear();
+    live.current.wizards = [];
+    live.current.activeCards = [];
+    live.current.sshPluginShown = false;
+    live.current.extractTurns.clear();
+    sessionMeta.current.sessionId = newClientSessionId();
+    sessionMeta.current.rev = 0;
+    sessionMeta.current.lastSavedKey = '';
+    clearCachedSession();
+    void resetServerSession();
+    setTurns([]);
+    setWire([]);
+    setPurpose(null);
+    setPresence(READY);
+  };
+
+  const latest = useRef({
+    choosePurpose,
+    chooseOrigin,
+    startOver,
+    openConnect,
+    runExplore,
+    finishConnect,
+    tunePlugins,
+    startSshExplore,
+    confirmDiscovered,
+    sealIntoVault,
+    openManualWizard,
+    skipConnectCard,
+  });
+  latest.current = {
+    choosePurpose,
+    chooseOrigin,
+    startOver,
+    openConnect,
+    runExplore,
+    finishConnect,
+    tunePlugins,
+    startSshExplore,
+    confirmDiscovered,
+    sealIntoVault,
+    openManualWizard,
+    skipConnectCard,
+  };
+
+  const actions = useMemo<AlexActions>(() => ({
+    choosePurpose: ({ purpose: id }) => { latest.current.choosePurpose(id); },
+    chooseOrigin: ({ turn, purpose: id, origin }) => { latest.current.chooseOrigin(turn, id, origin); },
+    startOver: () => latest.current.startOver(),
+    openConnect: () => { latest.current.openConnect(); },
+    runExplore: (opts) => { latest.current.runExplore(opts); },
+    finishConnect: ({ turn, ...outcome }) => {
+      const attempt = (left: number) => {
+        if (latest.current.finishConnect(turn, outcome) || !counters.current.busy || left === 0) return;
+        window.setTimeout(() => attempt(left - 1), 150);
+      };
+      attempt(20);
+    },
+    tunePlugins: ({ turn, sources }) => latest.current.tunePlugins(turn, sources),
+    startSshExplore: ({ turn, target }) => { latest.current.startSshExplore(turn, target); },
+    confirmDiscovered: ({ turn, services }) => { latest.current.confirmDiscovered(turn, services); },
+    sealIntoVault: ({ turn, services }) => { latest.current.sealIntoVault(turn, services); },
+    openManualWizard: (opts) => { latest.current.openManualWizard(opts); },
+    skipConnectCard: ({ turn }) => { latest.current.skipConnectCard(turn); },
+  }), []);
+
+  const openStepTwo = useCallback(() => latest.current.openConnect(), []);
+
+  return { turns, presence, purpose, wire, shimmer, model, setModel, room, setRoom, actions, choosePurpose, openConnect: openStepTwo, send, stop, startOver };
+}

@@ -1,0 +1,121 @@
+import { memo, useEffect, useRef, type ReactNode } from 'react';
+import { Renderer, type ComponentRegistry } from '@json-render/react';
+import type { AlexTurn, Turn, UserTurn } from '../flow/useAlex';
+import { reduceMotion } from '../lib/motion';
+import { telemetryFields, type TurnTelemetry } from '../lib/telemetry';
+import { Mark } from './Mark';
+
+/** Apenas `código` em linha aparece como marcação nas respostas do Alex. */
+function prose(text: string): ReactNode[] {
+  return text.split(/(`[^`]+`)/).map((part, i) => (part.startsWith('`') && part.length > 2 ? <code key={i}>{part.slice(1, -1)}</code> : part));
+}
+
+/** A pessoa: uma bolha serena à direita. */
+const UserLine = memo(function UserLine({ turn }: { turn: UserTurn }) {
+  const lead = turn.mark ? <Mark id={turn.mark} /> : turn.purpose || turn.seed ? <i className="seed" aria-hidden="true" /> : null;
+  return (
+    <article className="turn turn-user" data-bt-enter="new">
+      <p className={lead ? 'bubble has-lead' : 'bubble'}>
+        {lead}
+        <span>{turn.text}</span>
+      </p>
+    </article>
+  );
+});
+
+/** Sob uma resposta em fluxo: custo, velocidade, latência e a frase do próprio Alex sobre isso. */
+function TurnEnergy({ telemetry, note }: { telemetry: TurnTelemetry; note?: string | null }) {
+  return (
+    <aside className="turn-energy" aria-label="Telemetria do turno">
+      <p className="energy-strip">
+        {telemetryFields(telemetry).map((f) => <span key={f.key} data-field={f.key} title={f.title}>{f.text}</span>)}
+      </p>
+      {note && <p className="energy-note" lang={telemetry.locale}>{note}</p>}
+    </aside>
+  );
+}
+
+const AlexLine = memo(function AlexLine({ turn, registry }: { turn: AlexTurn; registry: ComponentRegistry }) {
+  return (
+    <article className="turn turn-alex" data-bt-enter="new">
+      <p className="turn-author">
+        <span>Alex</span>
+        {turn.act && <span className="act">{turn.act.numeral}<i aria-hidden="true" />{turn.act.title}</span>}
+      </p>
+      {turn.wait && (
+        <div className="bt-typing" role="status">
+          <span className="bt-typing-label"><span className="bt-shimmer">{turn.wait}…</span></span>
+        </div>
+      )}
+      {turn.prose && <p className={turn.typing ? 'prose is-typing' : 'prose'} data-bt-enter="after-collapse">{prose(turn.prose)}</p>}
+      {turn.telemetry && !turn.typing && <TurnEnergy telemetry={turn.telemetry} note={turn.energyNote} />}
+      {turn.spec && <div className="jr"><Renderer spec={turn.spec} registry={registry} loading={turn.drawing} /></div>}
+      {turn.meta.length > 0 && (
+        <p className="turn-meta">{turn.meta.map((m) => <span key={m}>{m}</span>)}</p>
+      )}
+    </article>
+  );
+});
+
+function useFollow() {
+  const log = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = log.current, content = inner.current;
+    if (!el || !content) return;
+    let stick = true, gliding = false, touchY = 0, raf = 0;
+    const foot = () => el.scrollHeight - el.clientHeight - el.scrollTop;
+    const glide = () => {
+      if (!stick) { gliding = false; return; }
+      const gap = foot();
+      if (Math.abs(gap) < 1 || reduceMotion()) { el.scrollTop = el.scrollHeight; gliding = false; return; }
+      el.scrollTop += Math.sign(gap) * Math.max(1, Math.abs(gap) * 0.2);
+      raf = requestAnimationFrame(glide);
+    };
+    const follow = () => { if (stick && !gliding) { gliding = true; raf = requestAnimationFrame(glide); } };
+    const release = () => { stick = false; };
+
+    const onWheel = (e: WheelEvent) => { if (e.deltaY < 0) release(); };
+    const onTouchStart = (e: TouchEvent) => { touchY = e.touches[0].clientY; };
+    const onTouchMove = (e: TouchEvent) => { if (e.touches[0].clientY - touchY > 5) release(); };
+    const onKey = (e: KeyboardEvent) => { if (e.target === el && ['ArrowUp', 'PageUp', 'Home'].includes(e.key)) release(); };
+    const onScroll = () => { if (!stick && foot() < 2) stick = true; };
+
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('keydown', onKey);
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const observer = new ResizeObserver(follow);
+    observer.observe(content);
+    observer.observe(el);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('keydown', onKey);
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, []);
+
+  return { log, inner };
+}
+
+/** Uma coluna medida (720px, entrelinha 1.75): bolhas serenas para a pessoa, texto aberto para o Alex. */
+export function Conversation({ turns, registry }: { turns: Turn[]; registry: ComponentRegistry }) {
+  const { log, inner } = useFollow();
+  return (
+    <div ref={log} className="log" role="log" aria-live="polite" aria-label="Conversa com o Alex" tabIndex={turns.length ? 0 : -1}>
+      <div ref={inner} className="log-in">
+        {turns.map((turn) =>
+          turn.role === 'user'
+            ? <UserLine key={turn.id} turn={turn} />
+            : <AlexLine key={turn.id} turn={turn} registry={registry} />,
+        )}
+      </div>
+    </div>
+  );
+}

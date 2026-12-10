@@ -1,0 +1,832 @@
+{
+  "demo": {
+    "schema": "boletim.metrics/v1",
+    "specialist_id": "atendimento",
+    "specialist_label": "Atendimento",
+    "ontology_semver": "1.1.0",
+    "generated_at": "2026-12-09T22:00:00Z",
+    "week_label": "Semana 02–08 dez",
+    "available_weeks": [
+      { "id": "2026-w49", "label": "Semana 02–08 dez" },
+      { "id": "2026-w48", "label": "Semana 25 nov–01 dez" },
+      { "id": "2026-w47", "label": "Semana 18–24 nov" }
+    ],
+    "config": {
+      "small_sample_min": 30,
+      "endings_slices": 5,
+      "currency": "BRL",
+      "band_min_days": 7,
+      "calibration_min_precision": 0.8,
+      "tz": "America/Sao_Paulo"
+    },
+    "populations": [
+      {
+        "id": "pop_eventos",
+        "kind": "period_events",
+        "label": "Eventos do período · 02–08 dez",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": null,
+        "matured": true,
+        "n": 1420
+      },
+      {
+        "id": "pop_entrada",
+        "kind": "arrival_cohort",
+        "label": "Safra de entrada · 25 nov–01 dez · D+7",
+        "window": { "from": "2026-11-25T00:00:00Z", "to": "2026-12-01T23:59:59Z" },
+        "maturation_days": 7,
+        "matured": true,
+        "n": 1280
+      },
+      {
+        "id": "pop_ancora",
+        "kind": "anchor_cohort",
+        "label": "Safra de confirmação · 18–24 nov · D+14",
+        "window": { "from": "2026-11-18T00:00:00Z", "to": "2026-11-24T23:59:59Z" },
+        "maturation_days": 14,
+        "matured": true,
+        "n": 214
+      },
+      {
+        "id": "pop_estornos",
+        "kind": "reversal_window",
+        "label": "Estornos · liberadas 01–31 out · +30d",
+        "window": { "from": "2026-10-01T00:00:00Z", "to": "2026-10-31T23:59:59Z" },
+        "maturation_days": 30,
+        "matured": true,
+        "n": 8
+      }
+    ],
+    "hero": [
+      "concluidos_periodo",
+      "primeiro_pagamento",
+      "valor_medio_mensal",
+      "concluidos_safra",
+      "conversao_um_em_n"
+    ],
+    "weekly_actions": [
+      {
+        "from": "opcoes",
+        "to": "confirmacao",
+        "from_label": "Opções",
+        "to_label": "Confirmação",
+        "lost": 42,
+        "population_id": "pop_entrada"
+      },
+      {
+        "from": "entendido",
+        "to": "opcoes",
+        "from_label": "Entendido",
+        "to_label": "Opções",
+        "lost": 29,
+        "population_id": "pop_entrada"
+      },
+      {
+        "from": "recebido",
+        "to": "entendido",
+        "from_label": "Recebido",
+        "to_label": "Entendido",
+        "lost": 17,
+        "population_id": "pop_entrada"
+      }
+    ],
+    "funnel": {
+      "rows": [
+        {
+          "node": "recebido",
+          "label": "Recebido",
+          "population_id": "pop_entrada",
+          "n": 1280,
+          "skipped_in": 0
+        },
+        {
+          "node": "entendido",
+          "label": "Entendido",
+          "population_id": "pop_entrada",
+          "n": 794,
+          "skipped_in": 0
+        },
+        {
+          "node": "opcoes",
+          "label": "Opções",
+          "population_id": "pop_entrada",
+          "n": 612,
+          "skipped_in": 14,
+          "losses": [
+            {
+              "reason": { "id": "sem_cobertura", "label": "Sem disponibilidade na região", "attribution": "by_design" },
+              "n": 48
+            },
+            {
+              "reason": { "id": "sem_valor_enviado", "label": "Sem valor enviado", "attribution": "agent_gap" },
+              "n": 23
+            }
+          ]
+        },
+        {
+          "node": "confirmacao",
+          "label": "Confirmação",
+          "population_id": "pop_entrada",
+          "n": 228,
+          "skipped_in": 9
+        },
+        {
+          "node": "confirmacao_enviada",
+          "label": "Confirmação enviada",
+          "population_id": "pop_ancora",
+          "n": 214,
+          "skipped_in": 0
+        },
+        {
+          "node": "concluido",
+          "label": "Concluído",
+          "population_id": "pop_ancora",
+          "n": 109,
+          "skipped_in": 0
+        }
+      ]
+    },
+    "endings": {
+      "population_id": "pop_entrada",
+      "slices": [
+        {
+          "id": "transferencia",
+          "label": "Transferência",
+          "n": 312,
+          "better": "less",
+          "excluded_from_conversion": false,
+          "reasons": [
+            { "reason": { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" }, "n": 41 },
+            { "reason": { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" }, "n": 158 },
+            { "reason": { "id": "indisponibilidade", "label": "Serviço indisponível", "attribution": "infra" }, "n": 64 },
+            { "reason": { "id": "pediu_humano", "label": "Pediu especialista", "attribution": "customer" }, "n": 49 }
+          ],
+          "origins": [
+            { "origin": { "id": "canal_direto", "label": "Canal direto" }, "n": 184 },
+            { "origin": { "id": "retorno_agendado", "label": "Retorno agendado" }, "n": 128 }
+          ]
+        },
+        {
+          "id": "nao_chegou",
+          "label": "Não chegou ao agente",
+          "n": 118,
+          "better": "neutral",
+          "excluded_from_conversion": true
+        },
+        {
+          "id": "encerrado",
+          "label": "Encerrado",
+          "n": 416,
+          "better": "neutral",
+          "excluded_from_conversion": false
+        },
+        {
+          "id": "em_conclusao",
+          "label": "Em conclusão",
+          "n": 228,
+          "better": "more",
+          "excluded_from_conversion": false
+        },
+        {
+          "id": "sem_desfecho",
+          "label": "Sem desfecho",
+          "n": 206,
+          "better": "less",
+          "excluded_from_conversion": false
+        }
+      ]
+    },
+    "roles": {
+      "population_id": "pop_eventos",
+      "rows": [
+        {
+          "role": { "id": "atendimento", "label": "Atendimento" },
+          "token_share": 0.64,
+          "cost": { "amount_micros": 14200000, "currency": "USD" },
+          "latency_ms": { "avg": 1800, "p90": 4200 }
+        },
+        {
+          "role": { "id": "conclusao", "label": "Conclusão" },
+          "token_share": 0.36,
+          "cost": { "amount_micros": 8900000, "currency": "USD" },
+          "latency_ms": { "avg": 3100, "p90": 7600 }
+        }
+      ]
+    },
+    "review": {
+      "pending": 4,
+      "items": [
+        { "item_id": "rev-demo-01" },
+        { "item_id": "rev-demo-02" },
+        { "item_id": "rev-demo-03" },
+        { "item_id": "rev-demo-04" }
+      ],
+      "satisfaction_metric_id": "satisfacao_elogio"
+    },
+    "metrics": {
+      "concluidos_periodo": {
+        "id": "concluidos_periodo",
+        "label": "Concluídos",
+        "population_id": "pop_eventos",
+        "unit": "count",
+        "value": 118,
+        "n": 1420,
+        "better": "more",
+        "band": { "p10": 96, "p50": 114, "p90": 132, "days": 28 },
+        "source": "event"
+      },
+      "primeiro_pagamento": {
+        "id": "primeiro_pagamento",
+        "label": "Primeiro pagamento",
+        "population_id": "pop_eventos",
+        "unit": "money",
+        "value": 4484000,
+        "n": 118,
+        "better": "more",
+        "band": { "p10": 3600000, "p50": 4120000, "p90": 4390000, "days": 28 },
+        "source": "event"
+      },
+      "valor_medio_mensal": {
+        "id": "valor_medio_mensal",
+        "label": "Valor médio mensal",
+        "population_id": "pop_eventos",
+        "unit": "money_per_month",
+        "value": 38000,
+        "n": 118,
+        "better": "neutral",
+        "band": { "p10": 35000, "p50": 37500, "p90": 40500, "days": 28 },
+        "source": "event"
+      },
+      "concluidos_safra": {
+        "id": "concluidos_safra",
+        "label": "Concluídos na safra",
+        "population_id": "pop_ancora",
+        "unit": "count",
+        "value": 109,
+        "n": 214,
+        "better": "more",
+        "band": { "p10": 98, "p50": 112, "p90": 126, "days": 28 },
+        "source": "event"
+      },
+      "conversao_um_em_n": {
+        "id": "conversao_um_em_n",
+        "label": "1 a cada N em conclusão",
+        "population_id": "pop_ancora",
+        "unit": "one_in_n",
+        "value": 12,
+        "n": 214,
+        "better": "less",
+        "band": { "p10": 10, "p50": 12, "p90": 15, "days": 28 },
+        "source": "event"
+      },
+      "estornos_valor": {
+        "id": "estornos_valor",
+        "label": "Estornos subtraídos",
+        "population_id": "pop_estornos",
+        "unit": "money",
+        "value": 304000,
+        "n": 8,
+        "better": "less",
+        "source": "event"
+      },
+      "satisfacao_elogio": {
+        "id": "satisfacao_elogio",
+        "label": "Agradeceu ou elogiou",
+        "population_id": "pop_entrada",
+        "unit": "pct",
+        "value": 31.4,
+        "n": 1280,
+        "better": "more",
+        "source": "classifier",
+        "calibration": {
+          "precision": 0.91,
+          "recall": 0.84,
+          "n_blind": 120,
+          "at": "2026-12-08T18:00:00Z"
+        }
+      },
+      "sinal_baixo_calibracao": {
+        "id": "sinal_baixo_calibracao",
+        "label": "Sinal experimental em calibração",
+        "population_id": "pop_entrada",
+        "unit": "pct",
+        "value": 18.2,
+        "n": 1280,
+        "better": "more",
+        "source": "classifier",
+        "calibration": {
+          "precision": 0.62,
+          "recall": 0.58,
+          "n_blind": 40,
+          "at": "2026-12-08T18:00:00Z"
+        }
+      }
+    }
+  },
+  "low-n": {
+    "schema": "boletim.metrics/v1",
+    "specialist_id": "atendimento",
+    "specialist_label": "Atendimento",
+    "ontology_semver": "1.1.0",
+    "generated_at": "2026-12-09T22:00:00Z",
+    "week_label": "Semana 02–08 dez",
+    "available_weeks": [
+      { "id": "2026-w49", "label": "Semana 02–08 dez" }
+    ],
+    "config": {
+      "small_sample_min": 30,
+      "endings_slices": 5,
+      "currency": "BRL",
+      "band_min_days": 7,
+      "calibration_min_precision": 0.8,
+      "tz": "America/Sao_Paulo"
+    },
+    "populations": [
+      {
+        "id": "pop_eventos",
+        "kind": "period_events",
+        "label": "Eventos do período · 02–08 dez",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": null,
+        "matured": true,
+        "n": 18
+      },
+      {
+        "id": "pop_entrada",
+        "kind": "arrival_cohort",
+        "label": "Safra de entrada · 25 nov–01 dez · D+7",
+        "window": { "from": "2026-11-25T00:00:00Z", "to": "2026-12-01T23:59:59Z" },
+        "maturation_days": 7,
+        "matured": true,
+        "n": 18
+      },
+      {
+        "id": "pop_ancora",
+        "kind": "anchor_cohort",
+        "label": "Safra de confirmação · 18–24 nov · D+14",
+        "window": { "from": "2026-11-18T00:00:00Z", "to": "2026-11-24T23:59:59Z" },
+        "maturation_days": 14,
+        "matured": true,
+        "n": 12
+      }
+    ],
+    "hero": [
+      "concluidos_periodo",
+      "primeiro_pagamento",
+      "concluidos_safra"
+    ],
+    "weekly_actions": [],
+    "funnel": {
+      "rows": [
+        { "node": "recebido", "label": "Recebido", "population_id": "pop_entrada", "n": 18, "skipped_in": 0 },
+        { "node": "entendido", "label": "Entendido", "population_id": "pop_entrada", "n": 13, "skipped_in": 0 },
+        { "node": "opcoes", "label": "Opções", "population_id": "pop_entrada", "n": 9, "skipped_in": 0 },
+        { "node": "confirmacao", "label": "Confirmação", "population_id": "pop_entrada", "n": 4, "skipped_in": 0 }
+      ]
+    },
+    "endings": {
+      "population_id": "pop_entrada",
+      "slices": [
+        {
+          "id": "transferencia",
+          "label": "Transferência",
+          "n": 5,
+          "better": "less",
+          "excluded_from_conversion": false,
+          "reasons": [
+            { "reason": { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" }, "n": 2 },
+            { "reason": { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" }, "n": 3 }
+          ]
+        },
+        { "id": "nao_chegou", "label": "Não chegou ao agente", "n": 2, "better": "neutral", "excluded_from_conversion": true },
+        { "id": "encerrado", "label": "Encerrado", "n": 5, "better": "neutral", "excluded_from_conversion": false },
+        { "id": "em_conclusao", "label": "Em conclusão", "n": 4, "better": "more", "excluded_from_conversion": false },
+        { "id": "sem_desfecho", "label": "Sem desfecho", "n": 2, "better": "less", "excluded_from_conversion": false }
+      ]
+    },
+    "roles": {
+      "population_id": "pop_eventos",
+      "rows": [
+        { "role": { "id": "atendimento", "label": "Atendimento" }, "token_share": 0.68, "latency_ms": { "avg": 1700, "p90": 3900 } },
+        { "role": { "id": "conclusao", "label": "Conclusão" }, "token_share": 0.32, "latency_ms": { "avg": 2900, "p90": 6400 } }
+      ]
+    },
+    "review": {
+      "pending": 2,
+      "items": [
+        { "item_id": "rev-demo-01" },
+        { "item_id": "rev-demo-02" }
+      ],
+      "satisfaction_metric_id": "satisfacao_elogio"
+    },
+    "metrics": {
+      "concluidos_periodo": {
+        "id": "concluidos_periodo",
+        "label": "Concluídos",
+        "population_id": "pop_eventos",
+        "unit": "count",
+        "value": 4,
+        "n": 18,
+        "better": "more",
+        "source": "event"
+      },
+      "primeiro_pagamento": {
+        "id": "primeiro_pagamento",
+        "label": "Primeiro pagamento",
+        "population_id": "pop_eventos",
+        "unit": "money",
+        "value": 152000,
+        "n": 4,
+        "better": "more",
+        "source": "event"
+      },
+      "concluidos_safra": {
+        "id": "concluidos_safra",
+        "label": "Concluídos na safra",
+        "population_id": "pop_ancora",
+        "unit": "count",
+        "value": 3,
+        "n": 12,
+        "better": "more",
+        "source": "event"
+      },
+      "satisfacao_elogio": {
+        "id": "satisfacao_elogio",
+        "label": "Agradeceu ou elogiou",
+        "population_id": "pop_entrada",
+        "unit": "pct",
+        "value": 27.8,
+        "n": 18,
+        "better": "more",
+        "source": "classifier",
+        "calibration": {
+          "precision": 0.91,
+          "recall": 0.84,
+          "n_blind": 120,
+          "at": "2026-12-08T18:00:00Z"
+        }
+      }
+    }
+  },
+  "immature": {
+    "schema": "boletim.metrics/v1",
+    "specialist_id": "atendimento",
+    "specialist_label": "Atendimento",
+    "ontology_semver": "1.1.0",
+    "generated_at": "2026-12-09T22:00:00Z",
+    "week_label": "Semana 02–08 dez",
+    "available_weeks": [
+      { "id": "2026-w49", "label": "Semana 02–08 dez" }
+    ],
+    "config": {
+      "small_sample_min": 30,
+      "endings_slices": 5,
+      "currency": "BRL",
+      "band_min_days": 7,
+      "calibration_min_precision": 0.8,
+      "tz": "America/Sao_Paulo"
+    },
+    "populations": [
+      {
+        "id": "pop_eventos",
+        "kind": "period_events",
+        "label": "Eventos do período · 02–08 dez",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": null,
+        "matured": true,
+        "n": 420
+      },
+      {
+        "id": "pop_entrada",
+        "kind": "arrival_cohort",
+        "label": "Safra de entrada · 02–08 dez · D+7",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": 7,
+        "matured": false,
+        "n": 420
+      },
+      {
+        "id": "pop_ancora",
+        "kind": "anchor_cohort",
+        "label": "Safra de confirmação · 02–08 dez · D+14",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": 14,
+        "matured": false,
+        "n": 82
+      }
+    ],
+    "hero": [
+      "concluidos_periodo",
+      "primeiro_pagamento",
+      "concluidos_safra",
+      "conversao_um_em_n"
+    ],
+    "weekly_actions": [],
+    "funnel": {
+      "rows": [
+        { "node": "recebido", "label": "Recebido", "population_id": "pop_entrada", "n": 420, "skipped_in": 0 },
+        { "node": "entendido", "label": "Entendido", "population_id": "pop_entrada", "n": 274, "skipped_in": 0 },
+        { "node": "opcoes", "label": "Opções", "population_id": "pop_entrada", "n": 208, "skipped_in": 4 },
+        { "node": "confirmacao", "label": "Confirmação", "population_id": "pop_entrada", "n": 82, "skipped_in": 2 },
+        { "node": "concluido", "label": "Concluído", "population_id": "pop_ancora", "n": 31, "skipped_in": 0 }
+      ]
+    },
+    "endings": {
+      "population_id": "pop_entrada",
+      "slices": [
+        {
+          "id": "transferencia",
+          "label": "Transferência",
+          "n": 94,
+          "better": "less",
+          "excluded_from_conversion": false,
+          "reasons": [
+            { "reason": { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" }, "n": 14 },
+            { "reason": { "id": "indisponibilidade", "label": "Serviço indisponível", "attribution": "infra" }, "n": 22 },
+            { "reason": { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" }, "n": 58 }
+          ]
+        },
+        { "id": "nao_chegou", "label": "Não chegou ao agente", "n": 36, "better": "neutral", "excluded_from_conversion": true },
+        { "id": "encerrado", "label": "Encerrado", "n": 138, "better": "neutral", "excluded_from_conversion": false },
+        { "id": "em_conclusao", "label": "Em conclusão", "n": 82, "better": "more", "excluded_from_conversion": false },
+        { "id": "sem_desfecho", "label": "Sem desfecho", "n": 70, "better": "less", "excluded_from_conversion": false }
+      ]
+    },
+    "roles": {
+      "population_id": "pop_eventos",
+      "rows": [
+        { "role": { "id": "atendimento", "label": "Atendimento" }, "token_share": 0.65, "latency_ms": { "avg": 1900, "p90": 4400 } },
+        { "role": { "id": "conclusao", "label": "Conclusão" }, "token_share": 0.35, "latency_ms": { "avg": 3200, "p90": 7900 } }
+      ]
+    },
+    "review": {
+      "pending": 2,
+      "items": [
+        { "item_id": "rev-demo-01" },
+        { "item_id": "rev-demo-03" }
+      ],
+      "satisfaction_metric_id": "satisfacao_elogio"
+    },
+    "metrics": {
+      "concluidos_periodo": {
+        "id": "concluidos_periodo",
+        "label": "Concluídos",
+        "population_id": "pop_eventos",
+        "unit": "count",
+        "value": 34,
+        "n": 420,
+        "better": "more",
+        "band": { "p10": 30, "p50": 38, "p90": 46, "days": 28 },
+        "source": "event"
+      },
+      "primeiro_pagamento": {
+        "id": "primeiro_pagamento",
+        "label": "Primeiro pagamento",
+        "population_id": "pop_eventos",
+        "unit": "money",
+        "value": 1292000,
+        "n": 34,
+        "better": "more",
+        "source": "event"
+      },
+      "concluidos_safra": {
+        "id": "concluidos_safra",
+        "label": "Concluídos na safra",
+        "population_id": "pop_ancora",
+        "unit": "count",
+        "value": 31,
+        "n": 82,
+        "better": "more",
+        "source": "event"
+      },
+      "conversao_um_em_n": {
+        "id": "conversao_um_em_n",
+        "label": "1 a cada N em conclusão",
+        "population_id": "pop_ancora",
+        "unit": "one_in_n",
+        "value": 14,
+        "n": 82,
+        "better": "less",
+        "source": "event"
+      },
+      "satisfacao_elogio": {
+        "id": "satisfacao_elogio",
+        "label": "Agradeceu ou elogiou",
+        "population_id": "pop_entrada",
+        "unit": "pct",
+        "value": 30.2,
+        "n": 420,
+        "better": "more",
+        "source": "classifier",
+        "calibration": {
+          "precision": 0.91,
+          "recall": 0.84,
+          "n_blind": 120,
+          "at": "2026-12-08T18:00:00Z"
+        }
+      }
+    }
+  },
+  "no-review": {
+    "schema": "boletim.metrics/v1",
+    "specialist_id": "atendimento",
+    "specialist_label": "Atendimento",
+    "ontology_semver": "1.1.0",
+    "generated_at": "2026-12-09T22:00:00Z",
+    "week_label": "Semana 02–08 dez",
+    "available_weeks": [
+      { "id": "2026-w49", "label": "Semana 02–08 dez" }
+    ],
+    "config": {
+      "small_sample_min": 30,
+      "endings_slices": 5,
+      "currency": "BRL",
+      "band_min_days": 7,
+      "calibration_min_precision": 0.8,
+      "tz": "America/Sao_Paulo"
+    },
+    "populations": [
+      {
+        "id": "pop_eventos",
+        "kind": "period_events",
+        "label": "Eventos do período · 02–08 dez",
+        "window": { "from": "2026-12-02T00:00:00Z", "to": "2026-12-08T23:59:59Z" },
+        "maturation_days": null,
+        "matured": true,
+        "n": 640
+      },
+      {
+        "id": "pop_entrada",
+        "kind": "arrival_cohort",
+        "label": "Safra de entrada · 25 nov–01 dez · D+7",
+        "window": { "from": "2026-11-25T00:00:00Z", "to": "2026-12-01T23:59:59Z" },
+        "maturation_days": 7,
+        "matured": true,
+        "n": 640
+      },
+      {
+        "id": "pop_ancora",
+        "kind": "anchor_cohort",
+        "label": "Safra de confirmação · 18–24 nov · D+14",
+        "window": { "from": "2026-11-18T00:00:00Z", "to": "2026-11-24T23:59:59Z" },
+        "maturation_days": 14,
+        "matured": true,
+        "n": 124
+      }
+    ],
+    "hero": [
+      "concluidos_periodo",
+      "primeiro_pagamento",
+      "concluidos_safra"
+    ],
+    "weekly_actions": [
+      {
+        "from": "opcoes",
+        "to": "confirmacao",
+        "from_label": "Opções",
+        "to_label": "Confirmação",
+        "lost": 21,
+        "population_id": "pop_entrada"
+      },
+      {
+        "from": "entendido",
+        "to": "opcoes",
+        "from_label": "Entendido",
+        "to_label": "Opções",
+        "lost": 14,
+        "population_id": "pop_entrada"
+      }
+    ],
+    "funnel": {
+      "rows": [
+        { "node": "recebido", "label": "Recebido", "population_id": "pop_entrada", "n": 640, "skipped_in": 0 },
+        { "node": "entendido", "label": "Entendido", "population_id": "pop_entrada", "n": 408, "skipped_in": 0 },
+        { "node": "opcoes", "label": "Opções", "population_id": "pop_entrada", "n": 312, "skipped_in": 6 },
+        { "node": "confirmacao", "label": "Confirmação", "population_id": "pop_entrada", "n": 124, "skipped_in": 3 },
+        { "node": "concluido", "label": "Concluído", "population_id": "pop_ancora", "n": 62, "skipped_in": 0 }
+      ]
+    },
+    "endings": {
+      "population_id": "pop_entrada",
+      "slices": [
+        {
+          "id": "transferencia",
+          "label": "Transferência",
+          "n": 148,
+          "better": "less",
+          "excluded_from_conversion": false,
+          "reasons": [
+            { "reason": { "id": "lacuna_agente", "label": "Lacuna do agente", "attribution": "agent_gap" }, "n": 19 },
+            { "reason": { "id": "fora_escopo", "label": "Fora do escopo", "attribution": "by_design" }, "n": 84 },
+            { "reason": { "id": "indisponibilidade", "label": "Serviço indisponível", "attribution": "infra" }, "n": 45 }
+          ]
+        },
+        { "id": "nao_chegou", "label": "Não chegou ao agente", "n": 52, "better": "neutral", "excluded_from_conversion": true },
+        { "id": "encerrado", "label": "Encerrado", "n": 210, "better": "neutral", "excluded_from_conversion": false },
+        { "id": "em_conclusao", "label": "Em conclusão", "n": 124, "better": "more", "excluded_from_conversion": false },
+        { "id": "sem_desfecho", "label": "Sem desfecho", "n": 106, "better": "less", "excluded_from_conversion": false }
+      ]
+    },
+    "roles": {
+      "population_id": "pop_eventos",
+      "rows": [
+        { "role": { "id": "atendimento", "label": "Atendimento" }, "token_share": 0.62, "latency_ms": { "avg": 1750, "p90": 4100 } },
+        { "role": { "id": "conclusao", "label": "Conclusão" }, "token_share": 0.38, "latency_ms": { "avg": 3050, "p90": 7200 } }
+      ]
+    },
+    "review": null,
+    "metrics": {
+      "concluidos_periodo": {
+        "id": "concluidos_periodo",
+        "label": "Concluídos",
+        "population_id": "pop_eventos",
+        "unit": "count",
+        "value": 62,
+        "n": 640,
+        "better": "more",
+        "band": { "p10": 52, "p50": 60, "p90": 70, "days": 28 },
+        "source": "event"
+      },
+      "primeiro_pagamento": {
+        "id": "primeiro_pagamento",
+        "label": "Primeiro pagamento",
+        "population_id": "pop_eventos",
+        "unit": "money",
+        "value": 2356000,
+        "n": 62,
+        "better": "more",
+        "source": "event"
+      },
+      "concluidos_safra": {
+        "id": "concluidos_safra",
+        "label": "Concluídos na safra",
+        "population_id": "pop_ancora",
+        "unit": "count",
+        "value": 62,
+        "n": 124,
+        "better": "more",
+        "source": "event"
+      },
+      "satisfacao_elogio": {
+        "id": "satisfacao_elogio",
+        "label": "Agradeceu ou elogiou",
+        "population_id": "pop_entrada",
+        "unit": "pct",
+        "value": 32.1,
+        "n": 640,
+        "better": "more",
+        "source": "classifier",
+        "calibration": {
+          "precision": 0.91,
+          "recall": 0.84,
+          "n_blind": 120,
+          "at": "2026-12-08T18:00:00Z"
+        }
+      }
+    }
+  },
+  "review_conversations": {
+    "rev-demo-01": {
+      "episode_id": "demo-review-ep-01",
+      "unflagged_internal": false,
+      "turns": [
+        { "speaker": "persona", "text": "Boa tarde, quero confirmar o agendamento da minha entrega para quinta pela manhã.", "offset_s": 0 },
+        { "speaker": "agent", "text": "Boa tarde! Posso verificar os horários disponíveis na sua região. Qual é o número do seu pedido?", "offset_s": 14 },
+        { "speaker": "persona", "text": "É o pedido 4821, mas preciso ter certeza de que não há taxa extra de remarcação.", "offset_s": 42 },
+        { "speaker": "agent", "text": "A primeira remarcação feita com 24 horas de antecedência não tem cobrança extra. Posso confirmar quinta entre 8h e 12h?", "offset_s": 58 },
+        { "speaker": "persona", "text": "Perfeito, pode confirmar esse período.", "offset_s": 96 },
+        { "speaker": "agent", "text": "Pronto, confirmado para quinta-feira entre 8h e 12h. Qualquer ajuste é só mandar mensagem aqui.", "offset_s": 112 }
+      ]
+    },
+    "rev-demo-02": {
+      "episode_id": "demo-review-ep-02",
+      "unflagged_internal": true,
+      "turns": [
+        { "speaker": "persona", "text": "Olá, vocês atendem manutenção residencial aos sábados?", "offset_s": 0 },
+        { "speaker": "agent", "text": "Olá! Sim, temos atendimento aos sábados das 8h às 14h mediante disponibilidade na sua cidade. Qual bairro você prefere?", "offset_s": 11 },
+        { "speaker": "persona", "text": "Centro, obrigada pela clareza! Vou combinar em casa e te aviso amanhã.", "offset_s": 46 },
+        { "speaker": "agent", "text": "Combinado! Quando quiser escolher o horário, é só chamar por aqui.", "offset_s": 59 }
+      ]
+    },
+    "rev-demo-03": {
+      "episode_id": "demo-review-ep-03",
+      "unflagged_internal": false,
+      "turns": [
+        { "speaker": "persona", "text": "Ontem me passaram um prazo de dois dias úteis, mas o comprovante ainda não chegou.", "offset_s": 0 },
+        { "speaker": "agent", "text": "Entendi. Vou conferir o status do envio para você agora mesmo.", "offset_s": 16 },
+        { "speaker": "persona", "text": "Voltei no dia seguinte e ainda está pendente no portal.", "offset_s": 86420 },
+        { "speaker": "agent", "text": "Vi aqui que o documento ficou aguardando conferência manual. Já encaminhei para a equipe responsável concluir hoje.", "offset_s": 86452 }
+      ]
+    },
+    "rev-demo-04": {
+      "episode_id": "demo-review-ep-04",
+      "unflagged_internal": false,
+      "turns": [
+        { "speaker": "persona", "text": "Preciso cancelar um protocolo aberto por engano esta manhã.", "offset_s": 0 },
+        { "speaker": "agent", "text": "Sem problema! Antes de cancelar, posso confirmar se o protocolo ainda não entrou em execução?", "offset_s": 12 },
+        { "speaker": "persona", "text": "Não entrou, acabei de abrir faz dez minutos.", "offset_s": 31 },
+        { "speaker": "agent", "text": "Certo, cancelei o protocolo imediatamente e não haverá cobrança. Muito obrigado por avisar.", "offset_s": 49 }
+      ]
+    }
+  }
+}
