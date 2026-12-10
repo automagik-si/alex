@@ -50,6 +50,15 @@ pub struct SimWorldConfig {
     /// Defaults to `false` (strict raw-wire `required_arg_keys`) so existing suites are unchanged.
     #[serde(default)]
     pub tool_arg_defaults_satisfy_required_arg_keys: bool,
+    /// Optional tool-scoped single-key array element unwrapping rules applied during BOTH
+    /// `match_args` fixture matching and `quote_args_from_state` evaluation while keeping raw
+    /// recorded wire trajectory arguments untouched.
+    ///
+    /// Shape: `tool_name -> { arg_key -> element_field }` (e.g. `items = "age"` unwraps
+    /// single-key objects `{"age": 9}` -> `9`; multi-key objects or mismatched fields do NOT
+    /// unwrap).
+    #[serde(default)]
+    pub tool_arg_array_unwrap: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for SimWorldConfig {
@@ -64,6 +73,7 @@ impl Default for SimWorldConfig {
             actors: vec![ActorConfig::default()],
             tool_arg_defaults: BTreeMap::new(),
             tool_arg_defaults_satisfy_required_arg_keys: false,
+            tool_arg_array_unwrap: BTreeMap::new(),
         }
     }
 }
@@ -156,6 +166,12 @@ pub struct FixtureToolRule {
     /// JSON object (explicit `null`, empty string, or any other present value does NOT match).
     #[serde(default)]
     pub absent_args: Vec<String>,
+    /// Optional accent/case-insensitive prefix-of constraints: `arg_key -> target_string`.
+    /// Matches iff wire `arg[key]` is a non-empty string whose NFD-stripped lowercase trim is a
+    /// prefix OF the rule's NFD-stripped lowercase target string (empty, null, non-string,
+    /// middle-word substrings, and non-prefixes all fail closed).
+    #[serde(default)]
+    pub match_is_prefix_of_ci: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub ok: bool,
     #[serde(default)]
@@ -182,6 +198,13 @@ pub struct PersonaReplyRule {
     /// Match if `world_state[key] == value`.
     #[serde(default)]
     pub if_state_equals: BTreeMap<String, Value>,
+    /// Match if current `world_state[key]` equals any value in the list (empty list fails closed).
+    #[serde(default)]
+    pub if_state_in: BTreeMap<String, Vec<Value>>,
+    /// Match if `key` was assigned any value in the list by any matched fixture `set_state` during
+    /// the current turn, regardless of call order (cleared each turn; empty list fails closed).
+    #[serde(default)]
+    pub if_turn_state_in: BTreeMap<String, Vec<Value>>,
     /// Candidate user reply strings (chosen deterministically by seed when multiple are given).
     #[serde(default)]
     pub responses: Vec<String>,
@@ -335,6 +358,11 @@ pub struct ScenarioSpec {
     /// Initial mutable world state JSON object (ground-truth user/order/context attributes).
     #[serde(default = "default_json_object")]
     pub initial_state: Value,
+    /// Optional opaque host-session seed exposed verbatim on `world.reset` in both
+    /// `initial_obs.metadata.host_seed` and `world_meta.extra.host_seed` (falls back to
+    /// `initial_state.host_seed` when omitted).
+    #[serde(default)]
+    pub host_seed: Option<Value>,
     #[serde(default)]
     pub max_turns: Option<u32>,
     #[serde(default)]
@@ -345,6 +373,10 @@ pub struct ScenarioSpec {
     /// top of `SimWorldConfig.tool_arg_defaults`.
     #[serde(default)]
     pub tool_arg_defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    /// Optional scenario-scoped overlay of `tool_name -> { arg_key -> element_field }` merged on
+    /// top of `SimWorldConfig.tool_arg_array_unwrap`.
+    #[serde(default)]
+    pub tool_arg_array_unwrap: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub hard_oracles: Vec<OracleSpec>,
     /// Optional minimum rubric threshold (`0.0..=1.0`) required alongside `hard_pass`.
@@ -421,6 +453,56 @@ pub fn effective_defaults_for_tool(
         }
     }
     merged
+}
+
+/// Merge project-level (`SimWorldConfig.tool_arg_array_unwrap`) and scenario-level
+/// (`ScenarioSpec.tool_arg_array_unwrap`) maps, with scenario entries overriding config entries.
+pub fn merge_tool_arg_array_unwrap(
+    config_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
+    scenario_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut merged = config_unwrap.clone();
+    for (tool, args) in scenario_unwrap {
+        let entry = merged.entry(tool.clone()).or_default();
+        for (k, v) in args {
+            entry.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+/// Resolve the effective array-element unwrap map (`arg_key -> element_field`) for one tool.
+pub fn effective_array_unwrap_for_tool(
+    config_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
+    scenario_unwrap: &BTreeMap<String, BTreeMap<String, String>>,
+    tool: &str,
+) -> BTreeMap<String, String> {
+    let mut merged = config_unwrap.get(tool).cloned().unwrap_or_default();
+    if let Some(scen) = scenario_unwrap.get(tool) {
+        for (k, v) in scen {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+/// Unwrap single-key object elements `{"<field>": v}` -> `v` inside a JSON array.
+/// Multi-key objects, objects missing `field`, scalars, and non-array values are left untouched.
+pub fn unwrap_array_element_field(val: &Value, field: &str) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|elem| match elem {
+                    Value::Object(map) if map.len() == 1 => {
+                        map.get(field).cloned().unwrap_or_else(|| elem.clone())
+                    }
+                    _ => elem.clone(),
+                })
+                .collect(),
+        ),
+        _ => val.clone(),
+    }
 }
 
 impl ResolvedSimWorld {
