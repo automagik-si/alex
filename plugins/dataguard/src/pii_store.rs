@@ -81,6 +81,7 @@ pub const EVENT_REVEAL_DENIED: &str = "pii.reveal_denied";
 pub const EVENT_PURGE: &str = "pii.purge";
 pub const EVENT_VIEWER_REGISTER: &str = "pii.viewer_register";
 pub const EVENT_VIEWER_REVOKE: &str = "pii.viewer_revoke";
+pub const EVENT_HWM_REBASELINE: &str = "pii.hwm_rebaseline";
 
 const META_FILE: &str = "store.meta.json";
 const MAPPINGS_FILE: &str = "mappings.json";
@@ -115,6 +116,7 @@ pub enum PiiStoreError {
     ReplayDetected,
     InvalidSignature(String),
     MappingExpiredBeforeDecrypt { expired_tags: Vec<String> },
+    RollbackDetected(String),
     AuditWriteFailed(String),
     Crypto(String),
     Io(String),
@@ -189,6 +191,9 @@ impl fmt::Display for PiiStoreError {
                 "reveal aborted before decrypt: mapping(s) expired during audit wait ({})",
                 expired_tags.join(", ")
             ),
+            Self::RollbackDetected(m) => {
+                write!(f, "store rollback detected against out-of-store high-water mark: {m}")
+            }
             Self::AuditWriteFailed(m) => {
                 write!(f, "fail-closed audit-before-decrypt aborted reveal: {m}")
             }
@@ -519,9 +524,44 @@ struct ReviewerRegistry {
 struct ConsumedNonces {
     #[serde(default)]
     nonces: BTreeMap<String, u64>,
+    /// Nonces for which a `REPLAY_DETECTED` denial receipt has already been recorded so repeated
+    /// replays of the same captured request within ±60s emit at most one denial receipt (E3).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    replay_denied_nonces: BTreeSet<String>,
     /// Master-key-derived HMAC-SHA256 authenticating consumed anti-replay nonces against tampering.
     #[serde(default)]
     mac_hex: String,
+}
+
+/// Out-of-store monotonic high-water mark (Gate B Option A) held outside `store_dir` in a separate
+/// trust domain. Refuses service if a coherent snapshot rollback or history fork moves
+/// `(seq, head_hash, reviewers_gen, blind_gen)` backwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighWaterMark {
+    pub store_id: String,
+    pub seq: u64,
+    pub head_hash: String,
+    pub reviewers_gen: u64,
+    pub blind_gen: u64,
+    pub mac_hex: String,
+}
+
+fn compute_hwm_mac_hex(
+    master_key: &[u8; 32],
+    store_id: &str,
+    seq: u64,
+    head_hash: &str,
+    reviewers_gen: u64,
+    blind_gen: u64,
+) -> String {
+    let mac_key = derive_state_mac_key(master_key, store_id, "high_water_mark");
+    let mut enc = CanonEncoder::new("alex-dataguard.v1.high-water-mark-mac");
+    enc.field_str(1, store_id);
+    enc.field_u64(2, seq);
+    enc.field_str(3, head_hash);
+    enc.field_u64(4, reviewers_gen);
+    enc.field_u64(5, blind_gen);
+    hmac_sha256_hex(&mac_key, &enc.into_bytes())
 }
 
 fn derive_state_mac_key(
@@ -597,6 +637,7 @@ fn compute_nonces_mac_hex(
     master_key: &[u8; 32],
     store_id: &str,
     nonces: &BTreeMap<String, u64>,
+    replay_denied_nonces: &BTreeSet<String>,
 ) -> String {
     let mac_key = derive_state_mac_key(master_key, store_id, "nonces");
     let mut enc = CanonEncoder::new("alex-dataguard.v1.nonces-mac");
@@ -611,6 +652,10 @@ fn compute_nonces_mac_hex(
         inner.extend_from_slice(&ts.to_be_bytes());
     }
     enc.field_bytes(3, &inner);
+    if !replay_denied_nonces.is_empty() {
+        let denied_vec: Vec<String> = replay_denied_nonces.iter().cloned().collect();
+        enc.field_str_list(4, &denied_vec);
+    }
     hmac_sha256_hex(&mac_key, &enc.into_bytes())
 }
 
@@ -853,6 +898,8 @@ pub struct PiiAuditVerifyReport {
     pub viewer_register_events: usize,
     #[serde(default)]
     pub viewer_revoke_events: usize,
+    #[serde(default)]
+    pub hwm_rebaseline_events: usize,
     pub pii_leak_findings: usize,
     pub head_hash: String,
     #[serde(default)]
@@ -1388,26 +1435,6 @@ impl PiiAuditLedger {
         &self,
         ml_dsa_87_pk_b64: &str,
     ) -> Result<(String, u64, u64, u64), PiiStoreError> {
-        self.inspect_tail(ml_dsa_87_pk_b64, true)
-    }
-
-    /// Read-only O(1) ledger tail verification for `LOCK_SH` callers (R1-bis): verifies the
-    /// actual ledger tail receipt against `ledger.head.json` / `ledger.head.pending.json` without
-    /// mutating disk and returns `(reviewers_gen, blind_gen)` for the ONLY anchor matching the
-    /// verified ledger tail.
-    fn verified_tail_generations_readonly(
-        &self,
-        ml_dsa_87_pk_b64: &str,
-    ) -> Result<(u64, u64), PiiStoreError> {
-        let (_, _, rev_gen, blind_gen) = self.inspect_tail(ml_dsa_87_pk_b64, false)?;
-        Ok((rev_gen, blind_gen))
-    }
-
-    fn inspect_tail(
-        &self,
-        ml_dsa_87_pk_b64: &str,
-        promote_pending: bool,
-    ) -> Result<(String, u64, u64, u64), PiiStoreError> {
         let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
         let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
         let base_rev_gen = anchor.as_ref().map_or(0, |a| a.reviewers_gen);
@@ -1423,7 +1450,7 @@ impl PiiAuditLedger {
                         a.seq
                     )));
                 }
-                if promote_pending && pending.is_some() {
+                if pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
                 return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1459,7 +1486,7 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
-            if promote_pending && pending.is_some() {
+            if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
             return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1482,7 +1509,7 @@ impl PiiAuditLedger {
                     a.seq
                 )));
             }
-            if promote_pending && pending.is_some() {
+            if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
             return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
@@ -1499,7 +1526,7 @@ impl PiiAuditLedger {
         if let Some(ref a) = anchor {
             if rec.seq == a.seq && rec.event_hash == a.head_hash {
                 // Ledger is at committed head; any leftover pending intent was interrupted before append.
-                if promote_pending && pending.is_some() {
+                if pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
             } else if let Some(ref p) = pending
@@ -1510,15 +1537,13 @@ impl PiiAuditLedger {
             {
                 // Interrupted between receipt fsync and head promotion: finish promoting the
                 // verified signed pending head anchor cleanly when holding `LOCK_EX`.
-                if promote_pending {
-                    write_json_private(&self.head_path, p).map_err(|e| {
-                        PiiStoreError::AuditWriteFailed(format!(
-                            "recover pending ledger head anchor: {e}"
-                        ))
-                    })?;
-                    let _ = fs::remove_file(&self.pending_head_path);
-                    let _ = sync_parent_dir(&self.pending_head_path);
-                }
+                write_json_private(&self.head_path, p).map_err(|e| {
+                    PiiStoreError::AuditWriteFailed(format!(
+                        "recover pending ledger head anchor: {e}"
+                    ))
+                })?;
+                let _ = fs::remove_file(&self.pending_head_path);
+                let _ = sync_parent_dir(&self.pending_head_path);
                 rev_gen = p.reviewers_gen;
                 blind_gen = p.blind_gen;
             } else {
@@ -1772,6 +1797,7 @@ pub fn audit_verify_with_expected_head(
         purge_events: 0,
         viewer_register_events: 0,
         viewer_revoke_events: 0,
+        hwm_rebaseline_events: 0,
         pii_leak_findings: 0,
         head_hash: GENESIS_HASH.to_string(),
         head_anchor_verified: false,
@@ -1914,6 +1940,7 @@ pub fn audit_verify_with_expected_head(
             EVENT_PURGE => report.purge_events += 1,
             EVENT_VIEWER_REGISTER => report.viewer_register_events += 1,
             EVENT_VIEWER_REVOKE => report.viewer_revoke_events += 1,
+            EVENT_HWM_REBASELINE => report.hwm_rebaseline_events += 1,
             other => {
                 report.head_hash = expected_prev;
                 report.error = Some(format!("line {line_no}: unknown event_type `{other}`"));
@@ -1925,10 +1952,11 @@ pub fn audit_verify_with_expected_head(
             || rec.reason_ticket.is_some()
             || rec.reason_sha3_256.is_some())
             && rec.event_type != EVENT_REVEAL
+            && rec.event_type != EVENT_HWM_REBASELINE
         {
             report.head_hash = expected_prev;
             report.error = Some(format!(
-                "line {line_no}: reason fields are only permitted on `{EVENT_REVEAL}` receipts"
+                "line {line_no}: reason fields are only permitted on `{EVENT_REVEAL}` or `{EVENT_HWM_REBASELINE}` receipts"
             ));
             return report;
         }
@@ -2884,6 +2912,7 @@ impl PiiStore {
             &self.master_key,
             &self.meta.store_id,
             &self.consumed_nonces.nonces,
+            &self.consumed_nonces.replay_denied_nonces,
         );
         verify_mac_hex(
             &expected_nonces,
@@ -2994,7 +3023,8 @@ impl PiiStore {
         TenantKeyMaterial::from_bundle(&bundle)
     }
 
-    /// Mark a conversation as blind calibration (hard-refuses any future reveal attempts).
+    /// Mark a conversation as blind calibration (hard-refuses any future reveal attempts),
+    /// advancing `blind_gen` in the signed ledger head anchor before saving `mappings.json` (R1).
     #[allow(dead_code)]
     pub fn mark_conversation_blind(
         &mut self,
@@ -3007,11 +3037,46 @@ impl PiiStore {
         if !self.has_tenant(tenant_id) {
             return Err(PiiStoreError::TenantNotFound(tenant_id.to_string()));
         }
-        self.mappings
+        let newly_blinded = self
+            .mappings
             .blind_conversations
             .entry(tenant_id.to_string())
             .or_default()
             .insert(conversation_hmac.to_string());
+        if newly_blinded {
+            let (_rec, _, next_blind_gen) = self.ledger.append_signed_with_gens(
+                &self.meta.signing_pks,
+                &self.signing_sk,
+                ReceiptDraft {
+                    ts: now_unix(),
+                    event_type: EVENT_SCRUB.to_string(),
+                    tenant_id: tenant_id.to_string(),
+                    conversation_hmac: conversation_hmac.to_string(),
+                    policy_version: Some("mark_blind".to_string()),
+                    viewer_automagik_sub: None,
+                    viewer_automagik_id_fingerprint: None,
+                    viewer_key_alg: None,
+                    allowed_tenants: Vec::new(),
+                    allowed_categories: Vec::new(),
+                    category_counts: BTreeMap::new(),
+                    tags: Vec::new(),
+                    unmatched_tags: Vec::new(),
+                    collision_flags: Vec::new(),
+                    reason: None,
+                    reason_code: None,
+                    reason_ticket: None,
+                    reason_sha3_256: None,
+                    ttl_secs: None,
+                    expires_at: None,
+                    request_nonce: None,
+                    denial_code: None,
+                    purged_count: None,
+                },
+                false,
+                true,
+            )?;
+            self.mappings.blind_generation = next_blind_gen;
+        }
         self.save_mappings()
     }
 
@@ -3658,6 +3723,223 @@ impl PiiStore {
         self.reveal_with_clock(now_unix, req)
     }
 
+    /// Initialize an out-of-store monotonic high-water mark file strictly outside `store_dir`
+    /// (Gate B Option A). Refuses to overwrite an existing HWM file (use
+    /// `rebaseline_high_water_mark_at` for audited backup-restore re-baselining).
+    pub fn init_high_water_mark(&mut self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
+        ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        if hwm_path.exists() {
+            return Err(PiiStoreError::Io(format!(
+                "high-water mark file already exists at {} (refusing overwrite; use rebaseline-hwm)",
+                hwm_path.display()
+            )));
+        }
+        let (head_hash, next_seq, rev_gen, blind_gen) = self
+            .ledger
+            .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+        let seq = next_seq.saturating_sub(1);
+        self.write_hwm_file(hwm_path, seq, &head_hash, rev_gen, blind_gen)
+    }
+
+    /// Verify monotonicity against an existing out-of-store high-water mark and advance it to the
+    /// current verified ledger head (Gate B Option A). Fails closed with `RollbackDetected` if the
+    /// store moved backwards or forked, or if the HWM file is missing or tampered.
+    pub fn sync_high_water_mark(&mut self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_hwm_under_lock(&lock, hwm_path)
+    }
+
+    /// Explicitly re-baseline an out-of-store high-water mark after a legitimate operator backup
+    /// restore, recording a signed `pii.hwm_rebaseline` ledger receipt (with coded/hashed reason,
+    /// zero raw free text) before writing the new authenticated HWM (Gate B Option A).
+    pub fn rebaseline_high_water_mark_at(
+        &mut self,
+        now: u64,
+        hwm_path: &Path,
+        reason: &str,
+    ) -> Result<HighWaterMark, PiiStoreError> {
+        ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
+        let trimmed = reason.trim();
+        let reason_chars = trimmed.chars().count();
+        if !(MIN_REASON_LEN..=MAX_REASON_LEN).contains(&reason_chars) {
+            return Err(PiiStoreError::InvalidReason(format!(
+                "rebaseline reason length must be {MIN_REASON_LEN}..={MAX_REASON_LEN} chars"
+            )));
+        }
+        let reason_pii = detect_pii_categories_for_reason(trimmed);
+        if !reason_pii.is_empty() {
+            return Err(PiiStoreError::PiiInReason {
+                categories: reason_pii,
+            });
+        }
+        let (reason_code, reason_ticket, reason_sha3_256) = classify_and_hash_reason(trimmed);
+
+        let lock = StoreLockGuard::acquire(&self.store_dir)?;
+        self.reload_state_under_lock(&lock)?;
+        let (rec, rev_gen, blind_gen) = self.ledger.append_signed_with_gens(
+            &self.meta.signing_pks,
+            &self.signing_sk,
+            ReceiptDraft {
+                ts: now,
+                event_type: EVENT_HWM_REBASELINE.to_string(),
+                tenant_id: "store_governance".to_string(),
+                conversation_hmac: "store_governance".to_string(),
+                policy_version: None,
+                viewer_automagik_sub: None,
+                viewer_automagik_id_fingerprint: None,
+                viewer_key_alg: None,
+                allowed_tenants: Vec::new(),
+                allowed_categories: Vec::new(),
+                category_counts: BTreeMap::new(),
+                tags: Vec::new(),
+                unmatched_tags: Vec::new(),
+                collision_flags: Vec::new(),
+                reason: None,
+                reason_code: Some(reason_code),
+                reason_ticket,
+                reason_sha3_256: Some(reason_sha3_256),
+                ttl_secs: None,
+                expires_at: None,
+                request_nonce: None,
+                denial_code: None,
+                purged_count: None,
+            },
+            false,
+            false,
+        )?;
+        self.write_hwm_file(hwm_path, rec.seq, &rec.event_hash, rev_gen, blind_gen)
+    }
+
+    fn read_verified_hwm(&self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
+        ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
+        let raw = fs::read_to_string(hwm_path).map_err(|e| {
+            PiiStoreError::RollbackDetected(format!(
+                "missing or unreadable out-of-store high-water mark {}: {e}",
+                hwm_path.display()
+            ))
+        })?;
+        let hwm: HighWaterMark = serde_json::from_str(&raw).map_err(|e| {
+            PiiStoreError::RollbackDetected(format!(
+                "malformed high-water mark {}: {e}",
+                hwm_path.display()
+            ))
+        })?;
+        if hwm.store_id != self.meta.store_id {
+            return Err(PiiStoreError::RollbackDetected(format!(
+                "high-water mark store_id `{}` does not match store `{}`",
+                hwm.store_id, self.meta.store_id
+            )));
+        }
+        let expected_mac = compute_hwm_mac_hex(
+            &self.master_key,
+            &hwm.store_id,
+            hwm.seq,
+            &hwm.head_hash,
+            hwm.reviewers_gen,
+            hwm.blind_gen,
+        );
+        verify_mac_hex(&expected_mac, &hwm.mac_hex, "high-water mark")
+            .map_err(|e| PiiStoreError::RollbackDetected(e.to_string()))?;
+        Ok(hwm)
+    }
+
+    fn write_hwm_file(
+        &self,
+        hwm_path: &Path,
+        seq: u64,
+        head_hash: &str,
+        reviewers_gen: u64,
+        blind_gen: u64,
+    ) -> Result<HighWaterMark, PiiStoreError> {
+        ensure_key_file_outside_store_dir(&self.store_dir, hwm_path)?;
+        if let Some(parent) = hwm_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let existed = parent.exists();
+            fs::create_dir_all(parent).map_err(|e| {
+                PiiStoreError::Io(format!("create HWM dir {}: {e}", parent.display()))
+            })?;
+            if !existed {
+                set_dir_mode_0700(parent);
+            }
+        }
+        let mac_hex = compute_hwm_mac_hex(
+            &self.master_key,
+            &self.meta.store_id,
+            seq,
+            head_hash,
+            reviewers_gen,
+            blind_gen,
+        );
+        let hwm = HighWaterMark {
+            store_id: self.meta.store_id.clone(),
+            seq,
+            head_hash: head_hash.to_string(),
+            reviewers_gen,
+            blind_gen,
+            mac_hex,
+        };
+        write_json_private(hwm_path, &hwm)?;
+        Ok(hwm)
+    }
+
+    fn verify_and_advance_hwm_under_lock(
+        &self,
+        _lock: &StoreLockGuard,
+        hwm_path: &Path,
+    ) -> Result<HighWaterMark, PiiStoreError> {
+        let hwm = self.read_verified_hwm(hwm_path)?;
+        let (cur_hash, next_seq, cur_rev_gen, cur_blind_gen) = self
+            .ledger
+            .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+        let cur_seq = next_seq.saturating_sub(1);
+        if cur_seq < hwm.seq
+            || cur_rev_gen < hwm.reviewers_gen
+            || cur_blind_gen < hwm.blind_gen
+            || (cur_seq == hwm.seq && cur_hash != hwm.head_hash)
+        {
+            return Err(PiiStoreError::RollbackDetected(format!(
+                "store head (seq={cur_seq}, rev_gen={cur_rev_gen}, blind_gen={cur_blind_gen}) \
+                 regressed or diverged behind out-of-store high-water mark \
+                 (seq={}, rev_gen={}, blind_gen={})",
+                hwm.seq, hwm.reviewers_gen, hwm.blind_gen
+            )));
+        }
+        if cur_seq > hwm.seq
+            || cur_rev_gen > hwm.reviewers_gen
+            || cur_blind_gen > hwm.blind_gen
+        {
+            self.write_hwm_file(hwm_path, cur_seq, &cur_hash, cur_rev_gen, cur_blind_gen)
+        } else {
+            Ok(hwm)
+        }
+    }
+
+    /// Execute a governed temporary reveal using the current wall clock and an out-of-store
+    /// high-water mark (Gate B Option A).
+    pub fn reveal_now_with_hwm(
+        &mut self,
+        req: &SignedRevealRequest,
+        hwm_path: &Path,
+    ) -> Result<RevealSessionResponse, PiiStoreError> {
+        self.reveal_with_clock_and_hwm(now_unix, req, hwm_path)
+    }
+
+    /// Execute a governed temporary reveal using an injectable clock and out-of-store high-water
+    /// mark (Gate B Option A).
+    pub fn reveal_with_clock_and_hwm<F>(
+        &mut self,
+        clock: F,
+        req: &SignedRevealRequest,
+        hwm_path: &Path,
+    ) -> Result<RevealSessionResponse, PiiStoreError>
+    where
+        F: FnMut() -> u64,
+    {
+        self.reveal_with_clock_internal(clock, req, Some(hwm_path))
+    }
+
     /// Execute a governed temporary reveal at deterministic timestamp `now`
     /// (fail-closed audit-before-decrypt).
     #[allow(dead_code)]
@@ -3669,25 +3951,16 @@ impl PiiStore {
         self.reveal_with_clock(|| now, req)
     }
 
-    /// Phase-1 pre-lock authenticated viewer lookup: acquires at most a shared lock (`LOCK_SH`),
-    /// verifies `reviewers.json` generation freshness strictly against the anchor matching the
-    /// actual verified ledger tail (R1 + R1-bis) and its master-derived MAC, and looks up
-    /// `fingerprint` without touching `LOCK_EX` or the immutable audit ledger (P2-1).
+    /// Phase-1 lockless pre-auth viewer lookup (P2-1 + E2): reads atomically-renamed
+    /// `reviewers.json` WITHOUT acquiring `LOCK_SH` or verifying ML-DSA-87 ledger anchors so
+    /// sustained unauthenticated floods cannot starve `LOCK_EX` writers (`scrub`, `purge`).
+    /// Verifies the fast master-derived HMAC over `reviewers.json`; Phase 2 under `LOCK_EX` is
+    /// authoritative (`verified_tail`, strict generation binding, and out-of-store HWM).
     fn load_verified_viewer_prelock(
         &self,
         fingerprint: &str,
     ) -> Result<ViewerRecord, PiiStoreError> {
-        let _shared = StoreLockGuard::try_acquire_shared(&self.store_dir);
-        let (tail_rev_gen, _) = self
-            .ledger
-            .verified_tail_generations_readonly(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let reviewers: ReviewerRegistry = read_json_required(&self.store_dir.join(REVIEWERS_FILE))?;
-        if reviewers.generation != tail_rev_gen {
-            return Err(PiiStoreError::Crypto(format!(
-                "viewer registry generation {} does not match verified ledger tail generation {} (possible rollback or interrupted revoke)",
-                reviewers.generation, tail_rev_gen
-            )));
-        }
         let expected_rev = compute_reviewers_mac_hex(
             &self.master_key,
             &self.meta.store_id,
@@ -3706,19 +3979,31 @@ impl PiiStore {
     /// - Authenticates the viewer (`viewer_fingerprint` + canonical re-derivation + cryptographic
     ///   signature + clock skew) BEFORE acquiring exclusive `store.lock` or writing any ledger
     ///   denial receipt, preventing unauthenticated callers from forging viewer-attributed denials,
-    ///   probing blind conversations, or holding the exclusive lock (P2-1 / P3-2).
+    ///   probing blind conversations, or holding the exclusive lock (P2-1 / P3-2 / E2).
     /// - Serializes nonce checks, nonce persistence, and receipt append under `store.lock`.
     /// - Re-reads `clock()` immediately after the audit receipt `fsync`s and BEFORE decrypting,
     ///   aborting with zero plaintext if any selected mapping expired during the audit wait.
     pub fn reveal_with_clock<F>(
         &mut self,
-        mut clock: F,
+        clock: F,
         req: &SignedRevealRequest,
     ) -> Result<RevealSessionResponse, PiiStoreError>
     where
         F: FnMut() -> u64,
     {
-        // Phase 1 (pre-LOCK_EX, zero ledger writes on failure):
+        self.reveal_with_clock_internal(clock, req, None)
+    }
+
+    fn reveal_with_clock_internal<F>(
+        &mut self,
+        mut clock: F,
+        req: &SignedRevealRequest,
+        hwm_path: Option<&Path>,
+    ) -> Result<RevealSessionResponse, PiiStoreError>
+    where
+        F: FnMut() -> u64,
+    {
+        // Phase 1 (lockless, pre-LOCK_EX, zero ledger writes on failure):
         // 1. Viewer lookup & canonical fingerprint re-derivation
         let viewer_pre = self.load_verified_viewer_prelock(&req.viewer_fingerprint)?;
         let expected_fp = compute_automagik_fingerprint(
@@ -3754,9 +4039,12 @@ impl PiiStore {
             });
         }
 
-        // Phase 2 (under exclusive `store.lock`, reloading authenticated state):
+        // Phase 2 (authoritative under exclusive `store.lock`, reloading authenticated state):
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        if let Some(hwm) = hwm_path {
+            self.verify_and_advance_hwm_under_lock(&lock, hwm)?;
+        }
 
         // Re-confirm the authenticated viewer is still registered with the exact verified key
         // under `store.lock` (eliminating revoke/key-rotation TOCTOU between Phase 1 and Phase 2).
@@ -3906,7 +4194,21 @@ impl PiiStore {
             );
         }
         if self.consumed_nonces.nonces.contains_key(nonce) {
-            return self.deny_reveal(now, req, Some(&viewer), PiiStoreError::ReplayDetected);
+            // E3: Emit at most ONE `REPLAY_DETECTED` denial receipt per replayed nonce so a tight
+            // replay loop of a captured valid request within ±60s cannot bloat the ledger.
+            if self
+                .consumed_nonces
+                .replay_denied_nonces
+                .insert(nonce.to_string())
+            {
+                let _ = self.save_nonces();
+                let res = self.deny_reveal(now, req, Some(&viewer), PiiStoreError::ReplayDetected);
+                if let Some(hwm) = hwm_path {
+                    let _ = self.verify_and_advance_hwm_under_lock(&lock, hwm);
+                }
+                return res;
+            }
+            return Err(PiiStoreError::ReplayDetected);
         }
 
         // 10. Tenant existence + target entry resolution + Category ACL (WITHOUT decrypting yet!)
@@ -4006,6 +4308,9 @@ impl PiiStore {
                 purged_count: None,
             },
         )?;
+        if let Some(hwm) = hwm_path {
+            self.verify_and_advance_hwm_under_lock(&lock, hwm)?;
+        }
 
         //     (c) Re-check live expiry AFTER the audit wait and IMMEDIATELY BEFORE decryption!
         let decrypt_now = clock();
@@ -4407,8 +4712,194 @@ impl PiiStore {
             &self.master_key,
             &self.meta.store_id,
             &self.consumed_nonces.nonces,
+            &self.consumed_nonces.replay_denied_nonces,
         );
         write_json_private(&self.store_dir.join(NONCES_FILE), &self.consumed_nonces)
+    }
+}
+
+/// Configuration for [`PiiRevealService`] (Gate B Option A endpoint guard: E1, E2, E3, and
+/// out-of-store high-water mark). `enabled` defaults to `false` so `POST /api/pii/reveal` stays
+/// strictly disabled until Gate B security review clears.
+#[derive(Debug, Clone)]
+pub struct RevealEndpointConfig {
+    pub enabled: bool,
+    pub rate_limit_max_requests: u32,
+    pub rate_limit_window_secs: u64,
+    pub max_tracked_clients: usize,
+}
+
+impl Default for RevealEndpointConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rate_limit_max_requests: 10,
+            rate_limit_window_secs: 60,
+            max_tracked_clients: 4096,
+        }
+    }
+}
+
+/// Transport-neutral HTTP response produced by [`PiiRevealService::handle_http_reveal_at`] with
+/// mandatory `Cache-Control: no-store` headers and E1-collapsed opaque pre-auth errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(&'static str, &'static str)>,
+    pub body_json: String,
+}
+
+const NO_STORE_HEADERS: [(&str, &str); 2] = [
+    ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
+    ("Pragma", "no-cache"),
+];
+
+/// Governed reveal service wrapper enforcing Gate B Option A:
+/// - Disabled by default (`RevealEndpointConfig::default().enabled == false`).
+/// - Out-of-store high-water mark (`hwm_path`) refusing service on coherent snapshot rollback.
+/// - **E1:** Collapses every pre-auth failure into one identical opaque `401 Unauthorized`.
+/// - **E2:** Per-client sliding-window rate limiting before JSON parsing / disk / crypto, paired
+///   with lockless Phase-1 viewer verification so pre-auth floods cannot starve writers.
+/// - **E3:** At most one signed `REPLAY_DETECTED` denial receipt per replayed nonce.
+#[allow(dead_code)]
+pub struct PiiRevealService {
+    store: PiiStore,
+    hwm_path: PathBuf,
+    config: RevealEndpointConfig,
+    /// client_key -> (window_start_unix, count_in_window)
+    client_windows: BTreeMap<String, (u64, u32)>,
+}
+
+#[allow(dead_code)]
+impl PiiRevealService {
+    pub fn new(
+        mut store: PiiStore,
+        hwm_path: PathBuf,
+        config: RevealEndpointConfig,
+    ) -> Result<Self, PiiStoreError> {
+        store.sync_high_water_mark(&hwm_path)?;
+        Ok(Self {
+            store,
+            hwm_path,
+            config,
+            client_windows: BTreeMap::new(),
+        })
+    }
+
+    pub fn store(&self) -> &PiiStore {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut PiiStore {
+        &mut self.store
+    }
+
+    fn check_rate_limit(&mut self, now: u64, client_key: &str) -> bool {
+        let win = self.config.rate_limit_window_secs.max(1);
+        let max_req = self.config.rate_limit_max_requests.max(1);
+        if self.client_windows.len() >= self.config.max_tracked_clients
+            && !self.client_windows.contains_key(client_key)
+        {
+            self.client_windows
+                .retain(|_, (start, _)| now.saturating_sub(*start) < win);
+            if self.client_windows.len() >= self.config.max_tracked_clients
+                && let Some(oldest_key) = self
+                    .client_windows
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| k.clone())
+            {
+                self.client_windows.remove(&oldest_key);
+            }
+        }
+        let entry = self
+            .client_windows
+            .entry(client_key.to_string())
+            .or_insert((now, 0));
+        if now.saturating_sub(entry.0) >= win {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < max_req {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn http_json(status: u16, body_json: String) -> RevealHttpResponse {
+        RevealHttpResponse {
+            status,
+            headers: NO_STORE_HEADERS.to_vec(),
+            body_json,
+        }
+    }
+
+    /// Handle one `POST /api/pii/reveal` request payload at deterministic timestamp `now`.
+    pub fn handle_http_reveal_at(
+        &mut self,
+        now: u64,
+        client_key: &str,
+        raw_body: &str,
+    ) -> RevealHttpResponse {
+        if !self.config.enabled {
+            return Self::http_json(503, r#"{"error":"reveal_endpoint_disabled"}"#.to_string());
+        }
+        if !self.check_rate_limit(now, client_key) {
+            return Self::http_json(429, r#"{"error":"rate_limited"}"#.to_string());
+        }
+        let Ok(req) = serde_json::from_str::<SignedRevealRequest>(raw_body) else {
+            return Self::http_json(401, r#"{"error":"unauthorized"}"#.to_string());
+        };
+        match self
+            .store
+            .reveal_with_clock_and_hwm(|| now, &req, &self.hwm_path)
+        {
+            Ok(resp) => match serde_json::to_string(&resp) {
+                Ok(json) => Self::http_json(200, json),
+                Err(_) => Self::http_json(503, r#"{"error":"service_unavailable"}"#.to_string()),
+            },
+            // E1: Collapse ALL pre-auth failures into ONE identical opaque 401 Unauthorized.
+            Err(
+                PiiStoreError::ViewerNotFound(_)
+                | PiiStoreError::FingerprintMismatch
+                | PiiStoreError::InvalidSignature(_)
+                | PiiStoreError::ExpiredOrFutureRequest { .. },
+            ) => Self::http_json(401, r#"{"error":"unauthorized"}"#.to_string()),
+            Err(PiiStoreError::ReplayDetected) => {
+                Self::http_json(409, r#"{"error":"replay_detected"}"#.to_string())
+            }
+            Err(
+                PiiStoreError::BlindCalibrationForbidden
+                | PiiStoreError::TenantForbidden { .. }
+                | PiiStoreError::CategoryForbidden { .. }
+                | PiiStoreError::TenantNotFound(_),
+            ) => Self::http_json(403, r#"{"error":"forbidden"}"#.to_string()),
+            Err(
+                PiiStoreError::InvalidTagScope(_)
+                | PiiStoreError::InvalidReason(_)
+                | PiiStoreError::PiiInReason { .. }
+                | PiiStoreError::InvalidTtl(_)
+                | PiiStoreError::InvalidNonce(_)
+                | PiiStoreError::InvalidInput(_),
+            ) => Self::http_json(400, r#"{"error":"invalid_request"}"#.to_string()),
+            Err(PiiStoreError::MappingExpiredBeforeDecrypt { .. }) => {
+                Self::http_json(410, r#"{"error":"mapping_expired"}"#.to_string())
+            }
+            // Coherent rollback / ledger / integrity errors refuse service cleanly.
+            Err(
+                PiiStoreError::RollbackDetected(_)
+                | PiiStoreError::AuditWriteFailed(_)
+                | PiiStoreError::Crypto(_)
+                | PiiStoreError::Io(_)
+                | PiiStoreError::Format(_)
+                | PiiStoreError::StoreAlreadyExists(_)
+                | PiiStoreError::StoreNotFound(_)
+                | PiiStoreError::InvalidMasterKey(_)
+                | PiiStoreError::TenantAlreadyExists(_)
+                | PiiStoreError::CollisionExhausted { .. },
+            ) => Self::http_json(503, r#"{"error":"service_unavailable"}"#.to_string()),
+        }
     }
 }
 
@@ -7714,6 +8205,272 @@ mod tests {
                 Err(PiiStoreError::InvalidMasterKey(_))
             ));
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn option_a_high_water_mark_blocks_coherent_snapshot_rollback_and_supports_rebaseline() {
+        let base = temp_store_dir("option-a-hwm-coherent-rollback");
+        let store_dir = base.join("store");
+        let hwm_dir = base.join("hwm-outside");
+        let hwm_path = hwm_dir.join("reveal.hwm.json");
+        let key = random_bytes_32();
+        let now = 1_770_007_000u64;
+        let conv = "conv_34343434343434343434343434343434";
+
+        let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
+        // HWM placed inside store_dir MUST be refused!
+        assert!(matches!(
+            store.init_high_water_mark(&store_dir.join("reveal.hwm.json")),
+            Err(PiiStoreError::InvalidMasterKey(_))
+        ));
+        store.init_high_water_mark(&hwm_path).unwrap();
+
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|reviewer-opt-a",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+
+        // Snapshot ENTIRE coherent store state (head + receipts + reviewers + mappings) BEFORE revoke.
+        let snap_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
+        let snap_receipts = fs::read(store_dir.join(RECEIPTS_FILE)).unwrap();
+        let snap_reviewers = fs::read(store_dir.join(REVIEWERS_FILE)).unwrap();
+        let snap_mappings = fs::read(store_dir.join(MAPPINGS_FILE)).unwrap();
+        let snap_nonces = fs::read(store_dir.join(NONCES_FILE)).unwrap();
+
+        // Revoke viewer and sync out-of-store HWM to seq=N+1, rev_gen=2!
+        store
+            .revoke_viewer_at(now + 2, &viewer.viewer_fingerprint)
+            .unwrap();
+        let hwm_after_revoke = store.sync_high_water_mark(&hwm_path).unwrap();
+        assert_eq!(hwm_after_revoke.reviewers_gen, 2);
+
+        // Coherent snapshot rollback attack (T-write without key, NO pending file):
+        // Restore old head + truncate receipts back to old seq + restore old reviewers/mappings/nonces!
+        fs::write(store_dir.join(HEAD_FILE), &snap_head).unwrap();
+        fs::write(store_dir.join(RECEIPTS_FILE), &snap_receipts).unwrap();
+        fs::write(store_dir.join(REVIEWERS_FILE), &snap_reviewers).unwrap();
+        fs::write(store_dir.join(MAPPINGS_FILE), &snap_mappings).unwrap();
+        fs::write(store_dir.join(NONCES_FILE), &snap_nonces).unwrap();
+
+        // Store local check alone would see coherent pre-revoke state, BUT out-of-store HWM
+        // MUST refuse service with RollbackDetected and release ZERO plaintext!
+        let req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag.clone()],
+            "INCIDENT:INC-7001 coherent rollback test",
+            60,
+            "operator_inspection",
+            "nonce_opta_rollback_0001",
+            now + 3,
+        );
+        let rb_err = store
+            .reveal_with_clock_and_hwm(|| now + 3, &req, &hwm_path)
+            .expect_err("coherent snapshot rollback MUST be refused by out-of-store HWM");
+        assert!(matches!(rb_err, PiiStoreError::RollbackDetected(_)));
+
+        // Legitimate operator backup-restore re-baseline writes a signed `pii.hwm_rebaseline`
+        // receipt and allows service to resume cleanly.
+        let rebased = store
+            .rebaseline_high_water_mark_at(
+                now + 4,
+                &hwm_path,
+                "OPS_SUPPORT:OPS-9001 verified backup restore",
+            )
+            .unwrap();
+        assert!(rebased.seq >= 3);
+        let audit = store.audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.hwm_rebaseline_events, 1);
+        let raw_ledger = fs::read_to_string(store.receipts_path()).unwrap();
+        assert!(!raw_ledger.contains("verified backup restore"));
+        assert!(raw_ledger.contains("\"reason_ticket\":\"OPS-9001\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn endpoint_e1_e2_e3_disabled_default_opaque_401_rate_limit_and_single_replay_receipt() {
+        let base = temp_store_dir("endpoint-e1-e2-e3");
+        let store_dir = base.join("store");
+        let hwm_path = base.join("hwm-outside").join("reveal.hwm.json");
+        let key = random_bytes_32();
+        let now = 1_770_007_500u64;
+        let conv = "conv_56565656565656565656565656565656";
+
+        let mut store = PiiStore::init_with_master_key(&store_dir, key.clone(), Some("tenant-a")).unwrap();
+        let (kp, pk_b64) = gen_ed25519_viewer();
+        let (wrong_kp, _) = gen_ed25519_viewer();
+        let viewer = store
+            .register_viewer_at(
+                now,
+                "automagik|reviewer-e123",
+                ViewerKeyAlg::Ed25519,
+                &pk_b64,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        let guard: HashSet<String> = ["cpf"].into_iter().map(String::from).collect();
+        let scrub = store
+            .scrub_text_at(
+                now + 1,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        let tag = scrub.tags[0].clone();
+        store.init_high_water_mark(&hwm_path).unwrap();
+
+        // 0. Default RevealEndpointConfig keeps POST /api/pii/reveal strictly OFF!
+        let default_cfg = RevealEndpointConfig::default();
+        assert!(!default_cfg.enabled);
+        let mut disabled_svc =
+            PiiRevealService::new(store, hwm_path.clone(), default_cfg).unwrap();
+        let off_resp = disabled_svc.handle_http_reveal_at(now + 2, "127.0.0.1", "{}");
+        assert_eq!(off_resp.status, 503);
+        assert!(off_resp.body_json.contains("reveal_endpoint_disabled"));
+        assert!(off_resp.headers.iter().any(|(k, v)| *k == "Cache-Control" && v.contains("no-store")));
+
+        // 1. E1: When enabled, ALL pre-auth failures collapse into ONE identical opaque 401!
+        let store2 = PiiStore::open_with_master_key(&store_dir, key).unwrap();
+        let mut svc = PiiRevealService::new(
+            store2,
+            hwm_path,
+            RevealEndpointConfig {
+                enabled: true,
+                rate_limit_max_requests: 8,
+                rate_limit_window_secs: 60,
+                max_tracked_clients: 64,
+            },
+        )
+        .unwrap();
+
+        let bad_json = svc.handle_http_reveal_at(now + 2, "client-e1", "{not json");
+        let unknown_fp = serde_json::to_string(&make_signed_ed25519_request(
+            &wrong_kp,
+            "aid1:00000000000000000000000000000000",
+            "tenant-a",
+            conv,
+            vec![tag.clone()],
+            "INCIDENT:INC-7501 unknown viewer",
+            60,
+            "operator_inspection",
+            "nonce_e1_unknown_0001",
+            now + 2,
+        ))
+        .unwrap();
+        let bad_sig = serde_json::to_string(&make_signed_ed25519_request(
+            &wrong_kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag.clone()],
+            "INCIDENT:INC-7502 wrong sig",
+            60,
+            "operator_inspection",
+            "nonce_e1_badsig_0002",
+            now + 2,
+        ))
+        .unwrap();
+        let stale_req = serde_json::to_string(&make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag.clone()],
+            "INCIDENT:INC-7503 stale request",
+            60,
+            "operator_inspection",
+            "nonce_e1_stale_0003",
+            now - 120,
+        ))
+        .unwrap();
+
+        let r_unknown = svc.handle_http_reveal_at(now + 2, "client-e1", &unknown_fp);
+        let r_badsig = svc.handle_http_reveal_at(now + 2, "client-e1", &bad_sig);
+        let r_stale = svc.handle_http_reveal_at(now + 2, "client-e1", &stale_req);
+        assert_eq!(bad_json.status, 401);
+        assert_eq!(bad_json, r_unknown);
+        assert_eq!(bad_json, r_badsig);
+        assert_eq!(bad_json, r_stale);
+        assert_eq!(svc.store().audit_verify().denied_events, 0);
+
+        // 2. E3: Valid reveal succeeds (200); replaying the SAME signed request 5x emits
+        //    EXACTLY ONE `REPLAY_DETECTED` denial receipt (not 5!).
+        let valid_body = serde_json::to_string(&make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-a",
+            conv,
+            vec![tag],
+            "INCIDENT:INC-7504 valid reveal",
+            60,
+            "operator_inspection",
+            "nonce_e3_replay_0001",
+            now + 3,
+        ))
+        .unwrap();
+        let ok = svc.handle_http_reveal_at(now + 3, "client-e3", &valid_body);
+        assert_eq!(ok.status, 200);
+        assert!(ok.body_json.contains("529.982.247-25"));
+        for _ in 0..5 {
+            let replay = svc.handle_http_reveal_at(now + 4, "client-e3", &valid_body);
+            assert_eq!(replay.status, 409);
+        }
+        let audit = svc.store().audit_verify();
+        assert!(audit.valid, "audit error: {:?}", audit.error);
+        assert_eq!(audit.reveal_events, 1);
+        assert_eq!(
+            audit.denied_events, 1,
+            "E3: repeated replays of one nonce must emit at most ONE denial receipt"
+        );
+
+        // 3. E2: Per-client rate limit blocks flood with 429 before disk/crypto, then resets next window.
+        for _ in 0..8 {
+            let r = svc.handle_http_reveal_at(now + 5, "flood-client", "{}");
+            assert_eq!(r.status, 401);
+        }
+        let limited = svc.handle_http_reveal_at(now + 5, "flood-client", "{}");
+        assert_eq!(limited.status, 429);
+        let reset = svc.handle_http_reveal_at(now + 70, "flood-client", "{}");
+        assert_eq!(reset.status, 401);
 
         let _ = fs::remove_dir_all(&base);
     }

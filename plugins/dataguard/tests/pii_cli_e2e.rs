@@ -75,6 +75,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     fs::create_dir_all(&tmp).unwrap();
     let store_dir = tmp.join("store");
     let external_key_file = tmp.join("external_master.key");
+    let external_hwm_file = tmp.join("external_reveal.hwm.json");
     let conv = "conv_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
 
     // 0. Manifest advertises `pii` and its subcommands
@@ -92,6 +93,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "reveal",
         "purge-expired",
         "audit-verify",
+        "rebaseline-hwm",
     ] {
         assert!(pii_subs.iter().any(|v| v == expected));
     }
@@ -131,7 +133,7 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
         "pii init with --key-file inside --store MUST fail"
     );
 
-    // 1. pii init with explicit external --key-file outside store_dir
+    // 1. pii init with explicit external --key-file and --high-water-file outside store_dir
     let init = Command::new(bin())
         .args([
             "pii",
@@ -142,6 +144,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             "tenant-cli",
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -260,6 +264,8 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
             req_file.to_str().unwrap(),
             "--key-file",
             external_key_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -279,22 +285,50 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     assert!(vals.contains(&"529.982.247-25"));
     assert!(vals.contains(&"cli.user@example.org"));
 
-    // 5. Replaying exact same signed request exits non-zero (ReplayDetected)
-    let replay = Command::new(bin())
+    // 5. Replaying exact same signed request twice exits non-zero (ReplayDetected) and emits
+    //    at most ONE denial receipt (E3)!
+    for _ in 0..2 {
+        let replay = Command::new(bin())
+            .args([
+                "pii",
+                "reveal",
+                "--store",
+                store_dir.to_str().unwrap(),
+                "--request",
+                req_file.to_str().unwrap(),
+                "--key-file",
+                external_key_file.to_str().unwrap(),
+                "--high-water-file",
+                external_hwm_file.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(!replay.status.success(), "replayed reveal must fail");
+    }
+
+    // 5b. rebaseline-hwm writes signed `pii.hwm_rebaseline` receipt and updates external HWM
+    let rebaseline = Command::new(bin())
         .args([
             "pii",
-            "reveal",
+            "rebaseline-hwm",
             "--store",
             store_dir.to_str().unwrap(),
-            "--request",
-            req_file.to_str().unwrap(),
+            "--high-water-file",
+            external_hwm_file.to_str().unwrap(),
+            "--reason",
+            "OPS_SUPPORT:OPS-1001 post-restore baseline verification",
             "--key-file",
             external_key_file.to_str().unwrap(),
             "--json",
         ])
         .output()
         .unwrap();
-    assert!(!replay.status.success(), "replayed reveal must fail");
+    assert!(
+        rebaseline.status.success(),
+        "rebaseline-hwm failed: {}",
+        String::from_utf8_lossy(&rebaseline.stderr)
+    );
 
     // 6. pii purge-expired
     let purge = Command::new(bin())
