@@ -922,6 +922,8 @@ struct LedgerHeadAnchor {
     reviewers_gen: u64,
     #[serde(default)]
     blind_gen: u64,
+    #[serde(default)]
+    hwm_bound: bool,
     ml_dsa_87_sig_b64: String,
 }
 
@@ -930,13 +932,17 @@ fn canonical_ledger_head_bytes(
     head_hash: &str,
     reviewers_gen: u64,
     blind_gen: u64,
+    hwm_bound: bool,
 ) -> Vec<u8> {
     let mut enc = CanonEncoder::new("alex-dataguard.v1.pii-ledger-head");
     enc.field_u64(1, seq);
     enc.field_str(2, head_hash);
-    if reviewers_gen > 0 || blind_gen > 0 {
+    if reviewers_gen > 0 || blind_gen > 0 || hwm_bound {
         enc.field_u64(3, reviewers_gen);
         enc.field_u64(4, blind_gen);
+    }
+    if hwm_bound {
+        enc.field_u64(5, 1);
     }
     enc.into_bytes()
 }
@@ -947,8 +953,9 @@ fn sign_ledger_head(
     head_hash: &str,
     reviewers_gen: u64,
     blind_gen: u64,
+    hwm_bound: bool,
 ) -> Result<LedgerHeadAnchor, PiiStoreError> {
-    let payload = canonical_ledger_head_bytes(seq, head_hash, reviewers_gen, blind_gen);
+    let payload = canonical_ledger_head_bytes(seq, head_hash, reviewers_gen, blind_gen, hwm_bound);
     let sig = sign_ml_dsa_87(&signing_sk.ml_dsa_87_sk, SigDomain::PiiReceipt, &payload)
         .map_err(|e| PiiStoreError::AuditWriteFailed(format!("sign ledger head anchor: {e}")))?;
     Ok(LedgerHeadAnchor {
@@ -956,6 +963,7 @@ fn sign_ledger_head(
         head_hash: head_hash.to_string(),
         reviewers_gen,
         blind_gen,
+        hwm_bound,
         ml_dsa_87_sig_b64: sig,
     })
 }
@@ -969,6 +977,7 @@ fn verify_ledger_head(
         &anchor.head_hash,
         anchor.reviewers_gen,
         anchor.blind_gen,
+        anchor.hwm_bound,
     );
     verify_ml_dsa_87(
         ml_dsa_87_pk_b64,
@@ -1252,8 +1261,32 @@ impl PiiAuditLedger {
         &self,
         signing_sk: &PqcSigningSecretKeys,
     ) -> Result<(), PiiStoreError> {
-        let anchor = sign_ledger_head(signing_sk, 0, GENESIS_HASH, 0, 0)?;
+        let anchor = sign_ledger_head(signing_sk, 0, GENESIS_HASH, 0, 0, false)?;
         write_json_private(&self.head_path, &anchor)
+    }
+
+    /// Cryptographically record `hwm_bound = true` in the ML-DSA-87 signed `ledger.head.json`
+    /// anchor (monotonic: once bound, never cleared; caller must hold `StoreLockGuard`, B1b).
+    fn mark_hwm_bound(
+        &self,
+        signing_pks: &PqcSigningPublicKeys,
+        signing_sk: &PqcSigningSecretKeys,
+    ) -> Result<(), PiiStoreError> {
+        let (head_hash, next_seq, rev_gen, blind_gen, already_bound) =
+            self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
+        if already_bound {
+            return Ok(());
+        }
+        let anchor = sign_ledger_head(
+            signing_sk,
+            next_seq.saturating_sub(1),
+            &head_hash,
+            rev_gen,
+            blind_gen,
+            true,
+        )?;
+        write_json_private(&self.head_path, &anchor)
+            .map_err(|e| PiiStoreError::AuditWriteFailed(format!("mark ledger head hwm_bound: {e}")))
     }
 
     /// Fail-closed O(1) append preserving the current signed `reviewers_gen` and `blind_gen`.
@@ -1283,7 +1316,7 @@ impl PiiAuditLedger {
         bump_blind_gen: bool,
     ) -> Result<(PiiReceiptRecord, u64, u64), PiiStoreError> {
         validate_receipt_draft_metadata(&draft)?;
-        let (prev_hash, next_seq, cur_rev_gen, cur_blind_gen) =
+        let (prev_hash, next_seq, cur_rev_gen, cur_blind_gen, cur_hwm_bound) =
             self.verified_tail(&signing_pks.ml_dsa_87_pk_b64)?;
         let next_rev_gen = if bump_reviewers_gen {
             cur_rev_gen.saturating_add(1)
@@ -1373,8 +1406,14 @@ impl PiiAuditLedger {
 
         // Write authenticated commit intent BEFORE appending the receipt so a crash between
         // receipt fsync and head promotion is unambiguously recoverable on the next operation.
-        let next_anchor =
-            sign_ledger_head(signing_sk, next_seq, &event_hash, next_rev_gen, next_blind_gen)?;
+        let next_anchor = sign_ledger_head(
+            signing_sk,
+            next_seq,
+            &event_hash,
+            next_rev_gen,
+            next_blind_gen,
+            cur_hwm_bound,
+        )?;
         write_json_private(&self.pending_head_path, &next_anchor).map_err(|e| {
             PiiStoreError::AuditWriteFailed(format!("stage pending ledger head anchor: {e}"))
         })?;
@@ -1434,11 +1473,12 @@ impl PiiAuditLedger {
     fn verified_tail(
         &self,
         ml_dsa_87_pk_b64: &str,
-    ) -> Result<(String, u64, u64, u64), PiiStoreError> {
+    ) -> Result<(String, u64, u64, u64, bool), PiiStoreError> {
         let anchor = self.read_verified_head_anchor(ml_dsa_87_pk_b64)?;
         let pending = Self::read_verified_head_anchor_at(&self.pending_head_path, ml_dsa_87_pk_b64)?;
         let base_rev_gen = anchor.as_ref().map_or(0, |a| a.reviewers_gen);
         let base_blind_gen = anchor.as_ref().map_or(0, |a| a.blind_gen);
+        let base_hwm_bound = anchor.as_ref().is_some_and(|a| a.hwm_bound);
 
         let meta = match fs::symlink_metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1453,7 +1493,13 @@ impl PiiAuditLedger {
                 if pending.is_some() {
                     let _ = fs::remove_file(&self.pending_head_path);
                 }
-                return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
+                return Ok((
+                    GENESIS_HASH.to_string(),
+                    1,
+                    base_rev_gen,
+                    base_blind_gen,
+                    base_hwm_bound,
+                ));
             }
             Err(e) => {
                 return Err(PiiStoreError::AuditWriteFailed(format!(
@@ -1489,7 +1535,13 @@ impl PiiAuditLedger {
             if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
-            return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
+            return Ok((
+                GENESIS_HASH.to_string(),
+                1,
+                base_rev_gen,
+                base_blind_gen,
+                base_hwm_bound,
+            ));
         }
 
         // O(1) tail inspection: verify trailing newline delimiter & last receipt signature/hash.
@@ -1512,7 +1564,13 @@ impl PiiAuditLedger {
             if pending.is_some() {
                 let _ = fs::remove_file(&self.pending_head_path);
             }
-            return Ok((GENESIS_HASH.to_string(), 1, base_rev_gen, base_blind_gen));
+            return Ok((
+                GENESIS_HASH.to_string(),
+                1,
+                base_rev_gen,
+                base_blind_gen,
+                base_hwm_bound,
+            ));
         };
 
         let rec: PiiReceiptRecord = serde_json::from_str(&last_line).map_err(|e| {
@@ -1523,6 +1581,7 @@ impl PiiAuditLedger {
 
         let mut rev_gen = base_rev_gen;
         let mut blind_gen = base_blind_gen;
+        let mut hwm_bound = base_hwm_bound;
         if let Some(ref a) = anchor {
             if rec.seq == a.seq && rec.event_hash == a.head_hash {
                 // Ledger is at committed head; any leftover pending intent was interrupted before append.
@@ -1546,6 +1605,7 @@ impl PiiAuditLedger {
                 let _ = sync_parent_dir(&self.pending_head_path);
                 rev_gen = p.reviewers_gen;
                 blind_gen = p.blind_gen;
+                hwm_bound = base_hwm_bound || p.hwm_bound;
             } else {
                 return Err(PiiStoreError::AuditWriteFailed(format!(
                     "ledger tail (seq={}) diverged from signed head anchor (seq={})",
@@ -1554,7 +1614,7 @@ impl PiiAuditLedger {
             }
         }
 
-        Ok((rec.event_hash, rec.seq + 1, rev_gen, blind_gen))
+        Ok((rec.event_hash, rec.seq + 1, rev_gen, blind_gen, hwm_bound))
     }
 
     /// Verify that `(ancestor_seq, ancestor_hash)` is a true hash-chained, ML-DSA-87-signed
@@ -2980,7 +3040,7 @@ impl PiiStore {
         // pending head anchor matching the actual ledger tail) and require STRICT equality
         // against the single anchor that equals the verified ledger tail — never accepting
         // an unverified `ledger.head.json` when the actual tail has already moved to `pending`.
-        let (_, _, tail_rev_gen, tail_blind_gen) = self
+        let (_, _, tail_rev_gen, tail_blind_gen, _) = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         if self.reviewers.generation != tail_rev_gen {
@@ -3071,6 +3131,7 @@ impl PiiStore {
     pub fn provision_tenant(&mut self, tenant_id: &str) -> Result<(), PiiStoreError> {
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
+        self.verify_and_advance_configured_hwm_under_lock(&lock)?;
         self.provision_tenant_locked(&lock, tenant_id)
     }
 
@@ -3855,11 +3916,13 @@ impl PiiStore {
                 hwm_path.display()
             )));
         }
-        let (head_hash, next_seq, rev_gen, blind_gen) = self
+        let (head_hash, next_seq, rev_gen, blind_gen, _) = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let seq = next_seq.saturating_sub(1);
         let hwm = self.write_hwm_file(hwm_path, seq, &head_hash, rev_gen, blind_gen)?;
+        self.ledger
+            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
         self.hwm_path = Some(hwm_path.to_path_buf());
         Ok(hwm)
     }
@@ -3872,6 +3935,8 @@ impl PiiStore {
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
         let hwm = self.verify_and_advance_hwm_under_lock(&lock, hwm_path)?;
+        self.ledger
+            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
         self.hwm_path = Some(hwm_path.to_path_buf());
         Ok(hwm)
     }
@@ -3935,18 +4000,42 @@ impl PiiStore {
             false,
         )?;
         let hwm = self.write_hwm_file(hwm_path, rec.seq, &rec.event_hash, rev_gen, blind_gen)?;
+        self.ledger
+            .mark_hwm_bound(&self.meta.signing_pks, &self.signing_sk)?;
         self.hwm_path = Some(hwm_path.to_path_buf());
         Ok(hwm)
+    }
+
+    fn enforce_hwm_under_lock(
+        &self,
+        lock: &StoreLockGuard,
+        hwm_path: Option<&Path>,
+    ) -> Result<(), PiiStoreError> {
+        match hwm_path {
+            Some(path) => {
+                self.verify_and_advance_hwm_under_lock(lock, path)?;
+            }
+            None => {
+                // B1b: Once a store is cryptographically HWM-bound in signed `ledger.head.json`,
+                // refuse any state-advancing mutation or reveal without an attached out-of-store HWM.
+                let (_, _, _, _, hwm_bound) = self
+                    .ledger
+                    .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+                if hwm_bound {
+                    return Err(PiiStoreError::RollbackDetected(
+                        "store is bound to an out-of-store high-water mark; attach --high-water-file / ALEX_DATAGUARD_PII_HWM_FILE".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn verify_and_advance_configured_hwm_under_lock(
         &self,
         lock: &StoreLockGuard,
     ) -> Result<(), PiiStoreError> {
-        if let Some(hwm_path) = self.hwm_path.as_deref() {
-            self.verify_and_advance_hwm_under_lock(lock, hwm_path)?;
-        }
-        Ok(())
+        self.enforce_hwm_under_lock(lock, self.hwm_path.as_deref())
     }
 
     fn read_verified_hwm(&self, hwm_path: &Path) -> Result<HighWaterMark, PiiStoreError> {
@@ -4026,7 +4115,7 @@ impl PiiStore {
         hwm_path: &Path,
     ) -> Result<HighWaterMark, PiiStoreError> {
         let hwm = self.read_verified_hwm(hwm_path)?;
-        let (cur_hash, next_seq, cur_rev_gen, cur_blind_gen) = self
+        let (cur_hash, next_seq, cur_rev_gen, cur_blind_gen, _) = self
             .ledger
             .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
         let cur_seq = next_seq.saturating_sub(1);
@@ -4188,9 +4277,7 @@ impl PiiStore {
         // Phase 2 (authoritative under exclusive `store.lock`, reloading authenticated state):
         let lock = StoreLockGuard::acquire(&self.store_dir)?;
         self.reload_state_under_lock(&lock)?;
-        if let Some(hwm) = hwm_path {
-            self.verify_and_advance_hwm_under_lock(&lock, hwm)?;
-        }
+        self.enforce_hwm_under_lock(&lock, hwm_path)?;
 
         // Re-confirm the authenticated viewer is still registered with the exact verified key
         // under `store.lock` (eliminating revoke/key-rotation TOCTOU between Phase 1 and Phase 2).
@@ -4481,8 +4568,21 @@ impl PiiStore {
                 purged_count: None,
             },
         )?;
-        if let Some(hwm) = hwm_path {
-            self.verify_and_advance_hwm_under_lock(&lock, hwm)?;
+        match hwm_path {
+            Some(hwm) => {
+                self.verify_and_advance_hwm_under_lock(&lock, hwm)?;
+            }
+            None => {
+                // B1b: Refuse reveals without an out-of-store HWM on any HWM-bound store.
+                let (_, _, _, _, hwm_bound) = self
+                    .ledger
+                    .verified_tail(&self.meta.signing_pks.ml_dsa_87_pk_b64)?;
+                if hwm_bound {
+                    return Err(PiiStoreError::RollbackDetected(
+                        "store is bound to an out-of-store high-water mark; attach --high-water-file / ALEX_DATAGUARD_PII_HWM_FILE".into(),
+                    ));
+                }
+            }
         }
 
         //     (c) Re-check live expiry AFTER the audit wait and IMMEDIATELY BEFORE decryption!
@@ -6641,7 +6741,7 @@ mod tests {
             ml_dsa_87_sig_b64: sig,
         };
         append_private_line(store.receipts_path(), &forged).unwrap();
-        let forged_head = sign_ledger_head(&store.signing_sk, 1, &event_hash, 0, 0).unwrap();
+        let forged_head = sign_ledger_head(&store.signing_sk, 1, &event_hash, 0, 0, false).unwrap();
         write_json_private(&dir.join(HEAD_FILE), &forged_head).unwrap();
 
         let report = store.audit_verify();
@@ -8440,12 +8540,14 @@ mod tests {
             .unwrap();
         let tag = scrub.tags[0].clone();
 
-        // Snapshot ENTIRE coherent store state (head + receipts + reviewers + mappings) BEFORE revoke.
+        // Snapshot ENTIRE coherent store state (head + receipts + reviewers + mappings + stale HWM)
+        // BEFORE revoke.
         let snap_head = fs::read(store_dir.join(HEAD_FILE)).unwrap();
         let snap_receipts = fs::read(store_dir.join(RECEIPTS_FILE)).unwrap();
         let snap_reviewers = fs::read(store_dir.join(REVIEWERS_FILE)).unwrap();
         let snap_mappings = fs::read(store_dir.join(MAPPINGS_FILE)).unwrap();
         let snap_nonces = fs::read(store_dir.join(NONCES_FILE)).unwrap();
+        let snap_hwm = fs::read(&hwm_path).unwrap();
 
         // Revoke viewer — out-of-store HWM MUST advance automatically under LOCK_EX with ZERO manual sync!
         store
@@ -8481,14 +8583,33 @@ mod tests {
             .expect_err("coherent snapshot rollback MUST be refused by out-of-store HWM");
         assert!(matches!(rb_err, PiiStoreError::RollbackDetected(_)));
 
+        // B1b: Plain handle without HWM MUST be refused on an HWM-bound store!
+        let mut unbound_handle = PiiStore::open_with_master_key(&store_dir, key.clone()).unwrap();
+        let (_, other_pk) = gen_ed25519_viewer();
+        assert!(matches!(
+            unbound_handle.register_viewer_at(
+                now + 3,
+                "automagik|fork-viewer",
+                ViewerKeyAlg::Ed25519,
+                &other_pk,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            ),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+
         // History-fork bypass test: roll back to seq=2 (before reveal/revoke at seq=3) AND let
-        // 2 new scrubs advance the forked ledger to seq=4 (cur_seq > hwm.seq)!
-        // Out-of-store HWM ancestor verification MUST detect the fork at seq=3, refuse service,
-        // release ZERO plaintext, and leave HWM intact!
-        let mut store_fork = PiiStore::open_with_master_key(&store_dir, key.clone()).unwrap();
+        // a secondary stale HWM advance the forked ledger to seq=4 (cur_seq > real hwm.seq)!
+        // Out-of-store HWM ancestor verification against the real `hwm_path` MUST detect the fork
+        // at seq=3, refuse service, release ZERO plaintext, and leave `hwm_path` intact!
+        let fork_hwm_path = hwm_dir.join("stale-fork.hwm.json");
+        fs::write(&fork_hwm_path, &snap_hwm).unwrap();
+        let mut store_fork =
+            PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &fork_hwm_path)
+                .unwrap();
         let hwm_before_fork = fs::read(&hwm_path).unwrap();
         // Register a 2nd viewer on the fork to match rev_gen=2 while scrubbing past seq=3!
-        let (_, other_pk) = gen_ed25519_viewer();
         store_fork
             .register_viewer_at(
                 now + 3,
@@ -8821,6 +8942,33 @@ mod tests {
         let snap_n_mappings = fs::read(store_dir.join(MAPPINGS_FILE)).unwrap();
         let snap_n_nonces = fs::read(store_dir.join(NONCES_FILE)).unwrap();
 
+        // B1b: Plain unbound handle MUST be refused fail-closed on EVERY write + reveal when bound!
+        let mut no_hwm = PiiStore::open_with_master_key(&store_dir, key.clone()).unwrap();
+        let (_, extra_pk) = gen_ed25519_viewer();
+        assert!(matches!(
+            no_hwm.register_viewer_at(now + 2, "automagik|unbound-write", ViewerKeyAlg::Ed25519, &extra_pk, vec!["tenant-a".into()], vec![], 60),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        assert!(matches!(no_hwm.revoke_viewer_at(now + 2, &viewer.viewer_fingerprint), Err(PiiStoreError::RollbackDetected(_))));
+        assert!(matches!(
+            no_hwm.scrub_text_at(now + 2, "tenant-a", conv_normal, "CPF 529.982.247-25", &guard, &[], false, 3600, None, true),
+            Err(PiiStoreError::RollbackDetected(_))
+        ));
+        assert!(matches!(no_hwm.mark_conversation_blind("tenant-a", conv_normal), Err(PiiStoreError::RollbackDetected(_))));
+        assert!(matches!(no_hwm.purge_expired_at(now + 2, "tenant-a"), Err(PiiStoreError::RollbackDetected(_))));
+        assert!(matches!(no_hwm.provision_tenant("tenant-unbound"), Err(PiiStoreError::RollbackDetected(_))));
+        let unbound_reveal_req = make_signed_ed25519_request(
+            &kp, &viewer.viewer_fingerprint, "tenant-a", conv_normal, vec![tag.clone()],
+            "INCIDENT:INC-8100 unbound reveal probe", 60, "operator_inspection", "nonce_b1b_unbound_reveal_0001", now + 2,
+        );
+        assert!(matches!(no_hwm.reveal_at(now + 2, &unbound_reveal_req), Err(PiiStoreError::RollbackDetected(_))));
+        // Tampering `hwm_bound` true -> false in `ledger.head.json` breaks ML-DSA-87 signature!
+        let head_str = fs::read_to_string(store_dir.join(HEAD_FILE)).unwrap();
+        assert!(head_str.contains("\"hwm_bound\": true"));
+        fs::write(store_dir.join(HEAD_FILE), head_str.replacen("\"hwm_bound\": true", "\"hwm_bound\": false", 1)).unwrap();
+        assert!(PiiStore::open_with_master_key(&store_dir, key.clone()).is_err());
+        fs::write(store_dir.join(HEAD_FILE), &snap_n_head).unwrap();
+
         // 3. Revoke viewer V via a separate opened-with-HWM handle (matching real CLI/ops workflow)
         //    with ZERO manual sync_high_water_mark call!
         let mut ops_store = PiiStore::open_with_master_key_and_hwm(&store_dir, key.clone(), &hwm_path).unwrap();
@@ -8869,33 +9017,35 @@ mod tests {
             Err(PiiStoreError::RollbackDetected(_))
         ));
 
-        // 6. Verify blind scrub AND mark_conversation_blind also advance HWM automatically (no manual sync).
+        // 6. Verify blind scrub + mark_conversation_blind advance HWM automatically AND coherent
+        //    pre-blind snapshot rollback fails closed 503 with ZERO plaintext via PiiRevealService!
         let base2 = temp_store_dir("b1-auto-hwm-blind");
-        let store2_dir = base2.join("store");
-        let hwm2_path = base2.join("hwm-outside").join("reveal.hwm.json");
+        let (store2_dir, hwm2_path) = (base2.join("store"), base2.join("hwm-outside").join("reveal.hwm.json"));
         let mut s2 = PiiStore::init_with_master_key(&store2_dir, key.clone(), Some("tenant-a")).unwrap();
         s2.init_high_water_mark(&hwm2_path).unwrap();
-        s2.scrub_text_at(
-            now + 10,
-            "tenant-a",
-            conv_blind,
-            "CPF 529.982.247-25",
-            &guard,
-            &[],
-            false,
-            3600,
-            None,
-            true,
-        )
-        .unwrap();
-        let hwm_after_blind_scrub = s2.read_verified_hwm(&hwm2_path).unwrap();
-        assert_eq!(hwm_after_blind_scrub.seq, 1);
-        assert_eq!(hwm_after_blind_scrub.blind_gen, 1);
-
-        s2.mark_conversation_blind("tenant-a", conv_normal).unwrap();
-        let hwm_after_mark_blind = s2.read_verified_hwm(&hwm2_path).unwrap();
-        assert_eq!(hwm_after_mark_blind.seq, 2);
-        assert_eq!(hwm_after_mark_blind.blind_gen, 2);
+        let v2 = s2.register_viewer_at(now + 10, "automagik|b1-blind-reviewer", ViewerKeyAlg::Ed25519, &pk_b64, vec!["tenant-a".into()], vec![], 60).unwrap();
+        let tag2 = s2.scrub_text_at(now + 11, "tenant-a", conv_normal, "CPF 529.982.247-25", &guard, &[], false, 3600, None, false).unwrap().tags[0].clone();
+        let snap2: Vec<(&str, Vec<u8>)> = [HEAD_FILE, RECEIPTS_FILE, REVIEWERS_FILE, MAPPINGS_FILE, NONCES_FILE]
+            .into_iter().map(|f| (f, fs::read(store2_dir.join(f)).unwrap())).collect();
+        let mut svc2 = PiiRevealService::new(
+            s2, hwm2_path.clone(),
+            RevealEndpointConfig { enabled: true, rate_limit_max_requests: 16, rate_limit_window_secs: 60, max_tracked_clients: 64 },
+        ).unwrap();
+        svc2.store_mut().scrub_text_at(now + 12, "tenant-a", conv_blind, "CPF 529.982.247-25", &guard, &[], false, 3600, None, true).unwrap();
+        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (3, 1));
+        svc2.store_mut().mark_conversation_blind("tenant-a", conv_normal).unwrap();
+        assert_eq!((svc2.store().read_verified_hwm(&hwm2_path).unwrap().seq, svc2.store().read_verified_hwm(&hwm2_path).unwrap().blind_gen), (4, 2));
+        for (f, bytes) in &snap2 {
+            fs::write(store2_dir.join(f), bytes).unwrap();
+        }
+        let blind_rb_body = serde_json::to_string(&make_signed_ed25519_request(
+            &kp, &v2.viewer_fingerprint, "tenant-a", conv_normal, vec![tag2],
+            "INCIDENT:INC-8102 blind rollback probe", 60, "operator_inspection", "nonce_b1_blind_rollback_0001", now + 13,
+        )).unwrap();
+        let blind_rb_resp = svc2.handle_http_reveal_at(now + 13, "client-b1-blind", &blind_rb_body);
+        assert_eq!(blind_rb_resp.status, 503);
+        assert!(!blind_rb_resp.body_json.contains("529.982.247-25"));
+        assert_eq!(blind_rb_resp.body_json, r#"{"error":"service_unavailable"}"#);
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
