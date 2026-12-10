@@ -51,6 +51,8 @@ pub enum SigDomain {
     Receipt,
     Checkpoint,
     ExpertRelease,
+    PiiReceipt,
+    PiiRevealGrant,
 }
 
 impl SigDomain {
@@ -60,6 +62,8 @@ impl SigDomain {
             Self::Receipt => b"alex-vault.v1.receipt",
             Self::Checkpoint => b"alex-vault.v1.checkpoint",
             Self::ExpertRelease => b"alex-expert.v1.release",
+            Self::PiiReceipt => b"alex-dataguard.v1.pii-receipt",
+            Self::PiiRevealGrant => b"alex-dataguard.v1.pii-reveal-grant",
         }
     }
 }
@@ -1211,5 +1215,54 @@ mod tests {
 
         let manifest_sig = sign_dual_pqc(&sks, SigDomain::Manifest, msg).expect("sign manifest");
         assert!(verify_dual_pqc(&pks, SigDomain::ExpertRelease, msg, &manifest_sig).is_err());
+    }
+
+    #[test]
+    fn pii_sig_domains_are_cryptographically_isolated_across_all_domains() {
+        let (pks, sks) = generate_pqc_signing_keypairs().expect("keygen");
+        let msg = b"alex-dataguard.v1.pii-domain-isolation-kat";
+        let all_domains = [
+            SigDomain::Manifest,
+            SigDomain::Receipt,
+            SigDomain::Checkpoint,
+            SigDomain::ExpertRelease,
+            SigDomain::PiiReceipt,
+            SigDomain::PiiRevealGrant,
+        ];
+
+        // Full 6x6 cross-domain isolation matrix on ML-DSA-87.
+        for &sign_domain in &all_domains {
+            let sig = sign_ml_dsa_87(&sks.ml_dsa_87_sk, sign_domain, msg).expect("ml-dsa-87 sign");
+            for &verify_domain in &all_domains {
+                let res = verify_ml_dsa_87(&pks.ml_dsa_87_pk_b64, verify_domain, msg, &sig);
+                if sign_domain == verify_domain {
+                    assert!(
+                        res.is_ok(),
+                        "expected ML-DSA-87 verify to succeed for matching domain {sign_domain:?}"
+                    );
+                } else {
+                    assert!(
+                        res.is_err(),
+                        "expected ML-DSA-87 cross-domain rejection: signed={sign_domain:?}, verified={verify_domain:?}"
+                    );
+                }
+            }
+        }
+
+        // Dual PQC (ML-DSA-87 + SLH-DSA-SHAKE-256f) cross-domain isolation for both PII domains.
+        for &sign_domain in &[SigDomain::PiiReceipt, SigDomain::PiiRevealGrant] {
+            let dual = sign_dual_pqc(&sks, sign_domain, msg).expect("dual pqc sign");
+            for &verify_domain in &all_domains {
+                let res = verify_dual_pqc(&pks, verify_domain, msg, &dual);
+                if sign_domain == verify_domain {
+                    assert!(res.is_ok(), "dual verify should succeed for {sign_domain:?}");
+                } else {
+                    assert!(
+                        res.is_err(),
+                        "dual cross-domain rejection failed: signed={sign_domain:?}, verified={verify_domain:?}"
+                    );
+                }
+            }
+        }
     }
 }

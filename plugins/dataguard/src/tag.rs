@@ -172,7 +172,7 @@ impl SessionVault {
     }
 }
 
-fn canon(tag: &str) -> String {
+pub(crate) fn canon(tag: &str) -> String {
     tag.chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(|c| c.to_uppercase())
@@ -196,7 +196,7 @@ fn norm_kind(category: &str) -> Norm {
     }
 }
 
-fn normalize(category: &str, value: &str) -> String {
+pub(crate) fn normalize(category: &str, value: &str) -> String {
     match norm_kind(category) {
         Norm::FreeText => {
             let nfc: String = value.nfc().collect();

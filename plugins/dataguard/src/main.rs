@@ -18,6 +18,7 @@ mod detect;
 mod guard_bench;
 mod guard_pack;
 mod oracles;
+mod pii_store;
 mod pipeline;
 mod tag;
 mod templates;
@@ -68,10 +69,13 @@ async fn main() -> Result<()> {
                 "description": "Invisible PII/secret DataGuard & composable System-1 Lego wave pipeline (RFC 0003)",
                 "subcommands": [
                     "templates", "inspect-template", "init", "validate",
-                    "scrub", "clean", "eval-inbound", "eval-outbound", "guard", "serve-rpc"
+                    "scrub", "clean", "eval-inbound", "eval-outbound", "guard", "pii", "serve-rpc"
                 ],
                 "guard_subcommands": [
                     "init", "validate", "eval", "canary", "digest", "promote", "bench"
+                ],
+                "pii_subcommands": [
+                    "init", "register-viewer", "scrub", "reveal", "purge-expired", "audit-verify"
                 ],
                 "templates": templates::list_templates().iter().map(|t| t.id).collect::<Vec<_>>(),
                 "rpc_protocol_version": alex_protocol::dataguard::DATAGUARD_RPC_VERSION,
@@ -93,6 +97,7 @@ async fn main() -> Result<()> {
         Some("eval-inbound") => run_eval_inbound(&args[1..]).await,
         Some("eval-outbound") => run_eval_outbound(&args[1..]).await,
         Some("guard") => run_guard(&args[1..]).await,
+        Some("pii") => run_pii(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
         Some(other) => bail!("unknown alex-dataguard subcommand `{other}` (run `alex-dataguard --help`)"),
     }
@@ -118,6 +123,12 @@ fn print_help() {
            alex-dataguard guard promote <PACK.toml> --to flag|alarm|mask|block|escalate [--rule NAME] [--dry-run] [--yes] [--json]\n  \
            alex-dataguard guard canary [--json]\n  \
            alex-dataguard guard bench [--arena all|1|2] [--json]\n  \
+           alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+           alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] [--json]\n  \
+           alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--json]\n  \
+           alex-dataguard pii reveal --store DIR --request FILE [--json]\n  \
+           alex-dataguard pii purge-expired --store DIR --tenant ID [--json]\n  \
+           alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--json]\n  \
            alex-dataguard serve-rpc [--dir PATH]\n\n\
          Config files (zero ceremony, project .alex/ overlays ~/.alex/):\n  \
            .alex/dataguard.toml        PII/secret shield & guard list\n  \
@@ -1238,6 +1249,683 @@ async fn run_guard_bench(args: &[String]) -> Result<()> {
             "alex-guard benchmark failed {} gate(s): {}",
             report.gate_failures.len(),
             report.gate_failures.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// `alex-dataguard pii <init|register-viewer|scrub|reveal|purge-expired|audit-verify>` (RFC 0005).
+fn run_pii(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("init") => run_pii_init(&args[1..]),
+        Some("register-viewer") => run_pii_register_viewer(&args[1..]),
+        Some("scrub") => run_pii_scrub(&args[1..]),
+        Some("reveal") => run_pii_reveal(&args[1..]),
+        Some("purge-expired") => run_pii_purge_expired(&args[1..]),
+        Some("audit-verify") => run_pii_audit_verify(&args[1..]),
+        None | Some("-h") | Some("--help") | Some("help") => {
+            println!(
+                "USAGE:\n  \
+                 alex-dataguard pii init --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--device-key-file PATH] [--json]\n  \
+                 alex-dataguard pii register-viewer --store DIR --sub SUB --alg ed25519|ml-dsa-87 --pubkey-file PATH --tenants CSV [--categories CSV] [--max-ttl SECS] [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+                 alex-dataguard pii scrub --store DIR --tenant ID --conversation HMAC (--text TEXT | --file PATH) [--ttl SECS] [--policy-version VER] [--blind] [--heuristic-names] [--dir PATH] [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+                 alex-dataguard pii reveal --store DIR --request FILE [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+                 alex-dataguard pii purge-expired --store DIR --tenant ID [--key-file PATH] [--passphrase-env VAR] [--json]\n  \
+                 alex-dataguard pii audit-verify --store DIR [--pubkey-file PATH] [--json]"
+            );
+            Ok(())
+        }
+        Some(other) => bail!(
+            "unknown `pii` subcommand `{other}` (expected `init`, `register-viewer`, `scrub`, `reveal`, `purge-expired`, or `audit-verify`)"
+        ),
+    }
+}
+
+fn open_pii_store_cli(
+    store_dir: &Path,
+    key_file: Option<&Path>,
+    passphrase_env: Option<&str>,
+    device_key_file: Option<&Path>,
+) -> Result<pii_store::PiiStore> {
+    let meta = pii_store::read_store_meta(store_dir)?;
+    match meta.key_mode {
+        pii_store::MasterKeyMode::PassphraseKdf { .. } => {
+            let env_var = passphrase_env.unwrap_or("ALEX_DATAGUARD_PII_PASSPHRASE");
+            let pass = zeroize::Zeroizing::new(std::env::var(env_var).with_context(|| {
+                format!("passphrase environment variable `{env_var}` is not set")
+            })?);
+            let df = match device_key_file {
+                Some(p) => Some(zeroize::Zeroizing::new(
+                    fs::read(p).with_context(|| format!("failed reading device key {}", p.display()))?,
+                )),
+                None => None,
+            };
+            pii_store::PiiStore::open_with_passphrase(
+                store_dir,
+                pass.as_bytes(),
+                df.as_deref().map(Vec::as_slice),
+            )
+            .map_err(|e| anyhow!("{e}"))
+        }
+        pii_store::MasterKeyMode::KeyFile => {
+            let kf = key_file
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| pii_store::default_key_file_path(store_dir));
+            let key = pii_store::read_master_key_file(&kf)?;
+            pii_store::PiiStore::open_with_master_key(store_dir, key).map_err(|e| anyhow!("{e}"))
+        }
+    }
+}
+
+fn run_pii_init(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut tenant: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a directory path"))?,
+                ));
+            }
+            "--tenant" => {
+                i += 1;
+                tenant = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--tenant needs a tenant ID"))?
+                        .clone(),
+                );
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var name"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+
+    let (store, created_store, resolved_key_file) = if store_dir.join("store.meta.json").exists() {
+        let mut s = open_pii_store_cli(
+            &store_dir,
+            key_file.as_deref(),
+            passphrase_env.as_deref(),
+            device_key_file.as_deref(),
+        )?;
+        s.provision_tenant(&tenant)?;
+        (s, false, key_file)
+    } else if let Some(ref env_var) = passphrase_env {
+        let pass = zeroize::Zeroizing::new(std::env::var(env_var).with_context(|| {
+            format!("passphrase environment variable `{env_var}` is not set")
+        })?);
+        let df = match device_key_file.as_deref() {
+            Some(p) => Some(zeroize::Zeroizing::new(
+                fs::read(p).with_context(|| format!("failed reading device key {}", p.display()))?,
+            )),
+            None => None,
+        };
+        let s = pii_store::PiiStore::init_with_passphrase(
+            &store_dir,
+            pass.as_bytes(),
+            df.as_deref().map(Vec::as_slice),
+            Some(&tenant),
+        )?;
+        (s, true, None)
+    } else {
+        let kf = key_file.unwrap_or_else(|| pii_store::default_key_file_path(&store_dir));
+        let master_key = if kf.exists() {
+            pii_store::read_master_key_file(&kf)?
+        } else {
+            pii_store::generate_and_write_master_key_file(&kf)?
+        };
+        let s = pii_store::PiiStore::init_with_master_key(&store_dir, master_key, Some(&tenant))?;
+        (s, true, Some(kf))
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "store_id": store.meta().store_id,
+                "store_dir": store_dir.display().to_string(),
+                "created_store": created_store,
+                "tenant_id": tenant,
+                "key_file": resolved_key_file.as_ref().map(|p| p.display().to_string()),
+                "signing_pks_hash": store.signing_pks().canonical_hash_hex(),
+                "ml_dsa_87_pk_b64": store.signing_pks().ml_dsa_87_pk_b64,
+            }))?
+        );
+    } else {
+        println!(
+            "{} governed PII store `{}` at {} (tenant=`{}`, signing_pks_hash={})",
+            if created_store { "Initialized" } else { "Provisioned tenant in" },
+            store.meta().store_id,
+            store_dir.display(),
+            tenant,
+            store.signing_pks().canonical_hash_hex(),
+        );
+    }
+    Ok(())
+}
+
+fn run_pii_register_viewer(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut sub: Option<String> = None;
+    let mut alg_str: Option<String> = None;
+    let mut pubkey_file: Option<PathBuf> = None;
+    let mut tenants_csv: Option<String> = None;
+    let mut categories_csv: Option<String> = None;
+    let mut max_ttl: u64 = pii_store::DEFAULT_REVEAL_TTL_SECS;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--sub" => {
+                i += 1;
+                sub = Some(args.get(i).ok_or_else(|| anyhow!("--sub needs a value"))?.clone());
+            }
+            "--alg" => {
+                i += 1;
+                alg_str = Some(args.get(i).ok_or_else(|| anyhow!("--alg needs a value"))?.clone());
+            }
+            "--pubkey-file" => {
+                i += 1;
+                pubkey_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--pubkey-file needs a path"))?,
+                ));
+            }
+            "--tenants" => {
+                i += 1;
+                tenants_csv = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--tenants needs a CSV list"))?
+                        .clone(),
+                );
+            }
+            "--categories" => {
+                i += 1;
+                categories_csv = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--categories needs a CSV list"))?
+                        .clone(),
+                );
+            }
+            "--max-ttl" => {
+                i += 1;
+                max_ttl = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--max-ttl needs seconds"))?
+                    .parse()
+                    .context("--max-ttl must be an integer")?;
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let sub = sub.ok_or_else(|| anyhow!("--sub SUB is required"))?;
+    let alg = pii_store::ViewerKeyAlg::parse(
+        alg_str
+            .as_deref()
+            .ok_or_else(|| anyhow!("--alg ed25519|ml-dsa-87 is required"))?,
+    )?;
+    let pubkey_file = pubkey_file.ok_or_else(|| anyhow!("--pubkey-file PATH is required"))?;
+    let tenants: Vec<String> = tenants_csv
+        .ok_or_else(|| anyhow!("--tenants CSV is required"))?
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let categories: Vec<String> = categories_csv
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let pk_b64 = pii_store::load_viewer_pubkey_b64(&pubkey_file, alg)?;
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+    )?;
+    let viewer = store.register_viewer_at(
+        pii_store::now_unix(),
+        &sub,
+        alg,
+        &pk_b64,
+        tenants,
+        categories,
+        max_ttl,
+    )?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&viewer)?);
+    } else {
+        println!(
+            "Registered Automagik ID viewer `{}`\n  fingerprint: {}\n  alg:         {}\n  tenants:     {}\n  max_ttl:     {}s",
+            viewer.automagik_sub,
+            viewer.viewer_fingerprint,
+            viewer.key_alg.as_str(),
+            viewer.allowed_tenants.join(", "),
+            viewer.max_ttl_secs,
+        );
+    }
+    Ok(())
+}
+
+fn run_pii_scrub(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut tenant: Option<String> = None;
+    let mut conversation: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut ttl_secs: u64 = pii_store::DEFAULT_MAPPING_TTL_SECS;
+    let mut policy_version: Option<String> = None;
+    let mut blind = false;
+    let mut heuristic_names_flag = false;
+    let mut dir: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--tenant" => {
+                i += 1;
+                tenant = Some(args.get(i).ok_or_else(|| anyhow!("--tenant needs an ID"))?.clone());
+            }
+            "--conversation" => {
+                i += 1;
+                conversation = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--conversation needs an HMAC"))?
+                        .clone(),
+                );
+            }
+            "--text" => {
+                i += 1;
+                text = Some(args.get(i).ok_or_else(|| anyhow!("--text needs a value"))?.clone());
+            }
+            "--file" => {
+                i += 1;
+                file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--file needs a path"))?,
+                ));
+            }
+            "--ttl" => {
+                i += 1;
+                ttl_secs = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--ttl needs seconds"))?
+                    .parse()
+                    .context("--ttl must be an integer")?;
+            }
+            "--policy-version" => {
+                i += 1;
+                policy_version = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--policy-version needs a value"))?
+                        .clone(),
+                );
+            }
+            "--blind" => blind = true,
+            "--heuristic-names" => heuristic_names_flag = true,
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                ));
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+    let conversation = conversation.ok_or_else(|| anyhow!("--conversation HMAC is required"))?;
+    let input = match (text, file) {
+        (Some(t), None) => t,
+        (None, Some(f)) => {
+            fs::read_to_string(&f).with_context(|| format!("failed reading {}", f.display()))?
+        }
+        _ => bail!("provide exactly one of --text or --file"),
+    };
+
+    let (guard, custom, heuristic_names) = if let Some(d) = dir.as_deref() {
+        let cfg = load_cfg(Some(d))?;
+        (
+            cfg.dataguard.canonical_guard_set(),
+            cfg.dataguard.custom,
+            heuristic_names_flag || cfg.dataguard.heuristic_names,
+        )
+    } else {
+        let dg = crate::config::DataGuardConfig::default();
+        (dg.canonical_guard_set(), dg.custom, heuristic_names_flag)
+    };
+
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+    )?;
+    let summary = store.scrub_text_at(
+        pii_store::now_unix(),
+        &tenant,
+        &conversation,
+        &input,
+        &guard,
+        &custom,
+        heuristic_names,
+        ttl_secs,
+        policy_version.as_deref(),
+        blind,
+    )?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", summary.scrubbed_text);
+    }
+    Ok(())
+}
+
+fn run_pii_reveal(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut request_file: Option<PathBuf> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--request" => {
+                i += 1;
+                request_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--request needs a JSON file path"))?,
+                ));
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let request_file = request_file.ok_or_else(|| anyhow!("--request FILE is required"))?;
+    let raw = fs::read_to_string(&request_file)
+        .with_context(|| format!("failed reading reveal request {}", request_file.display()))?;
+    let req: pii_store::SignedRevealRequest =
+        serde_json::from_str(&raw).context("failed parsing SignedRevealRequest JSON")?;
+
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+    )?;
+    let resp = store.reveal_now(&req)?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        println!(
+            "Reveal {} (receipt_seq={}, ttl={}s, expires_at={}):",
+            resp.reveal_id, resp.receipt_seq, resp.ttl_secs, resp.expires_at
+        );
+        for span in &resp.spans {
+            println!("  {} [{}] => {}", span.tag, span.category, span.value);
+        }
+        if !resp.unmatched_tags.is_empty() {
+            println!("  unmatched: {}", resp.unmatched_tags.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn run_pii_purge_expired(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut tenant: Option<String> = None;
+    let mut key_file: Option<PathBuf> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut device_key_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--tenant" => {
+                i += 1;
+                tenant = Some(args.get(i).ok_or_else(|| anyhow!("--tenant needs an ID"))?.clone());
+            }
+            "--key-file" => {
+                i += 1;
+                key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--key-file needs a path"))?,
+                ));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--passphrase-env needs an env var"))?
+                        .clone(),
+                );
+            }
+            "--device-key-file" => {
+                i += 1;
+                device_key_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--device-key-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+    let mut store = open_pii_store_cli(
+        &store_dir,
+        key_file.as_deref(),
+        passphrase_env.as_deref(),
+        device_key_file.as_deref(),
+    )?;
+    let report = store.purge_expired_at(pii_store::now_unix(), &tenant)?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Purged {} expired mapping(s) for tenant `{}` (receipt_seq={}, receipt_hash={})",
+            report.purged_count, report.tenant_id, report.receipt_seq, report.receipt_hash
+        );
+    }
+    Ok(())
+}
+
+fn run_pii_audit_verify(args: &[String]) -> Result<()> {
+    let mut store_dir: Option<PathBuf> = None;
+    let mut pubkey_file: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--store" => {
+                i += 1;
+                store_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--store needs a path"))?,
+                ));
+            }
+            "--pubkey-file" => {
+                i += 1;
+                pubkey_file = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--pubkey-file needs a path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
+    let pk_b64 = match pubkey_file {
+        Some(p) => pii_store::load_viewer_pubkey_b64(&p, pii_store::ViewerKeyAlg::MlDsa87)?,
+        None => pii_store::read_store_meta(&store_dir)?
+            .signing_pks
+            .ml_dsa_87_pk_b64,
+    };
+
+    let report = pii_store::audit_verify(&pii_store::receipts_file_path(&store_dir), &pk_b64);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "PII Audit Verify [{}]: entries={} (scrub={}, reveal={}, denied={}, purge={}) pii_leak_findings={} head={}",
+            if report.valid { "VALID" } else { "INVALID" },
+            report.entries,
+            report.scrub_events,
+            report.reveal_events,
+            report.denied_events,
+            report.purge_events,
+            report.pii_leak_findings,
+            report.head_hash,
+        );
+        if let Some(err) = &report.error {
+            eprintln!("ERROR: {err}");
+        }
+    }
+    if !report.valid {
+        bail!(
+            "PII audit verification failed: {}",
+            report.error.unwrap_or_else(|| "invalid ledger".into())
         );
     }
     Ok(())

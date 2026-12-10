@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 alex-protocol.workspace = true
+alex-vault = { path = "../vault" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,6 +21,10 @@ base64 = "0.22"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 unicode-normalization = "0.1"
 toml = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 rustls-platform-verifier = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

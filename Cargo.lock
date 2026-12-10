@@ -108,9 +108,11 @@ name = "alex-dataguard"
 version = "0.5.0"
 dependencies = [
  "alex-protocol",
+ "alex-vault",
  "anyhow",
  "aws-lc-rs",
  "base64 0.22.1",
+ "libc",
  "regex",
  "reqwest",
  "rustls",
@@ -120,6 +122,7 @@ dependencies = [
  "tokio",
  "toml",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
