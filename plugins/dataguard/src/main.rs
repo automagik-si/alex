@@ -1308,6 +1308,9 @@ fn open_pii_store_cli(
             .map_err(|e| anyhow!("{e}"))
         }
         pii_store::MasterKeyMode::KeyFile => {
+            if device_key_file.is_some() {
+                bail!("--device-key-file is only valid for passphrase KDF stores");
+            }
             let kf = key_file
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| pii_store::default_key_file_path(store_dir));
@@ -1370,6 +1373,12 @@ fn run_pii_init(args: &[String]) -> Result<()> {
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
     let tenant = tenant.ok_or_else(|| anyhow!("--tenant ID is required"))?;
+    if !store_dir.join("store.meta.json").exists()
+        && device_key_file.is_some()
+        && passphrase_env.is_none()
+    {
+        bail!("--device-key-file requires --passphrase-env when initializing a new store");
+    }
 
     let (store, created_store, resolved_key_file) = if store_dir.join("store.meta.json").exists() {
         let mut s = open_pii_store_cli(
@@ -1528,18 +1537,25 @@ fn run_pii_register_viewer(args: &[String]) -> Result<()> {
             .ok_or_else(|| anyhow!("--alg ed25519|ml-dsa-87 is required"))?,
     )?;
     let pubkey_file = pubkey_file.ok_or_else(|| anyhow!("--pubkey-file PATH is required"))?;
-    let tenants: Vec<String> = tenants_csv
-        .ok_or_else(|| anyhow!("--tenants CSV is required"))?
+    let tenants_raw = tenants_csv.ok_or_else(|| anyhow!("--tenants CSV is required"))?;
+    if tenants_raw.split(',').any(|s| s.trim().is_empty()) {
+        bail!("--tenants must be a non-empty comma-separated list without blank entries");
+    }
+    let tenants: Vec<String> = tenants_raw
         .split(',')
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
         .collect();
-    let categories: Vec<String> = categories_csv
-        .unwrap_or_default()
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let categories: Vec<String> = match categories_csv {
+        None => Vec::new(),
+        Some(raw) => {
+            if raw.trim().is_empty() || raw.split(',').any(|s| s.trim().is_empty()) {
+                bail!(
+                    "--categories must be a non-empty comma-separated list without blank entries (omit --categories to allow all categories)"
+                );
+            }
+            raw.split(',').map(|s| s.trim().to_string()).collect()
+        }
+    };
 
     let pk_b64 = pii_store::load_viewer_pubkey_b64(&pubkey_file, alg)?;
     let mut store = open_pii_store_cli(
@@ -1872,6 +1888,8 @@ fn run_pii_purge_expired(args: &[String]) -> Result<()> {
 fn run_pii_audit_verify(args: &[String]) -> Result<()> {
     let mut store_dir: Option<PathBuf> = None;
     let mut pubkey_file: Option<PathBuf> = None;
+    let mut expected_seq: Option<u64> = None;
+    let mut expected_head: Option<String> = None;
     let mut as_json = false;
 
     let mut i = 0;
@@ -1889,11 +1907,34 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
                     args.get(i).ok_or_else(|| anyhow!("--pubkey-file needs a path"))?,
                 ));
             }
+            "--expected-seq" => {
+                i += 1;
+                expected_seq = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--expected-seq needs an integer"))?
+                        .parse()
+                        .context("--expected-seq must be an integer")?,
+                );
+            }
+            "--expected-head" => {
+                i += 1;
+                expected_head = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--expected-head needs a SHA3-512 hex digest"))?
+                        .clone(),
+                );
+            }
             "--json" => as_json = true,
             other => bail!("unknown flag `{other}`"),
         }
         i += 1;
     }
+
+    let expected_anchor = match (expected_seq, expected_head.as_deref()) {
+        (Some(seq), Some(hash)) => Some((seq, hash)),
+        (None, None) => None,
+        _ => bail!("--expected-seq and --expected-head must be provided together"),
+    };
 
     let store_dir = store_dir.ok_or_else(|| anyhow!("--store DIR is required"))?;
     let pk_b64 = match pubkey_file {
@@ -1903,7 +1944,11 @@ fn run_pii_audit_verify(args: &[String]) -> Result<()> {
             .ml_dsa_87_pk_b64,
     };
 
-    let report = pii_store::audit_verify(&pii_store::receipts_file_path(&store_dir), &pk_b64);
+    let report = pii_store::audit_verify_with_expected_head(
+        &pii_store::receipts_file_path(&store_dir),
+        &pk_b64,
+        expected_anchor,
+    );
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

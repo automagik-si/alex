@@ -292,6 +292,87 @@ fn pii_cli_full_lifecycle_and_tamper_exit_code_e2e() {
     assert_eq!(v_json["denied_events"], 1);
     assert_eq!(v_json["purge_events"], 1);
     assert_eq!(v_json["pii_leak_findings"], 0);
+    assert_eq!(v_json["head_anchor_verified"], true);
+    let verified_head = v_json["head_hash"].as_str().unwrap().to_string();
+    let verified_entries = v_json["entries"].as_u64().unwrap().to_string();
+
+    // 7b. Out-of-band --expected-seq + --expected-head passes when matching and fails on mismatch
+    let verify_oob_ok = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--expected-seq",
+            &verified_entries,
+            "--expected-head",
+            &verified_head,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify_oob_ok.status.success());
+
+    let verify_oob_bad = Command::new(bin())
+        .args([
+            "pii",
+            "audit-verify",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--expected-seq",
+            "999",
+            "--expected-head",
+            &verified_head,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!verify_oob_bad.status.success());
+
+    // 7c. Malformed --categories ',' MUST be rejected (never converted into allow-all!)
+    let bad_cats = Command::new(bin())
+        .args([
+            "pii",
+            "register-viewer",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--sub",
+            "automagik|bad-cats-viewer",
+            "--alg",
+            "ed25519",
+            "--pubkey-file",
+            viewer_pk_file.to_str().unwrap(),
+            "--tenants",
+            "tenant-cli",
+            "--categories",
+            ",",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_cats.status.success(),
+        "malformed --categories ',' MUST fail"
+    );
+
+    // 7d. --device-key-file without --passphrase-env on new store init MUST be rejected
+    let bad_init_dir = tmp.join("bad-device-init");
+    let bad_device_init = Command::new(bin())
+        .args([
+            "pii",
+            "init",
+            "--store",
+            bad_init_dir.to_str().unwrap(),
+            "--tenant",
+            "tenant-x",
+            "--device-key-file",
+            "/nonexistent/device.key",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_device_init.status.success(),
+        "--device-key-file without --passphrase-env MUST fail"
+    );
 
     // 8. Tamper 1 character in pii_receipts.jsonl -> audit-verify MUST exit non-zero!
     let receipts_path = store_dir.join("pii_receipts.jsonl");

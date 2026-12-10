@@ -27,7 +27,7 @@ Two distinct signing contexts are added to `SigDomain`:
 Cross-domain signature substitution between `Manifest`, `Receipt`, `Checkpoint`, `ExpertRelease`, `PiiReceipt`, and `PiiRevealGrant` is mathematically rejected.
 
 ### 2.2 Per-Tenant Key Custody & AAD-Bound Mapping Entries
-- Each tenant owns freshly minted `TenantKeyMaterial` (`aes_key: [u8; 32]` + `pepper: [u8; 32]`, `ZeroizeOnDrop`), sealed under the store's master custody key (or `alex-vault` hybrid KEM / KEK) — **never persisted in plaintext on disk**.
+- Each tenant owns freshly minted `TenantKeyMaterial` (`aes_key: [u8; 32]` + `pepper: [u8; 32]`, `ZeroizeOnDrop`), sealed under the store's master custody key (`KeyFile` `0600` 32-byte key or `PassphraseKdf` via `alex-vault` `Argon2id` + optional external device factor) using `AES-256-GCM-SIV` — **never persisted in plaintext on disk**.
 - Every mapping entry is sealed with **AES-256-GCM-SIV** (`alex_vault::crypto::aead_seal`) using canonical Associated Authenticated Data (`CanonEncoder("alex-dataguard.v1.pii-entry")`) binding:
   1. `tenant_id`
   2. `conversation_hmac`
@@ -65,19 +65,20 @@ Every `SignedRevealRequest` carries:
 - `signature_b64: String` (verified over `CanonEncoder("alex-dataguard.v1.pii-reveal-grant")` with `SigDomain::PiiRevealGrant`)
 
 ### 2.5 Fail-Closed Audit-Before-Decrypt & Independent Verification
-1. Every `pii.scrub`, `pii.reveal`, `pii.reveal_denied`, and `pii.purge` event is recorded in append-only `0600` `pii_receipts.jsonl` with:
+1. Every `pii.scrub`, `pii.reveal`, `pii.reveal_denied`, and `pii.purge` event is recorded under a cross-process advisory `flock` lock (`store.lock`) in append-only `0600` + `O_NOFOLLOW` + `fsync` `pii_receipts.jsonl` with:
    - Strictly monotonic `seq`
    - `prev_hash` (`SHA3-512`, genesis = 128 zeros)
    - `event_hash = SHA3-512(CanonEncoder("alex-dataguard.v1.pii-receipt-event", ...))`
    - `ml_dsa_87_sig_b64` (`SigDomain::PiiReceipt`)
-   - **Zero plaintext PII anywhere in the ledger.**
-2. **Strict Reveal Ordering (Fail-Closed):**
-   - Authorize viewer signature, fingerprint, nonce, clock skew, tenant/category ACL, non-blind context, and PII-free reason.
+   - Signed monotonic tail anchor `ledger.head.json` (`0600` + parent-dir `fsync`) enabling O(1) tail verification on append and detecting full-file deletion or tail truncation during `audit-verify`
+   - **Zero plaintext PII anywhere in the ledger** (all receipt metadata including `policy_version`, `tenant_id`, and `reason` is scanned before append).
+2. **Strict Reveal & Purge Ordering (Fail-Closed):**
+   - Authorize viewer signature, fingerprint, nonce, clock skew, tenant/category ACL, non-blind context, and PII-free reason (`8..=240` Unicode characters). Denied attempts record a best-effort sanitized `pii.reveal_denied` receipt (never containing `reason`, and releasing zero plaintext even if the ledger is unwritable).
    - Verify requested tags exist and are unexpired in the specified `(tenant_id, conversation_hmac)`.
-   - **Atomically append and `fsync` `RevealReceipt` to `pii_receipts.jsonl` FIRST.**
-   - **ONLY after `fsync` succeeds**, decrypt the requested tags into `Zeroizing<String>` spans and return the ephemeral `RevealSessionResponse`.
-   - If the ledger append or `fsync` fails for any reason, decryption is **aborted** and zero plaintext is released.
-3. **`alex-dataguard pii audit-verify`:** Independently walks genesis → head verifying monotonic `seq`, `prev_hash`, recomputed `SHA3-512` `event_hash`, every `ML-DSA-87` signature against the store's signing public key, AND runs deterministic PII canary detection over every serialized receipt row (failing if any raw PII appears in the ledger).
+   - **Persist consumed nonce (`0600` + `fsync` + parent-dir `fsync`) and atomically append + `fsync` `RevealReceipt` to `pii_receipts.jsonl` FIRST** (holding `store.lock`).
+   - **ONLY after `fsync` succeeds**, re-check live expiry and decrypt the requested tags into `Zeroizing<String>` spans and return the ephemeral `RevealSessionResponse`.
+   - If the ledger append or `fsync` fails for any reason, decryption is **aborted** and zero plaintext is released. Likewise, `purge-expired` appends and `fsync`s `pii.purge` **before** persisting deletions to `mappings.json`.
+3. **`alex-dataguard pii audit-verify`:** Independently walks genesis → head verifying monotonic `seq`, `prev_hash`, recomputed `SHA3-512` `event_hash`, every `ML-DSA-87` signature against the store's signing public key, signed `ledger.head.json` completeness (detecting tail truncation or deleted ledger), AND runs deterministic PII canary detection over every serialized receipt row (failing if any raw PII appears in the ledger).
 
 ## 3. CLI Surface (`alex-dataguard pii ...`)
 
