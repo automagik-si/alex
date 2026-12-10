@@ -1556,6 +1556,80 @@ impl PiiAuditLedger {
 
         Ok((rec.event_hash, rec.seq + 1, rev_gen, blind_gen))
     }
+
+    /// Verify that `(ancestor_seq, ancestor_hash)` is a true hash-chained, ML-DSA-87-signed
+    /// ancestor of `(expected_tail_seq, expected_tail_hash)` in `pii_receipts.jsonl` (Gate B
+    /// Option A fork defense: blocks rolling back to an earlier seq and advancing past `hwm.seq`
+    /// on a forked branch).
+    fn verify_ancestor_chain(
+        &self,
+        ml_dsa_87_pk_b64: &str,
+        ancestor_seq: u64,
+        ancestor_hash: &str,
+        expected_tail_seq: u64,
+        expected_tail_hash: &str,
+    ) -> Result<(), PiiStoreError> {
+        if ancestor_seq == 0 || ancestor_seq > expected_tail_seq {
+            return Err(PiiStoreError::RollbackDetected(format!(
+                "invalid ancestor check (ancestor_seq={ancestor_seq}, tail_seq={expected_tail_seq})"
+            )));
+        }
+        let body = fs::read_to_string(&self.path).map_err(|e| {
+            PiiStoreError::RollbackDetected(format!(
+                "cannot read ledger {} for ancestor verification: {e}",
+                self.path.display()
+            ))
+        })?;
+        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.len() as u64 != expected_tail_seq {
+            return Err(PiiStoreError::RollbackDetected(format!(
+                "ledger line count {} does not match expected tail seq {expected_tail_seq}",
+                lines.len()
+            )));
+        }
+        let start_idx = (ancestor_seq - 1) as usize;
+        let mut prev_hash = String::new();
+        for (offset, line) in lines[start_idx..].iter().enumerate() {
+            let expected_seq = ancestor_seq + offset as u64;
+            let rec: PiiReceiptRecord = serde_json::from_str(line).map_err(|e| {
+                PiiStoreError::RollbackDetected(format!(
+                    "malformed receipt JSON at seq {expected_seq} during ancestor verification: {e}"
+                ))
+            })?;
+            if rec.seq != expected_seq {
+                return Err(PiiStoreError::RollbackDetected(format!(
+                    "receipt seq mismatch at line {} (found {}, expected {expected_seq})",
+                    start_idx + offset + 1,
+                    rec.seq
+                )));
+            }
+            verify_single_receipt_integrity(&rec, ml_dsa_87_pk_b64).map_err(|e| {
+                PiiStoreError::RollbackDetected(format!(
+                    "receipt integrity failed at seq {expected_seq} during ancestor verification: {e}"
+                ))
+            })?;
+            if offset == 0 {
+                if rec.event_hash != ancestor_hash {
+                    return Err(PiiStoreError::RollbackDetected(format!(
+                        "ledger history fork detected at seq {ancestor_seq}: \
+                         on-disk hash `{}` does not match out-of-store high-water mark `{ancestor_hash}`",
+                        rec.event_hash
+                    )));
+                }
+            } else if rec.prev_hash != prev_hash {
+                return Err(PiiStoreError::RollbackDetected(format!(
+                    "broken hash chain at seq {expected_seq} during ancestor verification"
+                )));
+            }
+            prev_hash = rec.event_hash;
+        }
+        if prev_hash != expected_tail_hash {
+            return Err(PiiStoreError::RollbackDetected(
+                "ancestor chain tail hash diverged from verified ledger tail".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn validate_receipt_draft_metadata(draft: &ReceiptDraft) -> Result<(), PiiStoreError> {
@@ -3910,6 +3984,15 @@ impl PiiStore {
             || cur_rev_gen > hwm.reviewers_gen
             || cur_blind_gen > hwm.blind_gen
         {
+            if cur_seq > hwm.seq && hwm.seq > 0 {
+                self.ledger.verify_ancestor_chain(
+                    &self.meta.signing_pks.ml_dsa_87_pk_b64,
+                    hwm.seq,
+                    &hwm.head_hash,
+                    cur_seq,
+                    &cur_hash,
+                )?;
+            }
             self.write_hwm_file(hwm_path, cur_seq, &cur_hash, cur_rev_gen, cur_blind_gen)
         } else {
             Ok(hwm)
@@ -4064,6 +4147,8 @@ impl PiiStore {
             || self.mappings.is_blind(&req.tenant_id, &req.conversation_hmac)
         {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4074,6 +4159,8 @@ impl PiiStore {
         // 5. Tag bounds, zero wildcards, zero whitespace, strict tag syntax
         if req.tags.is_empty() || req.tags.len() > MAX_TAGS_PER_REVEAL {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4092,6 +4179,8 @@ impl PiiStore {
                 || !is_valid_pii_tag(raw_tag)
             {
                 return self.deny_reveal(
+                    &lock,
+                    hwm_path,
                     now,
                     req,
                     Some(&viewer),
@@ -4112,6 +4201,8 @@ impl PiiStore {
         let reason_chars = trimmed_reason.chars().count();
         if !(MIN_REASON_LEN..=MAX_REASON_LEN).contains(&reason_chars) {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4123,6 +4214,8 @@ impl PiiStore {
         let reason_pii_cats = detect_pii_categories_for_reason(trimmed_reason);
         if !reason_pii_cats.is_empty() {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4137,6 +4230,8 @@ impl PiiStore {
         // 7. Platform & per-viewer TTL ceiling
         if req.ttl_secs == 0 || req.ttl_secs > MAX_REVEAL_TTL_SECS {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4149,6 +4244,8 @@ impl PiiStore {
         let viewer_max_ttl = viewer.max_ttl_secs.min(MAX_REVEAL_TTL_SECS);
         if viewer_max_ttl == 0 || req.ttl_secs > viewer_max_ttl {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4167,6 +4264,8 @@ impl PiiStore {
                 .any(|t| !t.contains('*') && t == &req.tenant_id)
         {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4185,6 +4284,8 @@ impl PiiStore {
             || !is_pii_free_nonce(nonce)
         {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4202,11 +4303,14 @@ impl PiiStore {
                 .insert(nonce.to_string())
             {
                 let _ = self.save_nonces();
-                let res = self.deny_reveal(now, req, Some(&viewer), PiiStoreError::ReplayDetected);
-                if let Some(hwm) = hwm_path {
-                    let _ = self.verify_and_advance_hwm_under_lock(&lock, hwm);
-                }
-                return res;
+                return self.deny_reveal(
+                    &lock,
+                    hwm_path,
+                    now,
+                    req,
+                    Some(&viewer),
+                    PiiStoreError::ReplayDetected,
+                );
             }
             return Err(PiiStoreError::ReplayDetected);
         }
@@ -4214,6 +4318,8 @@ impl PiiStore {
         // 10. Tenant existence + target entry resolution + Category ACL (WITHOUT decrypting yet!)
         if !self.has_tenant(&req.tenant_id) {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 now,
                 req,
                 Some(&viewer),
@@ -4237,6 +4343,8 @@ impl PiiStore {
                 Some(entry) if !entry.is_expired_at(now) => {
                     if entry.blind {
                         return self.deny_reveal(
+                            &lock,
+                            hwm_path,
                             now,
                             req,
                             Some(&viewer),
@@ -4247,6 +4355,8 @@ impl PiiStore {
                         for req_cat in entry.effective_categories() {
                             if !viewer.allowed_categories.iter().any(|c| c == req_cat) {
                                 return self.deny_reveal(
+                                    &lock,
+                                    hwm_path,
                                     now,
                                     req,
                                     Some(&viewer),
@@ -4321,6 +4431,8 @@ impl PiiStore {
             .collect();
         if !expired_during_audit.is_empty() {
             return self.deny_reveal(
+                &lock,
+                hwm_path,
                 decrypt_now,
                 req,
                 Some(&viewer),
@@ -4606,6 +4718,8 @@ impl PiiStore {
 
     fn deny_reveal(
         &self,
+        lock: &StoreLockGuard,
+        hwm_path: Option<&Path>,
         now: u64,
         req: &SignedRevealRequest,
         viewer: Option<&ViewerRecord>,
@@ -4680,6 +4794,9 @@ impl PiiStore {
                 purged_count: None,
             },
         );
+        if let Some(hwm) = hwm_path {
+            let _ = self.verify_and_advance_hwm_under_lock(lock, hwm);
+        }
         Err(err)
     }
 
@@ -4749,6 +4866,9 @@ pub struct RevealHttpResponse {
     pub body_json: String,
 }
 
+/// Hard upper bound on `POST /api/pii/reveal` request body size before JSON parsing (E2 DoS guard).
+pub const MAX_REVEAL_HTTP_BODY_BYTES: usize = 64 * 1024;
+
 const NO_STORE_HEADERS: [(&str, &str); 2] = [
     ("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0"),
     ("Pragma", "no-cache"),
@@ -4802,14 +4922,10 @@ impl PiiRevealService {
         {
             self.client_windows
                 .retain(|_, (start, _)| now.saturating_sub(*start) < win);
-            if self.client_windows.len() >= self.config.max_tracked_clients
-                && let Some(oldest_key) = self
-                    .client_windows
-                    .iter()
-                    .min_by_key(|(_, (start, _))| *start)
-                    .map(|(k, _)| k.clone())
-            {
-                self.client_windows.remove(&oldest_key);
+            // Fail closed (429) when still full after pruning expired windows so a multi-key
+            // flood can NEVER evict and reset already rate-limited active clients (E2).
+            if self.client_windows.len() >= self.config.max_tracked_clients {
+                return false;
             }
         }
         let entry = self
@@ -4847,6 +4963,9 @@ impl PiiRevealService {
         }
         if !self.check_rate_limit(now, client_key) {
             return Self::http_json(429, r#"{"error":"rate_limited"}"#.to_string());
+        }
+        if raw_body.len() > MAX_REVEAL_HTTP_BODY_BYTES {
+            return Self::http_json(413, r#"{"error":"payload_too_large"}"#.to_string());
         }
         let Ok(req) = serde_json::from_str::<SignedRevealRequest>(raw_body) else {
             return Self::http_json(401, r#"{"error":"unauthorized"}"#.to_string());
@@ -8297,20 +8416,88 @@ mod tests {
             .expect_err("coherent snapshot rollback MUST be refused by out-of-store HWM");
         assert!(matches!(rb_err, PiiStoreError::RollbackDetected(_)));
 
+        // History-fork bypass test: roll back to seq=2 (before reveal/revoke at seq=3) AND let
+        // 2 new scrubs advance the forked ledger to seq=4 (cur_seq > hwm.seq)!
+        // Out-of-store HWM ancestor verification MUST detect the fork at seq=3, refuse service,
+        // release ZERO plaintext, and leave HWM intact!
+        let mut store_fork = PiiStore::open_with_master_key(&store_dir, key.clone()).unwrap();
+        let hwm_before_fork = fs::read(&hwm_path).unwrap();
+        // Register a 2nd viewer on the fork to match rev_gen=2 while scrubbing past seq=3!
+        let (_, other_pk) = gen_ed25519_viewer();
+        store_fork
+            .register_viewer_at(
+                now + 3,
+                "automagik|fork-viewer",
+                ViewerKeyAlg::Ed25519,
+                &other_pk,
+                vec!["tenant-a".into()],
+                vec![],
+                60,
+            )
+            .unwrap();
+        store_fork
+            .scrub_text_at(
+                now + 3,
+                "tenant-a",
+                conv,
+                "CPF 529.982.247-25",
+                &guard,
+                &[],
+                false,
+                3600,
+                None,
+                false,
+            )
+            .unwrap();
+        // Now forked ledger has seq=4 > hwm.seq=3 AND rev_gen=2 == hwm.reviewers_gen=2,
+        // but seq=3's event_hash does NOT match hwm.head_hash!
+        let fork_err = store_fork
+            .reveal_with_clock_and_hwm(|| now + 3, &req, &hwm_path)
+            .expect_err("history fork advancing past hwm.seq MUST be refused by ancestor check");
+        assert!(matches!(fork_err, PiiStoreError::RollbackDetected(_)));
+        assert_eq!(
+            fs::read(&hwm_path).unwrap(),
+            hwm_before_fork,
+            "HWM file MUST NOT be overwritten on a forked ledger"
+        );
+
         // Legitimate operator backup-restore re-baseline writes a signed `pii.hwm_rebaseline`
         // receipt and allows service to resume cleanly.
-        let rebased = store
+        let rebased = store_fork
             .rebaseline_high_water_mark_at(
                 now + 4,
                 &hwm_path,
                 "OPS_SUPPORT:OPS-9001 verified backup restore",
             )
             .unwrap();
-        assert!(rebased.seq >= 3);
-        let audit = store.audit_verify();
+        assert!(rebased.seq >= 5);
+
+        // Verify ALL `deny_reveal` branches advance HWM immediately (e.g., TenantForbidden).
+        let bad_tenant_req = make_signed_ed25519_request(
+            &kp,
+            &viewer.viewer_fingerprint,
+            "tenant-other",
+            conv,
+            vec![tag],
+            "INCIDENT:INC-7002 tenant denied hwm check",
+            60,
+            "operator_inspection",
+            "nonce_opta_bad_tenant_0002",
+            now + 5,
+        );
+        assert!(matches!(
+            store_fork
+                .reveal_with_clock_and_hwm(|| now + 5, &bad_tenant_req, &hwm_path)
+                .unwrap_err(),
+            PiiStoreError::TenantForbidden { .. }
+        ));
+        let hwm_after_deny = store_fork.read_verified_hwm(&hwm_path).unwrap();
+        assert_eq!(hwm_after_deny.seq, rebased.seq + 1);
+
+        let audit = store_fork.audit_verify();
         assert!(audit.valid, "audit error: {:?}", audit.error);
         assert_eq!(audit.hwm_rebaseline_events, 1);
-        let raw_ledger = fs::read_to_string(store.receipts_path()).unwrap();
+        let raw_ledger = fs::read_to_string(store_fork.receipts_path()).unwrap();
         assert!(!raw_ledger.contains("verified backup restore"));
         assert!(raw_ledger.contains("\"reason_ticket\":\"OPS-9001\""));
 
@@ -8462,13 +8649,33 @@ mod tests {
             "E3: repeated replays of one nonce must emit at most ONE denial receipt"
         );
 
-        // 3. E2: Per-client rate limit blocks flood with 429 before disk/crypto, then resets next window.
+        // 3. E2: Oversized body (> 64 KiB) rejected with 413 before JSON parsing; per-client
+        //    rate limit blocks flood with 429 and fails closed when full (never evicts active
+        //    rate-limited clients), then resets next window.
+        let huge_body = "x".repeat(MAX_REVEAL_HTTP_BODY_BYTES + 1);
+        let too_big = svc.handle_http_reveal_at(now + 5, "big-body-client", &huge_body);
+        assert_eq!(too_big.status, 413);
+
         for _ in 0..8 {
             let r = svc.handle_http_reveal_at(now + 5, "flood-client", "{}");
             assert_eq!(r.status, 401);
         }
         let limited = svc.handle_http_reveal_at(now + 5, "flood-client", "{}");
         assert_eq!(limited.status, 429);
+
+        // Fill remaining tracked client slots up to max_tracked_clients (64): new keys MUST
+        // fail closed 429 and MUST NOT evict `flood-client`!
+        for idx in 0..70 {
+            let _ = svc.handle_http_reveal_at(now + 5, &format!("sybil-{idx}"), "{}");
+        }
+        let still_limited = svc.handle_http_reveal_at(now + 5, "flood-client", "{}");
+        assert_eq!(
+            still_limited.status, 429,
+            "multi-key flood must not evict an active rate-limited client"
+        );
+        let overflow_new = svc.handle_http_reveal_at(now + 5, "brand-new-sybil", "{}");
+        assert_eq!(overflow_new.status, 429);
+
         let reset = svc.handle_http_reveal_at(now + 70, "flood-client", "{}");
         assert_eq!(reset.status, 401);
 
