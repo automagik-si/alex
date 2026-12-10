@@ -273,17 +273,20 @@ impl SimWorldEngine {
             .or(scenario.max_turns)
             .unwrap_or(self.workspace.config.max_turns);
 
+        let session_id = format!("sw-{}", self.next_session_seq);
+        self.next_session_seq += 1;
+
+        let host_session_id = resolve_host_session_id(&scenario, &config, &session_id);
+
         let initial_obs = WorldObservation {
             role: "user".into(),
             content: scenario.initial_user_message.clone(),
             metadata: BTreeMap::from([
                 ("scenario_id".into(), json!(scenario.id)),
                 ("persona_id".into(), json!(scenario.persona.id)),
+                ("host_session_id".into(), json!(host_session_id)),
             ]),
         };
-
-        let session_id = format!("sw-{}", self.next_session_seq);
-        self.next_session_seq += 1;
 
         let actor_label = actor.model.clone().unwrap_or_else(|| actor.name.clone());
         let merged_defaults = merge_tool_arg_defaults(
@@ -293,6 +296,7 @@ impl SimWorldEngine {
         let mut extra = BTreeMap::from([
             ("locked_holdout".into(), json!(self.workspace.is_locked_holdout(scenario_id))),
             ("is_compliance".into(), json!(scenario.is_compliance)),
+            ("host_session_id".into(), json!(host_session_id)),
         ]);
         if !merged_defaults.is_empty() {
             extra.insert("tool_arg_defaults".into(), json!(merged_defaults));
@@ -585,6 +589,52 @@ impl SimWorldEngine {
     }
 }
 
+fn resolve_host_session_id(
+    scenario: &ScenarioSpec,
+    reset_config: &Value,
+    fallback_session_id: &str,
+) -> String {
+    if let Some(explicit) = reset_config
+        .get("host_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    if let Some(explicit) = scenario
+        .initial_state
+        .get("host_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    // If all fixtures declaring `match_args.session_id` share a single unique simulated host
+    // session handle, expose it on `world.reset` so host middleware (`__makeCtx` parity) can bind
+    // trusted session context without modifying locked scenario fixtures.
+    let mut unique_fixture_sid: Option<&str> = None;
+    for fx in &scenario.fixtures {
+        if let Some(sid) = fx
+            .match_args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match unique_fixture_sid {
+                None => unique_fixture_sid = Some(sid),
+                Some(prev) if prev == sid => {}
+                Some(_) => return fallback_session_id.to_string(),
+            }
+        }
+    }
+    unique_fixture_sid
+        .unwrap_or(fallback_session_id)
+        .to_string()
+}
+
 fn sanitize_label(label: &str) -> String {
     label
         .chars()
@@ -676,6 +726,143 @@ mod tests {
     use crate::config::{LoadedScenario, OracleSpec, PersonaReplyRule, PersonaSpec, SimWorldConfig};
     use alex_protocol::simworld::ScenarioSplit;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn reset_exposes_host_session_id_from_unique_fixture_initial_state_or_fallback() {
+        let make_engine = |id: &str, initial_state: Value, fixture_sids: &[&str]| {
+            let fixtures = fixture_sids
+                .iter()
+                .map(|sid| FixtureToolRule {
+                    tool: "order.create".into(),
+                    match_args: BTreeMap::from([("session_id".into(), json!(sid))]),
+                    absent_args: Vec::new(),
+                    ok: true,
+                    payload: json!({"ok": true}),
+                    error: None,
+                    set_state: BTreeMap::new(),
+                })
+                .collect();
+            let spec = ScenarioSpec {
+                id: id.into(),
+                title: "Host session id resolution".into(),
+                split: ScenarioSplit::Train,
+                tags: Vec::new(),
+                initial_user_message: "Start.".into(),
+                initial_state,
+                max_turns: Some(3),
+                persona: PersonaSpec::default(),
+                fixtures,
+                tool_arg_defaults: BTreeMap::new(),
+                hard_oracles: Vec::new(),
+                min_rubric_score: None,
+                is_compliance: false,
+            };
+            let mut scenarios = BTreeMap::new();
+            scenarios.insert(
+                spec.id.clone(),
+                LoadedScenario {
+                    spec,
+                    source_path: PathBuf::from("sid.json"),
+                    raw_sha256: "sha256:test".into(),
+                },
+            );
+            SimWorldEngine::new(ResolvedSimWorld {
+                project_root: PathBuf::from("."),
+                config: SimWorldConfig::default(),
+                scenarios,
+                holdout_lock: None,
+            })
+            .unwrap()
+        };
+
+        // 1. Unique fixture `match_args.session_id` -> surfaced in observation.metadata & world_meta.extra!
+        let mut eng1 = make_engine(
+            "unique-fixture-sid",
+            json!({}),
+            &["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000001"],
+        );
+        let WorldRpcResponse::ResetResult {
+            initial_obs,
+            world_meta,
+            ..
+        } = eng1
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "unique-fixture-sid".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(
+            initial_obs.metadata.get("host_session_id"),
+            Some(&json!("00000000-0000-4000-8000-000000000001"))
+        );
+        assert_eq!(
+            world_meta.extra.get("host_session_id"),
+            Some(&json!("00000000-0000-4000-8000-000000000001"))
+        );
+
+        // 2. Conflicting fixture session_ids fall back safely to SimWorld's own session_id (`sw-1`).
+        let mut eng2 = make_engine("multi-sid", json!({}), &["sid-a", "sid-b"]);
+        let WorldRpcResponse::ResetResult {
+            session_id: sid2,
+            initial_obs: obs2,
+            ..
+        } = eng2
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "multi-sid".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(obs2.metadata.get("host_session_id"), Some(&json!(sid2)));
+
+        // 3. Explicit `initial_state.host_session_id` takes precedence; reset `config.host_session_id` overrides all.
+        let mut eng3 = make_engine(
+            "explicit-sid",
+            json!({"host_session_id": "state-sid-42"}),
+            &["fixture-sid-ignored"],
+        );
+        let WorldRpcResponse::ResetResult {
+            initial_obs: obs3a,
+            ..
+        } = eng3
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "explicit-sid".into(),
+                seed: 1,
+                config: json!({}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(
+            obs3a.metadata.get("host_session_id"),
+            Some(&json!("state-sid-42"))
+        );
+        let WorldRpcResponse::ResetResult {
+            initial_obs: obs3b,
+            ..
+        } = eng3
+            .handle(WorldRpcRequest::Reset {
+                scenario_id: "explicit-sid".into(),
+                seed: 1,
+                config: json!({"host_session_id": "config-sid-99"}),
+            })
+            .await
+        else {
+            panic!("expected ResetResult");
+        };
+        assert_eq!(
+            obs3b.metadata.get("host_session_id"),
+            Some(&json!("config-sid-99"))
+        );
+    }
 
     fn sample_engine() -> SimWorldEngine {
         let scenario = ScenarioSpec {
