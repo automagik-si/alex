@@ -453,8 +453,8 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
         let Some((k, v)) = line.split_once(':') else {
             return Err(HttpReadError::BadRequest("malformed header line".into()));
         };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim().to_string();
+        let key = k.trim_matches(|c| c == ' ' || c == '\t').to_ascii_lowercase();
+        let val = v.trim_matches(|c| c == ' ' || c == '\t').to_string();
         if key == "transfer-encoding" {
             return Err(HttpReadError::BadRequest(
                 "Transfer-Encoding is not supported".into(),

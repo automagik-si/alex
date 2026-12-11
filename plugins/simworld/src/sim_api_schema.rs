@@ -162,6 +162,9 @@ fn set_at_segments(node: &mut Value, segs: &[String], val: Value) {
     let head = &segs[0];
     let tail = &segs[1..];
     if let Ok(idx) = head.parse::<usize>() {
+        if idx > 64 {
+            return;
+        }
         if let Some(arr) = node.as_array_mut() {
             while arr.len() <= idx {
                 arr.push(Value::Null);
@@ -318,16 +321,22 @@ fn json_values_strict_eq(a: &Value, b: &Value) -> bool {
 }
 
 fn exact_i64_f64_eq(i: i64, f: f64) -> bool {
-    const MAX_EXACT_INT: i64 = 1i64 << 53;
+    // IEEE-754 f64 integers in [i64::MIN, 2^63) convert to exact i64 via `f as i64`,
+    // so `(f as i64) == i` is exact across the entire i64 domain (e.g. 2^54 matches 2^54.0,
+    // while 2^53+1 does NOT match 2^53.0).
     f.is_finite()
         && f.fract() == 0.0
-        && (-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&i)
-        && (i as f64) == f
+        && f >= (i64::MIN as f64)
+        && f < 9_223_372_036_854_775_808.0_f64
+        && (f as i64) == i
 }
 
 fn exact_u64_f64_eq(u: u64, f: f64) -> bool {
-    const MAX_EXACT_UINT: u64 = 1u64 << 53;
-    f.is_finite() && f.fract() == 0.0 && u <= MAX_EXACT_UINT && (u as f64) == f
+    f.is_finite()
+        && f.fract() == 0.0
+        && f >= 0.0
+        && f < 18_446_744_073_709_551_616.0_f64
+        && (f as u64) == u
 }
 
 fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
@@ -756,6 +765,71 @@ pub fn scan_value_for_pii(val: &Value) -> Vec<String> {
     hits
 }
 
+/// Streaming JSON string scanner: inspects EVERY decoded JSON string token (including
+/// escaped characters inside duplicate or unknown object members that `serde_json::Value`
+/// would overwrite) and fails closed on any non-synthetic email or formatted 11-digit tax ID.
+pub fn assert_zero_pii_json_stream(raw_json: &str) -> Result<()> {
+    struct PiiScanVisitor<'a>(&'a mut Vec<String>);
+
+    impl<'de, 'a> serde::de::Visitor<'de> for PiiScanVisitor<'a> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> { Ok(()) }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> { Ok(()) }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> { Ok(()) }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> { Ok(()) }
+        fn visit_unit<E>(self) -> std::result::Result<(), E> { Ok(()) }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<(), E> {
+            scan_string_for_pii(v, "$json_token", self.0);
+            Ok(())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<(), A::Error> {
+            while seq.next_element_seed(PiiSeed(self.0))?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<(), A::Error> {
+            while map.next_key_seed(PiiSeed(self.0))?.is_some() {
+                map.next_value_seed(PiiSeed(self.0))?;
+            }
+            Ok(())
+        }
+    }
+
+    struct PiiSeed<'a>(&'a mut Vec<String>);
+
+    impl<'de, 'a> serde::de::DeserializeSeed<'de> for PiiSeed<'a> {
+        type Value = ();
+        fn deserialize<D: serde::de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<(), D::Error> {
+            deserializer.deserialize_any(PiiScanVisitor(self.0))
+        }
+    }
+
+    let mut hits = Vec::new();
+    let mut de = serde_json::Deserializer::from_str(raw_json);
+    serde::de::DeserializeSeed::deserialize(PiiSeed(&mut hits), &mut de)
+        .map_err(|e| anyhow::anyhow!("JSON PII stream scan parse error: {e}"))?;
+    if !hits.is_empty() {
+        let sample = hits.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+        bail!(
+            "simulated-API JSON stream failed zero-PII clean-room guard ({} hit(s): {sample})",
+            hits.len()
+        );
+    }
+    Ok(())
+}
+
 pub fn scan_raw_text_for_pii(raw: &str) -> Vec<String> {
     let mut hits = Vec::new();
     scan_string_for_pii(raw, "$raw", &mut hits);
@@ -867,4 +941,42 @@ fn extract_shingles(val: &Value) -> BTreeSet<(String, String, String)> {
         set.insert((w[0].clone(), w[1].clone(), w[2].clone()));
     }
     set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_stream_pii_scan_catches_escaped_duplicate_keys_and_numeric_bounds() {
+        let dup_escaped = r#"{"contact":"lead\u0040realcorp.com","contact":"ok"}"#;
+        assert!(
+            assert_zero_pii_json_stream(dup_escaped).is_err(),
+            "escaped PII in overwritten duplicate JSON key must fail closed"
+        );
+        let clean = r#"{"contact":"lead\u0040simworld.invalid","id":"000.111.222-33"}"#;
+        assert!(assert_zero_pii_json_stream(clean).is_ok());
+
+        let mut target = json!({"items": []});
+        let big_segs = vec!["items".to_string(), "65".to_string(), "id".to_string()];
+        set_at_segments(&mut target, &big_segs, json!(1));
+        assert!(
+            target["items"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+            "array index > 64 must not allocate a large array"
+        );
+        let ok_segs = vec!["items".to_string(), "2".to_string(), "id".to_string()];
+        set_at_segments(&mut target, &ok_segs, json!(1));
+        assert_eq!(target["items"][2]["id"], json!(1));
+
+        // Exact power-of-two above 2^53 (2^54) matches its exact f64, while 2^53+1 must not match 2^53.0.
+        assert!(json_values_strict_eq(
+            &json!(18_014_398_509_481_984i64),
+            &json!(18_014_398_509_481_984.0f64)
+        ));
+        assert!(!json_values_strict_eq(
+            &json!(9_007_199_254_740_993i64),
+            &json!(9_007_199_254_740_992.0f64)
+        ));
+    }
 }

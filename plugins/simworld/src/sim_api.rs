@@ -23,9 +23,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::sim_api_schema::{
-    DistributionBounds, assert_zero_pii_bundle, assert_zero_pii_raw_text,
-    compute_verbatim_copy_rate, get_by_path, inline_truth_into_schema, overlay_fact_fields,
-    validate_candidate_payload,
+    DistributionBounds, assert_zero_pii_bundle, assert_zero_pii_json_stream,
+    assert_zero_pii_raw_text, compute_verbatim_copy_rate, get_by_path, inline_truth_into_schema,
+    overlay_fact_fields, validate_candidate_payload,
 };
 use crate::sim_api_telescope::{
     ApiExample, StemKeyWeights, TelescopeMode, assert_examples_exclude_holdouts,
@@ -187,19 +187,18 @@ impl SimulatedApiBundle {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-        // Scan raw file text BEFORE JSON/TOML parsing (catches duplicate JSON object keys
-        // carrying PII that serde_json::Value would discard!) AND scan parsed structure.
+        // Scan raw file text AND streaming JSON tokens (catches escaped PII inside overwritten
+        // duplicate keys of unknown fields!) BEFORE struct deserialization.
         if require_zero_pii {
             assert_zero_pii_raw_text(&raw)?;
-            let raw_val: Value = if is_toml {
+            if !is_toml {
+                assert_zero_pii_json_stream(&raw)?;
+            } else {
                 let tv: toml::Value = toml::from_str(&raw)
                     .with_context(|| format!("parsing TOML simulated-API bundle {}", path.display()))?;
-                serde_json::to_value(tv)?
-            } else {
-                serde_json::from_str(&raw)
-                    .with_context(|| format!("parsing JSON simulated-API bundle {}", path.display()))?
-            };
-            assert_zero_pii_bundle(&raw_val)?;
+                let raw_val = serde_json::to_value(tv)?;
+                assert_zero_pii_bundle(&raw_val)?;
+            }
         }
         let bundle: Self = if is_toml {
             toml::from_str(&raw)
@@ -787,6 +786,7 @@ pub struct SimulatedApiRuntime {
     api_key: Option<String>,
     sessions: Mutex<BTreeMap<String, EpisodeApiState>>,
     session_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pending_session_faults: Mutex<BTreeMap<String, VecDeque<ArmedFault>>>,
     fault_queue: Mutex<VecDeque<ArmedFault>>,
     replay_cache: BTreeMap<ReplayKey, (u16, Value)>,
     trace_log: Option<Mutex<PathBuf>>,
@@ -870,7 +870,18 @@ impl SimulatedApiRuntime {
             .build()
             .context("building PQ-TLS reqwest client for simulated_apis")?;
 
-        let fault_queue = VecDeque::from(config.fault_profile.one_shot.clone());
+        let mut global_faults = VecDeque::new();
+        let mut scoped_faults: BTreeMap<String, VecDeque<ArmedFault>> = BTreeMap::new();
+        for f in config.fault_profile.one_shot.clone() {
+            if let Some(sid) = f.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                scoped_faults
+                    .entry(sid.to_string())
+                    .or_default()
+                    .push_back(f);
+            } else {
+                global_faults.push_back(f);
+            }
+        }
 
         Ok(Self {
             config,
@@ -882,7 +893,8 @@ impl SimulatedApiRuntime {
             api_key,
             sessions: Mutex::new(BTreeMap::new()),
             session_locks: Mutex::new(BTreeMap::new()),
-            fault_queue: Mutex::new(fault_queue),
+            pending_session_faults: Mutex::new(scoped_faults),
+            fault_queue: Mutex::new(global_faults),
             replay_cache,
             trace_log,
             metrics: Mutex::new(SimApiMetrics::default()),
@@ -980,10 +992,17 @@ impl SimulatedApiRuntime {
     pub fn arm_fault(&self, fault: ArmedFault) {
         if let Some(sid) = fault.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let mut sessions = self.sessions.lock().unwrap();
-            let sess = sessions
-                .entry(sid.to_string())
-                .or_insert_with(|| EpisodeApiState::new(sid.to_string(), "default".into(), 1));
-            sess.session_faults.push_back(fault);
+            if let Some(sess) = sessions.get_mut(sid) {
+                sess.session_faults.push_back(fault);
+            } else {
+                // Do NOT pre-initialize session with dummy scenario/seed; hold in pending queue!
+                self.pending_session_faults
+                    .lock()
+                    .unwrap()
+                    .entry(sid.to_string())
+                    .or_default()
+                    .push_back(fault);
+            }
         } else {
             self.fault_queue.lock().unwrap().push_back(fault);
         }
@@ -1049,7 +1068,18 @@ impl SimulatedApiRuntime {
             } else {
                 scenario_id.to_string()
             };
-            let pre_backup = sess.clone();
+            // Drain any pre-session pending faults assigned to this session_id into sess.session_faults.
+            if let Some(mut pending) = self.pending_session_faults.lock().unwrap().remove(session_id)
+            {
+                sess.session_faults.append(&mut pending);
+            }
+            // Lightweight rollback point: O(entities), never clones idempotency_cache or session_faults!
+            let pre_rollback = (
+                sess.call_seq,
+                sess.prng,
+                sess.entities.clone(),
+                sess.state_deltas.len(),
+            );
             let pre_sha = sess.canonical_state_sha256();
             sess.call_seq += 1;
             let seq = sess.call_seq;
@@ -1125,7 +1155,7 @@ impl SimulatedApiRuntime {
                 seq,
                 sess_gen,
                 eff_scenario,
-                pre_backup,
+                pre_rollback,
                 pre_sha,
                 idem_hit,
                 fault,
@@ -1725,10 +1755,8 @@ impl SimulatedApiRuntime {
             }
         };
 
-        if let Some(lp) = &post_empty_list_path {
-            overlay_fact_fields(&mut final_payload, &BTreeMap::from([(lp.clone(), json!([]))]));
-        }
-
+        // Validate final payload BEFORE applying any deliberate `EmptyList` fault so an
+        // `EmptyList` fault never masks an unrelated schema or distribution-bound failure!
         let post_check = if truth.is_core_rejection {
             crate::sim_api_schema::ValidationOutcome {
                 schema_valid: true,
@@ -1749,6 +1777,9 @@ impl SimulatedApiRuntime {
             )
         };
         let post_valid = post_check.all_ok();
+        if let Some(lp) = &post_empty_list_path {
+            overlay_fact_fields(&mut final_payload, &BTreeMap::from([(lp.clone(), json!([]))]));
+        }
         let resp_sha = sha256_prefixed(&serde_json::to_vec(&canonicalize_json(&final_payload))?);
 
         let receipt = SimApiCallReceipt {
@@ -1816,14 +1847,18 @@ impl SimulatedApiRuntime {
         };
 
         self.record_receipt(&receipt);
-        // Fail closed AND roll back `EpisodeApiState` if even the final post-overlay / D0
-        // fallback payload violates schema, pinned truth, or distribution bounds!
-        if !post_valid && post_empty_list_path.is_none() {
+        // Fail closed AND roll back `EpisodeApiState` (preserving idempotency_cache & any newly
+        // armed session_faults!) if even the final post-overlay / D0 fallback violates schema/bounds!
+        if !post_valid {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(cur) = sessions.get_mut(session_id)
                 && cur.generation == session_gen
             {
-                *cur = pre_state_backup;
+                let (prev_seq, prev_prng, prev_entities, prev_deltas_len) = pre_state_backup;
+                cur.call_seq = prev_seq;
+                cur.prng = prev_prng;
+                cur.entities = prev_entities;
+                cur.state_deltas.truncate(prev_deltas_len);
             }
             bail!(
                 "simulated-API endpoint `{}` final payload failed fail-closed schema/distribution validation (state rolled back): {}",
@@ -1831,7 +1866,7 @@ impl SimulatedApiRuntime {
                 post_check.errors.join("; ")
             );
         }
-        if !truth.is_error {
+        if !truth.is_error && post_empty_list_path.is_none() {
             self.store_idempotency(
                 session_id,
                 session_gen,
@@ -2752,7 +2787,16 @@ fn load_replay_cache(path: &Path) -> Result<BTreeMap<ReplayKey, (u16, Value)>> {
         }
         let rec: SimApiCallReceipt = serde_json::from_str(trimmed)
             .with_context(|| format!("parsing replay cache line {}", idx + 1))?;
+        if rec.replayed_from_cache || rec.error_class == "idempotent_replay" {
+            continue;
+        }
         if let Some(resp) = rec.cached_response {
+            if rec.pre_state_sha256.trim().is_empty() {
+                bail!(
+                    "replay cache line {} is missing required pre_state_sha256 (incompatible trace format)",
+                    idx + 1
+                );
+            }
             out.insert(
                 ReplayKey {
                     bundle_sha256: rec.bundle_sha256,
@@ -2812,14 +2856,13 @@ fn hash_canonical_value(val: &Value, h: &mut Sha256) {
         }
         Value::Object(map) => {
             h.update(b"{");
-            // serde_json::Map defaults to BTreeMap (keys already sorted) unless preserve_order is on.
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            for k in keys {
+            // `serde_json::Map` without `preserve_order` is backed by `BTreeMap` (already sorted):
+            // iterate directly in O(n) with zero intermediate key allocation or lookup!
+            for (k, v) in map {
                 h.update((k.len() as u64).to_le_bytes());
                 h.update(k.as_bytes());
                 h.update(b":");
-                hash_canonical_value(&map[k], h);
+                hash_canonical_value(v, h);
                 h.update(b",");
             }
             h.update(b"}");
