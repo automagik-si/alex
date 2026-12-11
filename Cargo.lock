@@ -286,6 +286,7 @@ dependencies = [
  "alex-protocol",
  "alex-tui",
  "alex-voice",
+ "alex-voice-plugin",
  "anyhow",
  "base64 0.22.1",
  "futures-util",
@@ -394,6 +395,7 @@ version = "0.5.0"
 dependencies = [
  "alex-protocol",
  "base64 0.22.1",
+ "serde",
  "sha2 0.10.9",
 ]
 
@@ -409,7 +411,10 @@ dependencies = [
  "base64 0.22.1",
  "coreaudio-rs",
  "cpal",
+ "libc",
  "objc2",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

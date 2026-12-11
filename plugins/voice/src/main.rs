@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use alex_voice_plugin::audio::data_dir;
+use alex_voice_plugin::audio_gate::{
+    ModelLicensePolicy, PERMISSIVE_AUDIO_GATE_MODELS, summarize_blind_ab_log,
+};
 use alex_voice_plugin::call::{Call, CallCapture, CallDevices, CallPlayout, NoSpeaker};
 use alex_voice_plugin::devices::{
     Capture, CpalCapture, CpalPlayout, FeedCapture, NullCapture, NullPlayout, Playout, WavSink,
@@ -48,6 +51,8 @@ async fn main() -> Result<()> {
         }
         Some("devices") => cmd_devices(&args[1..]),
         Some("delegate") => cmd_delegate(&args[1..]).await,
+        Some("gate-check") => cmd_gate_check(&args[1..]),
+        Some("ab-report") => cmd_ab_report(&args[1..]),
         Some("host") => cmd_host(&args[1..]).await,
         Some(other) => bail!("unknown `alex-voice` subcommand `{other}` (run `alex voice --help`)"),
     }
@@ -59,6 +64,9 @@ fn print_root_help() {
          USAGE:\n  \
            alex voice devices [--json]                                 inspect audio devices & VPIO readiness\n  \
            alex voice delegate [-m MODEL] [--cwd DIR] [--json] <TEXT>  run async disposable Core `task` with spoken receipt\n  \
+           alex voice gate-check [--model ID ...] [--allow-internal-bench-models] [--json]\n  \
+                                                                       verify Tier 0-3 audio gate models against permissive license policy\n  \
+           alex voice ab-report --log FILE [--json]                    unblind sealed alex.voice.blind_ab.v1 JSONL receipts\n  \
            alex voice host [OPTIONS]                                   run duplex voice host against a live alex/Arca endpoint\n\n\
          HOST OPTIONS:\n  \
            --agent 127.0.0.1:PORT     Target agent protocol endpoint (default: 127.0.0.1:7700)\n  \
@@ -152,6 +160,107 @@ async fn cmd_delegate(args: &[String]) -> Result<()> {
     }
     if !cb.ok {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_gate_check(args: &[String]) -> Result<()> {
+    let mut models = Vec::new();
+    let mut allow_internal = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                models.push(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("--model requires a model_id"))?,
+                );
+            }
+            "--allow-internal-bench-models" => allow_internal = true,
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}` for `alex voice gate-check`"),
+        }
+        i += 1;
+    }
+
+    let policy = if allow_internal {
+        ModelLicensePolicy::internal_bench_opt_in()
+    } else {
+        ModelLicensePolicy::default()
+    };
+
+    if models.is_empty() {
+        let allowed: Vec<_> = PERMISSIVE_AUDIO_GATE_MODELS
+            .iter()
+            .map(|(id, lic, tier)| json!({"model_id": id, "license": lic, "tier": tier, "license_class": "permissive"}))
+            .collect();
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&json!({"policy": policy, "permissive_allowlist": allowed}))?);
+        } else {
+            println!("Verified permissive audio gate allowlist ({} models):", allowed.len());
+            for (id, lic, tier) in PERMISSIVE_AUDIO_GATE_MODELS {
+                println!("  [Tier {tier}] {id} ({lic})");
+            }
+        }
+        return Ok(());
+    }
+
+    let mut checked = Vec::with_capacity(models.len());
+    for m in &models {
+        let cls = policy.check_model_license(m)?;
+        checked.push(json!({"model_id": m, "permitted": true, "license_class": cls.as_str()}));
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "policy": policy, "models": checked}))?);
+    } else {
+        for item in &checked {
+            println!("OK  {} ({})", item["model_id"].as_str().unwrap_or(""), item["license_class"].as_str().unwrap_or(""));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_ab_report(args: &[String]) -> Result<()> {
+    let mut log_path: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" => {
+                i += 1;
+                log_path = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--log requires a file path"))?,
+                ));
+            }
+            "--json" => as_json = true,
+            other => bail!("unknown flag `{other}` for `alex voice ab-report`"),
+        }
+        i += 1;
+    }
+    let path = log_path.ok_or_else(|| anyhow!("usage: alex voice ab-report --log FILE [--json]"))?;
+    let report = summarize_blind_ab_log(&path)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Blind A/B Voice Report ({} receipts):", report.total_receipts);
+        for p in &report.profiles {
+            println!(
+                "  {} [{}] — calls={} wins={} ties={} losses={} false_triggers={} mean_ttft_ms={:?} mean_barge_in_ms={:?}",
+                p.profile_id,
+                p.gate_stack,
+                p.calls,
+                p.wins,
+                p.ties,
+                p.losses,
+                p.total_false_triggers,
+                p.mean_ttft_ms,
+                p.mean_barge_in_ms
+            );
+        }
     }
     Ok(())
 }
