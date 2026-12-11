@@ -1,0 +1,25 @@
+[package]
+name = "alex-organ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional Alex External Organ Attachment & Real-Time Stimulus Bus plugin (Cordis Soul primitives: alex.organ.manifest.v1, Spatial Coeffects, LIFO Temporal Inverse teardown, 0 B Core bloat)"
+
+[lib]
+name = "alex_organ"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-organ"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
