@@ -1354,26 +1354,34 @@ fn is_valid_synthetic_email(raw: &str) -> bool {
     let Some((local, domain)) = raw.split_once('@') else {
         return false;
     };
-    if local.is_empty() || domain.contains('@') {
-        return false;
-    }
-    if !local
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    if local.is_empty()
+        || local.len() > 64
+        || domain.contains('@')
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
     {
         return false;
     }
+    if !local.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+    }) {
+        return false;
+    }
     let dom = domain.to_ascii_lowercase();
-    let Some(prefix) = dom.strip_suffix(".simworld.invalid") else {
+    let Some(label) = dom.strip_suffix(".simworld.invalid") else {
         return false;
     };
-    !prefix.is_empty()
-        && !prefix.starts_with('.')
-        && !prefix.ends_with('.')
-        && !prefix.contains("..")
-        && prefix
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn is_valid_synthetic_phone(raw: &str) -> bool {
