@@ -42,18 +42,29 @@ import { LockIcon, TickIcon } from './icons';
  */
 export interface CitizenDossierDrawerProps {
   citizenId: string;
+  zeroPiiVerified: boolean;
   position?: { index: number; total: number } | null;
   onPrev?: () => void;
   onNext?: () => void;
   onClose: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 /** Teto da escala de paciência que o gerador da população usa. */
 const PATIENCE_SCALE = 7;
 /** Eixo do medidor de erro de digitação: a taxa fica sempre bem abaixo disso. */
 const TYPO_AXIS = 0.15;
 
-export function CitizenDossierDrawer({ citizenId, position, onPrev, onNext, onClose }: CitizenDossierDrawerProps) {
+export function CitizenDossierDrawer({
+  citizenId,
+  zeroPiiVerified,
+  position,
+  onPrev,
+  onNext,
+  onClose,
+}: CitizenDossierDrawerProps) {
   const [dossier, setDossier] = useState<CitizenDossier | null>(null);
   const [error, setError] = useState<{ title: string; text: string } | null>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -79,7 +90,7 @@ export function CitizenDossierDrawer({ citizenId, position, onPrev, onNext, onCl
     return () => ctl.abort();
   }, [citizenId]);
 
-  // Teclado e foco: Esc fecha, o foco entra no painel e volta ao sair.
+  // Teclado e foco: Esc fecha, Tab/Shift+Tab permanece preso no painel modal e o foco volta ao sair.
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
@@ -89,6 +100,29 @@ export function CitizenDossierDrawer({ citizenId, position, onPrev, onNext, onCl
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeRef.current();
+        return;
+      }
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusables = Array.from(panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => el.offsetParent !== null,
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          panelRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !panelRef.current.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !panelRef.current.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     document.addEventListener('keydown', onKey);
@@ -123,7 +157,9 @@ export function CitizenDossierDrawer({ citizenId, position, onPrev, onNext, onCl
               <p>
                 <span className="st-num">{citizenId}</span>
                 {citizen && <SplitBadge split={citizen.split} />}
-                <span className="st-pill is-ok cd-seal">Sintético · Zero PII</span>
+                <span className={`st-pill ${zeroPiiVerified ? 'is-ok' : 'is-warn'} cd-seal`}>
+                  {zeroPiiVerified ? 'Sintético · Zero PII' : 'Sintético · verificação pendente'}
+                </span>
               </p>
             </div>
           </div>
@@ -157,7 +193,7 @@ export function CitizenDossierDrawer({ citizenId, position, onPrev, onNext, onCl
           {!error && !dossier && <p className="xr-quiet xr-loading">Abrindo o dossiê…</p>}
           {dossier && citizen && (
             <>
-              <IdentitySection citizen={citizen} />
+              <IdentitySection citizen={citizen} zeroPiiVerified={zeroPiiVerified} />
               <HouseholdSection citizen={citizen} />
               <BehaviorSection citizen={citizen} />
               <PlanSection citizen={citizen} />
@@ -197,8 +233,8 @@ function Chips({ items, tone, empty }: { items: string[]; tone?: 'warn' | 'amber
   if (items.length === 0) return <span className="cd-none">{empty}</span>;
   return (
     <span className="cd-chips">
-      {items.map((text) => (
-        <span key={text} className={`st-pill${tone ? ` is-${tone}` : ''}`}>
+      {items.map((text, idx) => (
+        <span key={`${text}-${idx}`} className={`st-pill${tone ? ` is-${tone}` : ''}`}>
           {text}
         </span>
       ))}
@@ -208,7 +244,7 @@ function Chips({ items, tone, empty }: { items: string[]; tone?: 'warn' | 'amber
 
 /* ── Identidade ────────────────────────────────────────────────────────── */
 
-function IdentitySection({ citizen }: { citizen: CitizenProfile }) {
+function IdentitySection({ citizen, zeroPiiVerified }: { citizen: CitizenProfile; zeroPiiVerified: boolean }) {
   // [rótulo, valor, numérico, linha inteira]
   const rows: Array<[string, string, boolean, boolean]> = [
     ['CPF sintético', citizen.tax_id, true, false],
@@ -222,8 +258,12 @@ function IdentitySection({ citizen }: { citizen: CitizenProfile }) {
   ];
   return (
     <Section
-      title="Identidade sintética verificada"
-      note="Gerada para simulação. O CPF começa em 000 e o e-mail usa um domínio .invalid: nada disto existe fora da cidade."
+      title={zeroPiiVerified ? 'Identidade sintética verificada' : 'Identidade sintética (verificação pendente)'}
+      note={
+        zeroPiiVerified
+          ? 'Gerada para simulação. O CPF começa em 000 e o e-mail usa um domínio .invalid: nada disto existe fora da cidade.'
+          : 'Identidade de simulação ainda sem selo de sala limpa verificado pelo serviço.'
+      }
     >
       <dl className="cd-facts">
         {rows.map(([label, value, mono, wide]) => (

@@ -30,7 +30,7 @@ export function AgePyramid({ summary, active, onToggle }: FacetChartProps) {
   const bands = sortAgeBands(Object.keys(summary.facets.age_bands)).reverse();
   const counts = summary.facets.age_bands;
   const max = Math.max(1, ...Object.values(counts));
-  const total = summary.size;
+  const total = Object.values(counts).reduce((n, v) => n + v, 0);
 
   return (
     <section className="st-card cv-chart" aria-label="Pirâmide etária">
@@ -44,13 +44,14 @@ export function AgePyramid({ summary, active, onToggle }: FacetChartProps) {
         {bands.map((band) => {
           const n = counts[band] ?? 0;
           const half = (n / max) * 50;
+          const share = total > 0 ? n / total : 0;
           return (
             <li key={band}>
               <button
                 type="button"
                 className="cv-pyramid-row"
                 aria-pressed={active === band}
-                aria-label={`${ageBandLabel(band)} anos: ${fmtInt(n)} habitantes, ${fmtPct(n / total)}`}
+                aria-label={`${ageBandLabel(band)} anos: ${fmtInt(n)} habitantes, ${fmtPct(share)}`}
                 onClick={() => onToggle(band)}
               >
                 <span className="cv-pyramid-band st-num">{ageBandLabel(band)}</span>
@@ -66,7 +67,7 @@ export function AgePyramid({ summary, active, onToggle }: FacetChartProps) {
                   />
                 </svg>
                 <span className="cv-pyramid-n st-num">{fmtInt(n)}</span>
-                <span className="cv-pyramid-share st-num">{fmtPct(n / total)}</span>
+                <span className="cv-pyramid-share st-num">{fmtPct(share)}</span>
               </button>
             </li>
           );
@@ -192,6 +193,8 @@ export function EdgeTensionChart({ summary, active, onToggle }: FacetChartProps)
   const flags = Object.entries(summary.facets.edge_flags).sort((a, b) => b[1] - a[1]);
   const max = Math.max(1, ...flags.map(([, n]) => n));
   const carriers = summary.districts.reduce((n, d) => n + d.edge_citizens, 0);
+  const visibleTotal = summary.districts.reduce((n, d) => n + d.citizens, 0);
+  const carrierShare = visibleTotal > 0 ? carriers / visibleTotal : 0;
 
   return (
     <section className="st-card cv-chart" aria-label="Pontos de tensão">
@@ -199,7 +202,7 @@ export function EdgeTensionChart({ summary, active, onToggle }: FacetChartProps)
         <div>
           <h2 className="cv-card-title">Pontos de tensão</h2>
           <p className="cv-card-note">
-            <b className="st-num">{fmtInt(carriers)}</b> habitantes ({fmtPct(carriers / summary.size)}) carregam ao menos um caso
+            <b className="st-num">{fmtInt(carriers)}</b> habitantes ({fmtPct(carrierShare)}) carregam ao menos um caso
             de borda.
           </p>
         </div>

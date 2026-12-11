@@ -251,7 +251,16 @@ export function fetchCitizens(
   return getJson<CitizenPage>(`/citizens?${filterQuery(filters, limit, offset)}`, signal);
 }
 
+const RE_CITIZEN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function isValidCitizenId(citizenId: string): boolean {
+  return RE_CITIZEN_ID.test(citizenId) && !citizenId.includes('..');
+}
+
 export function fetchCitizenDossier(citizenId: string, signal?: AbortSignal): Promise<CitizenDossier> {
+  if (!isValidCitizenId(citizenId)) {
+    return Promise.reject(new Error('Identificador de habitante inválido.'));
+  }
   return getJson<CitizenDossier>(`/citizens/${encodeURIComponent(citizenId)}`, signal);
 }
 
@@ -304,12 +313,13 @@ export function replaceUrlParams(changes: Record<string, string | null>): void {
 export const fmtInt = (n: number): string => Math.round(n).toLocaleString('pt-BR');
 
 export function fmtPct(fraction: number, digits = 1): string {
-  return `${(fraction * 100).toLocaleString('pt-BR', { minimumFractionDigits: digits, maximumFractionDigits: digits })}%`;
+  const safe = Number.isFinite(fraction) ? fraction : 0;
+  return `${(safe * 100).toLocaleString('pt-BR', { minimumFractionDigits: digits, maximumFractionDigits: digits })}%`;
 }
 
 /** Probabilidades pequenas mantêm duas casas para não virarem zero. */
 export function fmtProb(fraction: number): string {
-  const pct = fraction * 100;
+  const pct = (Number.isFinite(fraction) ? fraction : 0) * 100;
   const digits = pct < 1 ? 2 : 1;
   return `${pct.toLocaleString('pt-BR', { minimumFractionDigits: digits, maximumFractionDigits: digits })}%`;
 }

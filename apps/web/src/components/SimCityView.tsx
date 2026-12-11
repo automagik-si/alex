@@ -138,55 +138,79 @@ function City({ summary }: { summary: CitySummary }) {
 
   /* ── Diretório: uma página por vez, direto do serviço ── */
   const query = useDebounced(filters, 220);
-  const [page, setPage] = useState<{ items: CitizenRow[]; total: number } | null>(null);
+  const [page, setPage] = useState<{ items: CitizenRow[]; total: number; offset: number } | null>(null);
   const [historyRows, setHistoryRows] = useState<CitizenRow[] | null>(null);
   const [loading, setLoading] = useState(true);
-  const [listOffline, setListOffline] = useState(false);
-  const [historyOffline, setHistoryOffline] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [listAttempt, setListAttempt] = useState(0);
 
+  // Só aciona a consulta de histórico quando o usuário pede "Somente com histórico"
+  // e a população realmente possui episódios gravados.
   useEffect(() => {
+    if (!historyOnly || summary.total_episodes === 0) {
+      setHistoryRows(summary.total_episodes === 0 ? [] : null);
+      setHistoryError(null);
+      return;
+    }
     const ctl = new AbortController();
     setHistoryRows(null);
+    setHistoryError(null);
     fetchCitizensWithHistory(query, ctl.signal)
       .then((rows) => {
         setHistoryRows(rows);
-        setHistoryOffline(false);
+        setHistoryError(null);
       })
-      .catch(() => {
-        if (!ctl.signal.aborted) setHistoryOffline(true);
+      .catch((err) => {
+        if (ctl.signal.aborted) return;
+        setHistoryError(
+          err instanceof CityOfflineError
+            ? 'O serviço da cidade não respondeu.'
+            : err instanceof Error
+              ? err.message
+              : 'Não foi possível carregar os habitantes com histórico.',
+        );
       });
     return () => ctl.abort();
-  }, [query]);
+  }, [query, historyOnly, summary.total_episodes, listAttempt]);
 
   useEffect(() => {
     if (historyOnly) return;
     const ctl = new AbortController();
     setLoading(true);
+    setListError(null);
     fetchCitizens(query, PAGE_SIZE, offset, ctl.signal)
       .then((doc) => {
-        setPage({ items: doc.items, total: doc.total });
-        setListOffline(false);
+        setPage({ items: doc.items, total: doc.total, offset: doc.offset });
+        setListError(null);
         setLoading(false);
       })
       .catch((err) => {
         if (ctl.signal.aborted) return;
-        setListOffline(err instanceof CityOfflineError);
+        setListError(
+          err instanceof CityOfflineError
+            ? 'O serviço da cidade não respondeu.'
+            : err instanceof Error
+              ? err.message
+              : 'Não foi possível buscar os habitantes agora.',
+        );
         setLoading(false);
       });
     return () => ctl.abort();
-  }, [query, offset, historyOnly]);
+  }, [query, offset, historyOnly, listAttempt]);
 
   const view = historyOnly
     ? historyRows
-      ? { items: historyRows.slice(offset, offset + PAGE_SIZE), total: historyRows.length }
+      ? { items: historyRows.slice(offset, offset + PAGE_SIZE), total: historyRows.length, offset }
       : null
     : page;
-  const offline = historyOnly ? historyOffline : listOffline;
-  const busy = !offline && (historyOnly ? historyRows === null : loading);
+  const dirError = historyOnly ? historyError : listError;
+  const busy = !dirError && (historyOnly ? historyRows === null : loading);
+  const displayedOffset = view?.offset ?? 0;
   const items = view?.items ?? [];
   const total = view?.total ?? 0;
-  const from = total === 0 ? 0 : offset + 1;
-  const to = Math.min(total, offset + items.length);
+  const from = total === 0 ? 0 : displayedOffset + 1;
+  const to = Math.min(total, displayedOffset + items.length);
   const activeCount = (Object.keys(filters) as CityFilterKey[]).filter((k) => filters[k].trim()).length + (historyOnly ? 1 : 0);
 
   const goTo = (nextOffset: number) => {
@@ -258,7 +282,7 @@ function City({ summary }: { summary: CitySummary }) {
           summary={summary}
           filters={filters}
           historyOnly={historyOnly}
-          historyCount={historyRows?.length ?? null}
+          historyCount={historyOnly ? (historyRows?.length ?? null) : null}
           activeCount={activeCount}
           onPatch={patch}
           onHistoryOnly={(next) => {
@@ -268,10 +292,24 @@ function City({ summary }: { summary: CitySummary }) {
           onClear={clearAll}
         />
 
-        {offline ? (
+        {dirError ? (
           <div className="st-state">
-            <b>A cidade parou de responder</b>
-            <span>Não foi possível buscar os habitantes agora. Os filtros continuam como estão.</span>
+            <b>Não foi possível carregar os habitantes</b>
+            <span>{dirError} Os filtros continuam como estão.</span>
+            <button type="button" className="st-btn" onClick={() => setListAttempt((n) => n + 1)}>
+              Tentar de novo
+            </button>
+          </div>
+        ) : filters.split === 'holdout' && items.length === 0 && !busy ? (
+          <div className="st-state">
+            <b>Partição de holdout selada</b>
+            <span>
+              Os {fmtInt(summary.split_counts.holdout ?? 0)} habitantes de holdout ficam fora de treino, ajuste e inspeção
+              individual para preservar a avaliação independente.
+            </span>
+            <button type="button" className="st-btn" onClick={() => patch({ split: '' })}>
+              Voltar às partições visíveis
+            </button>
           </div>
         ) : items.length === 0 && !busy ? (
           <div className="st-state">
@@ -284,7 +322,7 @@ function City({ summary }: { summary: CitySummary }) {
             )}
           </div>
         ) : (
-          <ul className="cv-grid" data-busy={busy ? '' : undefined}>
+          <ul className="cv-grid" data-busy={busy ? '' : undefined} aria-busy={busy}>
             {items.map((citizen) => (
               <li key={citizen.citizen_id}>
                 <CitizenCard citizen={citizen} onOpen={() => openCitizen(citizen.citizen_id)} />
@@ -295,13 +333,23 @@ function City({ summary }: { summary: CitySummary }) {
 
         {total > PAGE_SIZE && (
           <nav className="cv-pager" aria-label="Paginação">
-            <button type="button" className="st-btn" disabled={offset === 0} onClick={() => goTo(Math.max(0, offset - PAGE_SIZE))}>
+            <button
+              type="button"
+              className="st-btn"
+              disabled={busy || displayedOffset === 0}
+              onClick={() => goTo(Math.max(0, displayedOffset - PAGE_SIZE))}
+            >
               <span aria-hidden="true">‹</span> Anterior
             </button>
             <span className="cv-pager-pos st-num">
-              Página {fmtInt(Math.floor(offset / PAGE_SIZE) + 1)} de {fmtInt(Math.ceil(total / PAGE_SIZE))}
+              Página {fmtInt(Math.floor(displayedOffset / PAGE_SIZE) + 1)} de {fmtInt(Math.ceil(total / PAGE_SIZE))}
             </span>
-            <button type="button" className="st-btn" disabled={offset + PAGE_SIZE >= total} onClick={() => goTo(offset + PAGE_SIZE)}>
+            <button
+              type="button"
+              className="st-btn"
+              disabled={busy || displayedOffset + PAGE_SIZE >= total}
+              onClick={() => goTo(displayedOffset + PAGE_SIZE)}
+            >
               Próxima <span aria-hidden="true">›</span>
             </button>
           </nav>
@@ -311,6 +359,7 @@ function City({ summary }: { summary: CitySummary }) {
       {citizenId && (
         <CitizenDossierDrawer
           citizenId={citizenId}
+          zeroPiiVerified={summary.zero_pii_verified}
           position={idx >= 0 ? { index: idx, total: items.length } : null}
           onPrev={idx > 0 ? () => openCitizen(items[idx - 1].citizen_id) : undefined}
           onNext={idx >= 0 && idx < items.length - 1 ? () => openCitizen(items[idx + 1].citizen_id) : undefined}
@@ -505,10 +554,16 @@ function CityFilterBar({
     () =>
       summary.districts
         .filter((d) => !filters.region || d.region === filters.region)
-        .sort((a, b) => a.city.localeCompare(b.city, 'pt-BR'))
-        .map((d) => ({ value: d.city, label: `${d.city} · ${d.region} (${fmtInt(d.citizens)})` })),
+        .sort((a, b) => a.city.localeCompare(b.city, 'pt-BR') || a.region.localeCompare(b.region, 'pt-BR'))
+        .map((d) => ({ value: `${d.region}::${d.city}`, label: `${d.city} · ${d.region} (${fmtInt(d.citizens)})` })),
     [summary.districts, filters.region],
   );
+  const selectedCityKey = useMemo(() => {
+    if (!filters.city) return '';
+    if (filters.region) return `${filters.region}::${filters.city}`;
+    const match = summary.districts.find((d) => d.city === filters.city);
+    return match ? `${match.region}::${match.city}` : '';
+  }, [filters.city, filters.region, summary.districts]);
 
   return (
     <div className="cv-filters" data-open={open ? '' : undefined}>
@@ -568,11 +623,19 @@ function CityFilterBar({
         <FilterSelect label="UF" value={filters.region} options={ufOptions} onChange={(v) => onPatch({ region: v, city: '' })} />
         <FilterSelect
           label="Cidade"
-          value={filters.city}
+          value={selectedCityKey}
           options={cityOptions}
           onChange={(v) => {
-            const district = summary.districts.find((d) => d.city === v);
-            onPatch(v && district ? { city: v, region: district.region } : { city: '' });
+            if (!v) {
+              onPatch({ city: '' });
+              return;
+            }
+            const sep = v.indexOf('::');
+            if (sep > 0) {
+              onPatch({ region: v.slice(0, sep), city: v.slice(sep + 2) });
+            } else {
+              onPatch({ city: v });
+            }
           }}
         />
         <FilterSelect

@@ -91,15 +91,21 @@ export function SimWorldView({
   const resolvedRunId = runId ?? defaultRunId;
   const graphId = drill?.graphId;
 
-  // O endereço acompanha a visualização sem criar histórico; a navegação entre execuções
-  // reescreve a URL, então a marca é reaplicada sempre que a rota muda.
+  // Sincroniza a visualização ao voltar/avançar no histórico do navegador sem sobrescrever a URL restaurada.
   useEffect(() => {
-    replaceUrlParams(view === 'city' ? { view: 'city' } : { view: view === 'cascade' ? 'cascade' : null, citizen: null });
-  }, [view, runId, selectedEpisodeId, selectedTurnIndex, focusMetricId]);
+    const onPop = () => {
+      const next = initialView();
+      if (next === 'city') setPlaying(false);
+      setView(next);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   const selectView = (next: RoomView) => {
     if (next === 'city') setPlaying(false);
     setView(next);
+    replaceUrlParams(next === 'city' ? { view: 'city' } : { view: next === 'cascade' ? 'cascade' : null, citizen: null });
   };
 
   useEffect(() => {
@@ -260,6 +266,7 @@ export function SimWorldView({
   if (error && !run) {
     return (
       <section className="st-page sw-page" aria-label="SimWorld">
+        <div className="sw-bar">{viewSwitch}</div>
         <div className="st-state">
           <b>Não foi possível abrir a simulação</b>
           <span>{error}</span>
@@ -271,6 +278,7 @@ export function SimWorldView({
   if (graphErrors.length > 0) {
     return (
       <section className="st-page sw-page" aria-label="SimWorld">
+        <div className="sw-bar">{viewSwitch}</div>
         <div className="st-state">
           <b>O mapa de etapas deste especialista está inconsistente</b>
           <span>A simulação fica fechada até o mapa ser corrigido.</span>
