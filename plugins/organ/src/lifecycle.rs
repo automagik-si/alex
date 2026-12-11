@@ -21,6 +21,10 @@ use crate::manifest::{
     VerifiedAssetSnapshot, verify_organ_directory,
 };
 
+fn default_true() -> bool {
+    true
+}
+
 /// Runtime / registry lifecycle state of an external organ.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -39,10 +43,11 @@ pub enum OrganState {
     },
     /// Partial teardown failed during explicit `detach()` -> remaining inverses retained on
     /// `TeardownHandle`; retries transition ONLY to `Detached` (NEVER reactivated).
-    /// `force_full_rollback = true` preserves the mandatory expert-rollback obligation when
-    /// detaching an organ that already had a failed activation/suspension rollback pending.
+    /// `force_full_rollback` defaults conservatively to `true` for backward-compatible v1
+    /// registry deserialization, preserving mandatory expert-rollback safety.
     DetachingPending {
         pending_steps: usize,
+        #[serde(default = "default_true")]
         force_full_rollback: bool,
     },
     /// Fully detached and removed from host/registry.

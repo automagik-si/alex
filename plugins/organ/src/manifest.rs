@@ -727,7 +727,13 @@ fn collect_and_verify_assets(
         &mut visited_entries,
     )?;
     if let Some(p) = manifest.provides.tools_manifest.as_deref() {
-        root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
+        root.capture_single_file(
+            p,
+            &mut required_files,
+            &mut files,
+            &mut total_bytes,
+            &mut visited_entries,
+        )?;
     }
     if let Some(p) = manifest.provides.prompts_dir.as_deref() {
         root.walk_dir_files(
@@ -739,7 +745,13 @@ fn collect_and_verify_assets(
         )?;
     }
     if let Some(p) = manifest.provides.memory_schema.as_deref() {
-        root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
+        root.capture_single_file(
+            p,
+            &mut required_files,
+            &mut files,
+            &mut total_bytes,
+            &mut visited_entries,
+        )?;
     }
     if let Some(es) = &manifest.provides.expert_slice
         && es.enabled
@@ -751,7 +763,13 @@ fn collect_and_verify_assets(
             &mut total_bytes,
             &mut visited_entries,
         )?;
-        root.capture_single_file(&es.anchor_file, &mut required_files, &mut files, &mut total_bytes)?;
+        root.capture_single_file(
+            &es.anchor_file,
+            &mut required_files,
+            &mut files,
+            &mut total_bytes,
+            &mut visited_entries,
+        )?;
     }
 
     // 2. If SHA256SUMS is present, verify EVERY entry AND enforce 100% coverage of all
@@ -780,6 +798,10 @@ fn collect_and_verify_assets(
             let content = if let Some(existing) = files.get(rel_path) {
                 existing.as_slice()
             } else {
+                visited_entries = visited_entries.saturating_add(1);
+                if visited_entries > MAX_ASSET_FILES {
+                    bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+                }
                 let bytes = root.read_contained_file(rel_path, MAX_ASSET_FILE_BYTES)?;
                 total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 if total_bytes > MAX_TOTAL_SNAPSHOT_BYTES || files.len() >= MAX_ASSET_FILES {
@@ -1036,10 +1058,15 @@ impl AnchoredDir {
         required_files: &mut BTreeSet<String>,
         files: &mut BTreeMap<String, Vec<u8>>,
         total_bytes: &mut u64,
+        visited_entries: &mut usize,
     ) -> Result<()> {
         validate_relative_path_str("asset", rel)?;
         required_files.insert(rel.to_string());
         if !files.contains_key(rel) {
+            *visited_entries = visited_entries.saturating_add(1);
+            if *visited_entries > MAX_ASSET_FILES {
+                bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+            }
             let bytes = self.read_contained_file(rel, MAX_ASSET_FILE_BYTES)?;
             *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             if *total_bytes > MAX_TOTAL_SNAPSHOT_BYTES || files.len() >= MAX_ASSET_FILES {
@@ -1084,10 +1111,6 @@ impl AnchoredDir {
                     .with_context(|| format!("listing directory `{cur_rel}`"))?
                 {
                     let entry = entry?;
-                    *visited_entries = visited_entries.saturating_add(1);
-                    if *visited_entries > MAX_ASSET_FILES {
-                        bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
-                    }
                     let name = entry
                         .file_name()
                         .into_string()
@@ -1098,9 +1121,19 @@ impl AnchoredDir {
                         bail!("refusing symlink `{child_rel}` inside organ directory");
                     }
                     if ft.is_dir() {
+                        *visited_entries = visited_entries.saturating_add(1);
+                        if *visited_entries > MAX_ASSET_FILES {
+                            bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+                        }
                         stack.push((entry.path(), child_rel, depth + 1));
                     } else if ft.is_file() {
-                        self.capture_single_file(&child_rel, required_files, files, total_bytes)?;
+                        self.capture_single_file(
+                            &child_rel,
+                            required_files,
+                            files,
+                            total_bytes,
+                            visited_entries,
+                        )?;
                     } else {
                         bail!("refusing special/non-regular entry `{child_rel}` inside organ directory");
                     }
@@ -1389,19 +1422,15 @@ impl AnchoredDir {
 }
 
 /// Clear thread-local `errno` before `libc::readdir` so `NULL` unambiguously distinguishes EOF
-/// (`errno == 0`) from an I/O error (`errno != 0`).
+/// (`errno == 0`) from an I/O error (`errno != 0`). Fails to compile on any unmapped Unix target
+/// rather than silently becoming a no-op.
 #[cfg(unix)]
 unsafe fn clear_errno() {
-    #[cfg(any(target_os = "linux", target_os = "l4re"))]
+    #[cfg(any(target_os = "linux", target_os = "l4re", target_os = "dragonfly"))]
     unsafe {
         *libc::__errno_location() = 0;
     }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     unsafe {
         *libc::__error() = 0;
     }
@@ -1409,6 +1438,24 @@ unsafe fn clear_errno() {
     unsafe {
         *libc::__errno() = 0;
     }
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    unsafe {
+        *libc::___errno() = 0;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "dragonfly",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "android",
+        target_os = "illumos",
+        target_os = "solaris",
+    )))]
+    compile_error!("unsupported Unix target for clear_errno");
 }
 
 /// Read a standalone regular file with `O_NOFOLLOW | O_NONBLOCK`, `nlink <= 1`, and strict size cap.
