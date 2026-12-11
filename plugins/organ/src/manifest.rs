@@ -1060,12 +1060,26 @@ impl AnchoredDir {
         total_bytes: &mut u64,
         visited_entries: &mut usize,
     ) -> Result<()> {
+        self.capture_single_file_inner(rel, required_files, files, total_bytes, visited_entries, true)
+    }
+
+    fn capture_single_file_inner(
+        &self,
+        rel: &str,
+        required_files: &mut BTreeSet<String>,
+        files: &mut BTreeMap<String, Vec<u8>>,
+        total_bytes: &mut u64,
+        visited_entries: &mut usize,
+        charge_visit: bool,
+    ) -> Result<()> {
         validate_relative_path_str("asset", rel)?;
         required_files.insert(rel.to_string());
         if !files.contains_key(rel) {
-            *visited_entries = visited_entries.saturating_add(1);
-            if *visited_entries > MAX_ASSET_FILES {
-                bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+            if charge_visit {
+                *visited_entries = visited_entries.saturating_add(1);
+                if *visited_entries > MAX_ASSET_FILES {
+                    bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+                }
             }
             let bytes = self.read_contained_file(rel, MAX_ASSET_FILE_BYTES)?;
             *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
@@ -1111,6 +1125,11 @@ impl AnchoredDir {
                     .with_context(|| format!("listing directory `{cur_rel}`"))?
                 {
                     let entry = entry?;
+                    // Charge every enumerated child once (matching Unix walk), including overlapping walks.
+                    *visited_entries = visited_entries.saturating_add(1);
+                    if *visited_entries > MAX_ASSET_FILES {
+                        bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+                    }
                     let name = entry
                         .file_name()
                         .into_string()
@@ -1121,18 +1140,15 @@ impl AnchoredDir {
                         bail!("refusing symlink `{child_rel}` inside organ directory");
                     }
                     if ft.is_dir() {
-                        *visited_entries = visited_entries.saturating_add(1);
-                        if *visited_entries > MAX_ASSET_FILES {
-                            bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
-                        }
                         stack.push((entry.path(), child_rel, depth + 1));
                     } else if ft.is_file() {
-                        self.capture_single_file(
+                        self.capture_single_file_inner(
                             &child_rel,
                             required_files,
                             files,
                             total_bytes,
                             visited_entries,
+                            false,
                         )?;
                     } else {
                         bail!("refusing special/non-regular entry `{child_rel}` inside organ directory");
