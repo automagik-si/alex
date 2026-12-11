@@ -135,21 +135,24 @@ fn build_fixture_organ(dir: &Path, with_expert: bool, rollback_expert_on_detach:
 
 struct RecordingHost {
     events: Mutex<Vec<String>>,
-    fail_on: Mutex<Option<&'static str>>,
+    fail_on: Mutex<Vec<&'static str>>,
 }
 
 impl RecordingHost {
     fn new(fail_on: Option<&'static str>) -> Self {
         Self {
             events: Mutex::new(Vec::new()),
-            fail_on: Mutex::new(fail_on),
+            fail_on: Mutex::new(fail_on.into_iter().collect()),
         }
     }
     fn set_fail_on(&self, fail_on: Option<&'static str>) {
-        *self.fail_on.lock().unwrap() = fail_on;
+        *self.fail_on.lock().unwrap() = fail_on.into_iter().collect();
+    }
+    fn set_fail_many(&self, fail_on: &[&'static str]) {
+        *self.fail_on.lock().unwrap() = fail_on.to_vec();
     }
     fn record(&self, label: &'static str) -> Result<()> {
-        if *self.fail_on.lock().unwrap() == Some(label) {
+        if self.fail_on.lock().unwrap().contains(&label) {
             bail!("injected failure at {label}");
         }
         self.events.lock().unwrap().push(label.to_string());
@@ -295,19 +298,95 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     assert!(rec_receipt.unwrap().clean);
     assert_eq!(state_recovered, OrganState::Active);
 
-    // Explicit detach honors `rollback_expert_on_detach = false` (4 steps, skips expert rollback).
-    let detach_receipt = OrganManager.detach(&mut attached, &host);
-    assert!(detach_receipt.clean);
-    assert_eq!(attached.state(), &OrganState::Detached);
+    // 3. Failed reactivation whose rollback ALSO fails MUST retain dirty TeardownHandle in
+    //    `TeardownPending` and block duplicate registration until cleanup succeeds!
+    let (dormant_state, _) = OrganManager
+        .on_coeffect_change(&mut attached, &reduced_caps, &host)
+        .unwrap();
+    assert!(matches!(dormant_state, OrganState::Dormant { .. }));
+    host.set_fail_many(&["register_routes", "unregister_workflows"]);
+    assert!(
+        OrganManager
+            .on_coeffect_change(&mut attached, &full_caps, &host)
+            .is_err(),
+        "reactivation failure with failed rollback must return Err"
+    );
     assert_eq!(
-        detach_receipt.steps_executed,
+        attached.state(),
+        &OrganState::TeardownPending {
+            missing_capabilities: Vec::new(),
+            pending_steps: 1,
+        },
+        "failed reactivation rollback MUST retain pending step in TeardownPending"
+    );
+    assert_eq!(attached.teardown().steps.len(), 1);
+    // While `unregister_workflows` still fails, a subsequent coeffect event MUST refuse to
+    // re-register resources!
+    host.set_fail_on(Some("unregister_workflows"));
+    assert!(
+        OrganManager
+            .on_coeffect_change(&mut attached, &full_caps, &host)
+            .is_err()
+    );
+    // Once cleanup error clears, retry finishes rollback cleanly and reactivates Active!
+    host.set_fail_on(None);
+    let (reactivated, rec2) = OrganManager
+        .on_coeffect_change(&mut attached, &full_caps, &host)
+        .unwrap();
+    assert!(rec2.unwrap().clean);
+    assert_eq!(reactivated, OrganState::Active);
+
+    // 4. Failed explicit detach enters `DetachingPending`, NOT `TeardownPending`: even with full
+    //    capabilities present, a subsequent `on_coeffect_change` MUST finish cleanup -> `Detached`
+    //    and NEVER reactivate `Active`! Also honors `rollback_expert_on_detach = false`.
+    host.set_fail_on(Some("unregister_routes"));
+    let partial_detach = OrganManager.detach(&mut attached, &host);
+    assert!(!partial_detach.clean);
+    assert_eq!(partial_detach.remaining_steps, 1);
+    assert_eq!(
+        partial_detach.steps_executed,
         vec![
             "unbind_subscriptions",
             "unregister_routes",
             "unregister_prompts_and_tools",
             "unregister_workflows",
-        ]
+        ],
+        "explicit detach must still honor rollback_expert_on_detach = false"
     );
+    assert_eq!(
+        attached.state(),
+        &OrganState::DetachingPending { pending_steps: 1 }
+    );
+    host.set_fail_on(None);
+    let (final_state, final_receipt) = OrganManager
+        .on_coeffect_change(&mut attached, &full_caps, &host)
+        .unwrap();
+    let final_receipt = final_receipt.unwrap();
+    assert!(final_receipt.clean);
+    assert_eq!(final_receipt.steps_executed, vec!["unregister_routes"]);
+    assert_eq!(final_state, OrganState::Detached);
+    assert_eq!(attached.state(), &OrganState::Detached);
+
+    // 5. attach_recoverable also preserves dirty TeardownHandle if initial attach + rollback both fail.
+    let verified_again = OrganManager.verify(&organ_dir, &pinned_pol, &full_caps).unwrap();
+    let broken_init_host = RecordingHost::new(None);
+    broken_init_host.set_fail_many(&["register_routes", "rollback_expert_slice"]);
+    let (init_err, dirty_attached) = OrganManager
+        .attach_recoverable(verified_again, &broken_init_host)
+        .expect_err("failed attach + rollback must return Err");
+    assert!(init_err.to_string().contains("LIFO rollback step(s) failed"));
+    let mut dirty_attached = dirty_attached.expect("dirty handle MUST be preserved");
+    assert_eq!(
+        dirty_attached.state(),
+        &OrganState::TeardownPending {
+            missing_capabilities: Vec::new(),
+            pending_steps: 1,
+        }
+    );
+    broken_init_host.set_fail_on(None);
+    let cleanup_receipt = OrganManager.detach(&mut dirty_attached, &broken_init_host);
+    assert!(cleanup_receipt.clean);
+    assert_eq!(dirty_attached.state(), &OrganState::Detached);
 
     let _ = fs::remove_dir_all(&base);
 }

@@ -31,12 +31,15 @@ pub enum OrganState {
     Active,
     /// Hard coeffect missing -> cleanly unwound (zero active host resources); ready to reactivate.
     Dormant { missing_capabilities: Vec<String> },
-    /// Partial teardown failed -> remaining inverses retained on `TeardownHandle`; reactivation
-    /// is refused until pending teardown completes cleanly.
+    /// Partial teardown failed during suspension or failed activation -> remaining inverses
+    /// retained on `TeardownHandle`; reactivation is refused until pending teardown completes.
     TeardownPending {
         missing_capabilities: Vec<String>,
         pending_steps: usize,
     },
+    /// Partial teardown failed during explicit `detach()` -> remaining inverses retained on
+    /// `TeardownHandle`; retries transition ONLY to `Detached` (NEVER reactivated).
+    DetachingPending { pending_steps: usize },
     /// Fully detached and removed from host/registry.
     Detached,
 }
@@ -358,6 +361,54 @@ pub trait OrganLifecycle {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OrganManager;
 
+impl OrganManager {
+    /// Transactional attach that preserves any dirty [`TeardownHandle`] inside a returned
+    /// `Some(AttachedOrgan)` in [`OrganState::TeardownPending`] if both registration AND its
+    /// LIFO rollback fail, so callers never lose pending cleanup handles.
+    pub fn attach_recoverable(
+        &self,
+        verified: VerifiedOrgan,
+        host: &dyn OrganHost,
+    ) -> std::result::Result<AttachedOrgan, (anyhow::Error, Option<AttachedOrgan>)> {
+        let organ_id = verified.manifest.organ.id.clone();
+        if !verified.missing_capabilities.is_empty() {
+            let missing = verified.missing_capabilities.clone();
+            return Ok(AttachedOrgan {
+                verified,
+                state: OrganState::Dormant {
+                    missing_capabilities: missing,
+                },
+                teardown: TeardownHandle::new(organ_id),
+            });
+        }
+        match activate_transactional(&verified, host) {
+            Ok(teardown) => Ok(AttachedOrgan {
+                verified,
+                state: OrganState::Active,
+                teardown,
+            }),
+            Err((err, dirty)) => {
+                if dirty.is_empty() {
+                    Err((err, None))
+                } else {
+                    let pending_steps = dirty.steps.len();
+                    Err((
+                        err,
+                        Some(AttachedOrgan {
+                            verified,
+                            state: OrganState::TeardownPending {
+                                missing_capabilities: Vec::new(),
+                                pending_steps,
+                            },
+                            teardown: dirty,
+                        }),
+                    ))
+                }
+            }
+        }
+    }
+}
+
 impl OrganLifecycle for OrganManager {
     fn verify(
         &self,
@@ -380,23 +431,7 @@ impl OrganLifecycle for OrganManager {
     }
 
     fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan> {
-        let organ_id = verified.manifest.organ.id.clone();
-        if !verified.missing_capabilities.is_empty() {
-            let missing = verified.missing_capabilities.clone();
-            return Ok(AttachedOrgan {
-                verified,
-                state: OrganState::Dormant {
-                    missing_capabilities: missing,
-                },
-                teardown: TeardownHandle::new(organ_id),
-            });
-        }
-        let teardown = activate_transactional(&verified, host)?;
-        Ok(AttachedOrgan {
-            verified,
-            state: OrganState::Active,
-            teardown,
-        })
+        self.attach_recoverable(verified, host).map_err(|(err, _)| err)
     }
 
     fn on_coeffect_change(
@@ -407,6 +442,20 @@ impl OrganLifecycle for OrganManager {
     ) -> Result<(OrganState, Option<TeardownReceipt>)> {
         if matches!(attached.state, OrganState::Detached) {
             return Ok((OrganState::Detached, None));
+        }
+        // Preserve explicit-detach terminal intent across retries: NEVER reactivate an organ
+        // whose caller requested `detach()`, even if all coeffects are currently satisfied!
+        if matches!(attached.state, OrganState::DetachingPending { .. }) {
+            let rollback_expert = attached.verified.manifest.teardown.rollback_expert_on_detach;
+            let receipt = attached.teardown.unwind_for_detach(host, rollback_expert);
+            if receipt.clean {
+                attached.state = OrganState::Detached;
+            } else {
+                attached.state = OrganState::DetachingPending {
+                    pending_steps: receipt.remaining_steps,
+                };
+            }
+            return Ok((attached.state.clone(), Some(receipt)));
         }
         let missing = snapshot.missing_for(&attached.verified.manifest);
         attached.verified.missing_capabilities = missing.clone();
@@ -460,9 +509,29 @@ impl OrganLifecycle for OrganManager {
                         receipt.errors
                     );
                 }
-                attached.teardown = activate_transactional(&attached.verified, host)?;
-                attached.state = OrganState::Active;
-                Ok((OrganState::Active, Some(receipt)))
+                match activate_transactional(&attached.verified, host) {
+                    Ok(teardown) => {
+                        attached.teardown = teardown;
+                        attached.state = OrganState::Active;
+                        Ok((OrganState::Active, Some(receipt)))
+                    }
+                    Err((err, dirty)) => {
+                        if !dirty.is_empty() {
+                            let pending_steps = dirty.steps.len();
+                            attached.teardown = dirty;
+                            attached.state = OrganState::TeardownPending {
+                                missing_capabilities: Vec::new(),
+                                pending_steps,
+                            };
+                        } else {
+                            attached.teardown = dirty;
+                            attached.state = OrganState::Dormant {
+                                missing_capabilities: Vec::new(),
+                            };
+                        }
+                        Err(err)
+                    }
+                }
             }
             (OrganState::Dormant { .. } | OrganState::Registered, true) => {
                 if !attached.teardown.is_empty() {
@@ -472,9 +541,26 @@ impl OrganLifecycle for OrganManager {
                         attached.teardown.steps.len()
                     );
                 }
-                attached.teardown = activate_transactional(&attached.verified, host)?;
-                attached.state = OrganState::Active;
-                Ok((OrganState::Active, None))
+                match activate_transactional(&attached.verified, host) {
+                    Ok(teardown) => {
+                        attached.teardown = teardown;
+                        attached.state = OrganState::Active;
+                        Ok((OrganState::Active, None))
+                    }
+                    Err((err, dirty)) => {
+                        if !dirty.is_empty() {
+                            let pending_steps = dirty.steps.len();
+                            attached.teardown = dirty;
+                            attached.state = OrganState::TeardownPending {
+                                missing_capabilities: Vec::new(),
+                                pending_steps,
+                            };
+                        } else {
+                            attached.teardown = dirty;
+                        }
+                        Err(err)
+                    }
+                }
             }
             (OrganState::Dormant { .. } | OrganState::Registered, false) => {
                 attached.state = OrganState::Dormant {
@@ -483,18 +569,28 @@ impl OrganLifecycle for OrganManager {
                 Ok((attached.state.clone(), None))
             }
             (OrganState::Active, true) => Ok((OrganState::Active, None)),
-            (OrganState::Detached, _) => Ok((OrganState::Detached, None)),
+            (OrganState::DetachingPending { .. } | OrganState::Detached, _) => {
+                unreachable!("handled above")
+            }
         }
     }
 
     fn detach(&self, attached: &mut AttachedOrgan, host: &dyn OrganHost) -> TeardownReceipt {
+        if matches!(attached.state, OrganState::Detached) {
+            return TeardownReceipt {
+                organ_id: attached.verified.manifest.organ.id.clone(),
+                steps_executed: Vec::new(),
+                remaining_steps: 0,
+                clean: true,
+                errors: Vec::new(),
+            };
+        }
         let rollback_expert = attached.verified.manifest.teardown.rollback_expert_on_detach;
         let receipt = attached.teardown.unwind_for_detach(host, rollback_expert);
         if receipt.clean {
             attached.state = OrganState::Detached;
         } else {
-            attached.state = OrganState::TeardownPending {
-                missing_capabilities: attached.verified.missing_capabilities.clone(),
+            attached.state = OrganState::DetachingPending {
                 pending_steps: receipt.remaining_steps,
             };
         }
@@ -509,27 +605,30 @@ impl OrganLifecycle for OrganManager {
 /// 3. `routes`
 /// 4. `subscriptions`
 ///
-/// If step `k` fails, steps `k-1..0` automatically unwind in strict LIFO order BEFORE returning `Err`.
-/// If cleanup itself fails, cleanup errors are surfaced explicitly in the returned error.
+/// If step `k` fails, steps `k-1..0` automatically unwind in strict LIFO order BEFORE returning
+/// `Err((err, handle))`. If any inverse step fails during rollback, `handle` retains the exact
+/// remaining dirty steps so callers can persist them in [`OrganState::TeardownPending`].
 fn activate_transactional(
     verified: &VerifiedOrgan,
     host: &dyn OrganHost,
-) -> Result<TeardownHandle> {
+) -> std::result::Result<TeardownHandle, (anyhow::Error, TeardownHandle)> {
     let organ_id = verified.manifest.organ.id.as_str();
     let mut handle = TeardownHandle::new(organ_id);
 
-    let fail_with_rollback = |mut h: TeardownHandle, err: anyhow::Error| -> anyhow::Error {
-        let receipt = h.unwind_all(host);
-        if receipt.clean {
-            err
-        } else {
-            anyhow::anyhow!(
-                "{err:#}; additionally {} LIFO rollback step(s) failed: {:?}",
-                receipt.remaining_steps,
-                receipt.errors
-            )
-        }
-    };
+    let fail_with_rollback =
+        |mut h: TeardownHandle, err: anyhow::Error| -> (anyhow::Error, TeardownHandle) {
+            let receipt = h.unwind_all(host);
+            let out_err = if receipt.clean {
+                err
+            } else {
+                anyhow::anyhow!(
+                    "{err:#}; additionally {} LIFO rollback step(s) failed: {:?}",
+                    receipt.remaining_steps,
+                    receipt.errors
+                )
+            };
+            (out_err, h)
+        };
 
     // Step 0: Optional NVFP4 MoE expert slice (maps 1:1 to `alex-expert`).
     // ALWAYS register `RollbackExpertSplice` here so failed attach or suspension unwinds it!

@@ -104,7 +104,7 @@ impl OrganRegistry {
         Ok(parsed)
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    fn save(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
         if (bytes.len() as u64) > MAX_MANIFEST_BYTES {
             bail!(

@@ -32,12 +32,29 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const ALLOWED_EXPERT_ADAPTERS: &[&str] =
     &["qwen4_moe.nvfp4.v1", "qwen4_moe.nvfp4.mini.v1"];
 
-/// Built-in `alex` plugin / subcommand namespaces that external organs MUST NOT shadow.
+/// Built-in `alex` CLI commands and official plugin namespaces that external organs MUST NOT shadow.
 pub const RESERVED_ORGAN_IDS: &[&str] = &[
+    "help",
+    "login",
+    "whoami",
+    "auth",
+    "logout",
+    "update",
+    "self-update",
+    "upgrade",
+    "plugins",
+    "stop",
+    "tui",
+    "models",
+    "run",
     "mcp",
     "sandbox",
     "serve",
+    "daemon",
+    "app-server",
     "bridges",
+    "codex",
+    "claude",
     "voice",
     "bench",
     "workflow",
@@ -53,15 +70,8 @@ pub const RESERVED_ORGAN_IDS: &[&str] = &[
     "tools-js",
     "ontology",
     "memory",
-    "daemon",
-    "app-server",
-    "plugins",
-    "login",
-    "logout",
-    "whoami",
-    "models",
-    "codex",
-    "claude",
+    "plugin-creator",
+    "rth-sim",
 ];
 
 /// Data-locality tier enforced fail-closed (default: `LocalPrivate`).
@@ -319,8 +329,8 @@ impl OrganManifest {
                 self.organ.id
             );
         }
-        if !is_valid_semver(&self.organ.version) {
-            bail!("invalid SemVer 2.0.0 organ.version `{}`", self.organ.version);
+        if !is_valid_semver(&self.organ.version) || self.organ.version.len() > 128 {
+            bail!("invalid SemVer 2.0.0 organ.version `{}` (must be valid SemVer and <= 128 bytes)", self.organ.version);
         }
         if !has_non_whitespace_char(&self.organ.display_name) || self.organ.display_name.len() > 128 {
             bail!("organ.display_name must be non-empty and <= 128 bytes");
@@ -627,8 +637,7 @@ pub fn sign_organ_directory(organ_dir: &Path, sign_key_path: &Path) -> Result<Or
 
     let signed = sign_organ_manifest(&manifest, sign_key_path)?;
     let out_toml = toml::to_string_pretty(&signed)?;
-    let manifest_target = root.canon_path().join("alex-organ.toml");
-    write_regular_atomic(&manifest_target, out_toml.as_bytes(), false)?;
+    root.write_file_atomic("alex-organ.toml", out_toml.as_bytes())?;
     Ok(signed)
 }
 
@@ -1035,42 +1044,135 @@ impl AnchoredDir {
         total_bytes: &mut u64,
     ) -> Result<()> {
         validate_relative_path_str("dir", rel_dir)?;
-        // Verify directory itself through anchored openat on Unix (no symlink intermediate).
         #[cfg(unix)]
-        self.verify_anchored_dir(rel_dir)?;
-
-        let abs_dir = self.canon_root.join(rel_dir);
-        let mut stack = vec![(abs_dir, rel_dir.to_string())];
-        while let Some((cur_abs, cur_rel)) = stack.pop() {
-            for entry in fs::read_dir(&cur_abs)
-                .with_context(|| format!("listing directory `{cur_rel}`"))?
-            {
-                let entry = entry?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| anyhow!("non-UTF8 filename in `{cur_rel}`"))?;
-                let child_rel = format!("{cur_rel}/{name}");
-                let ft = entry.file_type()?;
-                if ft.is_symlink() {
-                    bail!("refusing symlink `{child_rel}` inside organ directory");
-                }
-                if ft.is_dir() {
-                    #[cfg(unix)]
-                    self.verify_anchored_dir(&child_rel)?;
-                    stack.push((entry.path(), child_rel));
-                } else if ft.is_file() {
-                    self.capture_single_file(&child_rel, required_files, files, total_bytes)?;
-                } else {
-                    bail!("refusing special/non-regular entry `{child_rel}` inside organ directory");
+        {
+            let start_fd = self.open_anchored_dir_fd(rel_dir)?;
+            self.walk_anchored_dir_fd(
+                start_fd,
+                rel_dir,
+                0,
+                required_files,
+                files,
+                total_bytes,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let abs_dir = self.canon_root.join(rel_dir);
+            let mut stack = vec![(abs_dir, rel_dir.to_string())];
+            while let Some((cur_abs, cur_rel)) = stack.pop() {
+                for entry in fs::read_dir(&cur_abs)
+                    .with_context(|| format!("listing directory `{cur_rel}`"))?
+                {
+                    let entry = entry?;
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| anyhow!("non-UTF8 filename in `{cur_rel}`"))?;
+                    let child_rel = format!("{cur_rel}/{name}");
+                    let ft = entry.file_type()?;
+                    if ft.is_symlink() {
+                        bail!("refusing symlink `{child_rel}` inside organ directory");
+                    }
+                    if ft.is_dir() {
+                        stack.push((entry.path(), child_rel));
+                    } else if ft.is_file() {
+                        self.capture_single_file(&child_rel, required_files, files, total_bytes)?;
+                    } else {
+                        bail!("refusing special/non-regular entry `{child_rel}` inside organ directory");
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+    }
+
+    /// Atomically create a temporary file and rename it onto `filename` strictly relative to the
+    /// anchored `root_fd` (`openat` + `renameat` on Unix — immune to concurrent root renames!).
+    fn write_file_atomic(&self, filename: &str, data: &[u8]) -> Result<()> {
+        validate_relative_path_str("manifest", filename)?;
+        if filename.contains('/') || filename.contains('\\') {
+            bail!("write_file_atomic expects a direct child filename inside root");
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            let dir_fd = self.root_fd.as_raw_fd();
+            let c_target = CString::new(filename).context("invalid target filename")?;
+
+            // Refuse overwriting a symlink or non-regular file at the anchored target.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(dir_fd, c_target.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc == 0 {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    bail!("refusing to write through symlink `{filename}`");
+                }
+                if kind != libc::S_IFREG {
+                    bail!("refusing to overwrite non-regular file `{filename}`");
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| format!("fstatat target `{filename}`"));
+                }
+            }
+
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(
+                ".{filename}.tmp.{}.{}.{}",
+                std::process::id(),
+                seq,
+                now_nanos()
+            );
+            let c_tmp = CString::new(tmp_name.as_str()).context("invalid tmp filename")?;
+            let tmp_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            if tmp_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("creating anchored temp file `{tmp_name}`"));
+            }
+            let mut tmp_file = unsafe { File::from_raw_fd(tmp_fd) };
+            if let Err(err) = tmp_file.write_all(data).and_then(|()| tmp_file.sync_all()) {
+                drop(tmp_file);
+                unsafe {
+                    libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+                }
+                return Err(err.into());
+            }
+            drop(tmp_file);
+            let rename_rc = unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_target.as_ptr()) };
+            if rename_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+                }
+                return Err(err).with_context(|| format!("renaming `{tmp_name}` onto `{filename}`"));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            write_regular_atomic(&self.canon_root.join(filename), data, false)
+        }
     }
 
     #[cfg(unix)]
-    fn verify_anchored_dir(&self, rel: &str) -> Result<()> {
+    fn open_anchored_dir_fd(&self, rel: &str) -> Result<std::os::fd::OwnedFd> {
         use std::ffi::CString;
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         use std::os::unix::ffi::OsStrExt as _;
@@ -1096,7 +1198,160 @@ impl AnchoredDir {
             cur_fd = owned.as_raw_fd();
             held = Some(owned);
         }
-        drop(held);
+        held.ok_or_else(|| anyhow!("empty directory path `{rel}`"))
+    }
+
+    /// Enumerate and open every child strictly relative to the retained directory FD
+    /// (`fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `openat(O_NOFOLLOW | O_NONBLOCK)`),
+    /// eliminating any pathname re-resolution TOCTOU across the entire tree.
+    #[cfg(unix)]
+    fn walk_anchored_dir_fd(
+        &self,
+        dir_fd: std::os::fd::OwnedFd,
+        rel_dir: &str,
+        depth: usize,
+        required_files: &mut BTreeSet<String>,
+        files: &mut BTreeMap<String, Vec<u8>>,
+        total_bytes: &mut u64,
+    ) -> Result<()> {
+        use std::ffi::{CStr, CString};
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::fs::MetadataExt as _;
+
+        if depth > 32 {
+            bail!("organ directory `{rel_dir}` exceeds maximum nesting depth (32)");
+        }
+
+        // Duplicate dir_fd for `fdopendir` (which consumes its FD on `closedir`), while keeping
+        // `dir_fd` open for all `fstatat` / `openat` child operations.
+        let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("duplicating anchored dir fd for `{rel_dir}`"));
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(err).with_context(|| format!("fdopendir on `{rel_dir}`"));
+        }
+
+        struct DirGuard(*mut libc::DIR);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+        let guard = DirGuard(dir_ptr);
+
+        let mut child_names: Vec<String> = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(dir_ptr) };
+            if entry.is_null() {
+                break;
+            }
+            let name_c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name = name_c
+                .to_str()
+                .map_err(|_| anyhow!("non-UTF8 filename in `{rel_dir}`"))?;
+            if name == "." || name == ".." {
+                continue;
+            }
+            child_names.push(name.to_string());
+            if child_names.len() > MAX_ASSET_FILES {
+                bail!("organ directory `{rel_dir}` exceeds max file count ({MAX_ASSET_FILES})");
+            }
+        }
+        drop(guard);
+        child_names.sort();
+
+        let parent_raw = dir_fd.as_raw_fd();
+        for name in child_names {
+            let child_rel = format!("{rel_dir}/{name}");
+            let c_name = CString::new(name.as_str()).context("invalid child filename")?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(parent_raw, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("fstatat `{child_rel}`"));
+            }
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFLNK => bail!("refusing symlink `{child_rel}` inside organ directory"),
+                libc::S_IFDIR => {
+                    let sub_fd = unsafe {
+                        libc::openat(
+                            parent_raw,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_NOFOLLOW
+                                | libc::O_NONBLOCK
+                                | libc::O_CLOEXEC,
+                        )
+                    };
+                    if sub_fd < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .with_context(|| format!("openat subdir `{child_rel}`"));
+                    }
+                    let owned_sub = unsafe { OwnedFd::from_raw_fd(sub_fd) };
+                    self.walk_anchored_dir_fd(
+                        owned_sub,
+                        &child_rel,
+                        depth + 1,
+                        required_files,
+                        files,
+                        total_bytes,
+                    )?;
+                }
+                libc::S_IFREG => {
+                    required_files.insert(child_rel.clone());
+                    if !files.contains_key(&child_rel) {
+                        let file_fd = unsafe {
+                            libc::openat(
+                                parent_raw,
+                                c_name.as_ptr(),
+                                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                            )
+                        };
+                        if file_fd < 0 {
+                            return Err(std::io::Error::last_os_error())
+                                .with_context(|| format!("openat file `{child_rel}`"));
+                        }
+                        let file = unsafe { File::from_raw_fd(file_fd) };
+                        let meta = file.metadata()?;
+                        if !meta.file_type().is_file() {
+                            bail!("refusing non-regular file `{child_rel}`");
+                        }
+                        if meta.nlink() > 1 {
+                            bail!(
+                                "refusing hard-linked file `{child_rel}` (nlink={}) inside organ root",
+                                meta.nlink()
+                            );
+                        }
+                        let mut buf = Vec::new();
+                        file.take(MAX_ASSET_FILE_BYTES.saturating_add(1))
+                            .read_to_end(&mut buf)
+                            .with_context(|| format!("reading `{child_rel}`"))?;
+                        if (buf.len() as u64) > MAX_ASSET_FILE_BYTES {
+                            bail!("file `{child_rel}` exceeds max size cap ({MAX_ASSET_FILE_BYTES} bytes)");
+                        }
+                        *total_bytes = total_bytes.saturating_add(buf.len() as u64);
+                        if *total_bytes > MAX_TOTAL_SNAPSHOT_BYTES || files.len() >= MAX_ASSET_FILES
+                        {
+                            bail!("organ asset snapshot exceeds safety budget");
+                        }
+                        files.insert(child_rel, buf);
+                    }
+                }
+                _ => bail!("refusing special/non-regular entry `{child_rel}` inside organ directory"),
+            }
+        }
         Ok(())
     }
 }
@@ -1277,9 +1532,10 @@ pub fn is_valid_capability_id(cap: &str) -> bool {
 }
 
 /// Full strict SemVer 2.0.0 grammar validation (rejects leading zeroes like `01.2.3`,
-/// trailing hyphens like `1.2.3-`, empty identifiers like `1.2.3-a..b`, and `1.2.3+`).
+/// trailing hyphens like `1.2.3-`, empty identifiers like `1.2.3-a..b`, and `1.2.3+`;
+/// does not impose an artificial length cap — product bounds live in `validate_schema`).
 pub fn is_valid_semver(v: &str) -> bool {
-    if v.is_empty() || v.len() > 128 {
+    if v.is_empty() {
         return false;
     }
     let (without_build, build) = match v.split_once('+') {
@@ -1442,6 +1698,7 @@ mod tests {
     fn strict_semver_and_reserved_ids_fail_closed() {
         assert!(is_valid_semver("0.1.0"));
         assert!(is_valid_semver("1.2.3-alpha.1+build.42"));
+        assert!(is_valid_semver(&format!("1.2.3+{}", "a".repeat(200))));
         assert!(!is_valid_semver("01.2.3"));
         assert!(!is_valid_semver("1.02.3"));
         assert!(!is_valid_semver("1.2.3-"));
@@ -1450,7 +1707,10 @@ mod tests {
         assert!(!is_valid_semver("1.2.3-a..b"));
 
         assert!(is_valid_organ_id("my-custom-organ"));
-        for reserved in ["mcp", "serve", "router", "organ", "voice", "vault", "expert", "workflow"] {
+        for reserved in [
+            "auth", "update", "stop", "tui", "run", "mcp", "serve", "router", "organ", "voice",
+            "vault", "expert", "workflow",
+        ] {
             assert!(!is_valid_organ_id(reserved), "reserved ID `{reserved}` must be rejected");
         }
     }
@@ -1488,9 +1748,11 @@ mod tests {
             },
         };
         let (_, prefixed) = canonical_manifest_sha256(&m).unwrap();
-        let raw_val = serde_json::to_value(&m).unwrap();
-        let canon = canonicalize_json_value(&raw_val);
-        let direct = format!("sha256:{}", hex_encode(&Sha256::digest(&serde_json::to_vec(&canon).unwrap())));
-        assert_eq!(prefixed, direct, "canonical_manifest_sha256 must match pure SHA-256(canonical JSON) per RFC 0006");
+        // Independent pinned SHA-256 test vector computed externally over RFC 0006 canonical JSON.
+        assert_eq!(
+            prefixed,
+            "sha256:fcd384c9785d43ab4c65a8528f17fb84876694942e01bd2d6a03becd8dd23f67",
+            "canonical_manifest_sha256 must match pinned independent RFC 0006 SHA-256 vector"
+        );
     }
 }
