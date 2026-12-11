@@ -115,7 +115,7 @@ export function CitizenDossierDrawer({
         const last = focusables[focusables.length - 1];
         const active = document.activeElement as HTMLElement | null;
         if (e.shiftKey) {
-          if (!active || active === first || !panelRef.current.contains(active)) {
+          if (!active || active === panelRef.current || active === first || !panelRef.current.contains(active)) {
             e.preventDefault();
             last.focus();
           }

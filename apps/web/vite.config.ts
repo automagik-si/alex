@@ -118,11 +118,8 @@ const RE_CITY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
  * Never forwards Authorization/Cookie headers upstream and only exposes the
  * three supported read routes (`/summary`, `/citizens`, `/citizens/:id`).
  */
-function alexCityPlugin(): Plugin {
-  return {
-    name: 'alex-internal-city',
-    configureServer(server) {
-      server.middlewares.use('/_alex/city', async (req, res) => {
+function attachCityMiddleware(middlewares: { use: (route: string, fn: (req: any, res: any) => void) => void }) {
+  middlewares.use('/_alex/city', async (req, res) => {
         if (req.method !== 'GET') {
           res.statusCode = 405;
           res.setHeader('content-type', 'application/json');
@@ -183,7 +180,17 @@ function alexCityPlugin(): Plugin {
             res.end(JSON.stringify({ error: 'city service unavailable' }));
           }
         }
-      });
+  });
+}
+
+function alexCityPlugin(): Plugin {
+  return {
+    name: 'alex-internal-city',
+    configureServer(server) {
+      attachCityMiddleware(server.middlewares);
+    },
+    configurePreviewServer(server) {
+      attachCityMiddleware(server.middlewares);
     },
   };
 }
