@@ -14,5 +14,6 @@
 pub mod cascade;
 pub mod classify;
 pub mod config;
+pub mod fractal;
 pub mod server;
 pub mod spin_loop;
