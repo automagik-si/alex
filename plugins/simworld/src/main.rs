@@ -7,6 +7,10 @@ mod config;
 mod engine;
 mod oracles;
 mod replay;
+mod sim_api;
+mod sim_api_schema;
+mod sim_api_server;
+mod sim_api_telescope;
 mod util;
 
 use std::collections::BTreeMap;
@@ -60,6 +64,7 @@ async fn main() -> Result<()> {
                     "world.health"
                 ],
                 "backends": ["hybrid", "external_rpc"],
+                "simulated_apis": true,
                 "evolution_schemas": [
                     alex_protocol::evolution::HEALTHZ_SCHEMA_V1,
                     alex_protocol::evolution::EVOLUTION_ACTIVE_SCHEMA_V1,
@@ -73,6 +78,8 @@ async fn main() -> Result<()> {
         }
         Some("validate") => run_validate(&args[1..]),
         Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
+        Some("serve-api") => run_serve_api(&args[1..]).await,
+        Some("sim-api") => run_sim_api_cmd(&args[1..]),
         Some("replay") => run_replay_cmd(&args[1..]).await,
         Some("export-trajectories") => run_export_cmd(&args[1..]),
         Some("holdout") => run_holdout_cmd(&args[1..]),
@@ -87,6 +94,14 @@ fn print_help() {
          USAGE:\n  \
            alex-simworld validate [--dir PATH] [--json]\n  \
            alex-simworld serve-rpc [--dir PATH]\n  \
+           alex-simworld serve-api --bundle FILE [--bind 127.0.0.1:8095] [--allow-non-loopback]\n                          \
+                                   [--expected-bundle-sha256 sha256:...] [--holdout-lock FILE]\n                          \
+                                   [--router-url URL] [--model MODEL] [--effort off|low|high|xhigh|adaptive]\n                          \
+                                   [--temperature 0.0] [--telescope-mode d0|t0|t1_static|telescope_sk256deep]\n                          \
+                                   [--telescope-k 3] [--telescope-weights FILE] [--trace-log FILE]\n                          \
+                                   [--replay-api-cache FILE] [--no-json-schema-grammar]\n  \
+           alex-simworld sim-api hash --bundle FILE [--holdout-lock FILE] [--json]\n  \
+           alex-simworld sim-api verify-bundle --bundle FILE [--holdout-lock FILE] [--expected-bundle-sha256 sha256:...] [--json]\n  \
            alex-simworld replay [--dir PATH] [--suite DIR] (--agent-script FILE | --agent-cmd CMD)\n                       \
                                 [--baseline-script FILE | --baseline-cmd CMD] [--seed N] [--out FILE]\n  \
            alex-simworld export-trajectories --report FILE --out FILE [--dpo-out FILE] [--holdout-lock FILE]\n  \
@@ -627,5 +642,238 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
             Ok(())
         }
         other => bail!("unknown evolution subcommand `{:?}` (expected init-gen|promote|verify)", other),
+    }
+}
+
+fn load_holdout_ids_from_lock(path: Option<&Path>) -> Result<std::collections::BTreeSet<String>> {
+    let Some(p) = path else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let raw = fs::read_to_string(p)
+        .with_context(|| format!("reading holdout lock {}", p.display()))?;
+    let lock: HoldoutLockfile = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing holdout lock {}", p.display()))?;
+    Ok(lock.locked_scenarios.keys().cloned().collect())
+}
+
+async fn run_serve_api(args: &[String]) -> Result<()> {
+    let mut cfg = crate::sim_api::SimulatedApiConfig {
+        enabled: true,
+        mode: crate::sim_api::SimulatedApiMode::ServerOnly,
+        ..Default::default()
+    };
+    let mut bind_addr = "127.0.0.1:8095".to_string();
+    let mut allow_non_loopback = false;
+    let mut holdout_lock: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => {
+                i += 1;
+                cfg.bundle_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--bundle needs a path"))?
+                        .clone(),
+                );
+            }
+            "--bind" => {
+                i += 1;
+                bind_addr = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--bind needs host:port"))?
+                    .clone();
+            }
+            "--allow-non-loopback" => allow_non_loopback = true,
+            "--expected-bundle-sha256" => {
+                i += 1;
+                cfg.expected_bundle_sha256 = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--expected-bundle-sha256 needs sha256:..."))?
+                        .clone(),
+                );
+            }
+            "--holdout-lock" => {
+                i += 1;
+                holdout_lock = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--holdout-lock needs a path"))?,
+                ));
+            }
+            "--router-url" => {
+                i += 1;
+                cfg.router_base_url = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--router-url needs a URL"))?
+                        .clone(),
+                );
+            }
+            "--model" => {
+                i += 1;
+                cfg.model = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--model needs a model ID"))?
+                        .clone(),
+                );
+            }
+            "--api-key-env" => {
+                i += 1;
+                cfg.api_key_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--api-key-env needs an env var name"))?
+                        .clone(),
+                );
+            }
+            "--api-key-file" => {
+                i += 1;
+                cfg.api_key_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--api-key-file needs a path"))?
+                        .clone(),
+                );
+            }
+            "--effort" => {
+                i += 1;
+                cfg.effort = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--effort needs off|low|high|xhigh|adaptive"))?
+                    .clone();
+            }
+            "--temperature" => {
+                i += 1;
+                cfg.temperature = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--temperature needs a float"))?
+                    .parse::<f64>()
+                    .context("parsing --temperature")?;
+            }
+            "--telescope-mode" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--telescope-mode needs a value"))?;
+                cfg.telescope_mode = crate::sim_api_telescope::TelescopeMode::parse_cli(s)?;
+            }
+            "--telescope-k" => {
+                i += 1;
+                cfg.telescope_k = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--telescope-k needs an integer"))?
+                    .parse::<usize>()
+                    .context("parsing --telescope-k")?;
+            }
+            "--telescope-weights" => {
+                i += 1;
+                cfg.telescope_weights_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--telescope-weights needs a path"))?
+                        .clone(),
+                );
+            }
+            "--trace-log" => {
+                i += 1;
+                cfg.trace_log_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--trace-log needs a path"))?
+                        .clone(),
+                );
+            }
+            "--replay-api-cache" => {
+                i += 1;
+                cfg.replay_cache_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--replay-api-cache needs a path"))?
+                        .clone(),
+                );
+            }
+            "--no-json-schema-grammar" => cfg.use_json_schema_grammar = false,
+            other => bail!("unknown serve-api flag `{other}`"),
+        }
+        i += 1;
+    }
+
+    let cwd = std::env::current_dir().context("failed determining cwd")?;
+    let holdout_ids = load_holdout_ids_from_lock(holdout_lock.as_deref())?;
+    let runtime = std::sync::Arc::new(crate::sim_api::SimulatedApiRuntime::new(
+        cfg,
+        &cwd,
+        &holdout_ids,
+    )?);
+    let server =
+        crate::sim_api_server::SimApiHttpServer::bind(&bind_addr, allow_non_loopback, runtime.clone())
+            .await?;
+    eprintln!(
+        "alex-simworld serve-api listening on http://{} bundle={} telescope={} k={}",
+        server.local_addr(),
+        runtime.bundle_sha256,
+        runtime.config.telescope_mode.receipt_label(),
+        runtime.config.telescope_k
+    );
+    server.serve().await
+}
+
+fn run_sim_api_cmd(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("hash") | Some("verify-bundle") => {
+            let sub = args[0].as_str();
+            let mut bundle: Option<PathBuf> = None;
+            let mut holdout_lock: Option<PathBuf> = None;
+            let mut expected_sha: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bundle" => {
+                        i += 1;
+                        bundle = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| anyhow!("--bundle needs a path"))?,
+                        ));
+                    }
+                    "--holdout-lock" => {
+                        i += 1;
+                        holdout_lock = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| anyhow!("--holdout-lock needs a path"))?,
+                        ));
+                    }
+                    "--expected-bundle-sha256" => {
+                        i += 1;
+                        expected_sha = Some(
+                            args.get(i)
+                                .ok_or_else(|| anyhow!("--expected-bundle-sha256 needs sha256:..."))?
+                                .clone(),
+                        );
+                    }
+                    "--json" => as_json = true,
+                    other => bail!("unknown sim-api {sub} flag `{other}`"),
+                }
+                i += 1;
+            }
+            let bpath = bundle.ok_or_else(|| anyhow!("--bundle is required"))?;
+            let holdout_ids = load_holdout_ids_from_lock(holdout_lock.as_deref())?;
+            let (loaded, sha) = crate::sim_api::SimulatedApiBundle::load_and_verify(
+                &bpath,
+                expected_sha.as_deref(),
+                true,
+                &holdout_ids,
+            )?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "bundle_id": loaded.bundle_id,
+                        "bundle_sha256": sha,
+                        "endpoints": loaded.endpoints.len(),
+                        "zero_pii_verified": true,
+                        "holdouts_read": 0,
+                    }))?
+                );
+            } else {
+                println!("{sha}");
+            }
+            Ok(())
+        }
+        other => bail!("unknown sim-api subcommand `{:?}` (expected hash|verify-bundle)", other),
     }
 }

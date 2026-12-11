@@ -59,6 +59,11 @@ pub struct SimWorldConfig {
     /// unwrap).
     #[serde(default)]
     pub tool_arg_array_unwrap: BTreeMap<String, BTreeMap<String, String>>,
+    /// Opt-in Simulated-API mode (deterministic Rust truth core + per-call inlined-literal
+    /// Draft-2020-12 JSON Schema grammar + dual Telescope alignment). Default `enabled = false`
+    /// so existing fixture-based suites stay byte-identical.
+    #[serde(default)]
+    pub simulated_apis: crate::sim_api::SimulatedApiConfig,
 }
 
 impl Default for SimWorldConfig {
@@ -74,6 +79,7 @@ impl Default for SimWorldConfig {
             tool_arg_defaults: BTreeMap::new(),
             tool_arg_defaults_satisfy_required_arg_keys: false,
             tool_arg_array_unwrap: BTreeMap::new(),
+            simulated_apis: crate::sim_api::SimulatedApiConfig::default(),
         }
     }
 }
@@ -585,6 +591,19 @@ impl ResolvedSimWorld {
                     .filter(|s| s.spec.split == ScenarioSplit::Holdout)
                     .count()
             })
+    }
+
+    pub fn locked_holdout_ids(&self) -> std::collections::BTreeSet<String> {
+        let mut ids = std::collections::BTreeSet::new();
+        if let Some(lock) = &self.holdout_lock {
+            ids.extend(lock.locked_scenarios.keys().cloned());
+        }
+        for (id, sc) in &self.scenarios {
+            if sc.spec.split == ScenarioSplit::Holdout {
+                ids.insert(id.clone());
+            }
+        }
+        ids
     }
 }
 
