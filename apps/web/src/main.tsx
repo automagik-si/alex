@@ -9,6 +9,7 @@ import './styles/datasets.css';
 import './styles/guardiao.css';
 import './styles/galton.css';
 import './styles/boletim.css';
+import './styles/city.css';
 
 // Unfold's springs, published as CSS custom properties before the first paint.
 installSpringVars();
