@@ -127,7 +127,7 @@ impl SpeechBrief {
                 self.intent_bullets.len()
             );
         }
-        if self.intent_bullets.iter().any(|b| b.trim().is_empty()) {
+        if self.intent_bullets.iter().any(|b| !has_non_whitespace_char(b)) {
             bail!("SpeechBrief.intent_bullets must not contain empty/blank entries");
         }
         if self.facts.len() > MAX_BRIEF_LIST_ITEMS {
@@ -352,7 +352,7 @@ pub fn fractal_decision_json_schema(declared_workflows: &[String]) -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_SPEECH_BRIEF_BULLETS,
-                "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
+                "items": { "type": "string", "minLength": 1, "pattern": "[^\\s\\u0085]" }
             },
             "facts": {
                 "type": "array",
@@ -520,6 +520,13 @@ pub fn build_voice_pass_request(
         bail!("internal invariant failure: Voice pass payload still contains forbidden keys");
     }
     Ok((final_req, stripped))
+}
+
+/// Exact Unicode whitespace parity with JSON Schema ECMA-262 `[^\s\u0085]`:
+/// matches iff `s` contains at least one char outside `char::is_whitespace()` ∪ `{'\u{FEFF}'}`
+/// (identical across all Unicode code points, including `U+0085` NEXT LINE and `U+FEFF` BOM).
+fn has_non_whitespace_char(s: &str) -> bool {
+    s.chars().any(|c| !c.is_whitespace() && c != '\u{FEFF}')
 }
 
 /// Remove every forbidden tool/function/grammar key from a JSON request object.
@@ -784,11 +791,15 @@ mod tests {
         };
         assert!(valid_brief.validate().is_ok());
 
-        // 0 bullets, >6 bullets, and blank bullets fail closed.
+        // 0 bullets, >6 bullets, ASCII blank, U+0085 NEXT LINE, and U+FEFF BOM fail closed.
         let mut bad_bullets = valid_brief.clone();
         bad_bullets.intent_bullets = vec![];
         assert!(bad_bullets.validate().is_err());
         bad_bullets.intent_bullets = vec!["   ".into()];
+        assert!(bad_bullets.validate().is_err());
+        bad_bullets.intent_bullets = vec!["\u{0085}".into()];
+        assert!(bad_bullets.validate().is_err());
+        bad_bullets.intent_bullets = vec!["\u{FEFF}".into()];
         assert!(bad_bullets.validate().is_err());
         bad_bullets.intent_bullets = (0..7).map(|i| format!("b{i}")).collect();
         assert!(bad_bullets.validate().is_err());
@@ -824,9 +835,9 @@ mod tests {
             !schema_empty.to_string().contains("call_workflow"),
             "empty declared_workflows must omit call_workflow from grammar"
         );
-        // Schema intent_bullets items must require non-whitespace (\S).
+        // Schema intent_bullets items must require non-whitespace ([^\s\u0085]) matching Rust parity.
         let schema_with_wf = fractal_decision_json_schema(&declared);
-        assert!(schema_with_wf.to_string().contains(r#""pattern":"\\S""#));
+        assert!(schema_with_wf.to_string().contains(r#""pattern":"[^\\s\\u0085]""#));
 
         // Non-object args MUST fail closed!
         let bad_args = FractalAction::CallWorkflow {

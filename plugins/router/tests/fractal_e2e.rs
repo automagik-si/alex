@@ -251,6 +251,19 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .await
         .unwrap();
     assert_eq!(bad_hdr_masked.status(), 400);
+
+    // Duplicate X-Alex-Effort headers (e.g. blank followed by valid) MUST fail closed with 400!
+    let dup_hdr = client
+        .post(&endpoint)
+        .header("X-Alex-Effort", "")
+        .header("X-Alex-Effort", "low")
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_hdr.status(), 400);
     assert_eq!(captured.lock().await.len(), 0, "400 validation errors must not hit upstream");
 
     // 1. SPEAK turn with caller tools/model -> Decision pass uses json_schema (no tool_choice),

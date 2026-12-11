@@ -413,6 +413,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
             }
             parsed_content_len = Some(cl);
         }
+        if key == "x-alex-effort" && headers.contains_key("x-alex-effort") {
+            return Err(HttpReadError::BadRequest(
+                "duplicate X-Alex-Effort header".into(),
+            ));
+        }
         headers.insert(key, val);
     }
 
