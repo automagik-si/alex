@@ -122,23 +122,23 @@ impl Default for EffortTiers {
     fn default() -> Self {
         Self {
             off: EffortTierConfig {
-                max_tokens: 2048,
+                max_tokens: 512,
                 temperature: 0.0,
                 enable_thinking: false,
             },
             low: EffortTierConfig {
-                max_tokens: 4096,
-                temperature: 0.2,
+                max_tokens: 1536,
+                temperature: 0.0,
                 enable_thinking: true,
             },
             high: EffortTierConfig {
-                max_tokens: 16384,
-                temperature: 0.2,
+                max_tokens: 3072,
+                temperature: 0.0,
                 enable_thinking: true,
             },
             xhigh: EffortTierConfig {
-                max_tokens: 32768,
-                temperature: 0.6,
+                max_tokens: 6144,
+                temperature: 0.0,
                 enable_thinking: true,
             },
         }
@@ -329,8 +329,10 @@ impl RouterConfig {
                 self.effort_router.mode
             );
         }
-        if !self.effort_router.tail_template.contains("{effort}") {
-            bail!("effort_router.tail_template must contain `{{effort}}` placeholder");
+        if !self.effort_router.tail_template.is_empty()
+            && !self.effort_router.tail_template.contains("{effort}")
+        {
+            bail!("non-empty effort_router.tail_template must contain `{{effort}}` placeholder");
         }
         if self.spin_loop.window_chars < 32 {
             bail!("spin_loop.window_chars must be >= 32");

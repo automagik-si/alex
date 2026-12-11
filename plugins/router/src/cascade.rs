@@ -42,9 +42,14 @@ pub fn install_pq_provider() {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterReceipt {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub arm: String,
     pub arm_id: String,
+    pub router_config_sha256: String,
     pub config_sha256: String,
     pub domain: DomainClass,
+    pub effort_tier: EffortLevel,
     pub initial_effort: EffortLevel,
     pub final_effort: EffortLevel,
     pub backend: String,
@@ -52,6 +57,7 @@ pub struct RouterReceipt {
     pub grammar_constrained: bool,
     pub spin_loop_cut: bool,
     pub spin_loop_max_cos: f64,
+    pub cascade_attempts: u32,
     pub local_attempts: u32,
     pub heavy_attempts: u32,
     pub escalated: bool,
@@ -59,6 +65,7 @@ pub struct RouterReceipt {
     pub maj_votes: Vec<String>,
     pub maj_winner: Option<String>,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub ttft_ms: u64,
     pub wall_ms: u64,
@@ -76,6 +83,7 @@ struct UpstreamCallResult {
     content: String,
     reasoning: String,
     prompt_tokens: u64,
+    cached_tokens: u64,
     completion_tokens: u64,
     ttft_ms: u64,
     spin_loop_cut: bool,
@@ -161,6 +169,7 @@ impl AlexRouterRuntime {
         mut req: Value,
         header_domain: Option<&str>,
         header_effort: Option<&str>,
+        header_item_id: Option<&str>,
     ) -> Result<RoutedCompletion> {
         let started = Instant::now();
 
@@ -172,6 +181,18 @@ impl AlexRouterRuntime {
             .transpose()
             .context("parsing `alex_router` request hint")?;
 
+        let item_id = header_item_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                hint.as_ref()
+                    .and_then(|h| h.item_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+
         let decision: RouteDecision = classify_request(
             &req,
             header_domain,
@@ -181,6 +202,7 @@ impl AlexRouterRuntime {
         );
 
         let mut total_prompt_tokens = 0u64;
+        let mut total_cached_tokens = 0u64;
         let mut total_completion_tokens = 0u64;
         let mut first_ttft_ms = 0u64;
         let mut any_spin_cut = false;
@@ -220,6 +242,7 @@ impl AlexRouterRuntime {
             radix_prefix_preserved &= preserved1;
             local_attempts += 1;
             total_prompt_tokens += best_res.prompt_tokens;
+            total_cached_tokens += best_res.cached_tokens;
             total_completion_tokens += best_res.completion_tokens;
             first_ttft_ms = best_res.ttft_ms;
             any_spin_cut |= best_res.spin_loop_cut;
@@ -242,6 +265,7 @@ impl AlexRouterRuntime {
                     radix_prefix_preserved &= preserved2;
                     local_attempts += 1;
                     total_prompt_tokens += res2.prompt_tokens;
+                    total_cached_tokens += res2.cached_tokens;
                     total_completion_tokens += res2.completion_tokens;
                     any_spin_cut |= res2.spin_loop_cut;
                     max_spin_cos = max_spin_cos.max(res2.spin_loop_max_cos);
@@ -261,6 +285,7 @@ impl AlexRouterRuntime {
                         let res_h = self.call_heavy(&heavy_req).await?;
                         heavy_attempts += 1;
                         total_prompt_tokens += res_h.prompt_tokens;
+                        total_cached_tokens += res_h.cached_tokens;
                         total_completion_tokens += res_h.completion_tokens;
                         backend = "heavy".into();
                         escalated = true;
@@ -297,6 +322,7 @@ impl AlexRouterRuntime {
                     first_ttft_ms = sample.ttft_ms;
                 }
                 total_prompt_tokens += sample.prompt_tokens;
+                total_cached_tokens += sample.cached_tokens;
                 total_completion_tokens += sample.completion_tokens;
                 any_spin_cut |= sample.spin_loop_cut;
                 max_spin_cos = max_spin_cos.max(sample.spin_loop_max_cos);
@@ -334,6 +360,7 @@ impl AlexRouterRuntime {
                 let res_h = self.call_heavy(&req).await?;
                 heavy_attempts += 1;
                 total_prompt_tokens += res_h.prompt_tokens;
+                total_cached_tokens += res_h.cached_tokens;
                 total_completion_tokens += res_h.completion_tokens;
                 backend = "heavy".into();
                 escalated = true;
@@ -350,6 +377,7 @@ impl AlexRouterRuntime {
             radix_prefix_preserved &= preserved;
             local_attempts += 1;
             total_prompt_tokens += res.prompt_tokens;
+            total_cached_tokens += res.cached_tokens;
             total_completion_tokens += res.completion_tokens;
             first_ttft_ms = res.ttft_ms;
             any_spin_cut |= res.spin_loop_cut;
@@ -358,11 +386,16 @@ impl AlexRouterRuntime {
         }
 
         let wall_ms = started.elapsed().as_millis() as u64;
+        let cascade_attempts = local_attempts + heavy_attempts;
         let receipt = RouterReceipt {
             schema_version: ROUTER_RECEIPT_SCHEMA_V1.into(),
+            item_id,
+            arm: self.config.arm_id.clone(),
             arm_id: self.config.arm_id.clone(),
+            router_config_sha256: self.config_sha256.clone(),
             config_sha256: self.config_sha256.clone(),
             domain: decision.domain,
+            effort_tier: final_effort,
             initial_effort: decision.effort,
             final_effort,
             backend,
@@ -370,6 +403,7 @@ impl AlexRouterRuntime {
             grammar_constrained: decision.grammar_constrained,
             spin_loop_cut: any_spin_cut,
             spin_loop_max_cos: (max_spin_cos * 10_000.0).round() / 10_000.0,
+            cascade_attempts,
             local_attempts,
             heavy_attempts,
             escalated,
@@ -377,6 +411,7 @@ impl AlexRouterRuntime {
             maj_votes,
             maj_winner,
             prompt_tokens: total_prompt_tokens,
+            cached_tokens: total_cached_tokens,
             completion_tokens: total_completion_tokens,
             ttft_ms: first_ttft_ms,
             wall_ms,
@@ -391,6 +426,9 @@ impl AlexRouterRuntime {
                     "prompt_tokens": total_prompt_tokens,
                     "completion_tokens": total_completion_tokens,
                     "total_tokens": total_prompt_tokens + total_completion_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": total_cached_tokens,
+                    },
                 }),
             );
             obj.insert("alex_receipt".into(), serde_json::to_value(&receipt)?);
@@ -490,6 +528,7 @@ impl AlexRouterRuntime {
                 )
                 .await?;
             res.prompt_tokens += fin_res.prompt_tokens;
+            res.cached_tokens += fin_res.cached_tokens;
             res.completion_tokens += fin_res.completion_tokens;
             res.content = fin_res.content;
             res.response_json = fin_res.response_json;
@@ -596,12 +635,14 @@ impl AlexRouterRuntime {
                 }
             }
             let prompt_tokens = body["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+            let cached_tokens = extract_cached_tokens(&body["usage"]);
             let completion_tokens = body["usage"]["completion_tokens"].as_u64().unwrap_or(0);
             return Ok(UpstreamCallResult {
                 response_json: body,
                 content,
                 reasoning,
                 prompt_tokens,
+                cached_tokens,
                 completion_tokens,
                 ttft_ms,
                 spin_loop_cut: spin_cut,
@@ -619,6 +660,7 @@ impl AlexRouterRuntime {
         let mut finish_reason = "stop".to_string();
         let mut completion_id = "chatcmpl-alex-router".to_string();
         let mut prompt_tokens = 0u64;
+        let mut cached_tokens = 0u64;
         let mut completion_tokens = 0u64;
         let mut ttft_ms: Option<u64> = None;
         let mut spin_cut = false;
@@ -651,6 +693,10 @@ impl AlexRouterRuntime {
                 if let Some(usage) = evt.get("usage").filter(|u| u.is_object()) {
                     if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
                         prompt_tokens = pt;
+                    }
+                    let ct_cached = extract_cached_tokens(usage);
+                    if ct_cached > 0 {
+                        cached_tokens = ct_cached;
                     }
                     if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
                         completion_tokens = ct;
@@ -747,12 +793,22 @@ impl AlexRouterRuntime {
             content: content_acc,
             reasoning: reasoning_acc,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
             ttft_ms: ttft_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64),
             spin_loop_cut: spin_cut,
             spin_loop_max_cos: detector.max_cosine_seen(),
         })
     }
+}
+
+fn extract_cached_tokens(usage: &Value) -> u64 {
+    usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("cached_tokens").and_then(Value::as_u64))
+        .unwrap_or(0)
 }
 
 fn merge_tool_call_deltas(acc: &mut Vec<Value>, deltas: &[Value]) {

@@ -242,7 +242,12 @@ async fn prompt_tail_effort_preserves_radix_prefix_and_spin_loop_cuts_sse_early(
                 "message": { "role": "assistant", "content": "Lisbon" },
                 "finish_reason": "stop"
             }],
-            "usage": { "prompt_tokens": 80, "completion_tokens": 6, "total_tokens": 86 }
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 6,
+                "total_tokens": 86,
+                "prompt_tokens_details": { "cached_tokens": 78 }
+            }
         }))
     })
     .await;
@@ -290,9 +295,10 @@ async fn prompt_tail_effort_preserves_radix_prefix_and_spin_loop_cuts_sse_early(
         expected_sha
     );
 
-    // 2. Easy query -> `effort=low`, immutable system prefix preserved.
+    // 2. Easy query -> `effort=low`, immutable system prefix preserved, `paired.py` fields populated!
     let easy_resp = http
         .post(format!("http://{router_addr}/v1/chat/completions"))
+        .header("X-Alex-Item-ID", "aime25-001")
         .json(&json!({
             "messages": [
                 {"role": "system", "content": "SHARED_RADIX_PREFIX_V1"},
@@ -308,6 +314,12 @@ async fn prompt_tail_effort_preserves_radix_prefix_and_spin_loop_cuts_sse_early(
     let easy_body: Value = easy_resp.json().await.unwrap();
     assert_eq!(easy_body["alex_receipt"]["radix_prefix_preserved"], json!(true));
     assert_eq!(easy_body["alex_receipt"]["config_sha256"], json!(expected_sha));
+    assert_eq!(easy_body["alex_receipt"]["router_config_sha256"], json!(expected_sha));
+    assert_eq!(easy_body["alex_receipt"]["item_id"], json!("aime25-001"));
+    assert_eq!(easy_body["alex_receipt"]["arm"], json!("R2"));
+    assert_eq!(easy_body["alex_receipt"]["effort_tier"], json!("low"));
+    assert_eq!(easy_body["alex_receipt"]["cached_tokens"], json!(78));
+    assert_eq!(easy_body["alex_receipt"]["cascade_attempts"], json!(1));
 
     // 3. Runaway `<think>` SSE stream -> Spin-Loop aborts early and finalizes cleanly at effort=off!
     let loop_resp = http
@@ -429,6 +441,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
             }),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -445,6 +458,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
             json!({
                 "messages": [{"role": "user", "content": "Implement `def solve():` for pytest ALWAYS_FAIL_LOCAL"}]
             }),
+            None,
             None,
             None,
         )
@@ -468,6 +482,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
             }),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -483,6 +498,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
             json!({
                 "messages": [{"role": "user", "content": "Find the remainder modulo 100. MAJ_SPLIT"}]
             }),
+            None,
             None,
             None,
         )
@@ -526,6 +542,7 @@ async fn coding_verifier_cascade_and_math_maj3_escalation_e2e() {
                     "verifier_cmd": ["touch", sentinel_file.to_str().unwrap()]
                 }
             }),
+            None,
             None,
             None,
         )

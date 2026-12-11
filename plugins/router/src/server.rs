@@ -176,9 +176,10 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
             };
             let header_domain = req.headers.get("x-alex-domain").map(String::as_str);
             let header_effort = req.headers.get("x-alex-effort").map(String::as_str);
+            let header_item_id = req.headers.get("x-alex-item-id").map(String::as_str);
 
             match runtime
-                .route_chat_completion(payload, header_domain, header_effort)
+                .route_chat_completion(payload, header_domain, header_effort, header_item_id)
                 .await
             {
                 Ok(done) => {

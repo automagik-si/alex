@@ -12,6 +12,8 @@ use crate::config::{DomainClass, EffortLevel, EffortRouterConfig};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RequestRouterHint {
     #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
     pub domain: Option<String>,
     #[serde(default)]
     pub effort: Option<String>,
@@ -197,11 +199,13 @@ pub fn apply_prompt_tail_effort(
         root.insert("temperature".into(), json!(tier.temperature));
     }
 
-    // Set SGLang `chat_template_kwargs.enable_thinking` cleanly without touching system prompt!
+    // Set SGLang `chat_template_kwargs.{reasoning_effort, enable_thinking}` cleanly without
+    // touching the immutable system prefix!
     let ctk = root
         .entry("chat_template_kwargs".to_string())
         .or_insert_with(|| json!({}));
     if let Some(ctk_obj) = ctk.as_object_mut() {
+        ctk_obj.insert("reasoning_effort".into(), json!(effort.as_str()));
         ctk_obj.insert("enable_thinking".into(), json!(tier.enable_thinking));
     }
 
@@ -217,7 +221,7 @@ pub fn apply_prompt_tail_effort(
     }
 
     // Inject effort tag strictly at the TAIL of the final message (never mutating messages[0..n-1]!).
-    if cfg.enabled {
+    if cfg.enabled && !cfg.tail_template.is_empty() {
         let tag = cfg.tail_template.replace("{effort}", effort.as_str());
         if let Some(msgs) = root.get_mut("messages").and_then(Value::as_array_mut) {
             if let Some(last) = msgs.last_mut()
