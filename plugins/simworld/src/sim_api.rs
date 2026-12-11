@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -33,6 +33,8 @@ use crate::sim_api_telescope::{
 use crate::util::SplitMix64;
 
 pub const SIM_API_BUNDLE_SCHEMA_V1: &str = "alex.simworld.simulated_api_bundle.v1";
+pub const MAX_LLM_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB upstream cap
+const MAX_STORED_STATE_DELTAS: usize = 256;
 
 /// Mode controlling how `[simulated_apis]` integrates with `SimWorldEngine::handle_step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -180,11 +182,24 @@ impl SimulatedApiBundle {
     ) -> Result<(Self, String)> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading simulated-API bundle {}", path.display()))?;
-        let bundle: Self = if path
+        let is_toml = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-        {
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        // Scan raw parsed document BEFORE struct deserialization so unknown fields or keys
+        // carrying real PII can never be silently dropped past the clean-room guard!
+        if require_zero_pii {
+            let raw_val: Value = if is_toml {
+                let tv: toml::Value = toml::from_str(&raw)
+                    .with_context(|| format!("parsing TOML simulated-API bundle {}", path.display()))?;
+                serde_json::to_value(tv)?
+            } else {
+                serde_json::from_str(&raw)
+                    .with_context(|| format!("parsing JSON simulated-API bundle {}", path.display()))?
+            };
+            assert_zero_pii_bundle(&raw_val)?;
+        }
+        let bundle: Self = if is_toml {
             toml::from_str(&raw)
                 .with_context(|| format!("parsing TOML simulated-API bundle {}", path.display()))?
         } else {
@@ -563,6 +578,9 @@ pub struct TruthRecord {
     pub state_delta: Value,
     pub fallback_override: Option<Value>,
     pub is_error: bool,
+    /// True when the deterministic core rejected the request itself (unissued ID 404,
+    /// field mismatch 422, illegal state transition 409) before reaching endpoint rendering.
+    pub is_core_rejection: bool,
     pub state_consistent: bool,
 }
 
@@ -572,6 +590,7 @@ pub struct EpisodeApiState {
     pub session_id: String,
     pub scenario_id: String,
     pub seed: u64,
+    pub generation: u64,
     pub call_seq: u64,
     #[serde(skip)]
     prng: SplitMix64,
@@ -580,8 +599,25 @@ pub struct EpisodeApiState {
     pub state_deltas: Vec<Value>,
 }
 
+/// Complete checkpoint snapshot of a session's API state AND one-shot fault queue so
+/// `world.checkpoint` / `world.restore` reproduces identical outcomes on counterfactual branches.
+#[derive(Debug, Clone)]
+pub struct SessionApiCheckpoint {
+    pub state: EpisodeApiState,
+    pub fault_queue: VecDeque<ArmedFault>,
+}
+
 impl EpisodeApiState {
     pub fn new(session_id: String, scenario_id: String, seed: u64) -> Self {
+        Self::with_generation(session_id, scenario_id, seed, 1)
+    }
+
+    pub fn with_generation(
+        session_id: String,
+        scenario_id: String,
+        seed: u64,
+        generation: u64,
+    ) -> Self {
         let mut h = Sha256::new();
         h.update(b"alex.simworld.episode_api_state.v1\0");
         h.update(scenario_id.as_bytes());
@@ -593,12 +629,24 @@ impl EpisodeApiState {
             session_id,
             scenario_id,
             seed,
+            generation,
             call_seq: 0,
             prng: SplitMix64::new(prng_seed),
             entities: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
             state_deltas: Vec::new(),
         }
+    }
+
+    /// Hash only the authoritative entity map + call sequence (O(entities), never quadratic in deltas).
+    fn canonical_state_sha256(&self) -> String {
+        let summary = json!({
+            "scenario_id": self.scenario_id,
+            "seed": self.seed,
+            "call_seq": self.call_seq,
+            "entities": self.entities,
+        });
+        sha256_prefixed(&serde_json::to_vec(&canonicalize_json(&summary)).unwrap_or_default())
     }
 }
 
@@ -682,6 +730,8 @@ pub struct SimulatedApiOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ReplayKey {
+    bundle_sha256: String,
+    state_sha256: String,
     scenario_id: String,
     seed: u64,
     call_seq: u64,
@@ -716,6 +766,7 @@ pub struct SimulatedApiRuntime {
     http: reqwest::Client,
     api_key: Option<String>,
     sessions: Mutex<BTreeMap<String, EpisodeApiState>>,
+    session_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     fault_queue: Mutex<VecDeque<ArmedFault>>,
     replay_cache: BTreeMap<ReplayKey, (u16, Value)>,
     trace_log: Option<Mutex<PathBuf>>,
@@ -810,6 +861,7 @@ impl SimulatedApiRuntime {
             http,
             api_key,
             sessions: Mutex::new(BTreeMap::new()),
+            session_locks: Mutex::new(BTreeMap::new()),
             fault_queue: Mutex::new(fault_queue),
             replay_cache,
             trace_log,
@@ -859,10 +911,27 @@ impl SimulatedApiRuntime {
 
     pub fn reset_session(&self, session_id: &str, scenario_id: &str, seed: u64) {
         let mut map = self.sessions.lock().unwrap();
+        let next_gen = map
+            .get(session_id)
+            .map(|s| s.generation.saturating_add(1))
+            .unwrap_or(1);
         map.insert(
             session_id.to_string(),
-            EpisodeApiState::new(session_id.to_string(), scenario_id.to_string(), seed),
+            EpisodeApiState::with_generation(
+                session_id.to_string(),
+                scenario_id.to_string(),
+                seed,
+                next_gen,
+            ),
         );
+    }
+
+    pub fn session_scenario_id(&self, session_id: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|s| s.scenario_id.clone())
     }
 
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
@@ -871,17 +940,29 @@ impl SimulatedApiRuntime {
             .and_then(|s| serde_json::to_value(s).ok())
     }
 
-    /// Capture an immutable deep clone of `EpisodeApiState` for `world.checkpoint`.
-    pub fn snapshot_session(&self, session_id: &str) -> Option<EpisodeApiState> {
-        self.sessions.lock().unwrap().get(session_id).cloned()
+    /// Capture an immutable deep clone of `EpisodeApiState` AND `fault_queue` for `world.checkpoint`.
+    pub fn snapshot_session(&self, session_id: &str) -> Option<SessionApiCheckpoint> {
+        let state = self.sessions.lock().unwrap().get(session_id).cloned()?;
+        let fault_queue = self.fault_queue.lock().unwrap().clone();
+        Some(SessionApiCheckpoint { state, fault_queue })
     }
 
-    /// Restore a previously checkpointed `EpisodeApiState` for `world.restore`.
-    pub fn restore_session(&self, session_id: &str, state: EpisodeApiState) {
+    /// Restore a previously checkpointed `EpisodeApiState` AND `fault_queue` for `world.restore`.
+    pub fn restore_session(&self, session_id: &str, cp: SessionApiCheckpoint) {
         self.sessions
             .lock()
             .unwrap()
-            .insert(session_id.to_string(), state);
+            .insert(session_id.to_string(), cp.state);
+        *self.fault_queue.lock().unwrap() = cp.fault_queue;
+    }
+
+    fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.session_locks.lock().unwrap();
+        Arc::clone(
+            locks
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     pub fn arm_fault(&self, fault: ArmedFault) {
@@ -916,18 +997,39 @@ impl SimulatedApiRuntime {
         let canon_req = canonicalize_json(request_payload);
         let request_sha256 = sha256_prefixed(&serde_json::to_vec(&canon_req)?);
 
+        // Serialize concurrent calls within the SAME session_id so duplicate idempotency keys
+        // can never race past the cache check and create two entities!
+        let sess_lock = self.session_mutex(session_id);
+        let _sess_guard = sess_lock.lock().await;
+
         // 1. Acquire per-episode deterministic state, advance call_seq, check idempotency FIRST
         //    (idempotent replays must NOT pop faults or mutate state!), check controlled faults,
         //    and run deterministic state transitions ONLY when the call is not short-circuited!
-        let (call_seq, idem_hit, armed_fault, truth, state_slice, state_sha256, idem_key_opt) = {
+        let (
+            call_seq,
+            session_gen,
+            effective_scenario_id,
+            idem_hit,
+            armed_fault,
+            truth,
+            state_slice,
+            state_sha256,
+            idem_key_opt,
+        ) = {
             let mut sessions = self.sessions.lock().unwrap();
             let sess = sessions
                 .entry(session_id.to_string())
                 .or_insert_with(|| {
                     EpisodeApiState::new(session_id.to_string(), scenario_id.to_string(), seed)
                 });
+            let eff_scenario = if scenario_id == "default" && sess.scenario_id != "default" {
+                sess.scenario_id.clone()
+            } else {
+                scenario_id.to_string()
+            };
             sess.call_seq += 1;
             let seq = sess.call_seq;
+            let sess_gen = sess.generation;
 
             let idem_key = header_idempotency_key
                 .map(str::trim)
@@ -970,6 +1072,7 @@ impl SimulatedApiRuntime {
                     state_delta: json!({"idempotent_replay": true}),
                     fallback_override: None,
                     is_error: false,
+                    is_core_rejection: false,
                     state_consistent: true,
                 }
             } else if short_circuit_fault {
@@ -980,6 +1083,7 @@ impl SimulatedApiRuntime {
                     state_delta: json!({"fault_short_circuit": true}),
                     fallback_override: None,
                     is_error: true,
+                    is_core_rejection: true,
                     state_consistent: true,
                 }
             } else {
@@ -991,15 +1095,21 @@ impl SimulatedApiRuntime {
                 "entity_counts": sess.entities.iter().map(|(k, v)| (k.clone(), v.len())).collect::<BTreeMap<_, _>>(),
                 "state_delta": truth.state_delta.clone(),
             });
-            let state_sha = sha256_prefixed(
-                &serde_json::to_vec(&canonicalize_json(
-                    &serde_json::to_value(&*sess).unwrap_or(Value::Null),
-                ))
-                .unwrap_or_default(),
-            );
+            let state_sha = sess.canonical_state_sha256();
 
-            (seq, idem_hit, fault, truth, state_slice, state_sha, idem_key)
+            (
+                seq,
+                sess_gen,
+                eff_scenario,
+                idem_hit,
+                fault,
+                truth,
+                state_slice,
+                state_sha,
+                idem_key,
+            )
         };
+        let scenario_id = effective_scenario_id.as_str();
 
         // 2. Idempotency replay short-circuit (zero duplicate mutation, zero fault pop, zero LLM call).
         if let Some((status, cached_val)) = idem_hit {
@@ -1207,8 +1317,10 @@ impl SimulatedApiRuntime {
             }
         }
 
-        // 4. Check bit-exact `--replay-api-cache` before invoking Tier-2 LLM.
+        // 4. Check bit-exact `--replay-api-cache` (keyed by bundle_sha256 + state_sha256 + call identity).
         let rkey = ReplayKey {
+            bundle_sha256: self.bundle_sha256.clone(),
+            state_sha256: state_sha256.clone(),
             scenario_id: scenario_id.to_string(),
             seed,
             call_seq,
@@ -1270,12 +1382,27 @@ impl SimulatedApiRuntime {
                 cached_response: Some(val.clone()),
             };
             self.record_receipt(&receipt);
-            self.store_idempotency(session_id, &ep.id, idem_key_opt.as_deref(), *status, &val);
+            let is_cached_err = *status >= 400 || truth.is_error;
+            if !is_cached_err {
+                self.store_idempotency(
+                    session_id,
+                    session_gen,
+                    &ep.id,
+                    idem_key_opt.as_deref(),
+                    *status,
+                    &val,
+                );
+            }
+            let mutations = if is_cached_err {
+                BTreeMap::new()
+            } else {
+                ep.state_rules.set_world_state.clone()
+            };
             return Ok(SimulatedApiOutcome {
                 http_status: *status,
                 wire_body: WireBody::Json(val.clone()),
                 json_payload: val,
-                world_state_mutations: ep.state_rules.set_world_state.clone(),
+                world_state_mutations: mutations,
                 receipt,
             });
         }
@@ -1294,7 +1421,8 @@ impl SimulatedApiRuntime {
             .unwrap_or_else(|| ep.fallback_response.clone());
         overlay_fact_fields(&mut base_fallback, &truth.fact_fields);
 
-        let use_llm_shell = ep.tier == EndpointTier::HybridLlm
+        let use_llm_shell = !truth.is_core_rejection
+            && ep.tier == EndpointTier::HybridLlm
             && self.config.telescope_mode != TelescopeMode::D0
             && self.config.router_base_url.as_deref().is_some_and(|s| !s.trim().is_empty());
 
@@ -1319,7 +1447,30 @@ impl SimulatedApiRuntime {
             telescope_top_similarity,
             verbatim_copy_rate,
             resolved_effort,
-        ) = if ep.tier == EndpointTier::DeterministicTable {
+        ) = if truth.is_core_rejection {
+            (
+                base_fallback.clone(),
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                true,
+                true,
+                true,
+                false,
+                0,
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                0.0,
+                "off".to_string(),
+            )
+        } else if ep.tier == EndpointTier::DeterministicTable {
             let det = evaluate_tier1_table(ep, request_payload, &base_fallback, &truth.fact_fields);
             let check = validate_candidate_payload(
                 &det,
@@ -1550,12 +1701,17 @@ impl SimulatedApiRuntime {
             overlay_fact_fields(&mut final_payload, &BTreeMap::from([(lp.clone(), json!([]))]));
         }
 
-        let post_check = validate_candidate_payload(
-            &final_payload,
-            active_schema,
-            &truth.fact_fields,
-            None,
-        );
+        let post_check = if truth.is_core_rejection {
+            crate::sim_api_schema::ValidationOutcome {
+                schema_valid: true,
+                pinned_truth_ok: true,
+                distribution_ok: true,
+                errors: Vec::new(),
+            }
+        } else {
+            validate_candidate_payload(&final_payload, active_schema, &truth.fact_fields, None)
+        };
+        let post_valid = post_check.schema_valid && post_check.pinned_truth_ok;
         let resp_sha = sha256_prefixed(&serde_json::to_vec(&canonicalize_json(&final_payload))?);
 
         let receipt = SimApiCallReceipt {
@@ -1592,7 +1748,7 @@ impl SimulatedApiRuntime {
             router_config_sha256,
             latency_ms: started.elapsed().as_millis() as u64,
             raw_schema_valid,
-            post_schema_valid: post_check.schema_valid && post_check.pinned_truth_ok,
+            post_schema_valid: post_valid,
             pinned_truth_ok,
             shell_violation,
             distribution_ok,
@@ -1611,14 +1767,30 @@ impl SimulatedApiRuntime {
             post_overlay_body_sha256: resp_sha.clone(),
             state_sha256,
             response_sha256: resp_sha,
-            validation_errors,
-            cached_response: Some(final_payload.clone()),
+            validation_errors: if post_valid {
+                validation_errors
+            } else {
+                let mut errs = validation_errors;
+                errs.extend(post_check.errors.clone());
+                errs
+            },
+            cached_response: post_valid.then(|| final_payload.clone()),
         };
 
         self.record_receipt(&receipt);
+        // Fail closed if even the final post-overlay / D0 fallback payload violates the schema
+        // (unless a deliberate `EmptyList` fault was injected on this call)!
+        if !post_valid && post_empty_list_path.is_none() {
+            bail!(
+                "simulated-API endpoint `{}` final payload failed fail-closed schema validation: {}",
+                ep.id,
+                post_check.errors.join("; ")
+            );
+        }
         if !truth.is_error {
             self.store_idempotency(
                 session_id,
+                session_gen,
                 &ep.id,
                 idem_key_opt.as_deref(),
                 truth.http_status,
@@ -1777,7 +1949,7 @@ impl SimulatedApiRuntime {
             req_builder = req_builder.bearer_auth(key);
         }
 
-        let resp = req_builder
+        let mut resp = req_builder
             .send()
             .await
             .with_context(|| format!("POST {url} for simulated endpoint `{}`", ep.id))?;
@@ -1787,7 +1959,24 @@ impl SimulatedApiRuntime {
             .get("x-alex-router-config-sha256")
             .and_then(|h| h.to_str().ok())
             .map(str::to_string);
-        let resp_bytes = resp.bytes().await.context("reading LLM shell response body")?;
+        if let Some(cl) = resp.content_length()
+            && (cl as usize) > MAX_LLM_RESPONSE_BYTES
+        {
+            bail!(
+                "LLM shell response Content-Length {cl} exceeds {MAX_LLM_RESPONSE_BYTES} byte cap"
+            );
+        }
+        let mut resp_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("reading LLM shell response chunk")?
+        {
+            if resp_bytes.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BYTES {
+                bail!("LLM shell response body exceeded {MAX_LLM_RESPONSE_BYTES} byte cap");
+            }
+            resp_bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             bail!(
                 "LLM shell HTTP {}: {}",
@@ -1949,6 +2138,7 @@ impl SimulatedApiRuntime {
     fn store_idempotency(
         &self,
         session_id: &str,
+        expected_generation: u64,
         endpoint_id: &str,
         idem_key: Option<&str>,
         status: u16,
@@ -1958,7 +2148,9 @@ impl SimulatedApiRuntime {
             return;
         };
         let mut sessions = self.sessions.lock().unwrap();
-        if let Some(sess) = sessions.get_mut(session_id) {
+        if let Some(sess) = sessions.get_mut(session_id)
+            && sess.generation == expected_generation
+        {
             sess.idempotency_cache
                 .insert(format!("{endpoint_id}:{k}"), (status, payload.clone()));
         }
@@ -2051,6 +2243,7 @@ fn evaluate_deterministic_state_core(
                 state_delta: json!({"rejected": "missing_entity_id"}),
                 fallback_override: Some(body),
                 is_error: true,
+                is_core_rejection: true,
                 state_consistent: true,
             };
         };
@@ -2075,6 +2268,7 @@ fn evaluate_deterministic_state_core(
                 state_delta: json!({"rejected_unissued_id": id_str}),
                 fallback_override: Some(body),
                 is_error: true,
+                is_core_rejection: true,
                 state_consistent: true,
             };
         };
@@ -2097,33 +2291,54 @@ fn evaluate_deterministic_state_core(
                     state_delta: json!({"rejected_illegal_transition": cur_status}),
                     fallback_override: Some(body),
                     is_error: true,
+                    is_core_rejection: true,
                     state_consistent: true,
                 };
             }
         }
         for (req_field, ent_field) in &req_ent.match_fields {
-            if let Some(req_val) = get_by_path(req, req_field) {
-                let ent_val = entity.get(ent_field).unwrap_or(&Value::Null);
-                if req_val != ent_val {
-                    let body = json!({
-                        "error": "state_field_mismatch",
-                        "field": req_field,
-                        "expected": ent_val,
-                        "received": req_val,
-                    });
-                    return TruthRecord {
-                        http_status: 422,
-                        error_class: "state_field_mismatch".into(),
-                        fact_fields: BTreeMap::from([
-                            ("/error".into(), json!("state_field_mismatch")),
-                            ("/field".into(), json!(req_field)),
-                        ]),
-                        state_delta: json!({"rejected_field_mismatch": req_field}),
-                        fallback_override: Some(body),
-                        is_error: true,
-                        state_consistent: true,
-                    };
-                }
+            let ent_val = entity.get(ent_field).unwrap_or(&Value::Null);
+            let Some(req_val) = get_by_path(req, req_field) else {
+                let body = json!({
+                    "error": "state_field_mismatch",
+                    "field": req_field,
+                    "expected": ent_val,
+                    "received": Value::Null,
+                });
+                return TruthRecord {
+                    http_status: 422,
+                    error_class: "state_field_mismatch".into(),
+                    fact_fields: BTreeMap::from([
+                        ("/error".into(), json!("state_field_mismatch")),
+                        ("/field".into(), json!(req_field)),
+                    ]),
+                    state_delta: json!({"rejected_missing_match_field": req_field}),
+                    fallback_override: Some(body),
+                    is_error: true,
+                    is_core_rejection: true,
+                    state_consistent: true,
+                };
+            };
+            if req_val != ent_val {
+                let body = json!({
+                    "error": "state_field_mismatch",
+                    "field": req_field,
+                    "expected": ent_val,
+                    "received": req_val,
+                });
+                return TruthRecord {
+                    http_status: 422,
+                    error_class: "state_field_mismatch".into(),
+                    fact_fields: BTreeMap::from([
+                        ("/error".into(), json!("state_field_mismatch")),
+                        ("/field".into(), json!(req_field)),
+                    ]),
+                    state_delta: json!({"rejected_field_mismatch": req_field}),
+                    fallback_override: Some(body),
+                    is_error: true,
+                    is_core_rejection: true,
+                    state_consistent: true,
+                };
             }
         }
         for (resp_ptr, ent_field) in &req_ent.pin_entity_fields {
@@ -2180,6 +2395,7 @@ fn evaluate_deterministic_state_core(
                     }),
                     fallback_override: Some(conf.fallback_body.clone()),
                     is_error: true,
+                    is_core_rejection: false,
                     state_consistent: true,
                 };
             }
@@ -2269,7 +2485,13 @@ fn evaluate_deterministic_state_core(
     }
 
     let delta = json!({"ops": delta_ops});
-    sess.state_deltas.push(delta.clone());
+    if !delta_ops.is_empty() {
+        if sess.state_deltas.len() >= MAX_STORED_STATE_DELTAS {
+            let overflow = sess.state_deltas.len() + 1 - MAX_STORED_STATE_DELTAS;
+            sess.state_deltas.drain(..overflow);
+        }
+        sess.state_deltas.push(delta.clone());
+    }
 
     TruthRecord {
         http_status: 200,
@@ -2278,6 +2500,7 @@ fn evaluate_deterministic_state_core(
         state_delta: delta,
         fallback_override: None,
         is_error: false,
+        is_core_rejection: false,
         state_consistent: true,
     }
 }
@@ -2365,20 +2588,12 @@ fn resolve_effort_for_endpoint(
 
 fn parse_strict_json_object(raw: &str) -> Result<Value> {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-        && (v.is_object() || v.is_array())
-    {
+    let v: Value = serde_json::from_str(trimmed)
+        .context("LLM shell output was not strict raw JSON")?;
+    if v.is_object() || v.is_array() {
         return Ok(v);
     }
-    // Strip markdown fence if an upstream model wrapped JSON despite grammar mode.
-    if let Some(start) = trimmed.find('{')
-        && let Some(end) = trimmed.rfind('}')
-        && end > start
-        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
-    {
-        return Ok(v);
-    }
-    bail!("LLM shell output was not valid JSON")
+    bail!("LLM shell JSON root must be an object or array")
 }
 
 fn match_path_template(template: &str, actual: &str) -> Option<BTreeMap<String, String>> {
@@ -2479,6 +2694,8 @@ fn load_replay_cache(path: &Path) -> Result<BTreeMap<ReplayKey, (u16, Value)>> {
         if let Some(resp) = rec.cached_response {
             out.insert(
                 ReplayKey {
+                    bundle_sha256: rec.bundle_sha256,
+                    state_sha256: rec.state_sha256,
                     scenario_id: rec.scenario_id,
                     seed: rec.seed,
                     call_seq: rec.call_seq,
@@ -2689,6 +2906,59 @@ mod tests {
         );
         assert_eq!(t_mismatch.http_status, 422);
         assert_eq!(t_mismatch.error_class, "state_field_mismatch");
+
+        // Omitted required match_field (`owner_id`) MUST ALSO fail closed with 422!
+        let t_missing_match = evaluate_deterministic_state_core(
+            &ep_update,
+            &json!({"quote_id": qid, "region": "SP"}),
+            &mut sess,
+        );
+        assert_eq!(t_missing_match.http_status, 422);
+        assert_eq!(t_missing_match.error_class, "state_field_mismatch");
+
+        // `unevaluatedProperties: false`, array-index `items` const inlining, exact float equality,
+        // strict raw JSON parsing (no prose extraction), PII key scan, and TOML `telescope_sk256deep`:
+        let uneval_schema = json!({
+            "type": "object",
+            "properties": { "a": { "type": "number" } },
+            "unevaluatedProperties": false
+        });
+        let u_bad = validate_candidate_payload(
+            &json!({"a": 1.0, "extra": 2}),
+            &uneval_schema,
+            &BTreeMap::new(),
+            None,
+        );
+        assert!(!u_bad.schema_valid, "unevaluatedProperties:false must reject extra keys");
+
+        let exact_float_bad = validate_candidate_payload(
+            &json!({"a": 10.0000000001}),
+            &uneval_schema,
+            &BTreeMap::from([("/a".into(), json!(10.0))]),
+            None,
+        );
+        assert!(!exact_float_bad.pinned_truth_ok, "float mismatch within 1e-9 must still fail pinned truth");
+
+        let arr_schema = json!({
+            "type": "object",
+            "properties": {
+                "plans": { "type": "array", "items": { "type": "object", "properties": { "price": { "type": "integer" } } } }
+            }
+        });
+        let inl_arr = inline_truth_into_schema(
+            &arr_schema,
+            &BTreeMap::from([("/plans/0/price".into(), json!(19900))]),
+        );
+        assert_eq!(
+            inl_arr["properties"]["plans"]["prefixItems"][0]["properties"]["price"],
+            json!({"const": 19900})
+        );
+        assert_eq!(inl_arr["properties"]["plans"]["minItems"], json!(1));
+
+        assert!(parse_strict_json_object("Here is your JSON: {\"ok\": true}").is_err());
+        assert!(assert_zero_pii_bundle(&json!({"alice@gmail.com": "value"})).is_err());
+        let parsed_toml: SimulatedApiConfig = toml::from_str("telescope_mode = \"telescope_sk256deep\"\n").unwrap();
+        assert_eq!(parsed_toml.telescope_mode, TelescopeMode::TelescopeSk256Deep);
 
         // Valid finalize -> 200 finalized
         let t_fin = evaluate_deterministic_state_core(

@@ -33,7 +33,12 @@ pub enum TelescopeMode {
     #[serde(alias = "static_window", alias = "t1")]
     T1Static,
     /// Dynamic StemKey-256-Deep latent-key retriever (`T2`).
-    #[serde(alias = "stemkey256", alias = "t2")]
+    #[serde(
+        rename = "telescope_sk256deep",
+        alias = "telescope_sk256_deep",
+        alias = "stemkey256",
+        alias = "t2"
+    )]
     TelescopeSk256Deep,
 }
 

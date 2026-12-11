@@ -301,11 +301,16 @@ async fn handle_connection(
         .get("x-sim-session-id")
         .map(String::as_str)
         .unwrap_or("default");
-    let scenario_id = req
+    let header_scenario_id = req
         .headers
         .get("x-sim-scenario-id")
         .map(String::as_str)
-        .unwrap_or("default");
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scenario_id_owned = header_scenario_id
+        .map(str::to_string)
+        .or_else(|| runtime.session_scenario_id(session_id))
+        .unwrap_or_else(|| "default".to_string());
     let scenario_family = req.headers.get("x-sim-scenario-family").map(String::as_str);
     let seed = req
         .headers
@@ -318,7 +323,7 @@ async fn handle_connection(
         .invoke_endpoint(
             &ep.id,
             session_id,
-            scenario_id,
+            &scenario_id_owned,
             scenario_family,
             seed,
             &Value::Object(merged),
@@ -425,12 +430,23 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
         .next()
         .ok_or_else(|| HttpReadError::BadRequest("missing HTTP path".into()))?
         .to_string();
-    if parts.next().is_none() {
-        return Err(HttpReadError::BadRequest("missing HTTP version".into()));
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpReadError::BadRequest("missing HTTP version".into()))?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpReadError::BadRequest(format!(
+            "unsupported HTTP version `{version}`"
+        )));
+    }
+    if parts.next().is_some() {
+        return Err(HttpReadError::BadRequest(
+            "unexpected trailing tokens in request line".into(),
+        ));
     }
 
     let mut headers = HashMap::new();
     let mut parsed_cl: Option<usize> = None;
+    let mut host_count: usize = 0;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -445,6 +461,14 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
                 "Transfer-Encoding is not supported".into(),
             ));
         }
+        if key == "host" {
+            host_count += 1;
+            if val.is_empty() || host_count > 1 {
+                return Err(HttpReadError::BadRequest(
+                    "invalid or duplicate Host header".into(),
+                ));
+            }
+        }
         if key == "content-length" {
             let cl = val
                 .parse::<usize>()
@@ -457,6 +481,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
             parsed_cl = Some(cl);
         }
         headers.insert(key, val);
+    }
+    if version == "HTTP/1.1" && host_count != 1 {
+        return Err(HttpReadError::BadRequest(
+            "HTTP/1.1 request requires exactly one Host header".into(),
+        ));
     }
 
     let content_len = parsed_cl.unwrap_or(0);

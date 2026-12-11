@@ -421,10 +421,13 @@ async fn serve_api_full_lifecycle_faults_shell_violation_and_replay_cache_e2e() 
     let http = reqwest::Client::new();
     wait_for_healthz(&http, &base).await;
 
-    // HTTP framing security check: Transfer-Encoding: chunked and duplicate Content-Length -> 400.
+    // HTTP framing security check: Transfer-Encoding, duplicate Content-Length, missing/dup Host, bad version -> 400.
     for raw_req in [
         "POST /v1/quotes HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         "POST /v1/quotes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+        "GET /healthz HTTP/1.1\r\n\r\n",
+        "GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        "GET /healthz HTTP/9.9\r\nHost: localhost\r\n\r\n",
     ] {
         let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).await.unwrap();
         s.write_all(raw_req.as_bytes()).await.unwrap();

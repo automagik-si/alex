@@ -22,7 +22,7 @@ use crate::config::{
 use crate::oracles::{
     evaluate_step_oracles_with_options, evaluate_trajectory_oracles_with_options,
 };
-use crate::sim_api::{EpisodeApiState, SimulatedApiMode, SimulatedApiRuntime};
+use crate::sim_api::{SessionApiCheckpoint, SimulatedApiMode, SimulatedApiRuntime};
 use crate::util::{SplitMix64, stable_str_seed};
 
 /// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
@@ -39,7 +39,7 @@ struct WorldCheckpoint {
     prng: SplitMix64,
     done: bool,
     outcome: Option<RolloutOutcome>,
-    api_state: Option<EpisodeApiState>,
+    api_state: Option<SessionApiCheckpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +64,7 @@ struct WorldSession {
 }
 
 impl WorldSession {
-    fn snapshot(&self, api_state: Option<EpisodeApiState>) -> WorldCheckpoint {
+    fn snapshot(&self, api_state: Option<SessionApiCheckpoint>) -> WorldCheckpoint {
         WorldCheckpoint {
             turn: self.turn,
             scripted_cursor: self.scripted_cursor,

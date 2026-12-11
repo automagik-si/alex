@@ -84,8 +84,23 @@ fn inline_const_at_segments(schema: &mut Value, segs: &[String], val: &Value) {
     let head = &segs[0];
     let tail = &segs[1..];
 
-    // Numeric segment targets array item schema if `prefixItems` or `items` is present.
+    // Numeric segment targets array item schema via `prefixItems` (synthesizing from `items`
+    // when an array schema only declares homogeneous `items`, and bumping `minItems` to `idx+1`).
     if let Ok(idx) = head.parse::<usize>() {
+        let item_tmpl = obj
+            .get("items")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}, "required": []}));
+        if !obj.contains_key("prefixItems") {
+            obj.insert(
+                "prefixItems".into(),
+                Value::Array(vec![item_tmpl; idx + 1]),
+            );
+        } else if let Some(prefix) = obj.get_mut("prefixItems").and_then(Value::as_array_mut) {
+            while prefix.len() <= idx {
+                prefix.push(item_tmpl.clone());
+            }
+        }
         if let Some(prefix) = obj.get_mut("prefixItems").and_then(Value::as_array_mut)
             && idx < prefix.len()
         {
@@ -94,6 +109,11 @@ fn inline_const_at_segments(schema: &mut Value, segs: &[String], val: &Value) {
             } else {
                 inline_const_at_segments(&mut prefix[idx], tail, val);
             }
+        }
+        let min_needed = (idx + 1) as u64;
+        let cur_min = obj.get("minItems").and_then(Value::as_u64).unwrap_or(0);
+        if cur_min < min_needed {
+            obj.insert("minItems".into(), json!(min_needed));
         }
         return;
     }
@@ -263,7 +283,7 @@ fn json_values_strict_eq(a: &Value, b: &Value) -> bool {
             } else if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
                 ua == ub
             } else if let (Some(fa), Some(fb)) = (na.as_f64(), nb.as_f64()) {
-                (fa - fb).abs() <= 1e-9
+                fa.to_bits() == fb.to_bits() || (fa == fb && fa.is_finite() && fb.is_finite())
             } else {
                 na == nb
             }
@@ -490,6 +510,11 @@ fn validate_schema_node(
             }
             let props = obj.get("properties").and_then(Value::as_object);
             let addl = obj.get("additionalProperties");
+            let uneval = obj.get("unevaluatedProperties");
+            let mut evaluated_keys: BTreeSet<String> = BTreeSet::new();
+            if uneval.is_some() {
+                collect_evaluated_object_keys(schema, root, val, &mut evaluated_keys, 0);
+            }
             for (k, v) in map {
                 let child_path = format!("{path}.{k}");
                 if let Some(sub) = props.and_then(|p| p.get(k)) {
@@ -504,10 +529,63 @@ fn validate_schema_node(
                             validate_schema_node(v, addl_schema, root, &child_path, errs, depth + 1);
                         }
                     }
+                } else if let Some(uneval_schema) = uneval
+                    && !evaluated_keys.contains(k)
+                {
+                    match uneval_schema {
+                        Value::Bool(false) => {
+                            errs.push(format!("{child_path}: unevaluated property not allowed"));
+                        }
+                        Value::Bool(true) => {}
+                        _ => {
+                            validate_schema_node(v, uneval_schema, root, &child_path, errs, depth + 1);
+                        }
+                    }
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn collect_evaluated_object_keys(
+    schema: &Value,
+    root: &Value,
+    val: &Value,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str)
+        && let Some(target) = resolve_local_ref(root, ref_str)
+    {
+        collect_evaluated_object_keys(target, root, val, out, depth + 1);
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for k in props.keys() {
+            out.insert(k.clone());
+        }
+    }
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            collect_evaluated_object_keys(sub, root, val, out, depth + 1);
+        }
+    }
+    for comb in ["anyOf", "oneOf"] {
+        if let Some(branches) = obj.get(comb).and_then(Value::as_array) {
+            for sub in branches {
+                let mut sub_errs = Vec::new();
+                validate_schema_node(val, sub, root, "$", &mut sub_errs, depth + 1);
+                if sub_errs.is_empty() {
+                    collect_evaluated_object_keys(sub, root, val, out, depth + 1);
+                }
+            }
+        }
     }
 }
 
@@ -644,27 +722,31 @@ pub fn scan_value_for_pii(val: &Value) -> Vec<String> {
     hits
 }
 
+fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
+    for cap in RE_RAW_EMAIL.captures_iter(s) {
+        let domain = cap[1].to_ascii_lowercase();
+        let is_synthetic = domain.ends_with(".invalid")
+            || domain.ends_with(".example")
+            || domain.ends_with(".test")
+            || domain == "example.com"
+            || domain == "example.org"
+            || domain == "example.net";
+        if !is_synthetic {
+            hits.push(format!("{path}: non-synthetic email domain `{domain}`"));
+        }
+    }
+    for m in RE_FORMATTED_TAX_ID.find_iter(s) {
+        let tok = m.as_str();
+        if !tok.starts_with("000.") && !tok.starts_with("111.222.333") {
+            hits.push(format!("{path}: formatted 11-digit tax ID detected"));
+        }
+    }
+}
+
 fn scan_value_recursive(val: &Value, path: &str, hits: &mut Vec<String>) {
     match val {
         Value::String(s) => {
-            for cap in RE_RAW_EMAIL.captures_iter(s) {
-                let domain = cap[1].to_ascii_lowercase();
-                let is_synthetic = domain.ends_with(".invalid")
-                    || domain.ends_with(".example")
-                    || domain.ends_with(".test")
-                    || domain == "example.com"
-                    || domain == "example.org"
-                    || domain == "example.net";
-                if !is_synthetic {
-                    hits.push(format!("{path}: non-synthetic email domain `{domain}`"));
-                }
-            }
-            for m in RE_FORMATTED_TAX_ID.find_iter(s) {
-                let tok = m.as_str();
-                if !tok.starts_with("000.") && !tok.starts_with("111.222.333") {
-                    hits.push(format!("{path}: formatted 11-digit tax ID detected"));
-                }
-            }
+            scan_string_for_pii(s, path, hits);
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
@@ -673,6 +755,8 @@ fn scan_value_recursive(val: &Value, path: &str, hits: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
+                let key_path = format!("{path}.<key:{k}>");
+                scan_string_for_pii(k, &key_path, hits);
                 scan_value_recursive(v, &format!("{path}.{k}"), hits);
             }
         }
