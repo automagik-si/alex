@@ -184,10 +184,20 @@ async fn handle_connection(
                     }
                 }
             };
-            let sid = payload
-                .get("session_id")
-                .and_then(Value::as_str)
-                .unwrap_or("default");
+            let sid = match payload.get("session_id") {
+                None | Some(Value::Null) => "default",
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+                _ => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": "invalid blank session_id"}),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
             let sc_id = payload
                 .get("scenario_id")
                 .and_then(Value::as_str)
@@ -218,7 +228,16 @@ async fn handle_connection(
                 }
             };
             let fid = fault.fault_id.clone();
-            runtime.arm_fault(fault);
+            if let Err(e) = runtime.arm_fault(fault) {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": format!("{e:#}")}),
+                )
+                .await?;
+                return Ok(());
+            }
             write_json_response(&mut stream, 200, &[], &json!({"ok": true, "fault_id": fid}))
                 .await?;
             return Ok(());
@@ -296,11 +315,23 @@ async fn handle_connection(
         merged.insert(k, Value::String(percent_decode(&v)));
     }
 
-    let session_id = req
-        .headers
-        .get("x-sim-session-id")
-        .map(String::as_str)
-        .unwrap_or("default");
+    let session_id = match req.headers.get("x-sim-session-id") {
+        None => "default",
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                write_json_response(
+                    &mut stream,
+                    400,
+                    &[],
+                    &json!({"error": "invalid blank X-Sim-Session-Id header"}),
+                )
+                .await?;
+                return Ok(());
+            }
+            trimmed
+        }
+    };
     // Pass raw header (or "default") into invoke_endpoint so session_id -> scenario_id
     // resolution happens atomically AFTER acquiring the per-session mutex!
     let scenario_id = req
@@ -453,7 +484,13 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
         let Some((k, v)) = line.split_once(':') else {
             return Err(HttpReadError::BadRequest("malformed header line".into()));
         };
-        let key = k.trim_matches(|c| c == ' ' || c == '\t').to_ascii_lowercase();
+        // RFC 9112 §5.1 / RFC 9110 §5.6.2: no whitespace before ':', strict tchar field-name.
+        if k.is_empty() || !k.bytes().all(is_http_tchar) {
+            return Err(HttpReadError::BadRequest(
+                "invalid HTTP header field-name".into(),
+            ));
+        }
+        let key = k.to_ascii_lowercase();
         let val = v.trim_matches(|c| c == ' ' || c == '\t').to_string();
         if key == "transfer-encoding" {
             return Err(HttpReadError::BadRequest(
@@ -605,4 +642,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// RFC 9110 §5.6.2 HTTP token character (`tchar`).
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }

@@ -873,7 +873,14 @@ impl SimulatedApiRuntime {
         let mut global_faults = VecDeque::new();
         let mut scoped_faults: BTreeMap<String, VecDeque<ArmedFault>> = BTreeMap::new();
         for f in config.fault_profile.one_shot.clone() {
-            if let Some(sid) = f.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(raw_sid) = f.session_id.as_deref() {
+                let sid = raw_sid.trim();
+                if sid.is_empty() {
+                    bail!(
+                        "simulated_apis one_shot fault `{}` has blank session_id; omit session_id for global scope",
+                        f.fault_id
+                    );
+                }
                 scoped_faults
                     .entry(sid.to_string())
                     .or_default()
@@ -947,15 +954,18 @@ impl SimulatedApiRuntime {
             .get(session_id)
             .map(|s| s.generation.saturating_add(1))
             .unwrap_or(1);
-        map.insert(
+        let mut state = EpisodeApiState::with_generation(
             session_id.to_string(),
-            EpisodeApiState::with_generation(
-                session_id.to_string(),
-                scenario_id.to_string(),
-                seed,
-                next_gen,
-            ),
+            scenario_id.to_string(),
+            seed,
+            next_gen,
         );
+        // Move any pre-armed faults for this session immediately so checkpoints taken right after
+        // reset capture them deterministically.
+        if let Some(mut pending) = self.pending_session_faults.lock().unwrap().remove(session_id) {
+            state.session_faults.append(&mut pending);
+        }
+        map.insert(session_id.to_string(), state);
     }
 
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
@@ -989,8 +999,15 @@ impl SimulatedApiRuntime {
         )
     }
 
-    pub fn arm_fault(&self, fault: ArmedFault) {
-        if let Some(sid) = fault.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    pub fn arm_fault(&self, fault: ArmedFault) -> Result<()> {
+        if let Some(raw_sid) = fault.session_id.as_deref() {
+            let sid = raw_sid.trim();
+            if sid.is_empty() {
+                bail!(
+                    "fault `{}` has blank session_id; omit session_id for global scope",
+                    fault.fault_id
+                );
+            }
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(sess) = sessions.get_mut(sid) {
                 sess.session_faults.push_back(fault);
@@ -1006,6 +1023,7 @@ impl SimulatedApiRuntime {
         } else {
             self.fault_queue.lock().unwrap().push_back(fault);
         }
+        Ok(())
     }
 
     pub fn metrics_snapshot(&self) -> SimApiMetrics {
@@ -1073,12 +1091,13 @@ impl SimulatedApiRuntime {
             {
                 sess.session_faults.append(&mut pending);
             }
-            // Lightweight rollback point: O(entities), never clones idempotency_cache or session_faults!
+            // Lightweight rollback point: preserves idempotency_cache & newly armed session_faults,
+            // while cloning bounded state_deltas (<=256 entries) so 256-cap eviction is reversible.
             let pre_rollback = (
                 sess.call_seq,
                 sess.prng,
                 sess.entities.clone(),
-                sess.state_deltas.len(),
+                sess.state_deltas.clone(),
             );
             let pre_sha = sess.canonical_state_sha256();
             sess.call_seq += 1;
@@ -1442,13 +1461,15 @@ impl SimulatedApiRuntime {
             self.record_receipt(&receipt);
             let is_cached_err = *status >= 400 || truth.is_error;
             if !is_cached_err {
+                // Store the validated pre-fault body so idempotent retries never replay the
+                // transient EmptyList fault and never create duplicate entities.
                 self.store_idempotency(
                     session_id,
                     session_gen,
                     &ep.id,
                     idem_key_opt.as_deref(),
                     *status,
-                    &val,
+                    cached_val,
                 );
             }
             let mutations = if is_cached_err {
@@ -1777,6 +1798,9 @@ impl SimulatedApiRuntime {
             )
         };
         let post_valid = post_check.all_ok();
+        // Retain the validated pre-fault payload for idempotency & replay cache before applying
+        // any outgoing-only EmptyList fault mutation.
+        let pre_fault_payload = final_payload.clone();
         if let Some(lp) = &post_empty_list_path {
             overlay_fact_fields(&mut final_payload, &BTreeMap::from([(lp.clone(), json!([]))]));
         }
@@ -1843,7 +1867,7 @@ impl SimulatedApiRuntime {
                 errs.extend(post_check.errors.clone());
                 errs
             },
-            cached_response: post_valid.then(|| final_payload.clone()),
+            cached_response: post_valid.then(|| pre_fault_payload.clone()),
         };
 
         self.record_receipt(&receipt);
@@ -1854,11 +1878,11 @@ impl SimulatedApiRuntime {
             if let Some(cur) = sessions.get_mut(session_id)
                 && cur.generation == session_gen
             {
-                let (prev_seq, prev_prng, prev_entities, prev_deltas_len) = pre_state_backup;
+                let (prev_seq, prev_prng, prev_entities, prev_deltas) = pre_state_backup;
                 cur.call_seq = prev_seq;
                 cur.prng = prev_prng;
                 cur.entities = prev_entities;
-                cur.state_deltas.truncate(prev_deltas_len);
+                cur.state_deltas = prev_deltas;
             }
             bail!(
                 "simulated-API endpoint `{}` final payload failed fail-closed schema/distribution validation (state rolled back): {}",
@@ -1866,14 +1890,16 @@ impl SimulatedApiRuntime {
                 post_check.errors.join("; ")
             );
         }
-        if !truth.is_error && post_empty_list_path.is_none() {
+        if !truth.is_error {
+            // Store the validated pre-fault result so retries with the same idempotency key never
+            // create duplicate entities and never return a fault-mutated EmptyList body.
             self.store_idempotency(
                 session_id,
                 session_gen,
                 &ep.id,
                 idem_key_opt.as_deref(),
                 truth.http_status,
-                &final_payload,
+                &pre_fault_payload,
             );
         }
 

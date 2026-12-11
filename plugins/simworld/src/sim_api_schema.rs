@@ -162,10 +162,10 @@ fn set_at_segments(node: &mut Value, segs: &[String], val: Value) {
     let head = &segs[0];
     let tail = &segs[1..];
     if let Ok(idx) = head.parse::<usize>() {
-        if idx > 64 {
-            return;
-        }
         if let Some(arr) = node.as_array_mut() {
+            if idx > 64 {
+                return;
+            }
             while arr.len() <= idx {
                 arr.push(Value::Null);
             }
@@ -848,7 +848,12 @@ pub fn assert_zero_pii_raw_text(raw: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_PII_DIAGNOSTIC_HITS: usize = 8;
+
 fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
+    if hits.len() >= MAX_PII_DIAGNOSTIC_HITS {
+        return;
+    }
     for cap in RE_RAW_EMAIL.captures_iter(s) {
         let domain = cap[1].to_ascii_lowercase();
         let is_synthetic = domain.ends_with(".invalid")
@@ -859,12 +864,18 @@ fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
             || domain == "example.net";
         if !is_synthetic {
             hits.push(format!("{path}: non-synthetic email detected"));
+            if hits.len() >= MAX_PII_DIAGNOSTIC_HITS {
+                return;
+            }
         }
     }
     for m in RE_FORMATTED_TAX_ID.find_iter(s) {
         let tok = m.as_str();
         if !tok.starts_with("000.") && !tok.starts_with("111.222.333") {
             hits.push(format!("{path}: formatted 11-digit tax ID detected"));
+            if hits.len() >= MAX_PII_DIAGNOSTIC_HITS {
+                return;
+            }
         }
     }
 }
@@ -968,6 +979,11 @@ mod tests {
         let ok_segs = vec!["items".to_string(), "2".to_string(), "id".to_string()];
         set_at_segments(&mut target, &ok_segs, json!(1));
         assert_eq!(target["items"][2]["id"], json!(1));
+        // Object properties named "65" are NOT arrays and MUST still overlay cleanly!
+        let mut obj_target = json!({"buckets": {}});
+        let obj_segs = vec!["buckets".to_string(), "65".to_string()];
+        set_at_segments(&mut obj_target, &obj_segs, json!("ok"));
+        assert_eq!(obj_target["buckets"]["65"], json!("ok"));
 
         // Exact power-of-two above 2^53 (2^54) matches its exact f64, while 2^53+1 must not match 2^53.0.
         assert!(json_values_strict_eq(
