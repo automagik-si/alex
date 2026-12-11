@@ -8,7 +8,12 @@ license.workspace = true
 # energy VAD, microphone chunking, resampling and WAV reading. No audio device code lives
 # here (that is `rth::devices`, behind an explicit --voice), so every piece is testable.
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 alex-protocol.workspace = true
 base64 = "0.22"
+serde = { workspace = true, optional = true }
 sha2 = "=0.10.9"

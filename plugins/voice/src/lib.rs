@@ -2,6 +2,7 @@
 //! non-blocking disposable `task` callback delegation (RFC 0001 §6.2).
 
 pub mod audio;
+pub mod audio_gate;
 pub mod call;
 pub mod devices;
 pub mod host;
