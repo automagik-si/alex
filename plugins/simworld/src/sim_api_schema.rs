@@ -84,9 +84,12 @@ fn inline_const_at_segments(schema: &mut Value, segs: &[String], val: &Value) {
     let head = &segs[0];
     let tail = &segs[1..];
 
-    // Numeric segment targets array item schema via `prefixItems` (synthesizing from `items`
-    // when an array schema only declares homogeneous `items`, and bumping `minItems` to `idx+1`).
+    // Numeric segment targets array item schema via `prefixItems` (bounded to idx <= 64 to prevent
+    // memory exhaustion on huge indices; synthesizes from `items` and bumps `minItems` to `idx+1`).
     if let Ok(idx) = head.parse::<usize>() {
+        if idx > 64 {
+            return;
+        }
         let item_tmpl = obj
             .get("items")
             .cloned()
@@ -282,6 +285,14 @@ fn json_values_strict_eq(a: &Value, b: &Value) -> bool {
                 ia == ib
             } else if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
                 ua == ub
+            } else if let (Some(ia), Some(fb)) = (na.as_i64(), nb.as_f64()) {
+                exact_i64_f64_eq(ia, fb)
+            } else if let (Some(fa), Some(ib)) = (na.as_f64(), nb.as_i64()) {
+                exact_i64_f64_eq(ib, fa)
+            } else if let (Some(ua), Some(fb)) = (na.as_u64(), nb.as_f64()) {
+                exact_u64_f64_eq(ua, fb)
+            } else if let (Some(fa), Some(ub)) = (na.as_f64(), nb.as_u64()) {
+                exact_u64_f64_eq(ub, fa)
             } else if let (Some(fa), Some(fb)) = (na.as_f64(), nb.as_f64()) {
                 fa.to_bits() == fb.to_bits() || (fa == fb && fa.is_finite() && fb.is_finite())
             } else {
@@ -304,6 +315,19 @@ fn json_values_strict_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+fn exact_i64_f64_eq(i: i64, f: f64) -> bool {
+    const MAX_EXACT_INT: i64 = 1i64 << 53;
+    f.is_finite()
+        && f.fract() == 0.0
+        && (-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&i)
+        && (i as f64) == f
+}
+
+fn exact_u64_f64_eq(u: u64, f: f64) -> bool {
+    const MAX_EXACT_UINT: u64 = 1u64 << 53;
+    f.is_finite() && f.fract() == 0.0 && u <= MAX_EXACT_UINT && (u as f64) == f
 }
 
 fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
@@ -571,6 +595,16 @@ fn collect_evaluated_object_keys(
             out.insert(k.clone());
         }
     }
+    // If this subschema evaluates remaining properties via `additionalProperties` (true or schema),
+    // all keys present on `val` are evaluated by this branch.
+    if let Some(addl) = obj.get("additionalProperties")
+        && !matches!(addl, Value::Bool(false))
+        && let Some(map) = val.as_object()
+    {
+        for k in map.keys() {
+            out.insert(k.clone());
+        }
+    }
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
             collect_evaluated_object_keys(sub, root, val, out, depth + 1);
@@ -722,6 +756,24 @@ pub fn scan_value_for_pii(val: &Value) -> Vec<String> {
     hits
 }
 
+pub fn scan_raw_text_for_pii(raw: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    scan_string_for_pii(raw, "$raw", &mut hits);
+    hits
+}
+
+pub fn assert_zero_pii_raw_text(raw: &str) -> Result<()> {
+    let hits = scan_raw_text_for_pii(raw);
+    if !hits.is_empty() {
+        let sample = hits.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+        bail!(
+            "simulated-API raw bundle failed zero-PII clean-room guard ({} hit(s): {sample})",
+            hits.len()
+        );
+    }
+    Ok(())
+}
+
 fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
     for cap in RE_RAW_EMAIL.captures_iter(s) {
         let domain = cap[1].to_ascii_lowercase();
@@ -732,7 +784,7 @@ fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
             || domain == "example.org"
             || domain == "example.net";
         if !is_synthetic {
-            hits.push(format!("{path}: non-synthetic email domain `{domain}`"));
+            hits.push(format!("{path}: non-synthetic email detected"));
         }
     }
     for m in RE_FORMATTED_TAX_ID.find_iter(s) {
@@ -755,9 +807,10 @@ fn scan_value_recursive(val: &Value, path: &str, hits: &mut Vec<String>) {
         }
         Value::Object(map) => {
             for (k, v) in map {
-                let key_path = format!("{path}.<key:{k}>");
+                // Never echo raw key text in diagnostics so detected PII is never printed!
+                let key_path = format!("{path}.<object_key>");
                 scan_string_for_pii(k, &key_path, hits);
-                scan_value_recursive(v, &format!("{path}.{k}"), hits);
+                scan_value_recursive(v, &format!("{path}.<field>"), hits);
             }
         }
         _ => {}

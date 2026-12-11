@@ -301,16 +301,15 @@ async fn handle_connection(
         .get("x-sim-session-id")
         .map(String::as_str)
         .unwrap_or("default");
-    let header_scenario_id = req
+    // Pass raw header (or "default") into invoke_endpoint so session_id -> scenario_id
+    // resolution happens atomically AFTER acquiring the per-session mutex!
+    let scenario_id = req
         .headers
         .get("x-sim-scenario-id")
         .map(String::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let scenario_id_owned = header_scenario_id
-        .map(str::to_string)
-        .or_else(|| runtime.session_scenario_id(session_id))
-        .unwrap_or_else(|| "default".to_string());
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
     let scenario_family = req.headers.get("x-sim-scenario-family").map(String::as_str);
     let seed = req
         .headers
@@ -323,7 +322,7 @@ async fn handle_connection(
         .invoke_endpoint(
             &ep.id,
             session_id,
-            &scenario_id_owned,
+            scenario_id,
             scenario_family,
             seed,
             &Value::Object(merged),
@@ -463,7 +462,10 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
         }
         if key == "host" {
             host_count += 1;
-            if val.is_empty() || host_count > 1 {
+            if val.is_empty()
+                || host_count > 1
+                || val.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
                 return Err(HttpReadError::BadRequest(
                     "invalid or duplicate Host header".into(),
                 ));

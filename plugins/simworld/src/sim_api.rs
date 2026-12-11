@@ -23,8 +23,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::sim_api_schema::{
-    DistributionBounds, assert_zero_pii_bundle, compute_verbatim_copy_rate, get_by_path,
-    inline_truth_into_schema, overlay_fact_fields, validate_candidate_payload,
+    DistributionBounds, assert_zero_pii_bundle, assert_zero_pii_raw_text,
+    compute_verbatim_copy_rate, get_by_path, inline_truth_into_schema, overlay_fact_fields,
+    validate_candidate_payload,
 };
 use crate::sim_api_telescope::{
     ApiExample, StemKeyWeights, TelescopeMode, assert_examples_exclude_holdouts,
@@ -186,9 +187,10 @@ impl SimulatedApiBundle {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-        // Scan raw parsed document BEFORE struct deserialization so unknown fields or keys
-        // carrying real PII can never be silently dropped past the clean-room guard!
+        // Scan raw file text BEFORE JSON/TOML parsing (catches duplicate JSON object keys
+        // carrying PII that serde_json::Value would discard!) AND scan parsed structure.
         if require_zero_pii {
+            assert_zero_pii_raw_text(&raw)?;
             let raw_val: Value = if is_toml {
                 let tv: toml::Value = toml::from_str(&raw)
                     .with_context(|| format!("parsing TOML simulated-API bundle {}", path.display()))?;
@@ -514,6 +516,9 @@ pub struct ArmedFault {
     pub fault_id: String,
     /// Target endpoint ID, or `"*"` to match the next call on any endpoint.
     pub endpoint_id: String,
+    /// Optional target session ID for session-isolated fault queuing & checkpoint restore.
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub kind: FaultKind,
 }
 
@@ -584,7 +589,8 @@ pub struct TruthRecord {
     pub state_consistent: bool,
 }
 
-/// Per-episode deterministic API state (seeded PRNG + issued entities + idempotency ledger).
+/// Per-episode deterministic API state (seeded PRNG + issued entities + idempotency ledger
+/// + session-scoped fault queue).
 #[derive(Debug, Clone, Serialize)]
 pub struct EpisodeApiState {
     pub session_id: String,
@@ -597,14 +603,15 @@ pub struct EpisodeApiState {
     pub entities: BTreeMap<String, BTreeMap<String, Value>>,
     pub idempotency_cache: BTreeMap<String, (u16, Value)>,
     pub state_deltas: Vec<Value>,
+    #[serde(skip)]
+    pub session_faults: VecDeque<ArmedFault>,
 }
 
-/// Complete checkpoint snapshot of a session's API state AND one-shot fault queue so
-/// `world.checkpoint` / `world.restore` reproduces identical outcomes on counterfactual branches.
+/// Complete session-isolated checkpoint snapshot of `EpisodeApiState` (including its
+/// session-scoped fault queue) so restoring session A never mutates session B.
 #[derive(Debug, Clone)]
 pub struct SessionApiCheckpoint {
     pub state: EpisodeApiState,
-    pub fault_queue: VecDeque<ArmedFault>,
 }
 
 impl EpisodeApiState {
@@ -635,18 +642,29 @@ impl EpisodeApiState {
             entities: BTreeMap::new(),
             idempotency_cache: BTreeMap::new(),
             state_deltas: Vec::new(),
+            session_faults: VecDeque::new(),
         }
     }
 
-    /// Hash only the authoritative entity map + call sequence (O(entities), never quadratic in deltas).
+    /// Stream-hash authoritative entity state in O(total serialized bytes) with zero map rebuilds.
     fn canonical_state_sha256(&self) -> String {
-        let summary = json!({
-            "scenario_id": self.scenario_id,
-            "seed": self.seed,
-            "call_seq": self.call_seq,
-            "entities": self.entities,
-        });
-        sha256_prefixed(&serde_json::to_vec(&canonicalize_json(&summary)).unwrap_or_default())
+        let mut h = Sha256::new();
+        h.update(b"alex.simworld.state.v1\0");
+        h.update(self.scenario_id.as_bytes());
+        h.update(b"\0");
+        h.update(self.seed.to_le_bytes());
+        h.update(self.call_seq.to_le_bytes());
+        for (etype, bucket) in &self.entities {
+            h.update(b"\x1e");
+            h.update(etype.as_bytes());
+            for (eid, rec) in bucket {
+                h.update(b"\x1f");
+                h.update(eid.as_bytes());
+                h.update(b"=");
+                hash_canonical_value(rec, &mut h);
+            }
+        }
+        format!("sha256:{}", hex::encode(h.finalize()))
     }
 }
 
@@ -711,6 +729,8 @@ pub struct SimApiCallReceipt {
     #[serde(default)]
     pub post_overlay_body_sha256: String,
     #[serde(default)]
+    pub pre_state_sha256: String,
+    #[serde(default)]
     pub state_sha256: String,
     pub response_sha256: String,
     pub validation_errors: Vec<String>,
@@ -731,7 +751,7 @@ pub struct SimulatedApiOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ReplayKey {
     bundle_sha256: String,
-    state_sha256: String,
+    pre_state_sha256: String,
     scenario_id: String,
     seed: u64,
     call_seq: u64,
@@ -926,34 +946,26 @@ impl SimulatedApiRuntime {
         );
     }
 
-    pub fn session_scenario_id(&self, session_id: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .map(|s| s.scenario_id.clone())
-    }
-
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
         let map = self.sessions.lock().unwrap();
         map.get(session_id)
             .and_then(|s| serde_json::to_value(s).ok())
     }
 
-    /// Capture an immutable deep clone of `EpisodeApiState` AND `fault_queue` for `world.checkpoint`.
+    /// Capture an immutable deep clone of `EpisodeApiState` (including its session-scoped
+    /// fault queue) for `world.checkpoint` without touching other sessions.
     pub fn snapshot_session(&self, session_id: &str) -> Option<SessionApiCheckpoint> {
         let state = self.sessions.lock().unwrap().get(session_id).cloned()?;
-        let fault_queue = self.fault_queue.lock().unwrap().clone();
-        Some(SessionApiCheckpoint { state, fault_queue })
+        Some(SessionApiCheckpoint { state })
     }
 
-    /// Restore a previously checkpointed `EpisodeApiState` AND `fault_queue` for `world.restore`.
+    /// Restore a previously checkpointed `EpisodeApiState` for `world.restore` (isolated to
+    /// `session_id`; never overwrites other sessions or global faults).
     pub fn restore_session(&self, session_id: &str, cp: SessionApiCheckpoint) {
         self.sessions
             .lock()
             .unwrap()
             .insert(session_id.to_string(), cp.state);
-        *self.fault_queue.lock().unwrap() = cp.fault_queue;
     }
 
     fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -966,7 +978,15 @@ impl SimulatedApiRuntime {
     }
 
     pub fn arm_fault(&self, fault: ArmedFault) {
-        self.fault_queue.lock().unwrap().push_back(fault);
+        if let Some(sid) = fault.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let mut sessions = self.sessions.lock().unwrap();
+            let sess = sessions
+                .entry(sid.to_string())
+                .or_insert_with(|| EpisodeApiState::new(sid.to_string(), "default".into(), 1));
+            sess.session_faults.push_back(fault);
+        } else {
+            self.fault_queue.lock().unwrap().push_back(fault);
+        }
     }
 
     pub fn metrics_snapshot(&self) -> SimApiMetrics {
@@ -1009,6 +1029,8 @@ impl SimulatedApiRuntime {
             call_seq,
             session_gen,
             effective_scenario_id,
+            pre_state_backup,
+            pre_state_sha256,
             idem_hit,
             armed_fault,
             truth,
@@ -1027,6 +1049,8 @@ impl SimulatedApiRuntime {
             } else {
                 scenario_id.to_string()
             };
+            let pre_backup = sess.clone();
+            let pre_sha = sess.canonical_state_sha256();
             sess.call_seq += 1;
             let seq = sess.call_seq;
             let sess_gen = sess.generation;
@@ -1054,7 +1078,7 @@ impl SimulatedApiRuntime {
             let fault = if idem_hit.is_some() {
                 None
             } else {
-                self.pop_or_sample_fault(endpoint_id, &mut sess.prng)
+                self.pop_or_sample_fault(endpoint_id, sess)
             };
 
             let short_circuit_fault = fault.as_ref().is_some_and(|f| {
@@ -1101,6 +1125,8 @@ impl SimulatedApiRuntime {
                 seq,
                 sess_gen,
                 eff_scenario,
+                pre_backup,
+                pre_sha,
                 idem_hit,
                 fault,
                 truth,
@@ -1157,6 +1183,7 @@ impl SimulatedApiRuntime {
                 prompt_sha256: None,
                 raw_body_sha256: None,
                 post_overlay_body_sha256: resp_sha.clone(),
+                pre_state_sha256,
                 state_sha256,
                 response_sha256: resp_sha,
                 validation_errors: Vec::new(),
@@ -1317,10 +1344,10 @@ impl SimulatedApiRuntime {
             }
         }
 
-        // 4. Check bit-exact `--replay-api-cache` (keyed by bundle_sha256 + state_sha256 + call identity).
+        // 4. Check bit-exact `--replay-api-cache` keyed by (bundle_sha256, pre_state_sha256, call identity).
         let rkey = ReplayKey {
             bundle_sha256: self.bundle_sha256.clone(),
-            state_sha256: state_sha256.clone(),
+            pre_state_sha256: pre_state_sha256.clone(),
             scenario_id: scenario_id.to_string(),
             seed,
             call_seq,
@@ -1376,6 +1403,7 @@ impl SimulatedApiRuntime {
                 prompt_sha256: None,
                 raw_body_sha256: None,
                 post_overlay_body_sha256: resp_sha.clone(),
+                pre_state_sha256,
                 state_sha256,
                 response_sha256: resp_sha,
                 validation_errors: Vec::new(),
@@ -1709,9 +1737,18 @@ impl SimulatedApiRuntime {
                 errors: Vec::new(),
             }
         } else {
-            validate_candidate_payload(&final_payload, active_schema, &truth.fact_fields, None)
+            validate_candidate_payload(
+                &final_payload,
+                active_schema,
+                &truth.fact_fields,
+                if truth.is_error {
+                    None
+                } else {
+                    ep.distribution_bounds.as_ref()
+                },
+            )
         };
-        let post_valid = post_check.schema_valid && post_check.pinned_truth_ok;
+        let post_valid = post_check.all_ok();
         let resp_sha = sha256_prefixed(&serde_json::to_vec(&canonicalize_json(&final_payload))?);
 
         let receipt = SimApiCallReceipt {
@@ -1751,7 +1788,7 @@ impl SimulatedApiRuntime {
             post_schema_valid: post_valid,
             pinned_truth_ok,
             shell_violation,
-            distribution_ok,
+            distribution_ok: distribution_ok && post_check.distribution_ok,
             state_consistent: truth.state_consistent,
             retries_used,
             validator_fallback,
@@ -1765,6 +1802,7 @@ impl SimulatedApiRuntime {
             prompt_sha256,
             raw_body_sha256,
             post_overlay_body_sha256: resp_sha.clone(),
+            pre_state_sha256,
             state_sha256,
             response_sha256: resp_sha,
             validation_errors: if post_valid {
@@ -1778,11 +1816,17 @@ impl SimulatedApiRuntime {
         };
 
         self.record_receipt(&receipt);
-        // Fail closed if even the final post-overlay / D0 fallback payload violates the schema
-        // (unless a deliberate `EmptyList` fault was injected on this call)!
+        // Fail closed AND roll back `EpisodeApiState` if even the final post-overlay / D0
+        // fallback payload violates schema, pinned truth, or distribution bounds!
         if !post_valid && post_empty_list_path.is_none() {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(cur) = sessions.get_mut(session_id)
+                && cur.generation == session_gen
+            {
+                *cur = pre_state_backup;
+            }
             bail!(
-                "simulated-API endpoint `{}` final payload failed fail-closed schema validation: {}",
+                "simulated-API endpoint `{}` final payload failed fail-closed schema/distribution validation (state rolled back): {}",
                 ep.id,
                 post_check.errors.join("; ")
             );
@@ -2029,7 +2073,18 @@ impl SimulatedApiRuntime {
         })
     }
 
-    fn pop_or_sample_fault(&self, endpoint_id: &str, prng: &mut SplitMix64) -> Option<ArmedFault> {
+    fn pop_or_sample_fault(
+        &self,
+        endpoint_id: &str,
+        sess: &mut EpisodeApiState,
+    ) -> Option<ArmedFault> {
+        if let Some(pos) = sess
+            .session_faults
+            .iter()
+            .position(|f| f.endpoint_id == "*" || f.endpoint_id == endpoint_id)
+        {
+            return sess.session_faults.remove(pos);
+        }
         {
             let mut q = self.fault_queue.lock().unwrap();
             if let Some(pos) = q
@@ -2044,11 +2099,15 @@ impl SimulatedApiRuntime {
                 if rule.rate <= 0.0 {
                     continue;
                 }
-                let u = (prng.next_u64() as f64) / (u64::MAX as f64);
+                let u = (sess.prng.next_u64() as f64) / (u64::MAX as f64);
                 if u < rule.rate {
                     return Some(ArmedFault {
-                        fault_id: format!("rate-{endpoint_id}-{idx}-{}", prng.next_u64() & 0xffff),
+                        fault_id: format!(
+                            "rate-{endpoint_id}-{idx}-{}",
+                            sess.prng.next_u64() & 0xffff
+                        ),
                         endpoint_id: endpoint_id.to_string(),
+                        session_id: Some(sess.session_id.clone()),
                         kind: rule.kind.clone(),
                     });
                 }
@@ -2120,6 +2179,7 @@ impl SimulatedApiRuntime {
             prompt_sha256: None,
             raw_body_sha256: None,
             post_overlay_body_sha256: resp_sha.clone(),
+            pre_state_sha256: String::new(),
             state_sha256: String::new(),
             response_sha256: resp_sha,
             validation_errors: Vec::new(),
@@ -2587,7 +2647,8 @@ fn resolve_effort_for_endpoint(
 }
 
 fn parse_strict_json_object(raw: &str) -> Result<Value> {
-    let trimmed = raw.trim();
+    // Strip ONLY RFC 8259 JSON whitespace (0x20, 0x09, 0x0A, 0x0D) — never Unicode NBSP!
+    let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
     let v: Value = serde_json::from_str(trimmed)
         .context("LLM shell output was not strict raw JSON")?;
     if v.is_object() || v.is_array() {
@@ -2695,7 +2756,7 @@ fn load_replay_cache(path: &Path) -> Result<BTreeMap<ReplayKey, (u16, Value)>> {
             out.insert(
                 ReplayKey {
                     bundle_sha256: rec.bundle_sha256,
-                    state_sha256: rec.state_sha256,
+                    pre_state_sha256: rec.pre_state_sha256,
                     scenario_id: rec.scenario_id,
                     seed: rec.seed,
                     call_seq: rec.call_seq,
@@ -2724,6 +2785,45 @@ fn canonicalize_json(val: &Value) -> Value {
         }
         Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
         other => other.clone(),
+    }
+}
+
+fn hash_canonical_value(val: &Value, h: &mut Sha256) {
+    match val {
+        Value::Null => h.update(b"null"),
+        Value::Bool(true) => h.update(b"true"),
+        Value::Bool(false) => h.update(b"false"),
+        Value::Number(n) => {
+            h.update(b"n:");
+            h.update(n.to_string().as_bytes());
+        }
+        Value::String(s) => {
+            h.update(b"s:");
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        Value::Array(arr) => {
+            h.update(b"[");
+            for item in arr {
+                hash_canonical_value(item, h);
+                h.update(b",");
+            }
+            h.update(b"]");
+        }
+        Value::Object(map) => {
+            h.update(b"{");
+            // serde_json::Map defaults to BTreeMap (keys already sorted) unless preserve_order is on.
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for k in keys {
+                h.update((k.len() as u64).to_le_bytes());
+                h.update(k.as_bytes());
+                h.update(b":");
+                hash_canonical_value(&map[k], h);
+                h.update(b",");
+            }
+            h.update(b"}");
+        }
     }
 }
 
