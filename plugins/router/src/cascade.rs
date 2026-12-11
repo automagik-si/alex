@@ -500,7 +500,12 @@ impl AlexRouterRuntime {
                     json!(self.config.spin_loop.finalize_max_tokens),
                 );
                 if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
-                    let partial_note = truncate_chars(&res.reasoning, 1200);
+                    let raw_think = if !res.reasoning.is_empty() {
+                        res.reasoning.as_str()
+                    } else {
+                        extract_inline_think(&res.content)
+                    };
+                    let partial_note = truncate_chars(raw_think, 1200);
                     msgs.push(json!({
                         "role": "assistant",
                         "content": format!("<think>\n{partial_note}\n[reasoning cut early: loop detected]\n</think>")
@@ -650,10 +655,12 @@ impl AlexRouterRuntime {
             });
         }
 
-        // Incremental SSE reader: drops the HTTP stream immediately on `SpinLoopDecision::Abort`!
+        // Incremental byte-buffered SSE reader: splits on `b'\n'` BEFORE UTF-8 decoding so
+        // multi-byte UTF-8 codepoints split across TCP chunks never corrupt to U+FFFD, and drops
+        // the HTTP stream immediately on `SpinLoopDecision::Abort`!
         let mut detector = SpinLoopDetector::new(self.config.spin_loop.clone());
         let mut stream = resp.bytes_stream();
-        let mut sse_buf = String::new();
+        let mut sse_buf: Vec<u8> = Vec::new();
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
         let mut tool_calls_acc: Vec<Value> = Vec::new();
@@ -667,12 +674,17 @@ impl AlexRouterRuntime {
 
         'stream_loop: while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.context("reading upstream SSE chunk")?;
-            let text = String::from_utf8_lossy(&chunk);
-            sse_buf.push_str(&text);
+            sse_buf.extend_from_slice(&chunk);
 
-            while let Some(nl_pos) = sse_buf.find('\n') {
-                let line = sse_buf[..nl_pos].trim_end_matches('\r').to_string();
-                sse_buf.drain(..=nl_pos);
+            while let Some(nl_pos) = sse_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = sse_buf.drain(..=nl_pos).collect();
+                if line_bytes.ends_with(b"\n") {
+                    line_bytes.pop();
+                }
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
 
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
@@ -881,11 +893,20 @@ async fn run_deterministic_verifier(
             };
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(candidate_output.as_bytes()).await;
-        drop(stdin);
-    }
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let stdin_opt = child.stdin.take();
+    let payload_bytes = candidate_output.as_bytes().to_vec();
+    let write_fut = async move {
+        if let Some(mut stdin) = stdin_opt {
+            let _ = stdin.write_all(&payload_bytes).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    match tokio::time::timeout(timeout, async {
+        let (_, wait_res) = tokio::join!(write_fut, child.wait_with_output());
+        wait_res
+    })
+    .await
+    {
         Ok(Ok(out)) => {
             let mut diag = String::from_utf8_lossy(&out.stderr).into_owned();
             if diag.trim().is_empty() && !out.status.success() {
@@ -949,6 +970,17 @@ pub fn extract_normalized_answer(raw: &str) -> String {
         .find(|l| !l.is_empty())
         .map(normalize_answer_token)
         .unwrap_or_default()
+}
+
+fn extract_inline_think(s: &str) -> &str {
+    let Some(start) = s.find("<think>") else {
+        return s;
+    };
+    let after = &s[start + "<think>".len()..];
+    match after.find("</think>") {
+        Some(end) => &after[..end],
+        None => after,
+    }
 }
 
 fn strip_think_blocks(s: &str) -> String {

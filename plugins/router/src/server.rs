@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use crate::cascade::AlexRouterRuntime;
 
 pub const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024; // 8 MiB request cap
 pub const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
+pub const HTTP_READ_TIMEOUT_SECS: u64 = 30;
 
 pub struct RouterHttpServer {
     listener: TcpListener,
@@ -28,6 +30,11 @@ impl RouterHttpServer {
             .await
             .with_context(|| format!("binding alex-router HTTP server on {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
+        if runtime.allow_request_verifier_cmd && !local_addr.ip().is_loopback() {
+            bail!(
+                "refusing `--allow-request-verifier-cmd` on non-loopback bind address {local_addr} (loopback only, fail-closed)"
+            );
+        }
         Ok(Self {
             listener,
             local_addr,
@@ -74,9 +81,24 @@ struct ParsedHttpRequest {
 }
 
 async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime>) -> Result<()> {
-    let req = match read_http_request(&mut stream).await {
-        Ok(r) => r,
-        Err(HttpReadError::PayloadTooLarge) => {
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(HTTP_READ_TIMEOUT_SECS),
+        read_http_request(&mut stream),
+    )
+    .await;
+    let req = match read_res {
+        Ok(Ok(r)) => r,
+        Err(_) => {
+            let _ = write_json_response(
+                &mut stream,
+                408,
+                &[],
+                &json!({"error": {"message": "request read timeout", "type": "timeout_error"}}),
+            )
+            .await;
+            return Ok(());
+        }
+        Ok(Err(HttpReadError::PayloadTooLarge)) => {
             write_json_response(
                 &mut stream,
                 413,
@@ -86,7 +108,7 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
             .await?;
             return Ok(());
         }
-        Err(HttpReadError::BadRequest(msg)) => {
+        Ok(Err(HttpReadError::BadRequest(msg))) => {
             write_json_response(
                 &mut stream,
                 400,
@@ -177,6 +199,10 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
             let header_domain = req.headers.get("x-alex-domain").map(String::as_str);
             let header_effort = req.headers.get("x-alex-effort").map(String::as_str);
             let header_item_id = req.headers.get("x-alex-item-id").map(String::as_str);
+            let client_wants_stream = payload
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             match runtime
                 .route_chat_completion(payload, header_domain, header_effort, header_item_id)
@@ -207,8 +233,13 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                         ("X-Alex-Cascade-Attempts", total_attempts.as_str()),
                         ("X-Alex-Escalated", esc_str),
                     ];
-                    write_json_response(&mut stream, 200, &extra_headers, &done.response_json)
-                        .await?;
+                    if client_wants_stream {
+                        write_sse_completion(&mut stream, &extra_headers, &done.response_json)
+                            .await?;
+                    } else {
+                        write_json_response(&mut stream, 200, &extra_headers, &done.response_json)
+                            .await?;
+                    }
                 }
                 Err(e) => {
                     write_json_response(
@@ -279,23 +310,43 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
         .to_string();
 
     let mut headers = HashMap::new();
+    let mut parsed_content_len: Option<usize> = None;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpReadError::BadRequest("malformed header line".into()));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if key == "transfer-encoding" {
+            return Err(HttpReadError::BadRequest(
+                "Transfer-Encoding is not supported".into(),
+            ));
         }
+        if key == "content-length" {
+            let cl = val
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".into()))?;
+            if let Some(prev) = parsed_content_len
+                && prev != cl
+            {
+                return Err(HttpReadError::BadRequest(
+                    "conflicting Content-Length headers".into(),
+                ));
+            }
+            if parsed_content_len.is_some() {
+                return Err(HttpReadError::BadRequest(
+                    "duplicate Content-Length header".into(),
+                ));
+            }
+            parsed_content_len = Some(cl);
+        }
+        headers.insert(key, val);
     }
 
-    let content_len = headers
-        .get("content-length")
-        .map(|v| {
-            v.parse::<usize>()
-                .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".into()))
-        })
-        .transpose()?
-        .unwrap_or(0);
+    let content_len = parsed_content_len.unwrap_or(0);
     if content_len > MAX_HTTP_BODY_BYTES {
         return Err(HttpReadError::PayloadTooLarge);
     }
@@ -338,6 +389,7 @@ async fn write_json_response(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -357,6 +409,88 @@ async fn write_json_response(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Emit a valid OpenAI `text/event-stream` (`chat.completion.chunk` + `[DONE]`) when the client
+/// requested `"stream": true`, preserving all `X-Alex-*` response headers and `alex_receipt`.
+async fn write_sse_completion(
+    stream: &mut TcpStream,
+    extra_headers: &[(&str, &str)],
+    completion: &Value,
+) -> Result<()> {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+    );
+    for (k, v) in extra_headers {
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            bail!("illegal CRLF in response header `{k}`");
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    let id = completion
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("chatcmpl-alex-router");
+    let model = completion
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("alex-router");
+    let msg = &completion["choices"][0]["message"];
+    let finish_reason = completion["choices"][0]
+        .get("finish_reason")
+        .cloned()
+        .unwrap_or_else(|| json!("stop"));
+
+    let mut delta = serde_json::Map::new();
+    delta.insert("role".into(), json!("assistant"));
+    if let Some(r) = msg.get("reasoning_content") {
+        delta.insert("reasoning_content".into(), r.clone());
+    }
+    if let Some(c) = msg.get("content") {
+        delta.insert("content".into(), c.clone());
+    }
+    if let Some(tc) = msg.get("tool_calls") {
+        delta.insert("tool_calls".into(), tc.clone());
+    }
+
+    let chunk1 = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": Value::Object(delta),
+            "finish_reason": Value::Null
+        }]
+    });
+    let mut chunk2 = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": finish_reason
+        }]
+    });
+    if let Some(usage) = completion.get("usage") {
+        chunk2["usage"] = usage.clone();
+    }
+    if let Some(receipt) = completion.get("alex_receipt") {
+        chunk2["alex_receipt"] = receipt.clone();
+    }
+
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(&chunk1)?,
+        serde_json::to_string(&chunk2)?,
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
 }

@@ -367,6 +367,12 @@ impl RouterConfig {
         if self.cascade.math_maj_n == 0 || self.cascade.math_maj_n > 7 {
             bail!("cascade.math_maj_n must be 1..=7");
         }
+        let esc_cap = self.cascade.hard_tail_escalation_cap_pct;
+        if !esc_cap.is_finite() || !(0.0..=100.0).contains(&esc_cap) {
+            bail!(
+                "cascade.hard_tail_escalation_cap_pct={esc_cap} must be finite and within 0.0..=100.0"
+            );
+        }
         if let Some(heavy) = &self.heavy_engine
             && (heavy.base_url.trim().is_empty() || heavy.model.trim().is_empty())
         {

@@ -188,10 +188,10 @@ pub fn apply_prompt_tail_effort(
         return false;
     };
 
-    // Apply tier max_tokens only if caller did not explicitly cap lower.
+    // Apply tier max_tokens only if caller did not explicitly cap lower (safe u32 conversion).
     let caller_max = root.get("max_tokens").and_then(Value::as_u64);
     let effective_max = match caller_max {
-        Some(m) if m > 0 => (m as u32).min(tier.max_tokens),
+        Some(m) if m > 0 => u32::try_from(m).unwrap_or(u32::MAX).min(tier.max_tokens),
         _ => tier.max_tokens,
     };
     root.insert("max_tokens".into(), json!(effective_max));

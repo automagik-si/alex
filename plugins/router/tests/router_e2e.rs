@@ -125,6 +125,28 @@ where
                         let _ = sock.write_all(b"0\r\n\r\n").await;
                         let _ = sock.flush().await;
                     }
+                    MockResponse::RawSseByteChunks(byte_chunks) => {
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if sock.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        for raw in byte_chunks {
+                            let frame_head = format!("{:x}\r\n", raw.len());
+                            if sock.write_all(frame_head.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            if sock.write_all(&raw).await.is_err() {
+                                return;
+                            }
+                            if sock.write_all(b"\r\n").await.is_err() {
+                                return;
+                            }
+                            let _ = sock.flush().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                        let _ = sock.flush().await;
+                    }
                 }
             });
         }
@@ -136,6 +158,7 @@ where
 enum MockResponse {
     Json(Value),
     SseChunks(Vec<String>),
+    RawSseByteChunks(Vec<Vec<u8>>),
 }
 
 #[test]
@@ -648,4 +671,348 @@ fn cli_manifest_preset_config_hash_classify_and_spin_check_e2e() {
     assert_eq!(spin_json["aborted"], json!(true));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn fix_first_security_utf8_sse_inline_think_and_verifier_bounds() {
+    use alex_router::classify::apply_prompt_tail_effort;
+
+    // 1a. Config validation rejects NaN, Inf, <0, >100 for hard_tail_escalation_cap_pct.
+    let mut cfg_bounds = RouterConfig::preset(
+        "R3",
+        "http://127.0.0.1:8000".into(),
+        "qwen4-35b-a3b-nvfp4".into(),
+        Some("http://127.0.0.1:8001".into()),
+        Some("heavy-open-weight".into()),
+    )
+    .unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 100.1] {
+        cfg_bounds.cascade.hard_tail_escalation_cap_pct = bad;
+        assert!(
+            cfg_bounds.validate().is_err(),
+            "hard_tail_escalation_cap_pct={bad} must fail validation"
+        );
+    }
+    for ok in [0.0, 12.0, 100.0] {
+        cfg_bounds.cascade.hard_tail_escalation_cap_pct = ok;
+        assert!(cfg_bounds.validate().is_ok());
+    }
+
+    // 1b. Safe u32::try_from on caller max_tokens (1u64 << 32 must saturate, never wrap to 0!).
+    let mut overflow_req = json!({
+        "max_tokens": (1u64 << 32),
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    let _ = apply_prompt_tail_effort(
+        &mut overflow_req,
+        EffortLevel::Low,
+        false,
+        &cfg_bounds.effort_router,
+    );
+    assert_eq!(
+        overflow_req["max_tokens"],
+        json!(cfg_bounds.effort_router.tiers.low.max_tokens)
+    );
+
+    // 1c. Refuse --allow-request-verifier-cmd on non-loopback bind (fail closed).
+    let rt_allow_req = Arc::new(
+        AlexRouterRuntime::new(cfg_bounds.clone(), None, None, true).unwrap(),
+    );
+    let non_loopback_err = RouterHttpServer::bind("0.0.0.0:0", rt_allow_req)
+        .await
+        .err()
+        .expect("non-loopback bind with allow_request_verifier_cmd=true must fail closed");
+    assert!(
+        format!("{non_loopback_err:#}").contains("loopback"),
+        "unexpected error: {non_loopback_err:#}"
+    );
+
+    // 2 + 4a + 4b: Mock upstream for split multi-byte UTF-8 SSE, inline <think> cut, and stream:true.
+    let (primary_url, captured, srv_handle) = spawn_mock_engine(|_idx, req| {
+        let last_content = req["messages"]
+            .as_array()
+            .and_then(|a| a.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let thinking = req["chat_template_kwargs"]["enable_thinking"]
+            .as_bool()
+            .unwrap_or(true);
+
+        if last_content.contains("UTF8_SPLIT") {
+            let line = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "chatcmpl-utf8",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "Answer: π é 🚀" },
+                        "finish_reason": "stop"
+                    }]
+                })
+            );
+            let bytes = line.into_bytes();
+            // Split right in the middle of the multi-byte UTF-8 sequences!
+            let pi_pos = bytes
+                .windows(2)
+                .position(|w| w == [0xCF, 0x80])
+                .expect("pi bytes present");
+            let rocket_pos = bytes
+                .windows(4)
+                .position(|w| w == [0xF0, 0x9F, 0x9A, 0x80])
+                .expect("rocket bytes present");
+            return MockResponse::RawSseByteChunks(vec![
+                bytes[..pi_pos + 1].to_vec(),
+                bytes[pi_pos + 1..rocket_pos + 2].to_vec(),
+                bytes[rocket_pos + 2..].to_vec(),
+            ]);
+        }
+
+        if !thinking && last_content.contains("Provide your concise final answer") {
+            return MockResponse::Json(json!({
+                "id": "chatcmpl-inline-fin",
+                "object": "chat.completion",
+                "model": "qwen4-35b-a3b-nvfp4",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "Finalized inline answer: 9" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100 }
+            }));
+        }
+
+        if last_content.contains("INLINE_THINK_LOOP") {
+            let loop_unit = "INLINE_UNIQUE_NOTE Let me recheck modulo 17 arithmetic for k=9 again because maybe I miscounted the remainder step when dividing by 17. ";
+            let mut chunks = vec![
+                json!({
+                    "id": "chatcmpl-inline",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "<think>" },
+                        "finish_reason": Value::Null
+                    }]
+                })
+                .to_string(),
+            ];
+            for _ in 0..20 {
+                chunks.push(
+                    json!({
+                        "id": "chatcmpl-inline",
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": loop_unit },
+                            "finish_reason": Value::Null
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            chunks.push("[DONE]".into());
+            return MockResponse::SseChunks(chunks);
+        }
+
+        if last_content.contains("BIG_VERIFIER_OUT") {
+            // >128 KiB output (exceeds 64 KiB OS pipe buffer) to prove concurrent stdin write!
+            let big = "x".repeat(160 * 1024);
+            return MockResponse::Json(json!({
+                "id": "chatcmpl-big",
+                "object": "chat.completion",
+                "model": "qwen4-35b-a3b-nvfp4",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": big },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 500, "total_tokens": 550 }
+            }));
+        }
+
+        MockResponse::Json(json!({
+            "id": "chatcmpl-stream-ok",
+            "object": "chat.completion",
+            "model": "qwen4-35b-a3b-nvfp4",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "Streamed OK" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 4, "total_tokens": 44 }
+        }))
+    })
+    .await;
+
+    let mut cfg = RouterConfig::preset(
+        "R2",
+        primary_url.clone(),
+        "qwen4-35b-a3b-nvfp4".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    cfg.spin_loop.window_chars = 120;
+    cfg.spin_loop.min_think_chars = 240;
+    cfg.spin_loop.consecutive_hits = 2;
+
+    let runtime = Arc::new(AlexRouterRuntime::new(cfg, None, None, false).unwrap());
+    let server = RouterHttpServer::bind("127.0.0.1:0", Arc::clone(&runtime))
+        .await
+        .unwrap();
+    let router_addr = server.local_addr();
+    let router_task = tokio::spawn(async move {
+        let _ = server.serve().await;
+    });
+
+    // 1d. Raw TCP: Transfer-Encoding: chunked and conflicting/duplicate Content-Length -> 400!
+    for raw_req in [
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        let mut s = tokio::net::TcpStream::connect(router_addr).await.unwrap();
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400 for malformed framing, got: {resp_str}"
+        );
+    }
+
+    let http = reqwest::Client::new();
+
+    // 2. Split multi-byte UTF-8 across SSE chunks decodes with ZERO U+FFFD corruption.
+    let utf8_resp = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "Solve carefully UTF8_SPLIT"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(utf8_resp.status(), 200);
+    let utf8_body: Value = utf8_resp.json().await.unwrap();
+    let utf8_text = utf8_body["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(utf8_text, "Answer: π é 🚀");
+    assert!(!utf8_text.contains('\u{FFFD}'));
+
+    // 4a. Client `stream: true` receives valid OpenAI SSE (`chat.completion.chunk` + `[DONE]`).
+    let sse_resp = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": "What is 2+2?"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    assert!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert!(sse_resp.headers().get("x-alex-effort").is_some());
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.contains("\"object\":\"chat.completion.chunk\""));
+    assert!(sse_text.contains("Streamed OK"));
+    assert!(sse_text.contains("\"alex_receipt\""));
+    assert!(sse_text.contains("data: [DONE]"));
+
+    // 4b. Inline `<think>` spin-loop cut (empty `reasoning_content`) carries partial_note into finalization.
+    let inline_resp = http
+        .post(format!("http://{router_addr}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "Find modulo 17. INLINE_THINK_LOOP"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inline_resp.status(), 200);
+    let inline_body: Value = inline_resp.json().await.unwrap();
+    assert_eq!(inline_body["alex_receipt"]["spin_loop_cut"], json!(true));
+    let seen = captured.lock().await;
+    let fin_req = seen
+        .iter()
+        .rev()
+        .find(|r| r["chat_template_kwargs"]["enable_thinking"] == json!(false))
+        .expect("finalization pass captured");
+    let fin_msgs = fin_req["messages"].as_array().unwrap();
+    let assistant_note = fin_msgs
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .expect("assistant partial_note message");
+    assert!(
+        assistant_note.contains("INLINE_UNIQUE_NOTE"),
+        "expected inline <think> content in partial_note, got: {assistant_note}"
+    );
+    drop(seen);
+
+    // 3. Large (>128 KiB) verifier stdin write + immediate-exit child (no deadlock) & timeout bound.
+    let mut cfg_ver = RouterConfig::preset(
+        "R3",
+        primary_url,
+        "qwen4-35b-a3b-nvfp4".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    cfg_ver.cascade.verifier_timeout_secs = 2;
+    cfg_ver.cascade.code_verifier_cmd = Some(vec![
+        "python3".into(),
+        "-c".into(),
+        "import sys; sys.exit(0)".into(),
+    ]);
+    let rt_ver = AlexRouterRuntime::new(cfg_ver.clone(), None, None, false).unwrap();
+    let big_res = rt_ver
+        .route_chat_completion(
+            json!({
+                "messages": [{"role": "user", "content": "Implement `def solve():` for pytest BIG_VERIFIER_OUT"}]
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_res.receipt.local_attempts, 1);
+
+    // Hanging verifier MUST time out cleanly inside verifier_timeout_secs (1s) instead of hanging!
+    let mut cfg_hang = cfg_ver;
+    cfg_hang.cascade.verifier_timeout_secs = 1;
+    cfg_hang.cascade.max_local_attempts = 1;
+    cfg_hang.cascade.code_verifier_cmd = Some(vec![
+        "python3".into(),
+        "-c".into(),
+        "import time; time.sleep(10)".into(),
+    ]);
+    let rt_hang = AlexRouterRuntime::new(cfg_hang, None, None, false).unwrap();
+    let t0 = std::time::Instant::now();
+    let _ = rt_hang
+        .route_chat_completion(
+            json!({
+                "messages": [{"role": "user", "content": "Implement `def solve():` for pytest BIG_VERIFIER_OUT"}]
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "hanging verifier must time out promptly, took {:?}",
+        t0.elapsed()
+    );
+
+    router_task.abort();
+    srv_handle.abort();
 }
