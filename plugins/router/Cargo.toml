@@ -1,0 +1,27 @@
+[package]
+name = "alex-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional Alex Router v1 plugin: prompt-tail effort routing (98%+ Radix KV reuse), StemKey Spin-Loop early-exit, deterministic verifier cascade, and frozen SHA-256 config OpenAI-compat proxy (0 B Core bloat)"
+
+[lib]
+name = "alex_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-router"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json", "stream"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-platform-verifier = "0.7"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { workspace = true, features = ["process", "io-std", "signal"] }
+toml = "0.8"

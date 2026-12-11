@@ -237,6 +237,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "alex-router"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "regex",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "alex-rth-sim"
 version = "0.5.0"
 dependencies = [
