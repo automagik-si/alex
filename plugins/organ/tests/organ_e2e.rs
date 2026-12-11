@@ -355,7 +355,10 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     );
     assert_eq!(
         attached.state(),
-        &OrganState::DetachingPending { pending_steps: 1 }
+        &OrganState::DetachingPending {
+            pending_steps: 1,
+            force_full_rollback: false,
+        }
     );
     host.set_fail_on(None);
     let (final_state, final_receipt) = OrganManager
@@ -367,7 +370,9 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     assert_eq!(final_state, OrganState::Detached);
     assert_eq!(attached.state(), &OrganState::Detached);
 
-    // 5. attach_recoverable also preserves dirty TeardownHandle if initial attach + rollback both fail.
+    // 5. attach_recoverable preserves dirty TeardownHandle if initial attach + rollback both fail,
+    //    AND detaching that TeardownPending organ MUST still execute `rollback_expert_slice` even
+    //    when `rollback_expert_on_detach = false` (preserving failed-activation rollback obligation!).
     let verified_again = OrganManager.verify(&organ_dir, &pinned_pol, &full_caps).unwrap();
     let broken_init_host = RecordingHost::new(None);
     broken_init_host.set_fail_many(&["register_routes", "rollback_expert_slice"]);
@@ -383,9 +388,30 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
             pending_steps: 1,
         }
     );
+    // While `rollback_expert_slice` still fails, calling `detach` MUST NOT skip it!
+    broken_init_host.set_fail_on(Some("rollback_expert_slice"));
+    let still_dirty = OrganManager.detach(&mut dirty_attached, &broken_init_host);
+    assert!(!still_dirty.clean);
+    assert_eq!(still_dirty.remaining_steps, 1);
+    assert_eq!(
+        dirty_attached.state(),
+        &OrganState::DetachingPending {
+            pending_steps: 1,
+            force_full_rollback: true,
+        }
+    );
+    // Once host recovers, retry finishes `rollback_expert_slice` on the host -> Detached!
     broken_init_host.set_fail_on(None);
     let cleanup_receipt = OrganManager.detach(&mut dirty_attached, &broken_init_host);
     assert!(cleanup_receipt.clean);
+    assert_eq!(cleanup_receipt.steps_executed, vec!["rollback_expert_slice"]);
+    assert!(
+        broken_init_host
+            .log()
+            .iter()
+            .any(|e| e == "rollback_expert_slice"),
+        "host MUST actually receive rollback_expert_slice when cleaning up failed activation"
+    );
     assert_eq!(dirty_attached.state(), &OrganState::Detached);
 
     let _ = fs::remove_dir_all(&base);

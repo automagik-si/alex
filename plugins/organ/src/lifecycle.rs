@@ -39,7 +39,12 @@ pub enum OrganState {
     },
     /// Partial teardown failed during explicit `detach()` -> remaining inverses retained on
     /// `TeardownHandle`; retries transition ONLY to `Detached` (NEVER reactivated).
-    DetachingPending { pending_steps: usize },
+    /// `force_full_rollback = true` preserves the mandatory expert-rollback obligation when
+    /// detaching an organ that already had a failed activation/suspension rollback pending.
+    DetachingPending {
+        pending_steps: usize,
+        force_full_rollback: bool,
+    },
     /// Fully detached and removed from host/registry.
     Detached,
 }
@@ -347,6 +352,15 @@ pub trait OrganLifecycle {
 
     fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan>;
 
+    /// Transactional attach that preserves any dirty [`TeardownHandle`] inside a returned
+    /// `Some(AttachedOrgan)` in [`OrganState::TeardownPending`] if both registration AND its
+    /// LIFO rollback fail, so callers never lose pending cleanup handles.
+    fn attach_recoverable(
+        &self,
+        verified: VerifiedOrgan,
+        host: &dyn OrganHost,
+    ) -> std::result::Result<AttachedOrgan, (anyhow::Error, Option<AttachedOrgan>)>;
+
     fn on_coeffect_change(
         &self,
         attached: &mut AttachedOrgan,
@@ -361,11 +375,32 @@ pub trait OrganLifecycle {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OrganManager;
 
-impl OrganManager {
-    /// Transactional attach that preserves any dirty [`TeardownHandle`] inside a returned
-    /// `Some(AttachedOrgan)` in [`OrganState::TeardownPending`] if both registration AND its
-    /// LIFO rollback fail, so callers never lose pending cleanup handles.
-    pub fn attach_recoverable(
+impl OrganLifecycle for OrganManager {
+    fn verify(
+        &self,
+        organ_dir: &Path,
+        policy: &OrganVerificationPolicy,
+        coeffects: &CoeffectSnapshot,
+    ) -> Result<VerifiedOrgan> {
+        let (manifest, root_dir, manifest_sha256, assets) =
+            verify_organ_directory(organ_dir, policy)?;
+        let missing_capabilities = coeffects.missing_for(&manifest);
+        let active_optional_capabilities = coeffects.active_optional_for(&manifest);
+        Ok(VerifiedOrgan {
+            manifest,
+            root_dir,
+            manifest_sha256,
+            assets,
+            missing_capabilities,
+            active_optional_capabilities,
+        })
+    }
+
+    fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan> {
+        self.attach_recoverable(verified, host).map_err(|(err, _)| err)
+    }
+
+    fn attach_recoverable(
         &self,
         verified: VerifiedOrgan,
         host: &dyn OrganHost,
@@ -407,32 +442,6 @@ impl OrganManager {
             }
         }
     }
-}
-
-impl OrganLifecycle for OrganManager {
-    fn verify(
-        &self,
-        organ_dir: &Path,
-        policy: &OrganVerificationPolicy,
-        coeffects: &CoeffectSnapshot,
-    ) -> Result<VerifiedOrgan> {
-        let (manifest, root_dir, manifest_sha256, assets) =
-            verify_organ_directory(organ_dir, policy)?;
-        let missing_capabilities = coeffects.missing_for(&manifest);
-        let active_optional_capabilities = coeffects.active_optional_for(&manifest);
-        Ok(VerifiedOrgan {
-            manifest,
-            root_dir,
-            manifest_sha256,
-            assets,
-            missing_capabilities,
-            active_optional_capabilities,
-        })
-    }
-
-    fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan> {
-        self.attach_recoverable(verified, host).map_err(|(err, _)| err)
-    }
 
     fn on_coeffect_change(
         &self,
@@ -443,16 +452,22 @@ impl OrganLifecycle for OrganManager {
         if matches!(attached.state, OrganState::Detached) {
             return Ok((OrganState::Detached, None));
         }
-        // Preserve explicit-detach terminal intent across retries: NEVER reactivate an organ
-        // whose caller requested `detach()`, even if all coeffects are currently satisfied!
-        if matches!(attached.state, OrganState::DetachingPending { .. }) {
-            let rollback_expert = attached.verified.manifest.teardown.rollback_expert_on_detach;
-            let receipt = attached.teardown.unwind_for_detach(host, rollback_expert);
+        // Preserve explicit-detach terminal intent AND mandatory expert-rollback obligation across
+        // retries: NEVER reactivate an organ whose caller requested `detach()`!
+        if let OrganState::DetachingPending {
+            force_full_rollback,
+            ..
+        } = attached.state
+        {
+            let receipt = attached
+                .teardown
+                .unwind_for_detach(host, force_full_rollback);
             if receipt.clean {
                 attached.state = OrganState::Detached;
             } else {
                 attached.state = OrganState::DetachingPending {
                     pending_steps: receipt.remaining_steps,
+                    force_full_rollback,
                 };
             }
             return Ok((attached.state.clone(), Some(receipt)));
@@ -585,13 +600,26 @@ impl OrganLifecycle for OrganManager {
                 errors: Vec::new(),
             };
         }
-        let rollback_expert = attached.verified.manifest.teardown.rollback_expert_on_detach;
-        let receipt = attached.teardown.unwind_for_detach(host, rollback_expert);
+        // Pending steps in `TeardownPending` originated from failed activation or coeffect
+        // suspension, so expert-slice rollback stays MANDATORY even if `rollback_expert_on_detach`
+        // is false!
+        let force_full_rollback = match attached.state {
+            OrganState::TeardownPending { .. } => true,
+            OrganState::DetachingPending {
+                force_full_rollback,
+                ..
+            } => force_full_rollback,
+            _ => attached.verified.manifest.teardown.rollback_expert_on_detach,
+        };
+        let receipt = attached
+            .teardown
+            .unwind_for_detach(host, force_full_rollback);
         if receipt.clean {
             attached.state = OrganState::Detached;
         } else {
             attached.state = OrganState::DetachingPending {
                 pending_steps: receipt.remaining_steps,
+                force_full_rollback,
             };
         }
         receipt

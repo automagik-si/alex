@@ -716,19 +716,27 @@ fn collect_and_verify_assets(
     let mut required_files: BTreeSet<String> = BTreeSet::new();
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
+    let mut visited_entries: usize = 0;
 
-    // 1. Walk declared directories & files through anchored directory FDs.
+    // 1. Walk declared directories & files through anchored directory FDs under one shared budget.
     root.walk_dir_files(
         &manifest.provides.workflows_dir,
         &mut required_files,
         &mut files,
         &mut total_bytes,
+        &mut visited_entries,
     )?;
     if let Some(p) = manifest.provides.tools_manifest.as_deref() {
         root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
     }
     if let Some(p) = manifest.provides.prompts_dir.as_deref() {
-        root.walk_dir_files(p, &mut required_files, &mut files, &mut total_bytes)?;
+        root.walk_dir_files(
+            p,
+            &mut required_files,
+            &mut files,
+            &mut total_bytes,
+            &mut visited_entries,
+        )?;
     }
     if let Some(p) = manifest.provides.memory_schema.as_deref() {
         root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
@@ -736,7 +744,13 @@ fn collect_and_verify_assets(
     if let Some(es) = &manifest.provides.expert_slice
         && es.enabled
     {
-        root.walk_dir_files(&es.release_dir, &mut required_files, &mut files, &mut total_bytes)?;
+        root.walk_dir_files(
+            &es.release_dir,
+            &mut required_files,
+            &mut files,
+            &mut total_bytes,
+            &mut visited_entries,
+        )?;
         root.capture_single_file(&es.anchor_file, &mut required_files, &mut files, &mut total_bytes)?;
     }
 
@@ -1042,6 +1056,7 @@ impl AnchoredDir {
         required_files: &mut BTreeSet<String>,
         files: &mut BTreeMap<String, Vec<u8>>,
         total_bytes: &mut u64,
+        visited_entries: &mut usize,
     ) -> Result<()> {
         validate_relative_path_str("dir", rel_dir)?;
         #[cfg(unix)]
@@ -1054,17 +1069,25 @@ impl AnchoredDir {
                 required_files,
                 files,
                 total_bytes,
+                visited_entries,
             )
         }
         #[cfg(not(unix))]
         {
             let abs_dir = self.canon_root.join(rel_dir);
-            let mut stack = vec![(abs_dir, rel_dir.to_string())];
-            while let Some((cur_abs, cur_rel)) = stack.pop() {
+            let mut stack = vec![(abs_dir, rel_dir.to_string(), 0usize)];
+            while let Some((cur_abs, cur_rel, depth)) = stack.pop() {
+                if depth > 32 {
+                    bail!("organ directory `{cur_rel}` exceeds maximum nesting depth (32)");
+                }
                 for entry in fs::read_dir(&cur_abs)
                     .with_context(|| format!("listing directory `{cur_rel}`"))?
                 {
                     let entry = entry?;
+                    *visited_entries = visited_entries.saturating_add(1);
+                    if *visited_entries > MAX_ASSET_FILES {
+                        bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
+                    }
                     let name = entry
                         .file_name()
                         .into_string()
@@ -1075,7 +1098,7 @@ impl AnchoredDir {
                         bail!("refusing symlink `{child_rel}` inside organ directory");
                     }
                     if ft.is_dir() {
-                        stack.push((entry.path(), child_rel));
+                        stack.push((entry.path(), child_rel, depth + 1));
                     } else if ft.is_file() {
                         self.capture_single_file(&child_rel, required_files, files, total_bytes)?;
                     } else {
@@ -1213,6 +1236,7 @@ impl AnchoredDir {
         required_files: &mut BTreeSet<String>,
         files: &mut BTreeMap<String, Vec<u8>>,
         total_bytes: &mut u64,
+        visited_entries: &mut usize,
     ) -> Result<()> {
         use std::ffi::{CStr, CString};
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -1250,8 +1274,13 @@ impl AnchoredDir {
 
         let mut child_names: Vec<String> = Vec::new();
         loop {
+            unsafe { clear_errno() };
             let entry = unsafe { libc::readdir(dir_ptr) };
             if entry.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err).with_context(|| format!("readdir on `{rel_dir}`"));
+                }
                 break;
             }
             let name_c = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -1261,10 +1290,12 @@ impl AnchoredDir {
             if name == "." || name == ".." {
                 continue;
             }
-            child_names.push(name.to_string());
-            if child_names.len() > MAX_ASSET_FILES {
-                bail!("organ directory `{rel_dir}` exceeds max file count ({MAX_ASSET_FILES})");
+            // Charge EVERY discovered entry (directories AND files) against one shared snapshot-wide budget.
+            *visited_entries = visited_entries.saturating_add(1);
+            if *visited_entries > MAX_ASSET_FILES {
+                bail!("organ asset traversal exceeds max entry budget ({MAX_ASSET_FILES})");
             }
+            child_names.push(name.to_string());
         }
         drop(guard);
         child_names.sort();
@@ -1307,6 +1338,7 @@ impl AnchoredDir {
                         required_files,
                         files,
                         total_bytes,
+                        visited_entries,
                     )?;
                 }
                 libc::S_IFREG => {
@@ -1353,6 +1385,29 @@ impl AnchoredDir {
             }
         }
         Ok(())
+    }
+}
+
+/// Clear thread-local `errno` before `libc::readdir` so `NULL` unambiguously distinguishes EOF
+/// (`errno == 0`) from an I/O error (`errno != 0`).
+#[cfg(unix)]
+unsafe fn clear_errno() {
+    #[cfg(any(target_os = "linux", target_os = "l4re"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+    unsafe {
+        *libc::__errno() = 0;
     }
 }
 
