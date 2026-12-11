@@ -154,7 +154,22 @@ async fn population_generate_verify_city_serve_and_simulated_api_citizen_hydrati
         .unwrap();
     assert!(ver_out.status.success());
 
-    // Add a synthetic episode history entry for `cit-00001`.
+    // Pick one non-holdout citizen for dossier/history checks and one sealed holdout citizen
+    // to prove city-serve NEVER exposes sealed holdouts!
+    let cits_raw = fs::read_to_string(pop_dir.join("citizens.v1.jsonl")).unwrap();
+    let mut visible_cid = String::new();
+    let mut holdout_cid = String::new();
+    for line in cits_raw.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v["split"] == json!("holdout") && holdout_cid.is_empty() {
+            holdout_cid = v["citizen_id"].as_str().unwrap().to_string();
+        } else if v["split"] != json!("holdout") && visible_cid.is_empty() {
+            visible_cid = v["citizen_id"].as_str().unwrap().to_string();
+        }
+    }
+    assert!(!visible_cid.is_empty() && !holdout_cid.is_empty());
+
+    // Add a synthetic episode history entry for `visible_cid`.
     let hist_path = pop_dir.join("citizen_history.jsonl");
     fs::write(
         &hist_path,
@@ -162,7 +177,7 @@ async fn population_generate_verify_city_serve_and_simulated_api_citizen_hydrati
             "{}\n",
             json!({
                 "episode_id": "ep-001",
-                "citizen_id": "cit-00001",
+                "citizen_id": visible_cid,
                 "scenario_id": "sc-quote-01",
                 "gen_id": "gen-0019",
                 "timestamp": "2026-12-11T00:00:00Z",
@@ -252,16 +267,54 @@ async fn population_generate_verify_city_serve_and_simulated_api_citizen_hydrati
         assert_eq!(item["region"], json!("SP"));
     }
 
-    let dossier: Value = http
-        .get(format!("{base}/api/city/citizens/cit-00001"))
+    // Default listing MUST exclude sealed holdouts (only 90 train+eval of 100 visible).
+    let all_list: Value = http
+        .get(format!("{base}/api/city/citizens?limit=200"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(dossier["citizen"]["citizen_id"], json!("cit-00001"));
+    assert_eq!(all_list["total"], json!(90));
+    assert!(
+        all_list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|it| it["split"] != json!("holdout"))
+    );
+
+    // Explicit split=holdout MUST return 0 items (holdouts stay sealed).
+    let holdout_list: Value = http
+        .get(format!("{base}/api/city/citizens?split=holdout"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(holdout_list["total"], json!(0));
+
+    // Sealed holdout dossier MUST be refused (404).
+    let holdout_dossier = http
+        .get(format!("{base}/api/city/citizens/{holdout_cid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(holdout_dossier.status(), 404);
+
+    let dossier: Value = http
+        .get(format!("{base}/api/city/citizens/{visible_cid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dossier["citizen"]["citizen_id"], json!(visible_cid));
     assert_eq!(dossier["history"].as_array().unwrap().len(), 1);
+    assert_eq!(dossier["history_total"], json!(1));
     assert_eq!(dossier["gen_comparison"]["gen-0019"]["hard_pass_rate"], json!(1.0));
 
     let post_denied = http.post(format!("{base}/api/city/summary")).send().await.unwrap();

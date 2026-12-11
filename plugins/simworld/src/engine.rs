@@ -370,14 +370,50 @@ impl SimWorldEngine {
             extra.insert("tool_arg_array_unwrap".into(), json!(merged_array_unwrap));
         }
         let mut initial_world_state = scenario.initial_state.clone();
+        let has_explicit_selector =
+            config.get("citizen_id").is_some() || config.get("citizen_query").is_some();
         let selected_citizen = if let Some(pop) = &self.population {
             let allow_holdout = self.workspace.is_locked_holdout(scenario_id);
-            let picked = if let Some(cid) = config.get("citizen_id").and_then(Value::as_str) {
-                pop.get(cid)
-                    .filter(|c| allow_holdout || c.split != crate::population::PopulationSplit::Holdout)
+            let picked = if let Some(cid_val) = config.get("citizen_id") {
+                let Some(cid) = cid_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return WorldRpcResponse::Error {
+                        message: "invalid `citizen_id`: expected non-empty string".into(),
+                    };
+                };
+                let Some(c) = pop.get(cid) else {
+                    return WorldRpcResponse::Error {
+                        message: format!("unknown `citizen_id`: `{cid}`"),
+                    };
+                };
+                if !allow_holdout && c.split == crate::population::PopulationSplit::Holdout {
+                    return WorldRpcResponse::Error {
+                        message: format!(
+                            "sealed holdout citizen `{cid}` cannot be selected for non-holdout scenario `{scenario_id}`"
+                        ),
+                    };
+                }
+                Some(c)
             } else if let Some(q_val) = config.get("citizen_query") {
-                let q: CitizenQuery = serde_json::from_value(q_val.clone()).unwrap_or_default();
-                pop.select_citizen(&q, scenario_id, seed, allow_holdout)
+                let q: CitizenQuery = match serde_json::from_value(q_val.clone()) {
+                    Ok(q) => q,
+                    Err(e) => {
+                        return WorldRpcResponse::Error {
+                            message: format!("invalid `citizen_query` payload: {e}"),
+                        };
+                    }
+                };
+                let Some(c) = pop.select_citizen(&q, scenario_id, seed, allow_holdout) else {
+                    return WorldRpcResponse::Error {
+                        message: format!(
+                            "no eligible citizen matched explicit `citizen_query` for scenario `{scenario_id}`"
+                        ),
+                    };
+                };
+                Some(c)
             } else {
                 pop.select_citizen(&CitizenQuery::default(), scenario_id, seed, allow_holdout)
             };
@@ -389,6 +425,10 @@ impl SimWorldEngine {
                 }
             }
             picked.cloned()
+        } else if has_explicit_selector {
+            return WorldRpcResponse::Error {
+                message: "explicit `citizen_id`/`citizen_query` requested but [population] is disabled".into(),
+            };
         } else {
             None
         };

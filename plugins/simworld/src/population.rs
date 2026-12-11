@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::sim_api_schema::assert_zero_pii_bundle;
+use crate::sim_api_schema::{
+    assert_zero_pii_bundle, assert_zero_pii_json_stream, assert_zero_pii_raw_text,
+};
 use crate::util::{SplitMix64, now_rfc3339, write_file_atomic};
 
 pub const POPULATION_SCHEMA_V1: &str = "alex.simworld.population.v1";
@@ -25,7 +27,7 @@ pub const POPULATION_DIST_SCHEMA_V1: &str = "alex.simworld.distribution_spec.v1"
 pub const DEFAULT_K_ANONYMITY_MIN: u64 = 20;
 
 /// Opt-in `[population]` section in `.alex/simworld.toml` (default `enabled = false`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PopulationConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -41,6 +43,18 @@ pub struct PopulationConfig {
     /// Enforce clean-room zero-PII verification on load (default `true`).
     #[serde(default = "default_true")]
     pub require_zero_pii: bool,
+}
+
+impl Default for PopulationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            population_dir: None,
+            expected_population_sha256: None,
+            history_path: None,
+            require_zero_pii: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -206,6 +220,9 @@ impl DistributionSpec {
     pub fn load(path: &Path) -> Result<(Self, String)> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("reading distribution spec {}", path.display()))?;
+        // Pre-deserialization clean-room scan so unknown/overwritten JSON fields can never hide PII.
+        assert_zero_pii_raw_text(&raw)?;
+        assert_zero_pii_json_stream(&raw)?;
         let spec: Self = serde_json::from_str(&raw)
             .with_context(|| format!("parsing distribution spec {}", path.display()))?;
         let val = serde_json::to_value(&spec)?;
@@ -378,10 +395,31 @@ pub fn generate_population_to_dir(
     if size == 0 {
         bail!("population size must be >= 1");
     }
-    if train_pct + eval_pct > 100 {
+    let split_sum = train_pct
+        .checked_add(eval_pct)
+        .ok_or_else(|| anyhow!("train_pct ({train_pct}) + eval_pct ({eval_pct}) overflow"))?;
+    if split_sum > 100 {
         bail!("train_pct ({train_pct}) + eval_pct ({eval_pct}) must be <= 100");
     }
-    let k_min = dist.k_anonymity_min.max(1);
+    if dist.k_anonymity_min < DEFAULT_K_ANONYMITY_MIN {
+        bail!(
+            "k_anonymity_min ({}) is below the mandatory clean-room floor of {DEFAULT_K_ANONYMITY_MIN}",
+            dist.k_anonymity_min
+        );
+    }
+    let k_min = dist.k_anonymity_min;
+
+    for ab in &dist.age_bands {
+        if ab.min_age > ab.max_age {
+            bail!(
+                "invalid age_band `{}`: min_age ({}) > max_age ({})",
+                ab.label,
+                ab.min_age,
+                ab.max_age
+            );
+        }
+    }
+    validate_channel_stats(&dist.channel_stats)?;
 
     // Apply k-anonymity suppression across all aggregate buckets.
     let mut suppressed = 0usize;
@@ -473,16 +511,13 @@ pub fn generate_population_to_dir(
             format!("{first} {last1} {last2}")
         };
 
-        let mut tax_id = generate_synthetic_mod11_cpf(&mut rng);
-        while !deny_hashes.is_empty() && deny_hashes.contains(&sha256_prefixed(tax_id.as_bytes())) {
-            tax_id = generate_synthetic_mod11_cpf(&mut rng);
-        }
+        let tax_id = generate_unique_non_denied_cpf(&mut rng, deny_hashes)?;
         let email = format!("cit{:05}@citizens.simworld.invalid", idx + 1);
         let phone = format!("+55 00 90000-{:04}", (idx + 1) % 10_000);
 
         let ab = sample_weighted(&age_bands, |b| b.count, &mut rng);
-        let span = ab.max_age.saturating_sub(ab.min_age).max(1);
-        let age = ab.min_age + (rng.next_u64() as u32 % (span + 1));
+        let span = (ab.max_age - ab.min_age) as u64 + 1;
+        let age = ab.min_age + (rng.next_u64() % span) as u32;
         let birth_year = 2026u32.saturating_sub(age).clamp(1925, 2026);
         let birth_month = (rng.next_u64() % 12) + 1;
         let birth_day = (rng.next_u64() % 28) + 1;
@@ -503,8 +538,9 @@ pub fn generate_population_to_dir(
             age,
             last1,
             &first_names,
+            deny_hashes,
             &mut rng,
-        );
+        )?;
 
         let income_band = sample_weighted(&incomes, |b| b.count, &mut rng).value.clone();
         let monthly_budget_minor = budget_for_income_band(&income_band, &mut rng);
@@ -663,6 +699,10 @@ impl PopulationStore {
 
         let lock_raw = fs::read_to_string(&lock_path)
             .with_context(|| format!("reading population lock {}", lock_path.display()))?;
+        if require_zero_pii {
+            assert_zero_pii_raw_text(&lock_raw)?;
+            assert_zero_pii_json_stream(&lock_raw)?;
+        }
         let lock: PopulationLockfile = serde_json::from_str(&lock_raw)
             .with_context(|| format!("parsing population lock {}", lock_path.display()))?;
         if lock.schema != POPULATION_LOCK_SCHEMA_V1 {
@@ -671,6 +711,15 @@ impl PopulationStore {
                 lock.schema,
                 POPULATION_LOCK_SCHEMA_V1
             );
+        }
+        if lock.k_anonymity_min < DEFAULT_K_ANONYMITY_MIN {
+            bail!(
+                "population lock k_anonymity_min ({}) is below mandatory clean-room floor ({DEFAULT_K_ANONYMITY_MIN})",
+                lock.k_anonymity_min
+            );
+        }
+        if require_zero_pii && !lock.zero_pii_verified {
+            bail!("population lock has zero_pii_verified=false while require_zero_pii=true");
         }
 
         let raw_jsonl = fs::read_to_string(&citizens_path)
@@ -693,20 +742,35 @@ impl PopulationStore {
 
         let mut citizens = Vec::new();
         let mut by_id = BTreeMap::new();
+        let mut actual_split_counts: BTreeMap<String, usize> = BTreeMap::from([
+            ("train".into(), 0),
+            ("eval".into(), 0),
+            ("holdout".into(), 0),
+        ]);
+        let mut actual_holdout_ids: BTreeSet<String> = BTreeSet::new();
         for (line_idx, line) in raw_jsonl.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if require_zero_pii {
+                assert_zero_pii_raw_text(trimmed)
+                    .with_context(|| format!("citizen line {} raw PII check", line_idx + 1))?;
+                assert_zero_pii_json_stream(trimmed)
+                    .with_context(|| format!("citizen line {} JSON stream PII check", line_idx + 1))?;
             }
             let rec: CitizenRecord = serde_json::from_str(trimmed)
                 .with_context(|| format!("parsing citizen line {}", line_idx + 1))?;
             if require_zero_pii {
                 let v = serde_json::to_value(&rec)?;
                 assert_zero_pii_bundle(&v)?;
-            }
-            if !verify_mod11_cpf(&rec.tax_id) {
+                verify_synthetic_citizen_identity(&rec)?;
+            } else if !verify_mod11_cpf(&rec.tax_id) {
                 bail!("citizen `{}` has invalid Mod-11 tax_id", rec.citizen_id);
             }
+            *actual_split_counts
+                .entry(rec.split.as_str().into())
+                .or_default() += 1;
             if rec.split == PopulationSplit::Holdout {
                 let expected_h = lock.sealed_holdout_ids.get(&rec.citizen_id).ok_or_else(|| {
                     anyhow!(
@@ -721,6 +785,12 @@ impl PopulationStore {
                         rec.citizen_id
                     );
                 }
+                actual_holdout_ids.insert(rec.citizen_id.clone());
+            } else if lock.sealed_holdout_ids.contains_key(&rec.citizen_id) {
+                bail!(
+                    "non-holdout citizen `{}` is listed in sealed_holdout_ids",
+                    rec.citizen_id
+                );
             }
             let idx = citizens.len();
             if by_id.insert(rec.citizen_id.clone(), idx).is_some() {
@@ -733,6 +803,20 @@ impl PopulationStore {
                 "population size mismatch: lock expects {}, loaded {}",
                 lock.size,
                 citizens.len()
+            );
+        }
+        if actual_split_counts != lock.split_counts {
+            bail!(
+                "population split_counts mismatch: lock expects {:?}, loaded {:?}",
+                lock.split_counts,
+                actual_split_counts
+            );
+        }
+        if actual_holdout_ids.len() != lock.sealed_holdout_ids.len() {
+            bail!(
+                "sealed_holdout_ids count mismatch: lock lists {}, population has {} holdout citizens",
+                lock.sealed_holdout_ids.len(),
+                actual_holdout_ids.len()
             );
         }
 
@@ -752,6 +836,13 @@ impl PopulationStore {
                 let t = line.trim();
                 if t.is_empty() {
                     continue;
+                }
+                if require_zero_pii {
+                    assert_zero_pii_raw_text(t)
+                        .with_context(|| format!("citizen_history line {} raw PII check", idx + 1))?;
+                    assert_zero_pii_json_stream(t).with_context(|| {
+                        format!("citizen_history line {} JSON stream PII check", idx + 1)
+                    })?;
                 }
                 let entry: CitizenHistoryEntry = serde_json::from_str(t)
                     .with_context(|| format!("parsing citizen_history line {}", idx + 1))?;
@@ -918,6 +1009,11 @@ impl PopulationStore {
         let mut total_hard_pass = 0usize;
 
         for c in &self.citizens {
+            // Sealed holdouts are strictly excluded from district/facet/outcome aggregations
+            // (only count-only `split_counts` exposes the sealed holdout count).
+            if c.split == PopulationSplit::Holdout {
+                continue;
+            }
             *by_region.entry(c.region.clone()).or_default() += 1;
             *by_age_band.entry(c.age_band.clone()).or_default() += 1;
             *by_household.entry(c.household_shape.clone()).or_default() += 1;
@@ -1039,11 +1135,15 @@ impl PopulationStore {
     }
 
     pub fn list_citizens_json(&self, query: &CitizenQuery, limit: usize, offset: usize) -> Value {
-        let filtered: Vec<&CitizenRecord> = self
-            .citizens
-            .iter()
-            .filter(|c| self.matches_query(c, query))
-            .collect();
+        let holdout_requested = query.split.as_deref() == Some("holdout");
+        let filtered: Vec<&CitizenRecord> = if holdout_requested {
+            Vec::new()
+        } else {
+            self.citizens
+                .iter()
+                .filter(|c| c.split != PopulationSplit::Holdout && self.matches_query(c, query))
+                .collect()
+        };
         let total = filtered.len();
         let capped_limit = limit.clamp(1, 200);
         let items: Vec<Value> = filtered
@@ -1092,9 +1192,20 @@ impl PopulationStore {
         })
     }
 
-    pub fn citizen_dossier_json(&self, citizen_id: &str) -> Option<Value> {
+    pub fn citizen_dossier_paginated_json(
+        &self,
+        citizen_id: &str,
+        history_limit: usize,
+        history_offset: usize,
+    ) -> Option<Value> {
         let c = self.get(citizen_id)?;
+        // Sealed holdouts are NEVER inspectable via the city dossier API.
+        if c.split == PopulationSplit::Holdout {
+            return None;
+        }
         let hist = self.history(citizen_id);
+        let history_total = hist.len();
+        let capped_limit = history_limit.clamp(1, 200);
         let mut by_gen: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
         for h in hist {
             let e = by_gen.entry(h.gen_id.clone()).or_default();
@@ -1120,10 +1231,19 @@ impl PopulationStore {
                 )
             })
             .collect();
+        let hist_slice: &[CitizenHistoryEntry] = if history_offset >= hist.len() {
+            &[]
+        } else {
+            let end = history_offset.saturating_add(capped_limit).min(hist.len());
+            &hist[history_offset..end]
+        };
 
         Some(json!({
             "citizen": c,
-            "history": hist,
+            "history": hist_slice,
+            "history_total": history_total,
+            "history_offset": history_offset,
+            "history_limit": capped_limit,
             "gen_comparison": gen_comparison,
         }))
     }
@@ -1205,13 +1325,102 @@ pub fn verify_mod11_cpf(raw: &str) -> bool {
     digits[10] == d2
 }
 
+/// Verify strict synthetic formatted CPF (`000.XXX.XXX-CC`) plus valid Mod-11 check digits.
+pub fn is_valid_synthetic_tax_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 14 {
+        return false;
+    }
+    if !raw.starts_with("000.") || b[3] != b'.' || b[7] != b'.' || b[11] != b'-' {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        if matches!(idx, 3 | 7 | 11) {
+            continue;
+        }
+        if !ch.is_ascii_digit() {
+            return false;
+        }
+    }
+    verify_mod11_cpf(raw)
+}
+
+fn verify_synthetic_citizen_identity(rec: &CitizenRecord) -> Result<()> {
+    if !is_valid_synthetic_tax_id(&rec.tax_id) {
+        bail!(
+            "citizen `{}` has non-synthetic or invalid Mod-11 tax_id (must be formatted 000.XXX.XXX-CC)",
+            rec.citizen_id
+        );
+    }
+    let email_lower = rec.email.to_ascii_lowercase();
+    if !email_lower.ends_with(".simworld.invalid") {
+        bail!(
+            "citizen `{}` email must end with .simworld.invalid",
+            rec.citizen_id
+        );
+    }
+    if !rec.phone.starts_with("+55 00 ") {
+        bail!(
+            "citizen `{}` phone must use reserved synthetic prefix `+55 00 `",
+            rec.citizen_id
+        );
+    }
+    for (di, dep) in rec.dependents.iter().enumerate() {
+        if !is_valid_synthetic_tax_id(&dep.tax_id) {
+            bail!(
+                "citizen `{}` dependent #{di} has non-synthetic or invalid Mod-11 tax_id",
+                rec.citizen_id
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_channel_stats(cs: &ChannelAggregateStats) -> Result<()> {
+    let rates = [
+        ("burst_rate", cs.burst_rate),
+        ("audio_rate", cs.audio_rate),
+        ("image_rate", cs.image_rate),
+        ("doc_rate", cs.doc_rate),
+        ("reactivation_gt2h_rate", cs.reactivation_gt2h_rate),
+        ("reactivation_gt24h_rate", cs.reactivation_gt24h_rate),
+    ];
+    for (name, v) in rates {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            bail!("invalid channel_stats.{name}: {v} (must be finite in 0.0..=1.0)");
+        }
+    }
+    if !cs.reply_latency_p50_sec.is_finite() || cs.reply_latency_p50_sec < 0.0 {
+        bail!(
+            "invalid channel_stats.reply_latency_p50_sec: {} (must be finite >= 0.0)",
+            cs.reply_latency_p50_sec
+        );
+    }
+    Ok(())
+}
+
+fn generate_unique_non_denied_cpf(
+    rng: &mut SplitMix64,
+    deny_hashes: &BTreeSet<String>,
+) -> Result<String> {
+    const MAX_ATTEMPTS: usize = 1024;
+    for _ in 0..MAX_ATTEMPTS {
+        let cpf = generate_synthetic_mod11_cpf(rng);
+        if deny_hashes.is_empty() || !deny_hashes.contains(&sha256_prefixed(cpf.as_bytes())) {
+            return Ok(cpf);
+        }
+    }
+    bail!("exhausted {MAX_ATTEMPTS} attempts generating a non-denylisted synthetic tax_id")
+}
+
 fn synthesize_dependents(
     household_shape: &str,
     holder_age: u32,
     family_last: &str,
     first_names: &[&str],
+    deny_hashes: &BTreeSet<String>,
     rng: &mut SplitMix64,
-) -> Vec<CitizenDependent> {
+) -> Result<Vec<CitizenDependent>> {
     let specs: Vec<(&str, u32, u32)> = match household_shape {
         "couple" => vec![("spouse", holder_age.saturating_sub(4).max(18), holder_age + 4)],
         "single_parent" => vec![("child", 1, holder_age.saturating_sub(18).clamp(2, 17))],
@@ -1232,24 +1441,29 @@ fn synthesize_dependents(
         _ => Vec::new(),
     };
 
-    specs
-        .into_iter()
-        .map(|(rel, min_a, max_a)| {
-            let span = max_a.saturating_sub(min_a).max(1);
-            let age = min_a + (rng.next_u64() as u32 % (span + 1));
-            let by = 2026u32.saturating_sub(age).clamp(1925, 2026);
-            let bm = (rng.next_u64() % 12) + 1;
-            let bd = (rng.next_u64() % 28) + 1;
-            let fn_pick = first_names[rng.next_usize(first_names.len())];
-            CitizenDependent {
-                full_name: format!("{fn_pick} {family_last}"),
-                relation: rel.into(),
-                birth_date: format!("{by:04}-{bm:02}-{bd:02}"),
-                age,
-                tax_id: generate_synthetic_mod11_cpf(rng),
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(specs.len());
+    for (rel, min_a, max_a) in specs {
+        let (lo, hi) = if min_a <= max_a {
+            (min_a, max_a)
+        } else {
+            (max_a, min_a)
+        };
+        let span = (hi - lo) as u64 + 1;
+        let age = lo + (rng.next_u64() % span) as u32;
+        let by = 2026u32.saturating_sub(age).clamp(1925, 2026);
+        let bm = (rng.next_u64() % 12) + 1;
+        let bd = (rng.next_u64() % 28) + 1;
+        let fn_pick = first_names[rng.next_usize(first_names.len())];
+        let tax_id = generate_unique_non_denied_cpf(rng, deny_hashes)?;
+        out.push(CitizenDependent {
+            full_name: format!("{fn_pick} {family_last}"),
+            relation: rel.into(),
+            birth_date: format!("{by:04}-{bm:02}-{bd:02}"),
+            age,
+            tax_id,
+        });
+    }
+    Ok(out)
 }
 
 fn budget_for_income_band(band: &str, rng: &mut SplitMix64) -> i64 {
@@ -1278,13 +1492,15 @@ fn next_unit_f64(rng: &mut SplitMix64) -> f64 {
 }
 
 fn sample_weighted<'a, T, F: Fn(&T) -> u64>(items: &'a [T], weight_fn: F, rng: &mut SplitMix64) -> &'a T {
-    let total: u64 = items.iter().map(&weight_fn).sum();
+    let total: u128 = items.iter().map(|i| weight_fn(i) as u128).sum();
     if total == 0 {
         return &items[rng.next_usize(items.len())];
     }
-    let mut pick = rng.next_u64() % total;
+    let hi = rng.next_u64() as u128;
+    let lo = rng.next_u64() as u128;
+    let mut pick = ((hi << 64) | lo) % total;
     for item in items {
-        let w = weight_fn(item);
+        let w = weight_fn(item) as u128;
         if pick < w {
             return item;
         }
@@ -1469,6 +1685,28 @@ mod tests {
             .unwrap();
         assert_eq!(picked.region, "SP");
         assert_ne!(picked.split, PopulationSplit::Holdout);
+        assert!(PopulationConfig::default().require_zero_pii);
+
+        // k_anonymity_min < 20 MUST fail closed!
+        let mut low_k = sample_dist();
+        low_k.k_anonymity_min = 5;
+        assert!(
+            generate_population_to_dir(
+                &low_k,
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                &dir,
+                50,
+                42,
+                70,
+                20,
+                &BTreeSet::new(),
+            )
+            .is_err()
+        );
+
+        // Synthetic tax_id validator rejects unformatted or non-000. CPFs.
+        assert!(!is_valid_synthetic_tax_id("00012345678"));
+        assert!(!is_valid_synthetic_tax_id("529.982.247-25"));
 
         let _ = fs::remove_dir_all(&dir);
     }
