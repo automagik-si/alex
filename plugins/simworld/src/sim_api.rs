@@ -1456,7 +1456,7 @@ impl SimulatedApiRuntime {
                 state_sha256,
                 response_sha256: resp_sha,
                 validation_errors: Vec::new(),
-                cached_response: Some(val.clone()),
+                cached_response: Some(cached_val.clone()),
             };
             self.record_receipt(&receipt);
             let is_cached_err = *status >= 400 || truth.is_error;

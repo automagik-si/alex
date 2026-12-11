@@ -318,8 +318,7 @@ async fn handle_connection(
     let session_id = match req.headers.get("x-sim-session-id") {
         None => "default",
         Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if raw.trim().is_empty() {
                 write_json_response(
                     &mut stream,
                     400,
@@ -329,7 +328,9 @@ async fn handle_connection(
                 .await?;
                 return Ok(());
             }
-            trimmed
+            // Already RFC 9110 OWS-trimmed by the header parser; preserve exact bytes without
+            // collapsing non-OWS Unicode whitespace.
+            raw.as_str()
         }
     };
     // Pass raw header (or "default") into invoke_endpoint so session_id -> scenario_id

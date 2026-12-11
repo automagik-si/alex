@@ -850,18 +850,24 @@ pub fn assert_zero_pii_raw_text(raw: &str) -> Result<()> {
 
 const MAX_PII_DIAGNOSTIC_HITS: usize = 8;
 
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = suffix.as_bytes();
+    sb.len() >= pb.len() && sb[sb.len() - pb.len()..].eq_ignore_ascii_case(pb)
+}
+
 fn scan_string_for_pii(s: &str, path: &str, hits: &mut Vec<String>) {
     if hits.len() >= MAX_PII_DIAGNOSTIC_HITS {
         return;
     }
     for cap in RE_RAW_EMAIL.captures_iter(s) {
-        let domain = cap[1].to_ascii_lowercase();
-        let is_synthetic = domain.ends_with(".invalid")
-            || domain.ends_with(".example")
-            || domain.ends_with(".test")
-            || domain == "example.com"
-            || domain == "example.org"
-            || domain == "example.net";
+        let domain = &cap[1];
+        let is_synthetic = ends_with_ascii_ci(domain, ".invalid")
+            || ends_with_ascii_ci(domain, ".example")
+            || ends_with_ascii_ci(domain, ".test")
+            || domain.eq_ignore_ascii_case("example.com")
+            || domain.eq_ignore_ascii_case("example.org")
+            || domain.eq_ignore_ascii_case("example.net");
         if !is_synthetic {
             hits.push(format!("{path}: non-synthetic email detected"));
             if hits.len() >= MAX_PII_DIAGNOSTIC_HITS {
