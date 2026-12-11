@@ -9,11 +9,23 @@ import {
   type RunListEntry,
 } from '../lib/simworldApi';
 import type { SimRun } from '../lib/simworldContract';
+import { readUrlParam, replaceUrlParams } from '../lib/cityApi';
 import { buildBoardModel, GaltonBoard, OutcomeJars, type BoardView } from './GaltonBoard';
+import { SimCityView } from './SimCityView';
 import { XRayDrawer } from './XRayDrawer';
 
 const SPEEDS = [1, 4, 16] as const;
 const COMPACT_QUERY = '(max-width: 760px)';
+
+/** As duas leituras da execução e a Cidade, que mostra a população em vez de uma execução. */
+type RoomView = BoardView | 'city';
+
+/** `?view=city` (ou um `?citizen=` direto) abre a Cidade; `?view=cascade` abre a Cascata. */
+function initialView(): RoomView {
+  const wanted = readUrlParam('view');
+  if (wanted === 'city' || readUrlParam('citizen')) return 'city';
+  return wanted === 'cascade' ? 'cascade' : 'matrix';
+}
 
 function fmtClock(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -69,7 +81,7 @@ export function SimWorldView({
   const [error, setError] = useState<string | null>(null);
   const [graphErrors, setGraphErrors] = useState<string[]>([]);
 
-  const [view, setView] = useState<BoardView>('matrix');
+  const [view, setView] = useState<RoomView>(initialView);
   const [t, setT] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(4);
@@ -78,6 +90,17 @@ export function SimWorldView({
 
   const resolvedRunId = runId ?? defaultRunId;
   const graphId = drill?.graphId;
+
+  // O endereço acompanha a visualização sem criar histórico; a navegação entre execuções
+  // reescreve a URL, então a marca é reaplicada sempre que a rota muda.
+  useEffect(() => {
+    replaceUrlParams(view === 'city' ? { view: 'city' } : { view: view === 'cascade' ? 'cascade' : null, citizen: null });
+  }, [view, runId, selectedEpisodeId, selectedTurnIndex, focusMetricId]);
+
+  const selectView = (next: RoomView) => {
+    if (next === 'city') setPlaying(false);
+    setView(next);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -208,6 +231,31 @@ export function SimWorldView({
     if (!playing && t >= run.duration_ms) setT(0);
     setPlaying((v) => !v);
   };
+
+  const viewSwitch = (
+    <div className="st-seg sw-views" role="group" aria-label="Visualização">
+      <button type="button" className="st-seg-btn" aria-pressed={view === 'matrix'} onClick={() => selectView('matrix')}>
+        Matriz 2D
+      </button>
+      <button type="button" className="st-seg-btn" aria-pressed={view === 'cascade'} onClick={() => selectView('cascade')}>
+        Cascata
+      </button>
+      <button type="button" className="st-seg-btn" aria-pressed={view === 'city'} onClick={() => selectView('city')}>
+        Cidade
+      </button>
+    </div>
+  );
+
+  // A Cidade não depende da execução: abre mesmo sem simulação carregada e dispensa a reprodução.
+  if (view === 'city') {
+    return (
+      <section className="sw-page" aria-label="SimWorld" data-view="city">
+        <h1 className="sr-only">SimWorld · Cidade</h1>
+        <div className="sw-bar">{viewSwitch}</div>
+        <SimCityView />
+      </section>
+    );
+  }
 
   if (error && !run) {
     return (
@@ -340,14 +388,7 @@ export function SimWorldView({
           </span>
         </div>
 
-        <div className="st-seg sw-views" role="group" aria-label="Visualização">
-          <button type="button" className="st-seg-btn" aria-pressed={view === 'matrix'} onClick={() => setView('matrix')}>
-            Matriz 2D
-          </button>
-          <button type="button" className="st-seg-btn" aria-pressed={view === 'cascade'} onClick={() => setView('cascade')}>
-            Cascata
-          </button>
-        </div>
+        {viewSwitch}
       </div>
 
       {focus && resolvedRunId && (

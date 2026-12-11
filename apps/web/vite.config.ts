@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { alexConnectVaultPlugin } from './server/connectBridge';
 
 const RUNTIME_URL = process.env.ALEX_RUNTIME_URL || 'http://127.0.0.1:7700';
+const CITY_URL = process.env.ALEX_CITY_URL || 'http://127.0.0.1:8096';
 const TOKEN_FILE =
   process.env.ALEX_TOKEN_FILE || path.join(os.homedir(), '.alex', 'live-runtime', 'daemon.tok');
 const FISH_AUDIO_URL = process.env.ALEX_FISH_AUDIO_URL || 'http://127.0.0.1:8102';
@@ -118,6 +119,11 @@ export default defineConfig({
     strictPort: true,
     allowedHosts: true,
     proxy: {
+      '/_alex/city': {
+        target: CITY_URL,
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/_alex\/city/, '/api/city'),
+      },
       '/_alex': {
         target: RUNTIME_URL,
         changeOrigin: true,
