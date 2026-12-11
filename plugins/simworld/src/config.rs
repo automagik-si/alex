@@ -64,6 +64,9 @@ pub struct SimWorldConfig {
     /// so existing fixture-based suites stay byte-identical.
     #[serde(default)]
     pub simulated_apis: crate::sim_api::SimulatedApiConfig,
+    /// Opt-in reusable synthetic population ("SimCity") store. Default `enabled = false`.
+    #[serde(default)]
+    pub population: crate::population::PopulationConfig,
 }
 
 impl Default for SimWorldConfig {
@@ -80,6 +83,7 @@ impl Default for SimWorldConfig {
             tool_arg_defaults_satisfy_required_arg_keys: false,
             tool_arg_array_unwrap: BTreeMap::new(),
             simulated_apis: crate::sim_api::SimulatedApiConfig::default(),
+            population: crate::population::PopulationConfig::default(),
         }
     }
 }

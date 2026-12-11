@@ -3,9 +3,11 @@
 //! Evolution v1 CLI (`0 B` Core bloat).
 
 mod actor;
+mod city_server;
 mod config;
 mod engine;
 mod oracles;
+mod population;
 mod replay;
 mod sim_api;
 mod sim_api_schema;
@@ -65,6 +67,7 @@ async fn main() -> Result<()> {
                 ],
                 "backends": ["hybrid", "external_rpc"],
                 "simulated_apis": true,
+                "synthetic_population": true,
                 "evolution_schemas": [
                     alex_protocol::evolution::HEALTHZ_SCHEMA_V1,
                     alex_protocol::evolution::EVOLUTION_ACTIVE_SCHEMA_V1,
@@ -80,6 +83,8 @@ async fn main() -> Result<()> {
         Some("serve-rpc") => run_serve_rpc(&args[1..]).await,
         Some("serve-api") => run_serve_api(&args[1..]).await,
         Some("sim-api") => run_sim_api_cmd(&args[1..]),
+        Some("population") => run_population_cmd(&args[1..]),
+        Some("city-serve") => run_city_serve(&args[1..]).await,
         Some("replay") => run_replay_cmd(&args[1..]).await,
         Some("export-trajectories") => run_export_cmd(&args[1..]),
         Some("holdout") => run_holdout_cmd(&args[1..]),
@@ -102,6 +107,9 @@ fn print_help() {
                                    [--replay-api-cache FILE] [--no-json-schema-grammar]\n  \
            alex-simworld sim-api hash --bundle FILE [--holdout-lock FILE] [--json]\n  \
            alex-simworld sim-api verify-bundle --bundle FILE [--holdout-lock FILE] [--expected-bundle-sha256 sha256:...] [--json]\n  \
+           alex-simworld population generate --dist FILE --out DIR [--size 2000] [--seed 42] [--train-pct 70] [--eval-pct 20] [--deny-hashes FILE] [--json]\n  \
+           alex-simworld population verify --dir DIR [--expected-sha256 sha256:...] [--json]\n  \
+           alex-simworld city-serve --dir DIR [--history FILE] [--bind 127.0.0.1:8096] [--allow-non-loopback]\n  \
            alex-simworld replay [--dir PATH] [--suite DIR] (--agent-script FILE | --agent-cmd CMD)\n                       \
                                 [--baseline-script FILE | --baseline-cmd CMD] [--seed N] [--out FILE]\n  \
            alex-simworld export-trajectories --report FILE --out FILE [--dpo-out FILE] [--holdout-lock FILE]\n  \
@@ -876,4 +884,215 @@ fn run_sim_api_cmd(args: &[String]) -> Result<()> {
         }
         other => bail!("unknown sim-api subcommand `{:?}` (expected hash|verify-bundle)", other),
     }
+}
+
+fn run_population_cmd(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("generate") => {
+            let mut dist_path: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut size: usize = 2000;
+            let mut seed: u64 = 42;
+            let mut train_pct: u32 = 70;
+            let mut eval_pct: u32 = 20;
+            let mut deny_hashes_path: Option<PathBuf> = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dist" => {
+                        i += 1;
+                        dist_path = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| anyhow!("--dist needs a path"))?,
+                        ));
+                    }
+                    "--out" => {
+                        i += 1;
+                        out_dir = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| anyhow!("--out needs a dir"))?,
+                        ));
+                    }
+                    "--size" => {
+                        i += 1;
+                        size = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--size needs an integer"))?
+                            .parse()?;
+                    }
+                    "--seed" => {
+                        i += 1;
+                        seed = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--seed needs an integer"))?
+                            .parse()?;
+                    }
+                    "--train-pct" => {
+                        i += 1;
+                        train_pct = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--train-pct needs 0..=100"))?
+                            .parse()?;
+                    }
+                    "--eval-pct" => {
+                        i += 1;
+                        eval_pct = args
+                            .get(i)
+                            .ok_or_else(|| anyhow!("--eval-pct needs 0..=100"))?
+                            .parse()?;
+                    }
+                    "--deny-hashes" => {
+                        i += 1;
+                        deny_hashes_path = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| anyhow!("--deny-hashes needs a file"))?,
+                        ));
+                    }
+                    "--json" => as_json = true,
+                    other => bail!("unknown population generate flag `{other}`"),
+                }
+                i += 1;
+            }
+            let dp = dist_path.ok_or_else(|| anyhow!("--dist is required"))?;
+            let od = out_dir.ok_or_else(|| anyhow!("--out is required"))?;
+            let (dist, dist_sha) = crate::population::DistributionSpec::load(&dp)?;
+            let mut deny_set = std::collections::BTreeSet::new();
+            if let Some(hp) = deny_hashes_path {
+                let raw = fs::read_to_string(&hp)
+                    .with_context(|| format!("reading --deny-hashes {}", hp.display()))?;
+                for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    deny_set.insert(line.to_string());
+                }
+            }
+            let (lock, _) = crate::population::generate_population_to_dir(
+                &dist,
+                &dist_sha,
+                &od,
+                size,
+                seed,
+                train_pct,
+                eval_pct,
+                &deny_set,
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&lock)?);
+            } else {
+                println!(
+                    "OK: generated {} synthetic citizens at {} ({})",
+                    lock.size,
+                    od.display(),
+                    lock.population_sha256
+                );
+            }
+            Ok(())
+        }
+        Some("verify") => {
+            let mut dir: Option<PathBuf> = None;
+            let mut expected_sha: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dir" => {
+                        i += 1;
+                        dir = Some(PathBuf::from(
+                            args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                        ));
+                    }
+                    "--expected-sha256" => {
+                        i += 1;
+                        expected_sha = Some(
+                            args.get(i)
+                                .ok_or_else(|| anyhow!("--expected-sha256 needs sha256:..."))?
+                                .clone(),
+                        );
+                    }
+                    "--json" => as_json = true,
+                    other => bail!("unknown population verify flag `{other}`"),
+                }
+                i += 1;
+            }
+            let d = dir.ok_or_else(|| anyhow!("--dir is required"))?;
+            let store = crate::population::PopulationStore::load_and_verify(
+                &d,
+                expected_sha.as_deref(),
+                true,
+                None,
+            )?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "valid": true,
+                        "size": store.lock.size,
+                        "population_sha256": store.lock.population_sha256,
+                        "zero_pii_verified": store.lock.zero_pii_verified,
+                        "k_anonymity_min": store.lock.k_anonymity_min,
+                        "split_counts": store.lock.split_counts,
+                        "sealed_holdouts": store.lock.sealed_holdout_ids.len(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "OK: verified {} citizens ({}) sealed_holdouts={}",
+                    store.lock.size,
+                    store.lock.population_sha256,
+                    store.lock.sealed_holdout_ids.len()
+                );
+            }
+            Ok(())
+        }
+        other => bail!("unknown population subcommand `{:?}` (expected generate|verify)", other),
+    }
+}
+
+async fn run_city_serve(args: &[String]) -> Result<()> {
+    let mut dir: Option<PathBuf> = None;
+    let mut history: Option<PathBuf> = None;
+    let mut bind_addr = "127.0.0.1:8096".to_string();
+    let mut allow_non_loopback = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" => {
+                i += 1;
+                dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| anyhow!("--dir needs a path"))?,
+                ));
+            }
+            "--history" => {
+                i += 1;
+                history = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--history needs a path"))?,
+                ));
+            }
+            "--bind" => {
+                i += 1;
+                bind_addr = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--bind needs host:port"))?
+                    .clone();
+            }
+            "--allow-non-loopback" => allow_non_loopback = true,
+            other => bail!("unknown city-serve flag `{other}`"),
+        }
+        i += 1;
+    }
+    let d = dir.ok_or_else(|| anyhow!("--dir is required"))?;
+    let store = std::sync::Arc::new(crate::population::PopulationStore::load_and_verify(
+        &d,
+        None,
+        true,
+        history.as_deref(),
+    )?);
+    let server =
+        crate::city_server::CityHttpServer::bind(&bind_addr, allow_non_loopback, store.clone())
+            .await?;
+    eprintln!(
+        "alex-simworld city-serve listening on http://{} citizens={} sha={}",
+        server.local_addr(),
+        store.lock.size,
+        store.lock.population_sha256
+    );
+    server.serve().await
 }
