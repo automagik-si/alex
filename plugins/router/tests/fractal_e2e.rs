@@ -95,8 +95,8 @@ async fn spawn_mock_sglang(
 async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abstain_skips_voice() {
     let speak_decision = json!({
         "action": "speak",
-        "brief": {
-            "intent": "Answer pricing question warmly",
+        "speech_brief": {
+            "intent_bullets": ["Answer pricing question warmly", "Mention national network"],
             "facts": ["Plan A is 199.00 per month", "Includes national network"],
             "tone": "warm",
             "max_sentences": 2,
@@ -121,7 +121,7 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         "async_delegate": true,
         "idempotency_key": "ik-wf-01",
         "hold_brief": {
-            "intent": "Acknowledge briefly while workflow runs",
+            "intent_bullets": ["Acknowledge briefly while workflow runs"],
             "facts": ["Checking two lives in Campinas"],
             "tone": "calm",
             "max_sentences": 1,
@@ -141,6 +141,17 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
     })
     .to_string();
 
+    let empty_declared_wf_decision = json!({
+        "action": "call_workflow",
+        "workflow_id": "lookup_quote",
+        "args": {},
+        "async_delegate": false
+    })
+    .to_string();
+
+    let empty_voice_decision = speak_decision.clone();
+    let empty_voice_reply = "   ".to_string();
+
     let (mock_url, captured, mock_handle) = spawn_mock_sglang(vec![
         speak_decision,
         voice_spoken.clone(),
@@ -148,6 +159,9 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         call_wf_decision,
         hold_spoken.clone(),
         bad_wf_decision,
+        empty_declared_wf_decision,
+        empty_voice_decision,
+        empty_voice_reply,
     ])
     .await;
 
@@ -175,18 +189,52 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
     let client = reqwest::Client::new();
     let endpoint = format!("http://{addr}/v1/fractal/turn");
 
-    // 1. SPEAK turn with tools supplied by caller -> Decision pass sees grammar, Voice pass MUST have ZERO tools!
+    // 0. Upfront caller validation MUST return HTTP 400 (zero upstream calls!).
+    let bad_empty_msgs = client
+        .post(&endpoint)
+        .json(&json!({ "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_empty_msgs.status(), 400);
+
+    let bad_voice_effort = client
+        .post(&endpoint)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "voice_effort": "bogus_effort"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_voice_effort.status(), 400);
+
+    let bad_dec_effort = client
+        .post(&endpoint)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "decision_effort": "bogus_effort"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_dec_effort.status(), 400);
+    assert_eq!(captured.lock().await.len(), 0, "400 validation errors must not hit upstream");
+
+    // 1. SPEAK turn with caller tools/model -> Decision pass uses json_schema (no tool_choice),
+    //    Voice pass pins frozen model, strips ALL tool/schema keys, uses router-owned prompt!
     let r1 = client
         .post(&endpoint)
         .header("X-Alex-Item-Id", "item-speak-1")
         .json(&json!({
+            "model": "caller-requested-other-model",
             "messages": [
                 { "role": "system", "content": "Decide the next fractal action." },
                 { "role": "user", "content": "Quanto custa o Plano A?" }
             ],
-            "allowed_workflows": ["lookup_quote"],
+            "declared_workflows": ["lookup_quote"],
             "tools": [{ "type": "function", "function": { "name": "dummy_tool", "parameters": {} } }],
-            "tool_choice": "auto",
+            "tool_choice": "required",
             "decision_effort": "low"
         }))
         .send()
@@ -199,25 +247,31 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
     assert_eq!(r1.headers().get("x-alex-voice-effort").unwrap(), "off");
     let body1: Value = r1.json().await.unwrap();
     assert_eq!(body1["spoken_text"], json!(voice_spoken));
+    assert_eq!(body1["voice_pass_executed"], json!(true));
     assert_eq!(body1["voice_pass_tools_stripped"], json!(true));
-    assert_eq!(body1["receipt"]["fractal_action"], json!("speak"));
-    assert_eq!(body1["receipt"]["voice_pass_tools_stripped"], json!(true));
-    assert!(body1["receipt"]["decision_ttft_ms"].is_u64());
-    assert!(body1["receipt"]["voice_ttft_ms"].is_u64());
+    assert_eq!(body1["receipt"]["fractal_action_kind"], json!("speak"));
+    assert_eq!(body1["receipt"]["fractal_decision_effort"], json!("low"));
+    assert_eq!(body1["receipt"]["fractal_voice_pass_executed"], json!(true));
+    assert_eq!(body1["receipt"]["fractal_voice_pass_tools_stripped"], json!(true));
+    assert!(body1["receipt"].get("fractal_workflow_id").is_none());
+    assert!(body1["receipt"]["fractal_decision_wall_ms"].is_u64());
 
-    // Inspect the exact upstream Voice pass payload captured by mock SGLang!
+    // Inspect exact upstream Decision & Voice payloads captured by mock SGLang!
     {
         let caps = captured.lock().await;
         assert_eq!(caps.len(), 2, "SPEAK turn must make exactly 2 upstream calls (Decision + Voice)");
+        assert_eq!(caps[0]["model"], json!("Qwen4-35B-A3B-NVFP4"));
         assert!(caps[0].get("response_format").is_some(), "Decision pass must use json_schema grammar");
+        assert!(caps[0].get("tool_choice").is_none(), "Decision pass must not forward raw tool_choice");
         let voice_req = &caps[1];
+        assert_eq!(voice_req["model"], json!("Qwen4-35B-A3B-NVFP4"), "Voice pass must pin frozen model");
         assert!(voice_req.get("tools").is_none(), "Voice pass MUST strip `tools`");
         assert!(voice_req.get("tool_choice").is_none(), "Voice pass MUST strip `tool_choice`");
         assert!(voice_req.get("functions").is_none(), "Voice pass MUST strip `functions`");
         assert!(voice_req.get("response_format").is_none(), "Voice pass MUST strip `response_format`");
     }
 
-    // 2. LISTEN_DO_NOTHING abstention -> MUST skip Voice pass (only 1 upstream call)!
+    // 2. LISTEN_DO_NOTHING abstention -> MUST skip Voice pass & stamp skipped/false honestly!
     let r2 = client
         .post(&endpoint)
         .json(&json!({
@@ -227,8 +281,11 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .await
         .unwrap();
     assert_eq!(r2.status(), 200);
+    assert_eq!(r2.headers().get("x-alex-voice-tools-stripped").unwrap(), "skipped");
     let body2: Value = r2.json().await.unwrap();
     assert_eq!(body2["decision"]["action"], json!("listen_do_nothing"));
+    assert_eq!(body2["voice_pass_executed"], json!(false));
+    assert!(body2.get("voice_pass_tools_stripped").is_none());
     assert!(body2.get("spoken_text").is_none());
     assert_eq!(captured.lock().await.len(), 3, "abstention must NOT invoke Voice pass");
 
@@ -237,7 +294,7 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .post(&endpoint)
         .json(&json!({
             "messages": [{ "role": "user", "content": "Cota 2 vidas em Campinas" }],
-            "allowed_workflows": ["lookup_quote"]
+            "declared_workflows": ["lookup_quote"]
         }))
         .send()
         .await
@@ -248,6 +305,7 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
     assert_eq!(body3["decision"]["workflow_id"], json!("lookup_quote"));
     assert_eq!(body3["decision"]["async_delegate"], json!(true));
     assert_eq!(body3["spoken_text"], json!(hold_spoken));
+    assert_eq!(body3["receipt"]["fractal_workflow_id"], json!("lookup_quote"));
     assert_eq!(captured.lock().await.len(), 5);
     assert!(captured.lock().await[4].get("tools").is_none());
 
@@ -256,16 +314,65 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .post(&endpoint)
         .json(&json!({
             "messages": [{ "role": "user", "content": "Run unauthorized workflow" }],
-            "allowed_workflows": ["lookup_quote"]
+            "declared_workflows": ["lookup_quote"]
         }))
         .send()
         .await
         .unwrap();
     assert_eq!(r4.status(), 502);
 
-    // 5. Verify JSONL receipts were written with fractal telemetry fields.
+    // 5. Empty declared_workflows MUST ALSO fail closed on call_workflow (502)!
+    let r5 = client
+        .post(&endpoint)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "Try workflow with empty allowlist" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), 502);
+
+    // 6. Empty/whitespace Voice pass response MUST fail closed (502)!
+    let r6 = client
+        .post(&endpoint)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "Speak empty reply" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r6.status(), 502);
+
+    // 7. Verify ALL 3 JSONL receipts carry exact documented `fractal_*` keys & honest semantics!
     let log_raw = fs::read_to_string(&log_path).unwrap();
-    assert_eq!(log_raw.lines().count(), 3);
+    let lines: Vec<Value> = log_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    // Receipt 0: SPEAK
+    assert_eq!(lines[0]["fractal_action_kind"], json!("speak"));
+    assert_eq!(lines[0]["fractal_decision_effort"], json!("low"));
+    assert_eq!(lines[0]["fractal_voice_pass_executed"], json!(true));
+    assert_eq!(lines[0]["fractal_voice_pass_tools_stripped"], json!(true));
+    assert!(lines[0].get("fractal_workflow_id").is_none());
+    assert!(lines[0]["fractal_decision_wall_ms"].is_u64());
+
+    // Receipt 1: LISTEN_DO_NOTHING (abstention -> voice_pass_executed=false, tools_stripped omitted!)
+    assert_eq!(lines[1]["fractal_action_kind"], json!("listen_do_nothing"));
+    assert_eq!(lines[1]["fractal_voice_pass_executed"], json!(false));
+    assert!(lines[1].get("fractal_voice_pass_tools_stripped").is_none());
+    assert!(lines[1].get("fractal_workflow_id").is_none());
+    assert!(lines[1]["fractal_decision_wall_ms"].is_u64());
+
+    // Receipt 2: CALL_WORKFLOW + hold_brief
+    assert_eq!(lines[2]["fractal_action_kind"], json!("call_workflow"));
+    assert_eq!(lines[2]["fractal_voice_pass_executed"], json!(true));
+    assert_eq!(lines[2]["fractal_voice_pass_tools_stripped"], json!(true));
+    assert_eq!(lines[2]["fractal_workflow_id"], json!("lookup_quote"));
+    assert!(lines[2]["fractal_decision_wall_ms"].is_u64());
+
     let _ = fs::remove_file(&log_path);
 
     srv_handle.abort();

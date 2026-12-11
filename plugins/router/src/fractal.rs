@@ -5,17 +5,17 @@
 //! 1. **Decision Pass**: runs through `AlexRouterRuntime`'s prompt-tail effort ladder
 //!    (`off`..`xhigh`, preserving `>= 98%` Radix KV prefix reuse) with a strict Draft-2020-12
 //!    `json_schema` grammar outputting one closed tagged [`FractalAction`]:
-//!    - `call_workflow` (`workflow_id`, `args`, `async_delegate`, optional `idempotency_key`, optional `hold_brief`)
-//!    - `speak` (`brief: SpeechBrief`)
+//!    - `call_workflow` (`workflow_id` strictly in `declared_workflows`, `args` JSON object,
+//!      `async_delegate`, optional `idempotency_key`, optional `hold_brief`)
+//!    - `speak` (`speech_brief: SpeechBrief`)
 //!    - `write` (`target`, `payload`, `idempotency_key`)
 //!    - `listen_do_nothing` (`reason`)
-//!    - `wait_burst` (`wait_ms`, `reason`)
+//!    - `wait_burst` (`wait_ms` in `100..=15_000`, `reason`)
 //!    - `escalate` (`reason`, `summary`, optional `brief`)
-//! 2. **Voice / SPEAK Pass** (when `speak`, `call_workflow.hold_brief`, or `escalate.brief` is emitted):
-//!    **HARD-STRIPS** `tools`, `tool_choice`, `functions`, `function_call`, `parallel_tool_calls`,
-//!    and `response_format` before forwarding to the upstream engine (default `effort = off`),
-//!    passing ONLY the grounded [`SpeechBrief`] so the voice pass NEVER hallucinates tool syntax
-//!    or speaks raw JSON/markdown, and stamping `voice_pass_tools_stripped: true` on the receipt!
+//! 2. **Voice / SPEAK Pass** (ONLY when `speak`, `call_workflow.hold_brief`, or `escalate.brief`
+//!    is emitted): **HARD-STRIPS** every key in [`VOICE_FORBIDDEN_KEYS`] before forwarding to the
+//!    upstream engine (default `effort = off`), using ONLY the router-owned grounding system
+//!    prompt + validated [`SpeechBrief`], and stamps honest `fractal_*` telemetry on the receipt.
 
 use std::time::Instant;
 
@@ -25,12 +25,52 @@ use serde_json::{Map, Value, json};
 
 use crate::cascade::{AlexRouterRuntime, RouterReceipt};
 use crate::classify::{apply_prompt_tail_effort, classify_request};
-use crate::config::{DomainClass, EffortLevel, ROUTER_RECEIPT_SCHEMA_V1};
+use crate::config::{EffortLevel, ROUTER_RECEIPT_SCHEMA_V1};
 
 pub const FRACTAL_DECISION_SCHEMA_V1: &str = "alex.router.fractal_decision.v1";
 pub const SPEECH_BRIEF_SCHEMA_V1: &str = "alex.router.speech_brief.v1";
-pub const MAX_WAIT_BURST_MS: u32 = 30_000;
+pub const MIN_WAIT_BURST_MS: u32 = 100;
+pub const MAX_WAIT_BURST_MS: u32 = 15_000;
+pub const MAX_SPEECH_BRIEF_BULLETS: usize = 6;
 pub const MAX_SPEECH_BRIEF_SENTENCES: u8 = 6;
+pub const MAX_BRIEF_LIST_ITEMS: usize = 64;
+pub const MAX_DECLARED_WORKFLOWS: usize = 64;
+
+/// Single source of truth for keys forbidden on the zero-tool Voice / SPEAK pass.
+pub const VOICE_FORBIDDEN_KEYS: &[&str] = &[
+    "tools",
+    "tool_choice",
+    "functions",
+    "function_call",
+    "parallel_tool_calls",
+    "response_format",
+    "structured_outputs",
+    "ebnf",
+    "regex",
+];
+
+const ROUTER_OWNED_VOICE_SYSTEM_PROMPT: &str =
+    "You are a natural, concise human-sounding voice responder. Speak strictly for the ear \
+     in the requested language and tone using ONLY the grounded intent bullets and facts provided. \
+     Never mention tools, JSON, schemas, code blocks, or forbidden claims.";
+
+/// Typed error separating caller validation errors (HTTP `400`) from upstream/model failures (HTTP `502`).
+#[derive(Debug)]
+pub enum FractalTurnError {
+    BadRequest(String),
+    Upstream(anyhow::Error),
+}
+
+impl std::fmt::Display for FractalTurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(msg) => write!(f, "{msg}"),
+            Self::Upstream(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for FractalTurnError {}
 
 /// Closed tone set for [`SpeechBrief`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,10 +97,12 @@ impl SpeechTone {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechBrief {
-    pub intent: String,
+    /// `1..=6` concise non-empty intent bullets to communicate naturally.
+    pub intent_bullets: Vec<String>,
     #[serde(default)]
     pub facts: Vec<String>,
     pub tone: SpeechTone,
+    #[serde(default = "default_max_sentences")]
     pub max_sentences: u8,
     pub language: String,
     #[serde(default)]
@@ -69,14 +111,36 @@ pub struct SpeechBrief {
     pub effort: EffortLevel,
 }
 
+fn default_max_sentences() -> u8 {
+    2
+}
+
 fn default_voice_effort() -> EffortLevel {
     EffortLevel::Off
 }
 
 impl SpeechBrief {
     pub fn validate(&self) -> Result<()> {
-        if self.intent.trim().is_empty() {
-            bail!("SpeechBrief.intent must be non-empty");
+        if self.intent_bullets.is_empty() || self.intent_bullets.len() > MAX_SPEECH_BRIEF_BULLETS {
+            bail!(
+                "SpeechBrief.intent_bullets len={} out of bounds (must be 1..={MAX_SPEECH_BRIEF_BULLETS})",
+                self.intent_bullets.len()
+            );
+        }
+        if self.intent_bullets.iter().any(|b| b.trim().is_empty()) {
+            bail!("SpeechBrief.intent_bullets must not contain empty/blank entries");
+        }
+        if self.facts.len() > MAX_BRIEF_LIST_ITEMS {
+            bail!(
+                "SpeechBrief.facts len={} exceeds max {MAX_BRIEF_LIST_ITEMS}",
+                self.facts.len()
+            );
+        }
+        if self.forbid_claims.len() > MAX_BRIEF_LIST_ITEMS {
+            bail!(
+                "SpeechBrief.forbid_claims len={} exceeds max {MAX_BRIEF_LIST_ITEMS}",
+                self.forbid_claims.len()
+            );
         }
         if self.max_sentences == 0 || self.max_sentences > MAX_SPEECH_BRIEF_SENTENCES {
             bail!(
@@ -84,8 +148,8 @@ impl SpeechBrief {
                 self.max_sentences
             );
         }
-        if self.language.trim().is_empty() {
-            bail!("SpeechBrief.language must be non-empty");
+        if self.language.trim().len() < 2 {
+            bail!("SpeechBrief.language must be a non-empty language tag (min length 2)");
         }
         Ok(())
     }
@@ -93,13 +157,11 @@ impl SpeechBrief {
 
 /// Closed tagged union emitted by the Fractal Decision pass (`alex.router.fractal_decision.v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FractalAction {
     CallWorkflow {
         workflow_id: String,
-        #[serde(default)]
         args: Value,
-        #[serde(default)]
         async_delegate: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
@@ -107,7 +169,8 @@ pub enum FractalAction {
         hold_brief: Option<SpeechBrief>,
     },
     Speak {
-        brief: SpeechBrief,
+        #[serde(alias = "brief")]
+        speech_brief: SpeechBrief,
     },
     Write {
         target: String,
@@ -141,20 +204,28 @@ impl FractalAction {
         }
     }
 
+    pub fn workflow_id(&self) -> Option<&str> {
+        match self {
+            Self::CallWorkflow { workflow_id, .. } => Some(workflow_id.as_str()),
+            _ => None,
+        }
+    }
+
     /// Return the [`SpeechBrief`] that should be rendered on the zero-tool Voice pass, if any.
     pub fn speech_brief(&self) -> Option<&SpeechBrief> {
         match self {
-            Self::Speak { brief } => Some(brief),
+            Self::Speak { speech_brief } => Some(speech_brief),
             Self::CallWorkflow { hold_brief, .. } => hold_brief.as_ref(),
             Self::Escalate { brief, .. } => brief.as_ref(),
             Self::Write { .. } | Self::ListenDoNothing { .. } | Self::WaitBurst { .. } => None,
         }
     }
 
-    pub fn validate(&self, allowed_workflows: &[String]) -> Result<()> {
+    pub fn validate(&self, declared_workflows: &[String]) -> Result<()> {
         match self {
             Self::CallWorkflow {
                 workflow_id,
+                args,
                 hold_brief,
                 ..
             } => {
@@ -162,16 +233,20 @@ impl FractalAction {
                 if wf.is_empty() {
                     bail!("call_workflow.workflow_id must be non-empty");
                 }
-                if !allowed_workflows.is_empty() && !allowed_workflows.iter().any(|w| w == wf) {
+                // Fail-closed: empty `declared_workflows` refuses ALL `call_workflow` actions!
+                if !declared_workflows.iter().any(|w| w == wf) {
                     bail!(
-                        "call_workflow.workflow_id `{wf}` is not in declared allowed_workflows (fail-closed)"
+                        "call_workflow.workflow_id `{wf}` is not in declared_workflows (fail-closed)"
                     );
+                }
+                if !args.is_object() {
+                    bail!("call_workflow.args must be a JSON object (fail-closed)");
                 }
                 if let Some(b) = hold_brief {
                     b.validate()?;
                 }
             }
-            Self::Speak { brief } => brief.validate()?,
+            Self::Speak { speech_brief } => speech_brief.validate()?,
             Self::Write {
                 target,
                 idempotency_key,
@@ -190,9 +265,9 @@ impl FractalAction {
                 }
             }
             Self::WaitBurst { wait_ms, reason } => {
-                if *wait_ms == 0 || *wait_ms > MAX_WAIT_BURST_MS {
+                if !(MIN_WAIT_BURST_MS..=MAX_WAIT_BURST_MS).contains(wait_ms) {
                     bail!(
-                        "wait_burst.wait_ms={wait_ms} out of bounds (must be 1..={MAX_WAIT_BURST_MS})"
+                        "wait_burst.wait_ms={wait_ms} out of bounds (must be {MIN_WAIT_BURST_MS}..={MAX_WAIT_BURST_MS})"
                     );
                 }
                 if reason.trim().is_empty() {
@@ -222,11 +297,12 @@ pub struct FractalTurnRequest {
     pub messages: Vec<Value>,
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional explicit allowlist of workflow IDs the Decision pass is permitted to invoke.
-    #[serde(default)]
-    pub allowed_workflows: Vec<String>,
-    /// Optional tool definitions (permitted ONLY on Decision pass if caller supplies them;
-    /// HARD-STRIPPED before any Voice pass!).
+    /// Explicit allowlist of workflow IDs the Decision pass is permitted to invoke.
+    /// Empty list fails closed (forbids `call_workflow` in both grammar and runtime validation).
+    #[serde(default, alias = "allowed_workflows")]
+    pub declared_workflows: Vec<String>,
+    /// Optional tool definitions supplied by caller (NEVER forwarded on Voice pass and
+    /// stripped from Decision pass `json_schema` calls so native tool calls cannot preempt JSON).
     #[serde(default)]
     pub tools: Option<Value>,
     #[serde(default)]
@@ -240,9 +316,6 @@ pub struct FractalTurnRequest {
     /// Optional item_id for telemetry/benchmark receipt correlation.
     #[serde(default)]
     pub item_id: Option<String>,
-    /// Optional system instructions override for the zero-tool Voice pass.
-    #[serde(default)]
-    pub voice_system_prompt: Option<String>,
 }
 
 /// Response payload returned by `POST /v1/fractal/turn`.
@@ -252,7 +325,9 @@ pub struct FractalTurnResponse {
     pub decision: FractalAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken_text: Option<String>,
-    pub voice_pass_tools_stripped: bool,
+    pub voice_pass_executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_pass_tools_stripped: Option<bool>,
     pub decision_effort: EffortLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_effort: Option<EffortLevel>,
@@ -264,120 +339,129 @@ pub struct FractalTurnResponse {
 
 /// Build the strict Draft-2020-12 JSON Schema for [`FractalAction`] used as `response_format`
 /// grammar constraint on the Decision pass.
-pub fn fractal_decision_json_schema(allowed_workflows: &[String]) -> Value {
+///
+/// When `declared_workflows` is empty, the `call_workflow` branch is omitted from `oneOf` so
+/// the grammar fails closed and cannot emit undeclared workflows.
+pub fn fractal_decision_json_schema(declared_workflows: &[String]) -> Value {
     let speech_brief_schema = json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["intent", "facts", "tone", "max_sentences", "language", "forbid_claims", "effort"],
+        "required": ["intent_bullets", "facts", "tone", "max_sentences", "language", "forbid_claims", "effort"],
         "properties": {
-            "intent": { "type": "string", "minLength": 1 },
-            "facts": { "type": "array", "items": { "type": "string" } },
+            "intent_bullets": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_SPEECH_BRIEF_BULLETS,
+                "items": { "type": "string", "minLength": 1 }
+            },
+            "facts": {
+                "type": "array",
+                "maxItems": MAX_BRIEF_LIST_ITEMS,
+                "items": { "type": "string" }
+            },
             "tone": { "type": "string", "enum": ["calm", "warm", "direct", "empathetic"] },
             "max_sentences": { "type": "integer", "minimum": 1, "maximum": MAX_SPEECH_BRIEF_SENTENCES },
             "language": { "type": "string", "minLength": 2 },
-            "forbid_claims": { "type": "array", "items": { "type": "string" } },
+            "forbid_claims": {
+                "type": "array",
+                "maxItems": MAX_BRIEF_LIST_ITEMS,
+                "items": { "type": "string" }
+            },
             "effort": { "type": "string", "enum": ["off", "low", "high", "xhigh"] }
         }
     });
 
-    let workflow_id_schema = if allowed_workflows.is_empty() {
-        json!({ "type": "string", "minLength": 1 })
-    } else {
-        json!({ "type": "string", "enum": allowed_workflows })
-    };
-
-    json!({
-        "oneOf": [
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "workflow_id", "args", "async_delegate"],
-                "properties": {
-                    "action": { "const": "call_workflow" },
-                    "workflow_id": workflow_id_schema,
-                    "args": { "type": "object" },
-                    "async_delegate": { "type": "boolean" },
-                    "idempotency_key": { "type": ["string", "null"] },
-                    "hold_brief": { "anyOf": [speech_brief_schema.clone(), { "type": "null" }] }
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "brief"],
-                "properties": {
-                    "action": { "const": "speak" },
-                    "brief": speech_brief_schema.clone()
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "target", "payload", "idempotency_key"],
-                "properties": {
-                    "action": { "const": "write" },
-                    "target": { "type": "string", "minLength": 1 },
-                    "payload": {},
-                    "idempotency_key": { "type": "string", "minLength": 1 }
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "reason"],
-                "properties": {
-                    "action": { "const": "listen_do_nothing" },
-                    "reason": { "type": "string", "minLength": 1 }
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "wait_ms", "reason"],
-                "properties": {
-                    "action": { "const": "wait_burst" },
-                    "wait_ms": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_BURST_MS },
-                    "reason": { "type": "string", "minLength": 1 }
-                }
-            },
-            {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["action", "reason", "summary"],
-                "properties": {
-                    "action": { "const": "escalate" },
-                    "reason": { "type": "string", "minLength": 1 },
-                    "summary": { "type": "string", "minLength": 1 },
-                    "brief": { "anyOf": [speech_brief_schema, { "type": "null" }] }
-                }
+    let mut branches = Vec::with_capacity(6);
+    if !declared_workflows.is_empty() {
+        branches.push(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action", "workflow_id", "args", "async_delegate"],
+            "properties": {
+                "action": { "const": "call_workflow" },
+                "workflow_id": { "type": "string", "enum": declared_workflows },
+                "args": { "type": "object" },
+                "async_delegate": { "type": "boolean" },
+                "idempotency_key": { "type": ["string", "null"] },
+                "hold_brief": { "anyOf": [speech_brief_schema.clone(), { "type": "null" }] }
             }
-        ]
-    })
+        }));
+    }
+
+    branches.push(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "speech_brief"],
+        "properties": {
+            "action": { "const": "speak" },
+            "speech_brief": speech_brief_schema.clone()
+        }
+    }));
+    branches.push(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "target", "payload", "idempotency_key"],
+        "properties": {
+            "action": { "const": "write" },
+            "target": { "type": "string", "minLength": 1 },
+            "payload": {},
+            "idempotency_key": { "type": "string", "minLength": 1 }
+        }
+    }));
+    branches.push(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "reason"],
+        "properties": {
+            "action": { "const": "listen_do_nothing" },
+            "reason": { "type": "string", "minLength": 1 }
+        }
+    }));
+    branches.push(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "wait_ms", "reason"],
+        "properties": {
+            "action": { "const": "wait_burst" },
+            "wait_ms": {
+                "type": "integer",
+                "minimum": MIN_WAIT_BURST_MS,
+                "maximum": MAX_WAIT_BURST_MS
+            },
+            "reason": { "type": "string", "minLength": 1 }
+        }
+    }));
+    branches.push(json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "reason", "summary"],
+        "properties": {
+            "action": { "const": "escalate" },
+            "reason": { "type": "string", "minLength": 1 },
+            "summary": { "type": "string", "minLength": 1 },
+            "brief": { "anyOf": [speech_brief_schema, { "type": "null" }] }
+        }
+    }));
+
+    json!({ "oneOf": branches })
 }
 
-/// Hard-strip EVERY tool/function/schema key from an upstream chat-completion payload and build
-/// the zero-tool Voice pass request from a validated [`SpeechBrief`].
-///
-/// Returns `(voice_request, voice_pass_tools_stripped)` where `voice_pass_tools_stripped` is
-/// verified post-construction by asserting none of `tools`, `tool_choice`, `functions`,
-/// `function_call`, `parallel_tool_calls`, or `response_format` exist in the outgoing object!
+/// Hard-strip EVERY key in [`VOICE_FORBIDDEN_KEYS`] and build the zero-tool Voice pass request
+/// strictly from the router-owned grounding system prompt and a validated [`SpeechBrief`].
 pub fn build_voice_pass_request(
     base_model: &str,
     brief: &SpeechBrief,
-    voice_system_prompt: Option<&str>,
     voice_effort: EffortLevel,
     effort_cfg: &crate::config::EffortRouterConfig,
 ) -> Result<(Value, bool)> {
     brief.validate()?;
-    let sys = voice_system_prompt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(
-            "You are a natural, concise human-sounding voice responder. Speak strictly for the ear \
-             in the requested language and tone using ONLY the grounded facts provided. Never mention \
-             tools, JSON, schemas, code blocks, or forbidden claims.",
-        );
 
+    let intent_block = brief
+        .intent_bullets
+        .iter()
+        .map(|b| format!("- {}", b.trim()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let facts_block = if brief.facts.is_empty() {
         "(none)".to_string()
     } else {
@@ -403,13 +487,13 @@ pub fn build_voice_pass_request(
          - language: {}\n\
          - tone: {}\n\
          - max_sentences: {}\n\
-         - intent: {}\n\
+         - intent_bullets:\n{}\n\
          - grounded_facts:\n{}\n\
          - forbid_claims:\n{}",
         brief.language,
         brief.tone.as_str(),
         brief.max_sentences,
-        brief.intent,
+        intent_block,
         facts_block,
         forbid_block
     );
@@ -419,7 +503,7 @@ pub fn build_voice_pass_request(
     obj.insert(
         "messages".into(),
         json!([
-            { "role": "system", "content": sys },
+            { "role": "system", "content": ROUTER_OWNED_VOICE_SYSTEM_PROMPT },
             { "role": "user", "content": user_brief }
         ]),
     );
@@ -433,39 +517,24 @@ pub fn build_voice_pass_request(
 
     let stripped = assert_zero_tool_keys(&final_req);
     if !stripped {
-        bail!("internal invariant failure: Voice pass payload still contains tool keys");
+        bail!("internal invariant failure: Voice pass payload still contains forbidden keys");
     }
     Ok((final_req, stripped))
 }
 
-/// Remove every tool/function/grammar key from a JSON request object.
+/// Remove every forbidden tool/function/grammar key from a JSON request object.
 pub fn strip_all_tool_keys(obj: &mut Map<String, Value>) {
-    for key in [
-        "tools",
-        "tool_choice",
-        "functions",
-        "function_call",
-        "parallel_tool_calls",
-        "response_format",
-    ] {
-        obj.remove(key);
+    for key in VOICE_FORBIDDEN_KEYS {
+        obj.remove(*key);
     }
 }
 
-/// Verify that ZERO tool/function keys exist in a Voice pass request payload.
+/// Verify that ZERO forbidden tool/function/grammar keys exist in a Voice pass request payload.
 pub fn assert_zero_tool_keys(req: &Value) -> bool {
     let Some(obj) = req.as_object() else {
         return false;
     };
-    ![
-        "tools",
-        "tool_choice",
-        "functions",
-        "function_call",
-        "parallel_tool_calls",
-    ]
-    .iter()
-    .any(|k| obj.contains_key(*k))
+    !VOICE_FORBIDDEN_KEYS.iter().any(|k| obj.contains_key(*k))
 }
 
 impl AlexRouterRuntime {
@@ -476,11 +545,51 @@ impl AlexRouterRuntime {
         header_domain: Option<&str>,
         header_effort: Option<&str>,
         header_item_id: Option<&str>,
-    ) -> Result<FractalTurnResponse> {
+    ) -> std::result::Result<FractalTurnResponse, FractalTurnError> {
         let started = Instant::now();
+
+        // 0. Upfront caller validation (ALL caller errors return HTTP 400 before any upstream call).
         if req.messages.is_empty() {
-            bail!("fractal turn requires non-empty `messages`");
+            return Err(FractalTurnError::BadRequest(
+                "fractal turn requires non-empty `messages`".into(),
+            ));
         }
+        if req.declared_workflows.len() > MAX_DECLARED_WORKFLOWS {
+            return Err(FractalTurnError::BadRequest(format!(
+                "declared_workflows len={} exceeds max {MAX_DECLARED_WORKFLOWS}",
+                req.declared_workflows.len()
+            )));
+        }
+        for wf in &req.declared_workflows {
+            if wf.trim().is_empty() {
+                return Err(FractalTurnError::BadRequest(
+                    "declared_workflows must not contain blank workflow IDs".into(),
+                ));
+            }
+        }
+        let explicit_decision_effort = match req
+            .decision_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| header_effort.map(str::trim).filter(|s| !s.is_empty()))
+        {
+            Some(raw) => Some(EffortLevel::parse_str(raw).map_err(|e| {
+                FractalTurnError::BadRequest(format!("invalid decision_effort `{raw}`: {e}"))
+            })?),
+            None => None,
+        };
+        let explicit_voice_effort = match req
+            .voice_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(EffortLevel::parse_str(raw).map_err(|e| {
+                FractalTurnError::BadRequest(format!("invalid voice_effort `{raw}`: {e}"))
+            })?),
+            None => None,
+        };
 
         let item_id = header_item_id
             .map(str::trim)
@@ -494,52 +603,51 @@ impl AlexRouterRuntime {
                     .map(ToString::to_string)
             });
 
-        // 1. Decision Pass: classify effort via existing Radix-preserving prompt-tail router,
-        //    and attach strict Draft-2020-12 `fractal_decision_v1` JSON Schema grammar.
-        let mut decision_req = json!({
-            "model": req.model.clone().unwrap_or_else(|| self.config.primary_engine.model.clone()),
+        // 1. Decision Pass: pin strictly to frozen primary engine model, use strict Draft-2020-12
+        //    `fractal_decision_v1` json_schema grammar, and DO NOT forward raw `tools`/`tool_choice`
+        //    directives alongside `json_schema` (prevents upstream native tool calls from bypassing
+        //    the closed FractalAction JSON contract).
+        let frozen_model = self.config.primary_engine.model.as_str();
+        let decision_req = json!({
+            "model": frozen_model,
             "messages": req.messages,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "fractal_decision_v1",
                     "strict": true,
-                    "schema": fractal_decision_json_schema(&req.allowed_workflows)
+                    "schema": fractal_decision_json_schema(&req.declared_workflows)
                 }
             }
         });
-        if let Some(tools) = &req.tools {
-            decision_req["tools"] = tools.clone();
-        }
-        if let Some(tc) = &req.tool_choice {
-            decision_req["tool_choice"] = tc.clone();
-        }
 
-        let effective_decision_effort_override = req
-            .decision_effort
-            .as_deref()
-            .or(header_effort);
         let route_dec = classify_request(
             &decision_req,
             header_domain,
-            effective_decision_effort_override,
+            explicit_decision_effort.map(|e| e.as_str()),
             None,
             &self.config.effort_router,
         );
-        let decision_effort = route_dec.effort;
+        let decision_effort = explicit_decision_effort.unwrap_or(route_dec.effort);
 
+        let decision_started = Instant::now();
         let (dec_res, radix_ok) = self
             .call_primary_with_spin_guard(&decision_req, decision_effort, true, None)
             .await
-            .context("executing Fractal Decision pass")?;
+            .context("executing Fractal Decision pass")
+            .map_err(FractalTurnError::Upstream)?;
+        let decision_wall_ms = decision_started.elapsed().as_millis() as u64;
 
         let raw_decision_text = dec_res.content.trim();
-        let parsed_action: FractalAction = serde_json::from_str(raw_decision_text).map_err(|e| {
-            anyhow!(
-                "Fractal Decision pass emitted invalid `{FRACTAL_DECISION_SCHEMA_V1}` JSON: {e}"
-            )
-        })?;
-        parsed_action.validate(&req.allowed_workflows)?;
+        let parsed_action: FractalAction = serde_json::from_str(raw_decision_text)
+            .map_err(|e| {
+                FractalTurnError::Upstream(anyhow!(
+                    "Fractal Decision pass emitted invalid `{FRACTAL_DECISION_SCHEMA_V1}` JSON: {e}"
+                ))
+            })?;
+        parsed_action
+            .validate(&req.declared_workflows)
+            .map_err(FractalTurnError::Upstream)?;
 
         let mut total_prompt_tokens = dec_res.prompt_tokens;
         let mut total_cached_tokens = dec_res.cached_tokens;
@@ -553,31 +661,32 @@ impl AlexRouterRuntime {
         let mut spoken_text: Option<String> = None;
         let mut voice_effort_used: Option<EffortLevel> = None;
         let mut voice_ttft_ms: Option<u64> = None;
-        let mut voice_pass_tools_stripped = true;
+        let mut voice_pass_executed = false;
+        let mut voice_pass_tools_stripped: Option<bool> = None;
 
         if let Some(brief) = parsed_action.speech_brief() {
-            let v_effort = if let Some(ov) = req.voice_effort.as_deref() {
-                EffortLevel::parse_str(ov)?
-            } else {
-                brief.effort
-            };
-            let model_name = req
-                .model
-                .as_deref()
-                .unwrap_or(&self.config.primary_engine.model);
+            let v_effort = explicit_voice_effort.unwrap_or(brief.effort);
             let (voice_payload, stripped) = build_voice_pass_request(
-                model_name,
+                frozen_model,
                 brief,
-                req.voice_system_prompt.as_deref(),
                 v_effort,
                 &self.config.effort_router,
-            )?;
-            voice_pass_tools_stripped = stripped;
+            )
+            .map_err(FractalTurnError::Upstream)?;
 
             let voice_res = self
                 .call_primary_raw_prepared(voice_payload)
                 .await
-                .context("executing zero-tool Fractal Voice pass")?;
+                .context("executing zero-tool Fractal Voice pass")
+                .map_err(FractalTurnError::Upstream)?;
+            let trimmed_spoken = voice_res.content.trim();
+            if trimmed_spoken.is_empty() {
+                return Err(FractalTurnError::Upstream(anyhow!(
+                    "zero-tool Fractal Voice pass returned empty spoken content (fail-closed)"
+                )));
+            }
+            voice_pass_executed = true;
+            voice_pass_tools_stripped = Some(stripped);
             local_attempts += 1;
             total_prompt_tokens += voice_res.prompt_tokens;
             total_cached_tokens += voice_res.cached_tokens;
@@ -586,7 +695,7 @@ impl AlexRouterRuntime {
             max_spin_cos = max_spin_cos.max(voice_res.spin_loop_max_cos);
             voice_effort_used = Some(v_effort);
             voice_ttft_ms = Some(voice_res.ttft_ms);
-            spoken_text = Some(voice_res.content.trim().to_string());
+            spoken_text = Some(trimmed_spoken.to_string());
         }
 
         let receipt = RouterReceipt {
@@ -596,11 +705,7 @@ impl AlexRouterRuntime {
             arm_id: self.config.arm_id.clone(),
             router_config_sha256: self.config_sha256.clone(),
             config_sha256: self.config_sha256.clone(),
-            domain: if matches!(route_dec.domain, DomainClass::ToolSchema) {
-                DomainClass::ToolSchema
-            } else {
-                route_dec.domain
-            },
+            domain: route_dec.domain,
             effort_tier: decision_effort,
             initial_effort: decision_effort,
             final_effort: voice_effort_used.unwrap_or(decision_effort),
@@ -624,12 +729,12 @@ impl AlexRouterRuntime {
             completion_tokens: total_completion_tokens,
             ttft_ms: voice_ttft_ms.unwrap_or(decision_ttft_ms),
             wall_ms: started.elapsed().as_millis() as u64,
-            fractal_action: Some(parsed_action.action_name().into()),
-            voice_pass_tools_stripped: Some(voice_pass_tools_stripped),
-            decision_effort: Some(decision_effort),
-            voice_effort: voice_effort_used,
-            decision_ttft_ms: Some(decision_ttft_ms),
-            voice_ttft_ms,
+            fractal_action_kind: Some(parsed_action.action_name().into()),
+            fractal_decision_effort: Some(decision_effort),
+            fractal_voice_pass_executed: Some(voice_pass_executed),
+            fractal_voice_pass_tools_stripped: voice_pass_tools_stripped,
+            fractal_workflow_id: parsed_action.workflow_id().map(ToString::to_string),
+            fractal_decision_wall_ms: Some(decision_wall_ms),
         };
         self.append_receipt(&receipt);
 
@@ -637,6 +742,7 @@ impl AlexRouterRuntime {
             schema: FRACTAL_DECISION_SCHEMA_V1.into(),
             decision: parsed_action,
             spoken_text,
+            voice_pass_executed,
             voice_pass_tools_stripped,
             decision_effort,
             voice_effort: voice_effort_used,
@@ -654,7 +760,7 @@ mod tests {
     #[test]
     fn speech_brief_and_fractal_actions_validate_fail_closed() {
         let valid_brief = SpeechBrief {
-            intent: "Confirm next step warmly".into(),
+            intent_bullets: vec!["Confirm next step warmly".into()],
             facts: vec!["Order #42 is ready".into()],
             tone: SpeechTone::Warm,
             max_sentences: 2,
@@ -664,13 +770,22 @@ mod tests {
         };
         assert!(valid_brief.validate().is_ok());
 
+        // 0 bullets, >6 bullets, and blank bullets fail closed.
+        let mut bad_bullets = valid_brief.clone();
+        bad_bullets.intent_bullets = vec![];
+        assert!(bad_bullets.validate().is_err());
+        bad_bullets.intent_bullets = vec!["   ".into()];
+        assert!(bad_bullets.validate().is_err());
+        bad_bullets.intent_bullets = (0..7).map(|i| format!("b{i}")).collect();
+        assert!(bad_bullets.validate().is_err());
+
         let mut bad_sentences = valid_brief.clone();
         bad_sentences.max_sentences = 0;
         assert!(bad_sentences.validate().is_err());
         bad_sentences.max_sentences = 7;
         assert!(bad_sentences.validate().is_err());
 
-        let allowed = vec!["check_status".to_string(), "quote_order".to_string()];
+        let declared = vec!["check_status".to_string(), "quote_order".to_string()];
         let good_wf = FractalAction::CallWorkflow {
             workflow_id: "check_status".into(),
             args: json!({"id": "42"}),
@@ -678,28 +793,79 @@ mod tests {
             idempotency_key: Some("ik-1".into()),
             hold_brief: Some(valid_brief.clone()),
         };
-        assert!(good_wf.validate(&allowed).is_ok());
+        assert!(good_wf.validate(&declared).is_ok());
 
-        let bad_wf = FractalAction::CallWorkflow {
-            workflow_id: "undeclared_workflow".into(),
-            args: json!({}),
+        // Empty declared_workflows MUST fail closed on call_workflow!
+        assert!(good_wf.validate(&[]).is_err());
+        let schema_empty = fractal_decision_json_schema(&[]);
+        assert!(
+            !schema_empty.to_string().contains("call_workflow"),
+            "empty declared_workflows must omit call_workflow from grammar"
+        );
+
+        // Non-object args MUST fail closed!
+        let bad_args = FractalAction::CallWorkflow {
+            workflow_id: "check_status".into(),
+            args: json!("not-an-object"),
             async_delegate: false,
             idempotency_key: None,
             hold_brief: None,
         };
-        assert!(bad_wf.validate(&allowed).is_err());
+        assert!(bad_args.validate(&declared).is_err());
 
-        let bad_wait = FractalAction::WaitBurst {
-            wait_ms: 45_000,
-            reason: "too long".into(),
-        };
-        assert!(bad_wait.validate(&[]).is_err());
+        // Unknown action fields and missing required args/async_delegate fail deserialization!
+        assert!(
+            serde_json::from_str::<FractalAction>(
+                r#"{"action":"call_workflow","workflow_id":"check_status"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<FractalAction>(
+                r#"{"action":"listen_do_nothing","reason":"ok","extra_field":1}"#
+            )
+            .is_err()
+        );
+
+        // wait_burst strictly 100..=15_000 ms.
+        assert!(
+            FractalAction::WaitBurst {
+                wait_ms: 99,
+                reason: "too short".into(),
+            }
+            .validate(&[])
+            .is_err()
+        );
+        assert!(
+            FractalAction::WaitBurst {
+                wait_ms: 15_001,
+                reason: "too long".into(),
+            }
+            .validate(&[])
+            .is_err()
+        );
+        assert!(
+            FractalAction::WaitBurst {
+                wait_ms: 100,
+                reason: "ok".into(),
+            }
+            .validate(&[])
+            .is_ok()
+        );
+        assert!(
+            FractalAction::WaitBurst {
+                wait_ms: 15_000,
+                reason: "ok".into(),
+            }
+            .validate(&[])
+            .is_ok()
+        );
     }
 
     #[test]
-    fn voice_pass_request_hard_strips_all_tool_keys() {
+    fn voice_pass_request_hard_strips_all_forbidden_keys_including_response_format() {
         let brief = SpeechBrief {
-            intent: "Answer simply".into(),
+            intent_bullets: vec!["Answer simply".into(), "State exact total".into()],
             facts: vec!["Total is 120.00".into()],
             tone: SpeechTone::Calm,
             max_sentences: 2,
@@ -708,19 +874,16 @@ mod tests {
             effort: EffortLevel::Off,
         };
         let eff_cfg = crate::config::EffortRouterConfig::default();
-        let (req, stripped) = build_voice_pass_request(
-            "Qwen4-35B-A3B-NVFP4",
-            &brief,
-            None,
-            EffortLevel::Off,
-            &eff_cfg,
-        )
-        .unwrap();
+        let (mut req, stripped) =
+            build_voice_pass_request("Qwen4-35B-A3B-NVFP4", &brief, EffortLevel::Off, &eff_cfg)
+                .unwrap();
         assert!(stripped);
         assert!(assert_zero_tool_keys(&req));
-        assert!(req.get("tools").is_none());
-        assert!(req.get("tool_choice").is_none());
-        assert!(req.get("functions").is_none());
-        assert!(req.get("response_format").is_none());
+        for key in VOICE_FORBIDDEN_KEYS {
+            assert!(req.get(*key).is_none(), "key `{key}` must be absent");
+        }
+        // Verify assert_zero_tool_keys catches response_format if injected!
+        req["response_format"] = json!({"type": "json_object"});
+        assert!(!assert_zero_tool_keys(&req));
     }
 }

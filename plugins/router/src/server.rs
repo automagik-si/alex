@@ -277,7 +277,11 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 .await
             {
                 Ok(done) => {
-                    let stripped_str = if done.voice_pass_tools_stripped { "true" } else { "false" };
+                    let stripped_str = match done.voice_pass_tools_stripped {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "skipped",
+                    };
                     let voice_eff = done
                         .voice_effort
                         .map(|e| e.as_str())
@@ -295,7 +299,19 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                     let body = serde_json::to_value(&done)?;
                     write_json_response(&mut stream, 200, &extra_headers, &body).await?;
                 }
-                Err(e) => {
+                Err(crate::fractal::FractalTurnError::BadRequest(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[(
+                            "X-Alex-Router-Config-Sha256",
+                            runtime.config_sha256.as_str(),
+                        )],
+                        &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                    )
+                    .await?;
+                }
+                Err(crate::fractal::FractalTurnError::Upstream(e)) => {
                     write_json_response(
                         &mut stream,
                         502,
