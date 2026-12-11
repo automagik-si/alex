@@ -1,10 +1,12 @@
-//! `alex-organ.toml` manifest schema (`alex.organ.manifest.v1`), fail-closed path containment,
-//! `SHA256SUMS` verification, and Ed25519 signing/verification (`aws-lc-rs`, zero `ring`).
+//! `alex-organ.toml` manifest schema (`alex.organ.manifest.v1`), directory-FD anchored
+//! (`openat` + `O_NOFOLLOW | O_NONBLOCK`) path containment, signature-bound `SHA256SUMS`
+//! full asset coverage, and Ed25519 signing/verification (`aws-lc-rs`, zero `ring`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
@@ -22,9 +24,45 @@ pub const MAX_DEBOUNCE_MS: u64 = 60_000;
 pub const MAX_DRAIN_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub const MAX_ASSET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TOTAL_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ASSET_FILES: usize = 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const ALLOWED_EXPERT_ADAPTERS: &[&str] =
     &["qwen4_moe.nvfp4.v1", "qwen4_moe.nvfp4.mini.v1"];
+
+/// Built-in `alex` plugin / subcommand namespaces that external organs MUST NOT shadow.
+pub const RESERVED_ORGAN_IDS: &[&str] = &[
+    "mcp",
+    "sandbox",
+    "serve",
+    "bridges",
+    "voice",
+    "bench",
+    "workflow",
+    "workflows",
+    "dataguard",
+    "guard",
+    "system1",
+    "simworld",
+    "vault",
+    "router",
+    "organ",
+    "expert",
+    "tools-js",
+    "ontology",
+    "memory",
+    "daemon",
+    "app-server",
+    "plugins",
+    "login",
+    "logout",
+    "whoami",
+    "models",
+    "codex",
+    "claude",
+];
 
 /// Data-locality tier enforced fail-closed (default: `LocalPrivate`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -130,6 +168,11 @@ pub struct OrganProvides {
     pub memory_schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets_sha256: Option<String>,
+    /// Cryptographic SHA-256 digest (`sha256:<64-hex>`) of the `assets_sha256` (`SHA256SUMS`)
+    /// file, bound into the canonical signed manifest so tampering with assets + `SHA256SUMS`
+    /// together always invalidates the Ed25519 signature!
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets_sha256_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_slice: Option<ExpertSliceSpec>,
 }
@@ -154,6 +197,8 @@ pub struct OrganSubscription {
     pub route_mode: RouteMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_id: Option<String>,
     #[serde(default = "default_effort")]
     pub default_effort: String,
     #[serde(default)]
@@ -217,6 +262,10 @@ impl OrganVerificationPolicy {
             public_billing_mode: true,
         }
     }
+
+    pub fn requires_signature(&self) -> bool {
+        self.public_billing_mode || !self.allow_unsigned_dev
+    }
 }
 
 /// On-disk public key descriptor produced by `alex-organ keygen`.
@@ -227,6 +276,32 @@ pub struct PublisherPublicKeyFile {
     pub algorithm: String,
     pub publisher_pubkey_hex: String,
     pub publisher_pks_hash: String,
+}
+
+/// Immutable, cryptographically verified asset bytes captured through anchored directory FDs
+/// during `verify_organ_directory` so `OrganHost` consumes verified content without reopening
+/// mutable filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAssetSnapshot {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl VerifiedAssetSnapshot {
+    pub fn get(&self, rel_path: &str) -> Option<&[u8]> {
+        self.files.get(rel_path).map(Vec::as_slice)
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
 }
 
 impl OrganManifest {
@@ -240,12 +315,12 @@ impl OrganManifest {
         }
         if !is_valid_organ_id(&self.organ.id) {
             bail!(
-                "invalid organ.id `{}` (expected ^[a-z0-9][a-z0-9._-]{{0,63}}$ without `..`)",
+                "invalid or reserved organ.id `{}` (expected non-reserved ^[a-z0-9][a-z0-9._-]{{0,63}}$ without `..`)",
                 self.organ.id
             );
         }
         if !is_valid_semver(&self.organ.version) {
-            bail!("invalid SemVer organ.version `{}`", self.organ.version);
+            bail!("invalid SemVer 2.0.0 organ.version `{}`", self.organ.version);
         }
         if !has_non_whitespace_char(&self.organ.display_name) || self.organ.display_name.len() > 128 {
             bail!("organ.display_name must be non-empty and <= 128 bytes");
@@ -275,7 +350,7 @@ impl OrganManifest {
             &self.requires.optional_capabilities,
         )?;
 
-        // Provides relative paths (structural check before filesystem containment).
+        // Provides relative paths (structural check before anchored directory walk).
         validate_relative_path_str("provides.workflows_dir", &self.provides.workflows_dir)?;
         if let Some(p) = self.provides.tools_manifest.as_deref() {
             validate_relative_path_str("provides.tools_manifest", p)?;
@@ -288,6 +363,12 @@ impl OrganManifest {
         }
         if let Some(p) = self.provides.assets_sha256.as_deref() {
             validate_relative_path_str("provides.assets_sha256", p)?;
+        }
+        if let Some(dig) = self.provides.assets_sha256_digest.as_deref() {
+            if self.provides.assets_sha256.is_none() {
+                bail!("provides.assets_sha256_digest requires provides.assets_sha256");
+            }
+            validate_sha256_prefixed("provides.assets_sha256_digest", dig)?;
         }
         if let Some(es) = &self.provides.expert_slice {
             if !ALLOWED_EXPERT_ADAPTERS.contains(&es.adapter.as_str()) {
@@ -314,7 +395,7 @@ impl OrganManifest {
         }
         let mut seen_sub_ids = BTreeSet::new();
         for sub in &self.subscribes {
-            if !is_valid_organ_id(&sub.id) {
+            if !is_valid_identifier(&sub.id) {
                 bail!("invalid subscribes.id `{}`", sub.id);
             }
             if !seen_sub_ids.insert(sub.id.clone()) {
@@ -385,11 +466,25 @@ impl OrganManifest {
                         );
                     }
                 }
+                RouteMode::InvokeOrgan => {
+                    let h = sub.handler_id.as_deref().unwrap_or("");
+                    if h.trim().is_empty() || h != h.trim() {
+                        bail!(
+                            "subscribes `{}` with route_mode=invoke_organ requires exact non-empty handler_id",
+                            sub.id
+                        );
+                    }
+                }
                 _ => {
                     if let Some(wf) = sub.workflow_id.as_deref()
                         && (wf.trim().is_empty() || wf != wf.trim())
                     {
                         bail!("subscribes `{}` workflow_id must be exact non-empty when set", sub.id);
+                    }
+                    if let Some(h) = sub.handler_id.as_deref()
+                        && (h.trim().is_empty() || h != h.trim())
+                    {
+                        bail!("subscribes `{}` handler_id must be exact non-empty when set", sub.id);
                     }
                 }
             }
@@ -414,17 +509,17 @@ impl OrganManifest {
 }
 
 /// Compute the deterministic canonical SHA-256 digest of an [`OrganManifest`] with `[signature]`
-/// omitted, returning `(raw_32_bytes, "sha256:<64-hex>")`.
+/// omitted (`SHA-256(canonical_json_bytes)` per RFC 0006 §2.1), returning `(raw_32_bytes, "sha256:<64-hex>")`.
+///
+/// Domain separation (`"alex.organ.manifest.v1\0" || digest_raw`) is applied strictly when
+/// constructing the Ed25519 signing message.
 pub fn canonical_manifest_sha256(manifest: &OrganManifest) -> Result<([u8; 32], String)> {
     let mut unsigned = manifest.clone();
     unsigned.signature = None;
     let val = serde_json::to_value(&unsigned)?;
     let canon = canonicalize_json_value(&val);
     let bytes = serde_json::to_vec(&canon)?;
-    let mut h = Sha256::new();
-    h.update(b"alex.organ.manifest.v1\0");
-    h.update(&bytes);
-    let dig: [u8; 32] = h.finalize().into();
+    let dig: [u8; 32] = Sha256::digest(&bytes).into();
     Ok((dig, format!("sha256:{}", hex_encode(&dig))))
 }
 
@@ -440,9 +535,7 @@ pub fn generate_ed25519_keypair_files(
         .map_err(|_| anyhow!("parsing generated Ed25519 PKCS#8"))?;
     let pub_bytes = kp.public_key().as_ref();
     let pub_hex = hex_encode(pub_bytes);
-    let mut h = Sha256::new();
-    h.update(pub_bytes);
-    let pks_hash = format!("sha256:{}", hex_encode(&h.finalize()));
+    let pks_hash = format!("sha256:{}", hex_encode(&Sha256::digest(pub_bytes)));
 
     write_private_atomic(out_sec, hex_encode(pkcs8.as_ref()).as_bytes())?;
     let pub_file = PublisherPublicKeyFile {
@@ -460,20 +553,25 @@ pub fn load_public_key_file(path: &Path) -> Result<PublisherPublicKeyFile> {
     let bytes = read_regular_file_capped(path, MAX_MANIFEST_BYTES)?;
     let parsed: PublisherPublicKeyFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing publisher public key {}", path.display()))?;
+    if parsed.schema != ORGAN_MANIFEST_SCHEMA_V1 {
+        bail!(
+            "unsupported publisher public key schema `{}` (expected `{ORGAN_MANIFEST_SCHEMA_V1}`)",
+            parsed.schema
+        );
+    }
     if parsed.algorithm != "ed25519" {
         bail!("unsupported publisher key algorithm `{}`", parsed.algorithm);
     }
     let pk_bytes = hex_decode_exact(&parsed.publisher_pubkey_hex, 32)?;
-    let mut h = Sha256::new();
-    h.update(&pk_bytes);
-    let expected_hash = format!("sha256:{}", hex_encode(&h.finalize()));
+    let expected_hash = format!("sha256:{}", hex_encode(&Sha256::digest(&pk_bytes)));
     if parsed.publisher_pks_hash != expected_hash {
         bail!("publisher_pks_hash does not match publisher_pubkey_hex");
     }
     Ok(parsed)
 }
 
-/// Sign an [`OrganManifest`] using an Ed25519 PKCS#8 hex key file and return the signed manifest.
+/// Sign an [`OrganManifest`] in memory (callers signing a directory should prefer
+/// [`sign_organ_directory`] which also computes & binds `provides.assets_sha256_digest`).
 pub fn sign_organ_manifest(
     manifest: &OrganManifest,
     sign_key_path: &Path,
@@ -488,16 +586,11 @@ pub fn sign_organ_manifest(
         .map_err(|_| anyhow!("loading Ed25519 signing key from {}", sign_key_path.display()))?;
 
     let (digest_raw, digest_prefixed) = canonical_manifest_sha256(manifest)?;
-    let mut signing_msg = Vec::with_capacity(ORGAN_MANIFEST_SCHEMA_V1.len() + 1 + 32);
-    signing_msg.extend_from_slice(ORGAN_MANIFEST_SCHEMA_V1.as_bytes());
-    signing_msg.push(0);
-    signing_msg.extend_from_slice(&digest_raw);
+    let signing_msg = build_signing_message(&digest_raw);
     let sig = kp.sign(&signing_msg);
 
     let pub_bytes = kp.public_key().as_ref();
-    let mut h = Sha256::new();
-    h.update(pub_bytes);
-    let pks_hash = format!("sha256:{}", hex_encode(&h.finalize()));
+    let pks_hash = format!("sha256:{}", hex_encode(&Sha256::digest(pub_bytes)));
 
     let mut signed = manifest.clone();
     signed.signature = Some(OrganSignature {
@@ -511,25 +604,42 @@ pub fn sign_organ_manifest(
     Ok(signed)
 }
 
-/// Full fail-closed verification of an organ directory (`alex-organ.toml` + signature + path
-/// containment + `SHA256SUMS` asset hashes).
+/// Anchor-read `alex-organ.toml` and `SHA256SUMS` inside `organ_dir`, verify full asset coverage,
+/// bind `provides.assets_sha256_digest`, sign with Ed25519, and atomically write the signed
+/// manifest back to `organ_dir/alex-organ.toml` (symlink-safe, zero partial writes).
+pub fn sign_organ_directory(organ_dir: &Path, sign_key_path: &Path) -> Result<OrganManifest> {
+    let root = AnchoredDir::open_root(organ_dir)?;
+    let raw_bytes = root.read_contained_file("alex-organ.toml", MAX_MANIFEST_BYTES)?;
+    let raw_str = std::str::from_utf8(&raw_bytes).context("alex-organ.toml must be valid UTF-8")?;
+    let mut manifest: OrganManifest =
+        toml::from_str(raw_str).context("parsing alex-organ.toml")?;
+    manifest.validate_schema()?;
+
+    let sums_rel = manifest.provides.assets_sha256.clone().ok_or_else(|| {
+        anyhow!("signing an organ requires `provides.assets_sha256` (e.g. `SHA256SUMS`)")
+    })?;
+    let sums_bytes = root.read_contained_file(&sums_rel, MAX_MANIFEST_BYTES)?;
+    let sums_digest = format!("sha256:{}", hex_encode(&Sha256::digest(&sums_bytes)));
+    manifest.provides.assets_sha256_digest = Some(sums_digest.clone());
+
+    // Verify all declared assets + SHA256SUMS coverage BEFORE signing!
+    let _ = collect_and_verify_assets(&root, &manifest, Some((&sums_bytes, &sums_digest)))?;
+
+    let signed = sign_organ_manifest(&manifest, sign_key_path)?;
+    let out_toml = toml::to_string_pretty(&signed)?;
+    let manifest_target = root.canon_path().join("alex-organ.toml");
+    write_regular_atomic(&manifest_target, out_toml.as_bytes(), false)?;
+    Ok(signed)
+}
+
+/// Full fail-closed anchored verification of an organ directory (`alex-organ.toml` + Ed25519
+/// signature + bound `SHA256SUMS` digest + anchored `openat` traversal of all provided files).
 pub fn verify_organ_directory(
     organ_dir: &Path,
     policy: &OrganVerificationPolicy,
-) -> Result<(OrganManifest, PathBuf, String, usize)> {
-    let root_meta = fs::symlink_metadata(organ_dir)
-        .with_context(|| format!("inspecting organ directory {}", organ_dir.display()))?;
-    if root_meta.file_type().is_symlink() {
-        bail!("refusing symlink organ root directory {}", organ_dir.display());
-    }
-    if !root_meta.file_type().is_dir() {
-        bail!("organ root {} is not a directory", organ_dir.display());
-    }
-    let canon_root = fs::canonicalize(organ_dir)
-        .with_context(|| format!("canonicalizing organ root {}", organ_dir.display()))?;
-
-    let manifest_path = resolve_contained_path(&canon_root, "alex-organ.toml", false)?;
-    let raw_bytes = read_regular_file_capped(&manifest_path, MAX_MANIFEST_BYTES)?;
+) -> Result<(OrganManifest, PathBuf, String, VerifiedAssetSnapshot)> {
+    let root = AnchoredDir::open_root(organ_dir)?;
+    let raw_bytes = root.read_contained_file("alex-organ.toml", MAX_MANIFEST_BYTES)?;
     let raw_str = std::str::from_utf8(&raw_bytes).context("alex-organ.toml must be valid UTF-8")?;
     let manifest: OrganManifest =
         toml::from_str(raw_str).context("parsing alex-organ.toml (alex.organ.manifest.v1)")?;
@@ -538,35 +648,142 @@ pub fn verify_organ_directory(
     let (digest_raw, digest_prefixed) = canonical_manifest_sha256(&manifest)?;
     verify_manifest_signature(&manifest, &digest_raw, &digest_prefixed, policy)?;
 
-    // Verify all declared relative paths exist and are strictly contained (no symlinks/hardlinks).
-    let _ = resolve_contained_path(&canon_root, &manifest.provides.workflows_dir, true)?;
+    let must_bind_assets = manifest.signature.is_some() || policy.requires_signature();
+    let sums_check = match (
+        manifest.provides.assets_sha256.as_deref(),
+        manifest.provides.assets_sha256_digest.as_deref(),
+    ) {
+        (Some(sums_rel), Some(expected_sums_digest)) => {
+            let sums_bytes = root.read_contained_file(sums_rel, MAX_MANIFEST_BYTES)?;
+            let actual_digest = format!("sha256:{}", hex_encode(&Sha256::digest(&sums_bytes)));
+            if actual_digest != expected_sums_digest {
+                bail!(
+                    "bound assets_sha256_digest mismatch: manifest pins `{expected_sums_digest}`, `{sums_rel}` hashed to `{actual_digest}` (fail-closed)"
+                );
+            }
+            Some((sums_bytes, expected_sums_digest.to_string()))
+        }
+        (Some(sums_rel), None) => {
+            if must_bind_assets {
+                bail!(
+                    "signed/production organ `{}` MUST bind `provides.assets_sha256_digest` for `{sums_rel}` (fail-closed)",
+                    manifest.organ.id
+                );
+            }
+            let sums_bytes = root.read_contained_file(sums_rel, MAX_MANIFEST_BYTES)?;
+            let actual_digest = format!("sha256:{}", hex_encode(&Sha256::digest(&sums_bytes)));
+            Some((sums_bytes, actual_digest))
+        }
+        (None, _) => {
+            if must_bind_assets {
+                bail!(
+                    "signed/production organ `{}` MUST declare `provides.assets_sha256` and `provides.assets_sha256_digest` (fail-closed)",
+                    manifest.organ.id
+                );
+            }
+            None
+        }
+    };
+
+    let snapshot = collect_and_verify_assets(
+        &root,
+        &manifest,
+        sums_check
+            .as_ref()
+            .map(|(bytes, dig)| (bytes.as_slice(), dig.as_str())),
+    )?;
+
+    Ok((manifest, root.canon_path().to_path_buf(), digest_prefixed, snapshot))
+}
+
+/// Walk every file in all declared `[provides]` paths via anchored directory FDs (rejecting
+/// symlinks and hardlinks at every level), capture immutable bytes, and verify complete
+/// `SHA256SUMS` coverage whenever `sums` is supplied.
+fn collect_and_verify_assets(
+    root: &AnchoredDir,
+    manifest: &OrganManifest,
+    sums: Option<(&[u8], &str)>,
+) -> Result<VerifiedAssetSnapshot> {
+    let mut required_files: BTreeSet<String> = BTreeSet::new();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+
+    // 1. Walk declared directories & files through anchored directory FDs.
+    root.walk_dir_files(
+        &manifest.provides.workflows_dir,
+        &mut required_files,
+        &mut files,
+        &mut total_bytes,
+    )?;
     if let Some(p) = manifest.provides.tools_manifest.as_deref() {
-        let f = resolve_contained_path(&canon_root, p, false)?;
-        let _ = read_regular_file_capped(&f, MAX_MANIFEST_BYTES)?;
+        root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
     }
     if let Some(p) = manifest.provides.prompts_dir.as_deref() {
-        let _ = resolve_contained_path(&canon_root, p, true)?;
+        root.walk_dir_files(p, &mut required_files, &mut files, &mut total_bytes)?;
     }
     if let Some(p) = manifest.provides.memory_schema.as_deref() {
-        let f = resolve_contained_path(&canon_root, p, false)?;
-        let _ = read_regular_file_capped(&f, MAX_MANIFEST_BYTES)?;
+        root.capture_single_file(p, &mut required_files, &mut files, &mut total_bytes)?;
     }
     if let Some(es) = &manifest.provides.expert_slice
         && es.enabled
     {
-        let _ = resolve_contained_path(&canon_root, &es.release_dir, true)?;
-        let f = resolve_contained_path(&canon_root, &es.anchor_file, false)?;
-        let _ = read_regular_file_capped(&f, MAX_MANIFEST_BYTES)?;
+        root.walk_dir_files(&es.release_dir, &mut required_files, &mut files, &mut total_bytes)?;
+        root.capture_single_file(&es.anchor_file, &mut required_files, &mut files, &mut total_bytes)?;
     }
 
-    let verified_assets = if let Some(sums_rel) = manifest.provides.assets_sha256.as_deref() {
-        let sums_path = resolve_contained_path(&canon_root, sums_rel, false)?;
-        verify_sha256sums(&canon_root, &sums_path)?
-    } else {
-        0
-    };
+    // 2. If SHA256SUMS is present, verify EVERY entry AND enforce 100% coverage of all
+    //    discovered provided assets!
+    if let Some((sums_bytes, _)) = sums {
+        let raw = std::str::from_utf8(sums_bytes).context("SHA256SUMS must be valid UTF-8")?;
+        let mut seen_paths = BTreeSet::new();
 
-    Ok((manifest, canon_root, digest_prefixed, verified_assets))
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((hex_dig, rel_part)) = trimmed.split_once(char::is_whitespace) else {
+                bail!("malformed SHA256SUMS line {}", idx + 1);
+            };
+            if !is_hex_len(hex_dig, 64) {
+                bail!("invalid SHA-256 hex digest on SHA256SUMS line {}", idx + 1);
+            }
+            let rel_path = rel_part.trim_start();
+            validate_relative_path_str("SHA256SUMS entry", rel_path)?;
+            if !seen_paths.insert(rel_path.to_string()) {
+                bail!("duplicate asset entry `{rel_path}` in SHA256SUMS");
+            }
+
+            let content = if let Some(existing) = files.get(rel_path) {
+                existing.as_slice()
+            } else {
+                let bytes = root.read_contained_file(rel_path, MAX_ASSET_FILE_BYTES)?;
+                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                if total_bytes > MAX_TOTAL_SNAPSHOT_BYTES || files.len() >= MAX_ASSET_FILES {
+                    bail!("organ asset snapshot exceeds safety budget");
+                }
+                files.insert(rel_path.to_string(), bytes);
+                files.get(rel_path).unwrap().as_slice()
+            };
+            let actual = hex_encode(&Sha256::digest(content));
+            if actual != hex_dig {
+                bail!("SHA256SUMS mismatch for `{rel_path}`: expected `{hex_dig}`, got `{actual}`");
+            }
+        }
+
+        if seen_paths.is_empty() {
+            bail!("SHA256SUMS declared zero asset entries (fail-closed)");
+        }
+        for req_file in &required_files {
+            if !seen_paths.contains(req_file) {
+                bail!(
+                    "provided asset `{req_file}` is not covered by SHA256SUMS (fail-closed)"
+                );
+            }
+        }
+    }
+
+    Ok(VerifiedAssetSnapshot { files })
 }
 
 fn verify_manifest_signature(
@@ -609,17 +826,13 @@ fn verify_manifest_signature(
 
     let pub_bytes = hex_decode_exact(&sig.publisher_pubkey_hex, 32)
         .context("decoding signature.publisher_pubkey_hex")?;
-    let mut h = Sha256::new();
-    h.update(&pub_bytes);
-    let computed_pks_hash = format!("sha256:{}", hex_encode(&h.finalize()));
+    let computed_pks_hash = format!("sha256:{}", hex_encode(&Sha256::digest(&pub_bytes)));
     if sig.publisher_pks_hash != computed_pks_hash {
         bail!("signature.publisher_pks_hash does not match publisher_pubkey_hex");
     }
 
-    // Fail-closed key pinning: never trust an arbitrary self-signed keypair unless pinned
-    // (or explicitly opted into unsigned local dev).
     if policy.pinned_pubkeys_hex.is_empty() {
-        if policy.public_billing_mode || !policy.allow_unsigned_dev {
+        if policy.requires_signature() {
             bail!(
                 "no pinned publisher public key configured (pass --pubkey or ALEX_ORGAN_PUBKEY_HEX; fail-closed)"
             );
@@ -639,108 +852,256 @@ fn verify_manifest_signature(
     }
 
     let sig_bytes = hex_decode_exact(&sig.sig_hex, 64).context("decoding signature.sig_hex")?;
-    let mut signing_msg = Vec::with_capacity(ORGAN_MANIFEST_SCHEMA_V1.len() + 1 + 32);
-    signing_msg.extend_from_slice(ORGAN_MANIFEST_SCHEMA_V1.as_bytes());
-    signing_msg.push(0);
-    signing_msg.extend_from_slice(digest_raw);
-
+    let signing_msg = build_signing_message(digest_raw);
     let pk = UnparsedPublicKey::new(&ED25519, &pub_bytes);
     pk.verify(&signing_msg, &sig_bytes)
         .map_err(|_| anyhow!("Ed25519 signature verification failed for organ `{}`", manifest.organ.id))?;
     Ok(())
 }
 
-fn verify_sha256sums(canon_root: &Path, sums_path: &Path) -> Result<usize> {
-    let raw_bytes = read_regular_file_capped(sums_path, MAX_MANIFEST_BYTES)?;
-    let raw = std::str::from_utf8(&raw_bytes).context("SHA256SUMS must be valid UTF-8")?;
-    let mut seen_paths = BTreeSet::new();
-    let mut verified = 0usize;
-
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((hex_dig, rel_part)) = trimmed.split_once(char::is_whitespace) else {
-            bail!("malformed SHA256SUMS line {}", idx + 1);
-        };
-        if !is_hex_len(hex_dig, 64) {
-            bail!("invalid SHA-256 hex digest on SHA256SUMS line {}", idx + 1);
-        }
-        let rel_path = rel_part.trim_start();
-        if rel_path.is_empty() {
-            bail!("missing path on SHA256SUMS line {}", idx + 1);
-        }
-        if !seen_paths.insert(rel_path.to_string()) {
-            bail!("duplicate asset entry `{rel_path}` in SHA256SUMS");
-        }
-        let full = resolve_contained_path(canon_root, rel_path, false)?;
-        let content = read_regular_file_capped(&full, MAX_ASSET_FILE_BYTES)?;
-        let mut h = Sha256::new();
-        h.update(&content);
-        let actual = hex_encode(&h.finalize());
-        if actual != hex_dig {
-            bail!(
-                "SHA256SUMS mismatch for `{rel_path}`: expected `{hex_dig}`, got `{actual}`"
-            );
-        }
-        verified += 1;
-    }
-
-    if verified == 0 {
-        bail!("SHA256SUMS file {} declared zero asset entries", sums_path.display());
-    }
-    Ok(verified)
+fn build_signing_message(digest_raw: &[u8; 32]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(ORGAN_MANIFEST_SCHEMA_V1.len() + 1 + 32);
+    msg.extend_from_slice(ORGAN_MANIFEST_SCHEMA_V1.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(digest_raw);
+    msg
 }
 
-/// Resolve a relative path strictly inside `canon_root`, rejecting `..`, absolute paths,
-/// symlinks at ANY path component, and hardlinks (`nlink > 1`) on files.
-pub fn resolve_contained_path(
-    canon_root: &Path,
-    rel: &str,
-    expect_dir: bool,
-) -> Result<PathBuf> {
-    validate_relative_path_str("path", rel)?;
-    let mut cur = canon_root.to_path_buf();
-    for comp in Path::new(rel).components() {
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                let meta = fs::symlink_metadata(&cur)
-                    .with_context(|| format!("path `{rel}` missing inside organ root"))?;
-                if meta.file_type().is_symlink() {
-                    bail!("refusing symlink component `{}` inside organ root", cur.display());
-                }
+/// Directory-FD anchored root handle eliminating path-reopen symlink TOCTOU on Unix via `openat`.
+struct AnchoredDir {
+    canon_root: PathBuf,
+    #[cfg(unix)]
+    root_fd: std::os::fd::OwnedFd,
+}
+
+impl AnchoredDir {
+    fn open_root(organ_dir: &Path) -> Result<Self> {
+        let root_meta = fs::symlink_metadata(organ_dir)
+            .with_context(|| format!("inspecting organ directory {}", organ_dir.display()))?;
+        if root_meta.file_type().is_symlink() {
+            bail!("refusing symlink organ root directory {}", organ_dir.display());
+        }
+        if !root_meta.file_type().is_dir() {
+            bail!("organ root {} is not a directory", organ_dir.display());
+        }
+        let canon_root = fs::canonicalize(organ_dir)
+            .with_context(|| format!("canonicalizing organ root {}", organ_dir.display()))?;
+
+        #[cfg(unix)]
+        let root_fd = {
+            use std::ffi::CString;
+            use std::os::fd::FromRawFd as _;
+            use std::os::unix::ffi::OsStrExt as _;
+            let c_path = CString::new(organ_dir.as_os_str().as_bytes())
+                .context("organ root contains NUL byte")?;
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("opening anchored organ root {}", organ_dir.display()));
             }
-            _ => bail!("refusing non-normal path component in `{rel}`"),
-        }
+            unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
+        };
+
+        Ok(Self {
+            canon_root,
+            #[cfg(unix)]
+            root_fd,
+        })
     }
-    let canon = fs::canonicalize(&cur)
-        .with_context(|| format!("canonicalizing `{rel}` inside organ root"))?;
-    if !canon.starts_with(canon_root) {
-        bail!("path `{rel}` escapes organ root boundary (fail-closed)");
+
+    fn canon_path(&self) -> &Path {
+        &self.canon_root
     }
-    let meta = fs::symlink_metadata(&canon)?;
-    if expect_dir {
-        if !meta.file_type().is_dir() {
-            bail!("expected directory for `{rel}` inside organ root");
-        }
-    } else {
-        if !meta.file_type().is_file() {
-            bail!("expected regular file for `{rel}` inside organ root");
-        }
+
+    fn open_contained_file(&self, rel: &str) -> Result<File> {
+        validate_relative_path_str("path", rel)?;
         #[cfg(unix)]
         {
+            use std::ffi::CString;
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::fs::MetadataExt as _;
+
+            let comps: Vec<&std::ffi::OsStr> = Path::new(rel)
+                .components()
+                .map(|c| match c {
+                    Component::Normal(s) => Ok(s),
+                    _ => bail!("non-normal component in `{rel}`"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if comps.is_empty() {
+                bail!("empty relative path");
+            }
+            let mut held: Option<OwnedFd> = None;
+            let mut cur_fd = self.root_fd.as_raw_fd();
+            for dir_seg in &comps[..comps.len() - 1] {
+                let c_seg = CString::new(dir_seg.as_bytes()).context("invalid path segment")?;
+                let next_fd = unsafe {
+                    libc::openat(
+                        cur_fd,
+                        c_seg.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if next_fd < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .with_context(|| format!("traversing anchored directory `{rel}`"));
+                }
+                let owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+                cur_fd = owned.as_raw_fd();
+                held = Some(owned);
+            }
+            let c_leaf = CString::new(comps[comps.len() - 1].as_bytes())
+                .context("invalid leaf segment")?;
+            let leaf_fd = unsafe {
+                libc::openat(
+                    cur_fd,
+                    c_leaf.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            drop(held);
+            if leaf_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("opening anchored file `{rel}`"));
+            }
+            let file = unsafe { File::from_raw_fd(leaf_fd) };
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                bail!("refusing non-regular file `{rel}` inside organ root");
+            }
             if meta.nlink() > 1 {
                 bail!("refusing hard-linked file `{rel}` (nlink={}) inside organ root", meta.nlink());
             }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let full = self.canon_root.join(rel);
+            let canon = fs::canonicalize(&full)?;
+            if !canon.starts_with(&self.canon_root) {
+                bail!("path `{rel}` escapes organ root");
+            }
+            let file = File::open(&canon)?;
+            if !file.metadata()?.file_type().is_file() {
+                bail!("refusing non-regular file `{rel}`");
+            }
+            Ok(file)
         }
     }
-    Ok(canon)
+
+    fn read_contained_file(&self, rel: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let file = self.open_contained_file(rel)?;
+        let mut buf = Vec::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading `{rel}`"))?;
+        if (buf.len() as u64) > max_bytes {
+            bail!("file `{rel}` exceeds max size cap ({max_bytes} bytes)");
+        }
+        Ok(buf)
+    }
+
+    fn capture_single_file(
+        &self,
+        rel: &str,
+        required_files: &mut BTreeSet<String>,
+        files: &mut BTreeMap<String, Vec<u8>>,
+        total_bytes: &mut u64,
+    ) -> Result<()> {
+        validate_relative_path_str("asset", rel)?;
+        required_files.insert(rel.to_string());
+        if !files.contains_key(rel) {
+            let bytes = self.read_contained_file(rel, MAX_ASSET_FILE_BYTES)?;
+            *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if *total_bytes > MAX_TOTAL_SNAPSHOT_BYTES || files.len() >= MAX_ASSET_FILES {
+                bail!("organ asset snapshot exceeds safety budget");
+            }
+            files.insert(rel.to_string(), bytes);
+        }
+        Ok(())
+    }
+
+    fn walk_dir_files(
+        &self,
+        rel_dir: &str,
+        required_files: &mut BTreeSet<String>,
+        files: &mut BTreeMap<String, Vec<u8>>,
+        total_bytes: &mut u64,
+    ) -> Result<()> {
+        validate_relative_path_str("dir", rel_dir)?;
+        // Verify directory itself through anchored openat on Unix (no symlink intermediate).
+        #[cfg(unix)]
+        self.verify_anchored_dir(rel_dir)?;
+
+        let abs_dir = self.canon_root.join(rel_dir);
+        let mut stack = vec![(abs_dir, rel_dir.to_string())];
+        while let Some((cur_abs, cur_rel)) = stack.pop() {
+            for entry in fs::read_dir(&cur_abs)
+                .with_context(|| format!("listing directory `{cur_rel}`"))?
+            {
+                let entry = entry?;
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow!("non-UTF8 filename in `{cur_rel}`"))?;
+                let child_rel = format!("{cur_rel}/{name}");
+                let ft = entry.file_type()?;
+                if ft.is_symlink() {
+                    bail!("refusing symlink `{child_rel}` inside organ directory");
+                }
+                if ft.is_dir() {
+                    #[cfg(unix)]
+                    self.verify_anchored_dir(&child_rel)?;
+                    stack.push((entry.path(), child_rel));
+                } else if ft.is_file() {
+                    self.capture_single_file(&child_rel, required_files, files, total_bytes)?;
+                } else {
+                    bail!("refusing special/non-regular entry `{child_rel}` inside organ directory");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn verify_anchored_dir(&self, rel: &str) -> Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut held: Option<OwnedFd> = None;
+        let mut cur_fd = self.root_fd.as_raw_fd();
+        for comp in Path::new(rel).components() {
+            let Component::Normal(seg) = comp else {
+                bail!("non-normal component in `{rel}`");
+            };
+            let c_seg = CString::new(seg.as_bytes()).context("invalid path segment")?;
+            let next_fd = unsafe {
+                libc::openat(
+                    cur_fd,
+                    c_seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("opening anchored directory `{rel}`"));
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            cur_fd = owned.as_raw_fd();
+            held = Some(owned);
+        }
+        drop(held);
+        Ok(())
+    }
 }
 
-/// Read a regular file with `O_NOFOLLOW | O_NONBLOCK`, `nlink <= 1`, and strict size cap.
+/// Read a standalone regular file with `O_NOFOLLOW | O_NONBLOCK`, `nlink <= 1`, and strict size cap.
 pub fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -799,9 +1160,11 @@ pub(crate) fn write_regular_atomic(path: &Path, data: &[u8], private_0600: bool)
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid target filename {}", path.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
-        ".{fname}.tmp.{}.{}",
+        ".{fname}.tmp.{}.{}.{}",
         std::process::id(),
+        seq,
         now_nanos()
     ));
 
@@ -888,7 +1251,7 @@ fn validate_sha256_prefixed(field: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn is_valid_organ_id(id: &str) -> bool {
+pub fn is_valid_identifier(id: &str) -> bool {
     let b = id.as_bytes();
     if b.is_empty() || b.len() > 64 || id.contains("..") {
         return false;
@@ -900,6 +1263,10 @@ pub fn is_valid_organ_id(id: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+pub fn is_valid_organ_id(id: &str) -> bool {
+    is_valid_identifier(id) && !RESERVED_ORGAN_IDS.contains(&id)
+}
+
 pub fn is_valid_capability_id(cap: &str) -> bool {
     let b = cap.as_bytes();
     if b.is_empty() || b.len() > 96 || cap.contains("..") || cap.starts_with('.') || cap.ends_with('.') {
@@ -909,17 +1276,62 @@ pub fn is_valid_capability_id(cap: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+/// Full strict SemVer 2.0.0 grammar validation (rejects leading zeroes like `01.2.3`,
+/// trailing hyphens like `1.2.3-`, empty identifiers like `1.2.3-a..b`, and `1.2.3+`).
 pub fn is_valid_semver(v: &str) -> bool {
-    let core = v.split(['-', '+']).next().unwrap_or("");
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 {
+    if v.is_empty() || v.len() > 128 {
         return false;
     }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        && v.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    let (without_build, build) = match v.split_once('+') {
+        Some((l, r)) => (l, Some(r)),
+        None => (v, None),
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_build, None),
+    };
+    let core_parts: Vec<&str> = core.split('.').collect();
+    if core_parts.len() != 3 || !core_parts.iter().all(|p| is_semver_numeric(p)) {
+        return false;
+    }
+    if let Some(pre_str) = pre {
+        if pre_str.is_empty() {
+            return false;
+        }
+        for id in pre_str.split('.') {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return false;
+            }
+            if id.bytes().all(|b| b.is_ascii_digit()) && !is_semver_numeric(id) {
+                return false;
+            }
+        }
+    }
+    if let Some(build_str) = build {
+        if build_str.is_empty() {
+            return false;
+        }
+        for id in build_str.split('.') {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_semver_numeric(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
 }
 
 pub fn is_valid_topic_pattern(topic: &str) -> bool {
@@ -995,7 +1407,11 @@ fn hex_decode_vec(hex: &str) -> Result<Vec<u8>> {
 fn hex_decode_exact(hex: &str, expected_bytes: usize) -> Result<Vec<u8>> {
     let v = hex_decode_vec(hex)?;
     if v.len() != expected_bytes {
-        bail!("expected {expected_bytes} bytes ({} hex chars), got {}", expected_bytes * 2, hex.len());
+        bail!(
+            "expected {expected_bytes} bytes ({} hex chars), got {}",
+            expected_bytes * 2,
+            hex.len()
+        );
     }
     Ok(v)
 }
@@ -1011,7 +1427,70 @@ fn hex_nibble(b: u8) -> Result<u8> {
 
 fn now_nanos() -> u128 {
     std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+use std::time::UNIX_EPOCH;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_semver_and_reserved_ids_fail_closed() {
+        assert!(is_valid_semver("0.1.0"));
+        assert!(is_valid_semver("1.2.3-alpha.1+build.42"));
+        assert!(!is_valid_semver("01.2.3"));
+        assert!(!is_valid_semver("1.02.3"));
+        assert!(!is_valid_semver("1.2.3-"));
+        assert!(!is_valid_semver("1.2.3+"));
+        assert!(!is_valid_semver("1.2.3-01"));
+        assert!(!is_valid_semver("1.2.3-a..b"));
+
+        assert!(is_valid_organ_id("my-custom-organ"));
+        for reserved in ["mcp", "serve", "router", "organ", "voice", "vault", "expert", "workflow"] {
+            assert!(!is_valid_organ_id(reserved), "reserved ID `{reserved}` must be rejected");
+        }
+    }
+
+    #[test]
+    fn canonical_manifest_sha256_matches_rfc0006_direct_canonical_json_vector() {
+        let m = OrganManifest {
+            schema: ORGAN_MANIFEST_SCHEMA_V1.into(),
+            organ: OrganMetadata {
+                id: "vector-organ".into(),
+                version: "1.0.0".into(),
+                display_name: "Vector".into(),
+                description: "Independent RFC 0006 hash vector".into(),
+                license: "Apache-2.0".into(),
+                data_tier: DataTier::LocalPrivate,
+                substrate_model: "RadixArk/Qwen4-35B-A3B-NVFP4".into(),
+                substrate_revision: "b5e5f103d0413640b83981af5b9cb932fd0e6d53".into(),
+            },
+            signature: None,
+            requires: OrganRequires::default(),
+            provides: OrganProvides {
+                workflows_dir: ".alex/workflows".into(),
+                tools_manifest: None,
+                prompts_dir: None,
+                memory_schema: None,
+                assets_sha256: None,
+                assets_sha256_digest: None,
+                expert_slice: None,
+            },
+            subscribes: vec![],
+            teardown: OrganTeardownConfig {
+                policy: "lifo_strict".into(),
+                drain_timeout_ms: 5_000,
+                rollback_expert_on_detach: true,
+            },
+        };
+        let (_, prefixed) = canonical_manifest_sha256(&m).unwrap();
+        let raw_val = serde_json::to_value(&m).unwrap();
+        let canon = canonicalize_json_value(&raw_val);
+        let direct = format!("sha256:{}", hex_encode(&Sha256::digest(&serde_json::to_vec(&canon).unwrap())));
+        assert_eq!(prefixed, direct, "canonical_manifest_sha256 must match pure SHA-256(canonical JSON) per RFC 0006");
+    }
 }

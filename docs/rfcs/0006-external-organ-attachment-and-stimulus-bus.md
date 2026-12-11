@@ -54,12 +54,13 @@ optional_capabilities = [
   "expert.qwen4_moe.nvfp4.v1",
 ]
 
-[provides]                            # All paths strictly relative to organ root (reject absolute / .. / symlinks / hardlinks)
+[provides]                            # All paths strictly relative to organ root (anchored openat, no symlinks/hardlinks)
 workflows_dir = ".alex/workflows"
 tools_manifest = ".alex/tools/manifest.json"
 prompts_dir = ".alex/prompts"
 memory_schema = ".alex/memory/schema.json"
-assets_sha256 = "SHA256SUMS"          # Verified byte-for-byte on attach
+assets_sha256 = "SHA256SUMS"          # Required for signed organs; covers all provided assets
+assets_sha256_digest = "sha256:..."   # Bound into signed canonical manifest JSON (prevents SHA256SUMS tampering)
 
 [provides.expert_slice]               # Maps 1:1 to plugins/expert (`alex-expert`)
 enabled = false
@@ -73,6 +74,8 @@ id = "inbound-messages"
 topics = ["omni.message.*", "sip.inbound", "cron.followup"]
 priority = 800                        # 0..=1000
 route_mode = "wake_fractal_router"    # "ignore" | "listen_passively" | "run_workflow" | "wake_fractal_router" | "invoke_organ"
+workflow_id = ""                      # Required when route_mode == "run_workflow"
+handler_id = ""                       # Required when route_mode == "invoke_organ"
 default_effort = "low"                # "off" | "low" | "high" | "xhigh"
 declared_workflows = ["lookup_quote"] # <= 64, feeds POST /v1/fractal/turn directly
 debounce_ms = 800

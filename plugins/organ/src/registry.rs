@@ -1,16 +1,17 @@
 //! Persistent external organ registry (`~/.alex/organs/registry.json`).
 //!
 //! Zero edits to `OFFICIAL_PLUGINS` in Core: external domain organs live cleanly in this
-//! `0600` atomic JSON registry (opened with `O_NOFOLLOW | O_NONBLOCK` on Unix).
+//! exclusively locked (`flock` on Unix), `0600` atomic JSON registry bounded by `MAX_MANIFEST_BYTES`.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::lifecycle::{AttachedOrgan, OrganState, TeardownHandle};
+use crate::lifecycle::{OrganState, TeardownHandle, VerifiedOrgan};
 use crate::manifest::{
     DataTier, MAX_MANIFEST_BYTES, ORGAN_MANIFEST_SCHEMA_V1, read_regular_file_capped,
     write_private_atomic,
@@ -69,10 +70,22 @@ impl OrganRegistry {
         home.join("organs").join("registry.json")
     }
 
+    /// Execute an atomic, exclusively locked (`flock` on Unix) read-modify-write transaction on
+    /// the persistent organ registry.
+    pub fn with_locked<T, F>(path: &Path, op: F) -> Result<T>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        let _lock = acquire_registry_lock(path)?;
+        let mut reg = Self::load(path)?;
+        let out = op(&mut reg)?;
+        reg.save(path)?;
+        Ok(out)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            // Check symlink_metadata too so a dangling symlink still fails closed!
-            if let Ok(meta) = std::fs::symlink_metadata(path)
+            if let Ok(meta) = fs::symlink_metadata(path)
                 && meta.file_type().is_symlink()
             {
                 bail!("refusing dangling symlink organ registry {}", path.display());
@@ -93,39 +106,96 @@ impl OrganRegistry {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
+        if (bytes.len() as u64) > MAX_MANIFEST_BYTES {
+            bail!(
+                "serialized organ registry ({} bytes) exceeds max allowed size ({MAX_MANIFEST_BYTES} bytes)",
+                bytes.len()
+            );
+        }
         write_private_atomic(path, &bytes)
     }
 
-    pub fn record_attached(&mut self, attached: &AttachedOrgan, replace: bool) -> Result<()> {
-        let id = &attached.verified.manifest.organ.id;
+    /// Record a verified organ in the offline CLI registry (`Registered` if all required
+    /// coeffects are satisfied, `Dormant` if any are missing — never falsely claims live
+    /// `Active` before a daemon host binds runtime resources!).
+    pub fn record_verified(
+        &mut self,
+        verified: &VerifiedOrgan,
+        replace: bool,
+    ) -> Result<&OrganRegistryEntry> {
+        let m = verified.manifest();
+        let id = &m.organ.id;
         if self.organs.contains_key(id) && !replace {
-            bail!("organ `{id}` is already attached (pass --replace to atomically hot-swap)");
+            bail!("organ `{id}` is already registered (pass --replace to atomically update)");
         }
-        let m = &attached.verified.manifest;
+        let state = if verified.missing_capabilities().is_empty() {
+            OrganState::Registered
+        } else {
+            OrganState::Dormant {
+                missing_capabilities: verified.missing_capabilities().to_vec(),
+            }
+        };
         let entry = OrganRegistryEntry {
             organ_id: id.clone(),
             version: m.organ.version.clone(),
             display_name: m.organ.display_name.clone(),
-            root_dir: attached.verified.root_dir.clone(),
-            manifest_sha256: attached.verified.manifest_sha256.clone(),
+            root_dir: verified.root_dir().to_path_buf(),
+            manifest_sha256: verified.manifest_sha256().to_string(),
             data_tier: m.organ.data_tier,
             substrate_model: m.organ.substrate_model.clone(),
             substrate_revision: m.organ.substrate_revision.clone(),
             required_capabilities: m.requires.capabilities.clone(),
             optional_capabilities: m.requires.optional_capabilities.clone(),
-            state: attached.state.clone(),
-            teardown: attached.teardown.clone(),
+            state,
+            teardown: TeardownHandle::new(id.clone()),
             attached_at_ms: now_ms(),
         };
         self.organs.insert(id.clone(), entry);
-        Ok(())
+        Ok(self.organs.get(id).expect("just inserted"))
     }
 
     pub fn remove(&mut self, organ_id: &str) -> Result<OrganRegistryEntry> {
         self.organs
             .remove(organ_id)
-            .ok_or_else(|| anyhow::anyhow!("organ `{organ_id}` is not attached"))
+            .ok_or_else(|| anyhow::anyhow!("organ `{organ_id}` is not registered"))
     }
+}
+
+struct RegistryLockGuard {
+    _file: File,
+}
+
+fn acquire_registry_lock(registry_path: &Path) -> Result<RegistryLockGuard> {
+    if let Some(parent) = registry_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", registry_path.display()));
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("opening organ registry lock {}", lock_path.display()))?;
+    if !file.metadata()?.file_type().is_file() {
+        bail!("organ registry lock {} is not a regular file", lock_path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("acquiring flock on {}", lock_path.display()));
+        }
+    }
+    Ok(RegistryLockGuard { _file: file })
 }
 
 pub fn manifest_schema_version() -> &'static str {

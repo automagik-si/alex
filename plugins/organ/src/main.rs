@@ -3,11 +3,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use alex_organ::lifecycle::{CoeffectSnapshot, NoopOrganHost, OrganLifecycle, OrganManager};
+use alex_organ::lifecycle::{CoeffectSnapshot, OrganLifecycle, OrganManager};
 use alex_organ::manifest::{
-    ORGAN_MANIFEST_SCHEMA_V1, OrganManifest, OrganVerificationPolicy,
-    generate_ed25519_keypair_files, load_public_key_file, read_regular_file_capped,
-    sign_organ_manifest, MAX_MANIFEST_BYTES,
+    ORGAN_MANIFEST_SCHEMA_V1, OrganVerificationPolicy, generate_ed25519_keypair_files,
+    load_public_key_file, sign_organ_directory,
 };
 use alex_organ::registry::OrganRegistry;
 use anyhow::{Context, Result, anyhow, bail};
@@ -154,18 +153,14 @@ fn cmd_sign(args: &[String]) -> Result<ExitCode> {
     }
     let dir = dir.context("missing --dir")?;
     let sign_key = sign_key.context("missing --sign-key")?;
-    let manifest_path = dir.join("alex-organ.toml");
-    let raw = read_regular_file_capped(&manifest_path, MAX_MANIFEST_BYTES)?;
-    let manifest: OrganManifest = toml::from_str(std::str::from_utf8(&raw)?)?;
-    let signed = sign_organ_manifest(&manifest, &sign_key)?;
-    let out_toml = toml::to_string_pretty(&signed)?;
-    std::fs::write(&manifest_path, out_toml)?;
+    let signed = sign_organ_directory(&dir, &sign_key)?;
     let sig = signed.signature.as_ref().expect("signed manifest has signature");
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "organ_id": signed.organ.id,
             "manifest_sha256": sig.manifest_sha256,
+            "assets_sha256_digest": signed.provides.assets_sha256_digest,
             "publisher_pks_hash": sig.publisher_pks_hash,
         }))?
     );
@@ -194,28 +189,29 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode> {
     let policy = build_policy(pubkey.as_ref(), allow_unsigned_dev)?;
     let coeffects = parse_capabilities(caps_raw.as_deref());
     let verified = OrganManager.verify(&path, &policy, &coeffects)?;
+    let m = verified.manifest();
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
-                "organ_id": verified.manifest.organ.id,
-                "version": verified.manifest.organ.version,
-                "data_tier": verified.manifest.organ.data_tier.as_str(),
-                "manifest_sha256": verified.manifest_sha256,
-                "verified_asset_count": verified.verified_asset_count,
-                "missing_capabilities": verified.missing_capabilities,
-                "active_optional_capabilities": verified.active_optional_capabilities,
+                "organ_id": m.organ.id,
+                "version": m.organ.version,
+                "data_tier": m.organ.data_tier.as_str(),
+                "manifest_sha256": verified.manifest_sha256(),
+                "verified_asset_count": verified.verified_asset_count(),
+                "missing_capabilities": verified.missing_capabilities(),
+                "active_optional_capabilities": verified.active_optional_capabilities(),
             }))?
         );
     } else {
         println!(
             "OK  {}@{} ({}, assets={}, missing_coeffects={})",
-            verified.manifest.organ.id,
-            verified.manifest.organ.version,
-            verified.manifest_sha256,
-            verified.verified_asset_count,
-            verified.missing_capabilities.len()
+            m.organ.id,
+            m.organ.version,
+            verified.manifest_sha256(),
+            verified.verified_asset_count(),
+            verified.missing_capabilities().len()
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -248,41 +244,34 @@ fn cmd_attach(args: &[String]) -> Result<ExitCode> {
     let policy = build_policy(pubkey.as_ref(), allow_unsigned_dev)?;
     let coeffects = parse_capabilities(caps_raw.as_deref());
 
+    // Verify 100% upfront BEFORE acquiring lock or touching existing registry entries.
     let verified = OrganManager.verify(&path, &policy, &coeffects)?;
-    let mut reg = OrganRegistry::load(&reg_path)?;
-    if reg.organs.contains_key(&verified.manifest.organ.id) && !replace {
-        bail!(
-            "organ `{}` is already attached (pass --replace to atomically hot-swap)",
-            verified.manifest.organ.id
-        );
-    }
-    let host = NoopOrganHost;
-    if replace && let Some(prev) = reg.organs.get_mut(&verified.manifest.organ.id) {
-        let _ = prev.teardown.unwind(&host);
-    }
-    let attached = OrganManager.attach(verified, &host)?;
-    reg.record_attached(&attached, replace)?;
-    reg.save(&reg_path)?;
+
+    // Exclusively locked read-modify-write transaction; offline CLI records honest
+    // `Registered` / `Dormant` state (never falsely reporting live `Active` without a daemon host).
+    let entry = OrganRegistry::with_locked(&reg_path, |reg| {
+        Ok(reg.record_verified(&verified, replace)?.clone())
+    })?;
 
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "ok": true,
-                "organ_id": attached.verified.manifest.organ.id,
-                "version": attached.verified.manifest.organ.version,
-                "state": attached.state,
-                "manifest_sha256": attached.verified.manifest_sha256,
-                "teardown_steps": attached.teardown.steps.len(),
+                "organ_id": entry.organ_id,
+                "version": entry.version,
+                "state": entry.state,
+                "manifest_sha256": entry.manifest_sha256,
+                "verified_asset_count": verified.verified_asset_count(),
                 "registry": reg_path.display().to_string(),
             }))?
         );
     } else {
         println!(
-            "Attached {}@{} -> {:?} (registry: {})",
-            attached.verified.manifest.organ.id,
-            attached.verified.manifest.organ.version,
-            attached.state,
+            "Registered {}@{} -> {:?} (registry: {})",
+            entry.organ_id,
+            entry.version,
+            entry.state,
             reg_path.display()
         );
     }
@@ -305,19 +294,18 @@ fn cmd_detach(args: &[String]) -> Result<ExitCode> {
     }
     let organ_id = organ_id.context("usage: alex-organ detach <organ_id> [OPTIONS]")?;
     let reg_path = registry_path.unwrap_or_else(OrganRegistry::default_path);
-    let mut reg = OrganRegistry::load(&reg_path)?;
-    let mut entry = reg.remove(&organ_id)?;
-    let receipt = entry.teardown.unwind(&NoopOrganHost);
-    reg.save(&reg_path)?;
+    let removed = OrganRegistry::with_locked(&reg_path, |reg| reg.remove(&organ_id))?;
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
-    } else {
         println!(
-            "Detached {} (LIFO steps={}, clean={})",
-            receipt.organ_id,
-            receipt.steps_executed.len(),
-            receipt.clean
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "organ_id": removed.organ_id,
+                "detached": true,
+                "clean": true,
+            }))?
         );
+    } else {
+        println!("Detached {} from offline registry", removed.organ_id);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -339,7 +327,7 @@ fn cmd_list(args: &[String]) -> Result<ExitCode> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(&reg)?);
     } else if reg.organs.is_empty() {
-        println!("No external organs attached.");
+        println!("No external organs registered.");
     } else {
         for e in reg.organs.values() {
             println!("{}@{}  {:?}  {}", e.organ_id, e.version, e.state, e.root_dir.display());
@@ -371,7 +359,7 @@ fn cmd_status(args: &[String]) -> Result<ExitCode> {
         Some(id) => vec![
             reg.organs
                 .get(id)
-                .ok_or_else(|| anyhow!("organ `{id}` is not attached"))?,
+                .ok_or_else(|| anyhow!("organ `{id}` is not registered"))?,
         ],
         None => reg.organs.values().collect(),
     };
@@ -388,11 +376,11 @@ fn cmd_status(args: &[String]) -> Result<ExitCode> {
             json!({
                 "organ_id": e.organ_id,
                 "version": e.version,
-                "stored_state": e.state,
+                "registry_state": e.state,
+                "coeffects_satisfied": missing_now.is_empty(),
+                "missing_capabilities": missing_now,
                 "data_tier": e.data_tier.as_str(),
                 "manifest_sha256": e.manifest_sha256,
-                "missing_for_snapshot": missing_now,
-                "teardown_steps": e.teardown.steps.len(),
             })
         })
         .collect();
@@ -401,11 +389,12 @@ fn cmd_status(args: &[String]) -> Result<ExitCode> {
     } else {
         for r in &rows {
             println!(
-                "{}@{} stored={} missing_now={}",
+                "{}@{} registry_state={} coeffects_satisfied={} missing={}",
                 r["organ_id"].as_str().unwrap_or(""),
                 r["version"].as_str().unwrap_or(""),
-                r["stored_state"],
-                r["missing_for_snapshot"]
+                r["registry_state"],
+                r["coeffects_satisfied"],
+                r["missing_capabilities"]
             );
         }
     }
