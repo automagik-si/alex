@@ -2,6 +2,7 @@
 //! `world.restore`, `world.score`) + deterministic fixture transport & branching snapshots.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use alex_protocol::simworld::{
     AgentToolCall, OracleSignal, RolloutOutcome, SIMWORLD_RPC_VERSION, TrajectoryTurn, WorldMeta,
@@ -21,6 +22,7 @@ use crate::config::{
 use crate::oracles::{
     evaluate_step_oracles_with_options, evaluate_trajectory_oracles_with_options,
 };
+use crate::sim_api::{SimulatedApiMode, SimulatedApiRuntime};
 use crate::util::{SplitMix64, stable_str_seed};
 
 /// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
@@ -117,6 +119,7 @@ pub struct SimWorldEngine {
     sessions: BTreeMap<String, WorldSession>,
     next_session_seq: u64,
     external_proxy: Option<ExternalWorldProxy>,
+    sim_api: Option<Arc<SimulatedApiRuntime>>,
 }
 
 impl SimWorldEngine {
@@ -129,11 +132,22 @@ impl SimWorldEngine {
         } else {
             None
         };
+        let sim_api = if workspace.config.simulated_apis.enabled {
+            let holdout_ids = workspace.locked_holdout_ids();
+            Some(Arc::new(SimulatedApiRuntime::new(
+                workspace.config.simulated_apis.clone(),
+                &workspace.project_root,
+                &holdout_ids,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             workspace,
             sessions: BTreeMap::new(),
             next_session_seq: 1,
             external_proxy,
+            sim_api,
         })
     }
 
@@ -323,6 +337,17 @@ impl SimWorldEngine {
         if !merged_array_unwrap.is_empty() {
             extra.insert("tool_arg_array_unwrap".into(), json!(merged_array_unwrap));
         }
+        if let Some(sim_api) = &self.sim_api {
+            sim_api.reset_session(&session_id, scenario_id, seed);
+            extra.insert(
+                "simulated_api_bundle_sha256".into(),
+                json!(sim_api.bundle_sha256),
+            );
+            extra.insert(
+                "simulated_api_telescope".into(),
+                json!(sim_api.config.telescope_mode.receipt_label()),
+            );
+        }
         let world_meta = WorldMeta {
             scenario_id: scenario.id.clone(),
             split: scenario.split,
@@ -384,10 +409,14 @@ impl SimWorldEngine {
         sess.turn += 1;
         let state_before_tools = sess.world_state.clone();
 
-        // 1. Execute deterministic fixture tools and mutate `world_state`, tracking per-turn
-        //    `set_state` history so multi-tool turns never mask order-independent persona rules.
+        // 1. Execute deterministic fixture tools (or opt-in Simulated-API endpoints) and mutate
+        //    `world_state`, tracking per-turn `set_state` history so multi-tool turns never mask
+        //    order-independent persona rules.
         let mut tool_results = Vec::with_capacity(tool_calls.len());
         let mut turn_state_history: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let sim_api_opt = self.sim_api.clone();
+        let scenario_id_owned = sess.scenario.id.clone();
+        let seed_val = sess.seed;
         for tc in &tool_calls {
             let tool_defaults = effective_defaults_for_tool(
                 &self.workspace.config.tool_arg_defaults,
@@ -399,14 +428,57 @@ impl SimWorldEngine {
                 &sess.scenario.tool_arg_array_unwrap,
                 &tc.name,
             );
-            let res = execute_fixture_tool(
-                tc,
-                &sess.scenario.fixtures,
-                &tool_defaults,
-                &tool_array_unwrap,
-                &mut sess.world_state,
-                &mut turn_state_history,
-            );
+
+            let use_override_sim_api = sim_api_opt.as_ref().is_some_and(|rt| {
+                rt.config.mode == SimulatedApiMode::Override && rt.has_tool(&tc.name)
+            });
+
+            let res = if use_override_sim_api {
+                let rt = sim_api_opt.as_ref().unwrap();
+                execute_simulated_api_tool(
+                    rt,
+                    tc,
+                    session_id,
+                    &scenario_id_owned,
+                    seed_val,
+                    &mut sess.world_state,
+                    &mut turn_state_history,
+                )
+                .await
+            } else {
+                let fx_res = execute_fixture_tool(
+                    tc,
+                    &sess.scenario.fixtures,
+                    &tool_defaults,
+                    &tool_array_unwrap,
+                    &mut sess.world_state,
+                    &mut turn_state_history,
+                );
+                let is_unmatched = !fx_res.ok
+                    && fx_res
+                        .payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        == Some("no matching fixture");
+                if is_unmatched
+                    && let Some(rt) = sim_api_opt.as_ref()
+                    && rt.config.mode == SimulatedApiMode::Fallback
+                    && rt.has_tool(&tc.name)
+                {
+                    execute_simulated_api_tool(
+                        rt,
+                        tc,
+                        session_id,
+                        &scenario_id_owned,
+                        seed_val,
+                        &mut sess.world_state,
+                        &mut turn_state_history,
+                    )
+                    .await
+                } else {
+                    fx_res
+                }
+            };
             sess.tool_payloads.push(res.payload.clone());
             tool_results.push(res);
         }
@@ -703,6 +775,77 @@ fn sanitize_label(label: &str) -> String {
         })
         .take(32)
         .collect()
+}
+
+async fn execute_simulated_api_tool(
+    rt: &SimulatedApiRuntime,
+    tc: &AgentToolCall,
+    session_id: &str,
+    scenario_id: &str,
+    seed: u64,
+    world_state: &mut Value,
+    turn_state_history: &mut BTreeMap<String, Vec<Value>>,
+) -> WorldToolResult {
+    let Some(ep) = rt.find_by_tool(&tc.name) else {
+        return WorldToolResult {
+            call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            ok: false,
+            payload: json!({"error": "unregistered simulated-API tool"}),
+            error: Some(format!("tool `{}` not in simulated-API bundle", tc.name)),
+        };
+    };
+    match rt
+        .invoke_endpoint(
+            &ep.id,
+            session_id,
+            scenario_id,
+            None,
+            seed,
+            &tc.arguments,
+            None,
+        )
+        .await
+    {
+        Ok(outcome) => {
+            if !outcome.world_state_mutations.is_empty() {
+                if !world_state.is_object() {
+                    *world_state = Value::Object(serde_json::Map::new());
+                }
+                if let Some(obj) = world_state.as_object_mut() {
+                    for (k, v) in &outcome.world_state_mutations {
+                        obj.insert(k.clone(), v.clone());
+                        turn_state_history
+                            .entry(k.clone())
+                            .or_default()
+                            .push(v.clone());
+                    }
+                }
+            }
+            let ok = outcome.http_status < 400;
+            WorldToolResult {
+                call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                ok,
+                payload: outcome.json_payload,
+                error: if ok {
+                    None
+                } else {
+                    Some(format!(
+                        "simulated API HTTP {} ({})",
+                        outcome.http_status, outcome.receipt.error_class
+                    ))
+                },
+            }
+        }
+        Err(e) => WorldToolResult {
+            call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            ok: false,
+            payload: json!({"error": format!("{e:#}")}),
+            error: Some(format!("simulated API invocation error: {e:#}")),
+        },
+    }
 }
 
 fn execute_fixture_tool(
