@@ -69,6 +69,18 @@ pub struct RouterReceipt {
     pub completion_tokens: u64,
     pub ttft_ms: u64,
     pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_pass_tools_stripped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_ttft_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,16 +90,16 @@ pub struct RoutedCompletion {
 }
 
 #[derive(Debug, Clone)]
-struct UpstreamCallResult {
-    response_json: Value,
-    content: String,
-    reasoning: String,
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    completion_tokens: u64,
-    ttft_ms: u64,
-    spin_loop_cut: bool,
-    spin_loop_max_cos: f64,
+pub(crate) struct UpstreamCallResult {
+    pub(crate) response_json: Value,
+    pub(crate) content: String,
+    pub(crate) reasoning: String,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) cached_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) ttft_ms: u64,
+    pub(crate) spin_loop_cut: bool,
+    pub(crate) spin_loop_max_cos: f64,
 }
 
 /// Thread-safe Alex Router v1 runtime sharing one PQ-TLS `reqwest::Client`, frozen config, and
@@ -415,6 +427,12 @@ impl AlexRouterRuntime {
             completion_tokens: total_completion_tokens,
             ttft_ms: first_ttft_ms,
             wall_ms,
+            fractal_action: None,
+            voice_pass_tools_stripped: None,
+            decision_effort: None,
+            voice_effort: None,
+            decision_ttft_ms: None,
+            voice_ttft_ms: None,
         };
 
         let mut out_json = chosen_response;
@@ -441,7 +459,34 @@ impl AlexRouterRuntime {
         })
     }
 
-    async fn call_primary_with_spin_guard(
+    pub(crate) async fn call_primary_raw_prepared(
+        &self,
+        payload: Value,
+    ) -> Result<UpstreamCallResult> {
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.config.primary_engine.base_url.trim_end_matches('/')
+        );
+        let api_key = self
+            .config
+            .primary_engine
+            .api_key_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .filter(|v| !v.trim().is_empty());
+        let timeout = Duration::from_secs(self.config.primary_engine.timeout_secs.max(5));
+        self.execute_upstream_streaming(
+            &url,
+            &self.config.primary_engine.model,
+            api_key.as_deref(),
+            payload,
+            timeout,
+            self.config.spin_loop.enabled,
+        )
+        .await
+    }
+
+    pub(crate) async fn call_primary_with_spin_guard(
         &self,
         base_req: &Value,
         effort: EffortLevel,
