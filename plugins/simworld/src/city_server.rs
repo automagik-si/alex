@@ -397,8 +397,7 @@ fn is_valid_host_authority(val: &str) -> bool {
         let Some((ipv6, after)) = rest.split_once(']') else {
             return false;
         };
-        if ipv6.is_empty() || !ipv6.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         if after.is_empty() {

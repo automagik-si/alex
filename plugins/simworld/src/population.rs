@@ -351,6 +351,7 @@ pub struct CitizenHistoryEntry {
 
 /// Declarative citizen selector used by scenarios and City View API filtering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CitizenQuery {
     #[serde(default)]
     pub region: Option<String>,
@@ -699,10 +700,11 @@ impl PopulationStore {
 
         let lock_raw = fs::read_to_string(&lock_path)
             .with_context(|| format!("reading population lock {}", lock_path.display()))?;
-        if require_zero_pii {
-            assert_zero_pii_raw_text(&lock_raw)?;
-            assert_zero_pii_json_stream(&lock_raw)?;
+        if !require_zero_pii {
+            bail!("refusing to load population with require_zero_pii=false (clean-room verification is mandatory)");
         }
+        assert_zero_pii_raw_text(&lock_raw)?;
+        assert_zero_pii_json_stream(&lock_raw)?;
         let lock: PopulationLockfile = serde_json::from_str(&lock_raw)
             .with_context(|| format!("parsing population lock {}", lock_path.display()))?;
         if lock.schema != POPULATION_LOCK_SCHEMA_V1 {
@@ -718,8 +720,8 @@ impl PopulationStore {
                 lock.k_anonymity_min
             );
         }
-        if require_zero_pii && !lock.zero_pii_verified {
-            bail!("population lock has zero_pii_verified=false while require_zero_pii=true");
+        if !lock.zero_pii_verified {
+            bail!("population lock has zero_pii_verified=false");
         }
 
         let raw_jsonl = fs::read_to_string(&citizens_path)
@@ -1217,8 +1219,11 @@ impl PopulationStore {
                 e.2 += 1;
             }
         }
+        const MAX_GEN_COMPARISON_ENTRIES: usize = 32;
         let gen_comparison: BTreeMap<String, Value> = by_gen
             .into_iter()
+            .rev()
+            .take(MAX_GEN_COMPARISON_ENTRIES)
             .map(|(g, (eps, pass, closed))| {
                 (
                     g,
@@ -1345,6 +1350,39 @@ pub fn is_valid_synthetic_tax_id(raw: &str) -> bool {
     verify_mod11_cpf(raw)
 }
 
+fn is_valid_synthetic_email(raw: &str) -> bool {
+    let Some((local, domain)) = raw.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    let dom = domain.to_ascii_lowercase();
+    let Some(prefix) = dom.strip_suffix(".simworld.invalid") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !prefix.starts_with('.')
+        && !prefix.ends_with('.')
+        && !prefix.contains("..")
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn is_valid_synthetic_phone(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("+55 00 90000-") else {
+        return false;
+    };
+    rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn verify_synthetic_citizen_identity(rec: &CitizenRecord) -> Result<()> {
     if !is_valid_synthetic_tax_id(&rec.tax_id) {
         bail!(
@@ -1352,16 +1390,15 @@ fn verify_synthetic_citizen_identity(rec: &CitizenRecord) -> Result<()> {
             rec.citizen_id
         );
     }
-    let email_lower = rec.email.to_ascii_lowercase();
-    if !email_lower.ends_with(".simworld.invalid") {
+    if !is_valid_synthetic_email(&rec.email) {
         bail!(
-            "citizen `{}` email must end with .simworld.invalid",
+            "citizen `{}` email must be a valid `<local>@<label>.simworld.invalid` mailbox",
             rec.citizen_id
         );
     }
-    if !rec.phone.starts_with("+55 00 ") {
+    if !is_valid_synthetic_phone(&rec.phone) {
         bail!(
-            "citizen `{}` phone must use reserved synthetic prefix `+55 00 `",
+            "citizen `{}` phone must use reserved synthetic format `+55 00 90000-XXXX`",
             rec.citizen_id
         );
     }
