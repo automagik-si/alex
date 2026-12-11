@@ -219,6 +219,38 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .await
         .unwrap();
     assert_eq!(bad_dec_effort.status(), 400);
+
+    let bad_null_msg = client
+        .post(&endpoint)
+        .json(&json!({ "messages": [null] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_null_msg.status(), 400);
+
+    let bad_blank_effort = client
+        .post(&endpoint)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "voice_effort": "   "
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_blank_effort.status(), 400);
+
+    // Invalid X-Alex-Effort header MUST NOT be masked by a valid body decision_effort!
+    let bad_hdr_masked = client
+        .post(&endpoint)
+        .header("X-Alex-Effort", "not_a_tier")
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "decision_effort": "low"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hdr_masked.status(), 400);
     assert_eq!(captured.lock().await.len(), 0, "400 validation errors must not hit upstream");
 
     // 1. SPEAK turn with caller tools/model -> Decision pass uses json_schema (no tool_choice),
@@ -343,7 +375,18 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
         .unwrap();
     assert_eq!(r6.status(), 502);
 
-    // 7. Verify ALL 3 JSONL receipts carry exact documented `fractal_*` keys & honest semantics!
+    // 7. Verify ALL 3 JSONL receipts carry the EXACT `fractal_*` key set & values!
+    let fractal_keys = |v: &Value| -> Vec<String> {
+        let mut ks: Vec<String> = v
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with("fractal_"))
+            .cloned()
+            .collect();
+        ks.sort();
+        ks
+    };
     let log_raw = fs::read_to_string(&log_path).unwrap();
     let lines: Vec<Value> = log_raw
         .lines()
@@ -352,22 +395,51 @@ async fn fractal_speak_and_call_workflow_hard_strip_tools_on_voice_pass_and_abst
     assert_eq!(lines.len(), 3);
 
     // Receipt 0: SPEAK
+    assert_eq!(
+        fractal_keys(&lines[0]),
+        vec![
+            "fractal_action_kind",
+            "fractal_decision_effort",
+            "fractal_decision_wall_ms",
+            "fractal_voice_pass_executed",
+            "fractal_voice_pass_tools_stripped",
+        ]
+    );
     assert_eq!(lines[0]["fractal_action_kind"], json!("speak"));
     assert_eq!(lines[0]["fractal_decision_effort"], json!("low"));
     assert_eq!(lines[0]["fractal_voice_pass_executed"], json!(true));
     assert_eq!(lines[0]["fractal_voice_pass_tools_stripped"], json!(true));
-    assert!(lines[0].get("fractal_workflow_id").is_none());
     assert!(lines[0]["fractal_decision_wall_ms"].is_u64());
 
     // Receipt 1: LISTEN_DO_NOTHING (abstention -> voice_pass_executed=false, tools_stripped omitted!)
+    assert_eq!(
+        fractal_keys(&lines[1]),
+        vec![
+            "fractal_action_kind",
+            "fractal_decision_effort",
+            "fractal_decision_wall_ms",
+            "fractal_voice_pass_executed",
+        ]
+    );
     assert_eq!(lines[1]["fractal_action_kind"], json!("listen_do_nothing"));
+    assert_eq!(lines[1]["fractal_decision_effort"], json!("off"));
     assert_eq!(lines[1]["fractal_voice_pass_executed"], json!(false));
-    assert!(lines[1].get("fractal_voice_pass_tools_stripped").is_none());
-    assert!(lines[1].get("fractal_workflow_id").is_none());
     assert!(lines[1]["fractal_decision_wall_ms"].is_u64());
 
     // Receipt 2: CALL_WORKFLOW + hold_brief
+    assert_eq!(
+        fractal_keys(&lines[2]),
+        vec![
+            "fractal_action_kind",
+            "fractal_decision_effort",
+            "fractal_decision_wall_ms",
+            "fractal_voice_pass_executed",
+            "fractal_voice_pass_tools_stripped",
+            "fractal_workflow_id",
+        ]
+    );
     assert_eq!(lines[2]["fractal_action_kind"], json!("call_workflow"));
+    assert_eq!(lines[2]["fractal_decision_effort"], json!("off"));
     assert_eq!(lines[2]["fractal_voice_pass_executed"], json!(true));
     assert_eq!(lines[2]["fractal_voice_pass_tools_stripped"], json!(true));
     assert_eq!(lines[2]["fractal_workflow_id"], json!("lookup_quote"));

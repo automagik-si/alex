@@ -229,14 +229,14 @@ impl FractalAction {
                 hold_brief,
                 ..
             } => {
-                let wf = workflow_id.trim();
-                if wf.is_empty() {
+                if workflow_id.trim().is_empty() {
                     bail!("call_workflow.workflow_id must be non-empty");
                 }
-                // Fail-closed: empty `declared_workflows` refuses ALL `call_workflow` actions!
-                if !declared_workflows.iter().any(|w| w == wf) {
+                // Fail-closed exact match (no whitespace padding forgiveness, matching schema enum):
+                // empty `declared_workflows` refuses ALL `call_workflow` actions!
+                if !declared_workflows.iter().any(|w| w == workflow_id) {
                     bail!(
-                        "call_workflow.workflow_id `{wf}` is not in declared_workflows (fail-closed)"
+                        "call_workflow.workflow_id `{workflow_id}` is not in declared_workflows (fail-closed)"
                     );
                 }
                 if !args.is_object() {
@@ -352,7 +352,7 @@ pub fn fractal_decision_json_schema(declared_workflows: &[String]) -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_SPEECH_BRIEF_BULLETS,
-                "items": { "type": "string", "minLength": 1 }
+                "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
             },
             "facts": {
                 "type": "array",
@@ -554,6 +554,22 @@ impl AlexRouterRuntime {
                 "fractal turn requires non-empty `messages`".into(),
             ));
         }
+        for (idx, msg) in req.messages.iter().enumerate() {
+            let Some(obj) = msg.as_object() else {
+                return Err(FractalTurnError::BadRequest(format!(
+                    "messages[{idx}] must be a JSON object"
+                )));
+            };
+            let role_ok = obj
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.trim().is_empty());
+            if !role_ok {
+                return Err(FractalTurnError::BadRequest(format!(
+                    "messages[{idx}].role must be a non-empty string"
+                )));
+            }
+        }
         if req.declared_workflows.len() > MAX_DECLARED_WORKFLOWS {
             return Err(FractalTurnError::BadRequest(format!(
                 "declared_workflows len={} exceeds max {MAX_DECLARED_WORKFLOWS}",
@@ -561,31 +577,29 @@ impl AlexRouterRuntime {
             )));
         }
         for wf in &req.declared_workflows {
-            if wf.trim().is_empty() {
+            if wf.trim().is_empty() || wf != wf.trim() {
                 return Err(FractalTurnError::BadRequest(
-                    "declared_workflows must not contain blank workflow IDs".into(),
+                    "declared_workflows must contain non-empty workflow IDs without leading/trailing whitespace".into(),
                 ));
             }
         }
-        let explicit_decision_effort = match req
-            .decision_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| header_effort.map(str::trim).filter(|s| !s.is_empty()))
-        {
-            Some(raw) => Some(EffortLevel::parse_str(raw).map_err(|e| {
+        // Validate every supplied effort field independently (including blank strings & headers)
+        // before applying precedence so an invalid header is never masked by a valid body field!
+        let body_decision_effort = match req.decision_effort.as_deref() {
+            Some(raw) => Some(EffortLevel::parse_str(raw.trim()).map_err(|e| {
                 FractalTurnError::BadRequest(format!("invalid decision_effort `{raw}`: {e}"))
             })?),
             None => None,
         };
-        let explicit_voice_effort = match req
-            .voice_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(EffortLevel::parse_str(raw).map_err(|e| {
+        let hdr_decision_effort = match header_effort {
+            Some(raw) => Some(EffortLevel::parse_str(raw.trim()).map_err(|e| {
+                FractalTurnError::BadRequest(format!("invalid X-Alex-Effort `{raw}`: {e}"))
+            })?),
+            None => None,
+        };
+        let explicit_decision_effort = body_decision_effort.or(hdr_decision_effort);
+        let explicit_voice_effort = match req.voice_effort.as_deref() {
+            Some(raw) => Some(EffortLevel::parse_str(raw.trim()).map_err(|e| {
                 FractalTurnError::BadRequest(format!("invalid voice_effort `{raw}`: {e}"))
             })?),
             None => None,
@@ -795,13 +809,24 @@ mod tests {
         };
         assert!(good_wf.validate(&declared).is_ok());
 
-        // Empty declared_workflows MUST fail closed on call_workflow!
+        // Empty declared_workflows & whitespace-padded workflow_id MUST fail closed!
         assert!(good_wf.validate(&[]).is_err());
+        let padded_wf = FractalAction::CallWorkflow {
+            workflow_id: " check_status ".into(),
+            args: json!({}),
+            async_delegate: false,
+            idempotency_key: None,
+            hold_brief: None,
+        };
+        assert!(padded_wf.validate(&declared).is_err());
         let schema_empty = fractal_decision_json_schema(&[]);
         assert!(
             !schema_empty.to_string().contains("call_workflow"),
             "empty declared_workflows must omit call_workflow from grammar"
         );
+        // Schema intent_bullets items must require non-whitespace (\S).
+        let schema_with_wf = fractal_decision_json_schema(&declared);
+        assert!(schema_with_wf.to_string().contains(r#""pattern":"\\S""#));
 
         // Non-object args MUST fail closed!
         let bad_args = FractalAction::CallWorkflow {
