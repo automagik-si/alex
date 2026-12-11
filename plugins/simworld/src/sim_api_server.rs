@@ -290,8 +290,10 @@ async fn handle_connection(
                 .or_insert_with(|| Value::String(percent_decode(v)));
         }
     }
+    // Path parameters are authoritative URL route segments: percent-decode and prevent
+    // query or body parameters from shadowing them!
     for (k, v) in path_params {
-        merged.entry(k).or_insert_with(|| Value::String(v));
+        merged.insert(k, Value::String(percent_decode(&v)));
     }
 
     let session_id = req

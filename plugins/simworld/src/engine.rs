@@ -22,7 +22,7 @@ use crate::config::{
 use crate::oracles::{
     evaluate_step_oracles_with_options, evaluate_trajectory_oracles_with_options,
 };
-use crate::sim_api::{SimulatedApiMode, SimulatedApiRuntime};
+use crate::sim_api::{EpisodeApiState, SimulatedApiMode, SimulatedApiRuntime};
 use crate::util::{SplitMix64, stable_str_seed};
 
 /// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
@@ -39,6 +39,7 @@ struct WorldCheckpoint {
     prng: SplitMix64,
     done: bool,
     outcome: Option<RolloutOutcome>,
+    api_state: Option<EpisodeApiState>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +64,7 @@ struct WorldSession {
 }
 
 impl WorldSession {
-    fn snapshot(&self) -> WorldCheckpoint {
+    fn snapshot(&self, api_state: Option<EpisodeApiState>) -> WorldCheckpoint {
         WorldCheckpoint {
             turn: self.turn,
             scripted_cursor: self.scripted_cursor,
@@ -76,6 +77,7 @@ impl WorldSession {
             prng: self.prng,
             done: self.done,
             outcome: self.outcome,
+            api_state,
         }
     }
 
@@ -579,7 +581,11 @@ impl SimWorldEngine {
             Some(l) => format!("cp-{seq}-{}", sanitize_label(l)),
             None => format!("cp-{seq}"),
         };
-        let snap = sess.snapshot();
+        let api_snap = self
+            .sim_api
+            .as_ref()
+            .and_then(|rt| rt.snapshot_session(session_id));
+        let snap = sess.snapshot(api_snap);
         sess.checkpoints.insert(cp_id.clone(), snap);
         WorldRpcResponse::CheckpointResult {
             checkpoint_id: cp_id,
@@ -600,6 +606,9 @@ impl SimWorldEngine {
             };
         };
         sess.apply_snapshot(&snap);
+        if let (Some(rt), Some(api_state)) = (self.sim_api.as_ref(), snap.api_state) {
+            rt.restore_session(session_id, api_state);
+        }
         WorldRpcResponse::RestoreResult {
             obs: sess.last_obs.clone(),
             state_snapshot: sess.world_state.clone(),

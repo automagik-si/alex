@@ -115,6 +115,7 @@ impl StemKeyWeights {
 pub struct TelescopeSelection<'a> {
     pub examples: Vec<&'a ApiExample>,
     pub example_ids: Vec<String>,
+    pub example_scores: Vec<f64>,
     pub top_similarity: Option<f64>,
 }
 
@@ -162,6 +163,7 @@ pub fn select_telescope_examples<'a>(
         return TelescopeSelection {
             examples: Vec::new(),
             example_ids: Vec::new(),
+            example_scores: Vec::new(),
             top_similarity: None,
         };
     }
@@ -188,6 +190,7 @@ pub fn select_telescope_examples<'a>(
         return TelescopeSelection {
             examples: Vec::new(),
             example_ids: Vec::new(),
+            example_scores: Vec::new(),
             top_similarity: None,
         };
     }
@@ -202,6 +205,7 @@ pub fn select_telescope_examples<'a>(
             TelescopeSelection {
                 examples: sorted,
                 example_ids: ids,
+                example_scores: Vec::new(),
                 top_similarity: None,
             }
         }
@@ -221,19 +225,23 @@ pub fn select_telescope_examples<'a>(
                     .then_with(|| a.1.example_id.cmp(&b.1.example_id))
             });
             let top_sim = scored.first().map(|(s, _)| *s);
-            let mut picked: Vec<&ApiExample> = scored.into_iter().take(k).map(|(_, e)| e).collect();
+            let mut picked: Vec<(f64, &ApiExample)> = scored.into_iter().take(k).collect();
             // Sort picked examples by canonical `example_id` for partial RadixAttention reuse!
-            picked.sort_by(|a, b| a.example_id.cmp(&b.example_id));
-            let ids = picked.iter().map(|e| e.example_id.clone()).collect();
+            picked.sort_by(|a, b| a.1.example_id.cmp(&b.1.example_id));
+            let scores = picked.iter().map(|(s, _)| *s).collect();
+            let examples_out: Vec<&ApiExample> = picked.into_iter().map(|(_, e)| e).collect();
+            let ids = examples_out.iter().map(|e| e.example_id.clone()).collect();
             TelescopeSelection {
-                examples: picked,
+                examples: examples_out,
                 example_ids: ids,
+                example_scores: scores,
                 top_similarity: top_sim,
             }
         }
         TelescopeMode::D0 | TelescopeMode::T0 => TelescopeSelection {
             examples: Vec::new(),
             example_ids: Vec::new(),
+            example_scores: Vec::new(),
             top_similarity: None,
         },
     }

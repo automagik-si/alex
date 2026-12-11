@@ -487,7 +487,22 @@ async fn serve_api_full_lifecycle_faults_shell_violation_and_replay_cache_e2e() 
         assert!(!sys_prompt.contains("ex-2"), "leave-scenario-out must exclude sc-self example");
     }
 
-    // Duplicate call with same `X-Idempotency-Key: ik-1` returns exact cached quote without new LLM call!
+    // Arm a one-shot 503 fault on `open_quote`, then send an idempotent replay (`ik-1`):
+    // the idempotent replay MUST NOT pop the armed fault!
+    let arm_idem = http
+        .post(format!("{base}/__sim/faults"))
+        .json(&json!({
+            "fault_id": "fault-idem-preserve",
+            "endpoint_id": "open_quote",
+            "kind": { "type": "http5xx", "status": 503 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arm_idem.status(), 200);
+
+    // Duplicate call with same `X-Idempotency-Key: ik-1` returns exact cached quote without new LLM call
+    // and leaves the armed fault intact!
     let q1_dup = http
         .post(format!("{base}/v1/quotes"))
         .header("X-Sim-Session-Id", "sess-1")
@@ -501,6 +516,35 @@ async fn serve_api_full_lifecycle_faults_shell_violation_and_replay_cache_e2e() 
     assert_eq!(q1_dup.status(), 200);
     assert_eq!(q1_dup.json::<Value>().await.unwrap()["quote_id"], json!(q1_id));
     assert_eq!(captured.lock().await.len(), 1, "idempotent replay must not invoke LLM");
+
+    // Next fresh `open_quote` call hits the preserved 503 fault and MUST NOT mutate EpisodeApiState (still 1 quote)!
+    let faulted_create = http
+        .post(format!("{base}/v1/quotes"))
+        .header("X-Sim-Session-Id", "sess-1")
+        .header("X-Sim-Scenario-Id", "sc-self")
+        .header("X-Sim-Seed", "77")
+        .json(&json!({"owner_id": "SYN-100", "region": "SP"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(faulted_create.status(), 503);
+    assert_eq!(
+        faulted_create.headers().get("x-sim-fault-id").unwrap(),
+        "fault-idem-preserve"
+    );
+    let state_after_503: Value = http
+        .get(format!("{base}/__sim/state/sess-1"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        state_after_503["entities"]["quote"].as_object().unwrap().len(),
+        1,
+        "short-circuiting 503 fault must NOT create an entity in EpisodeApiState"
+    );
 
     // Open sibling quote #2 for same owner -> finalizing #2 MUST trigger 409 sibling_conflict (status 17)
     // and adaptive effort MUST step up to `low` on the error call!
@@ -549,18 +593,32 @@ async fn serve_api_full_lifecycle_faults_shell_violation_and_replay_cache_e2e() 
         .unwrap();
     assert_eq!(cancel_body["canceled_count"], json!(1));
 
+    // Also verify query/body params CANNOT shadow the URL path param `quote_id` AND static
+    // `Error Schema:` stays byte-identical across 409 conflict and 200 success!
     let fin_resp = http
-        .post(format!("{base}/v1/quotes/{q2_id}/finalize"))
+        .post(format!("{base}/v1/quotes/{q2_id}/finalize?quote_id=SHADOWED"))
         .header("X-Sim-Session-Id", "sess-1")
         .header("X-Sim-Scenario-Id", "sc-self")
         .header("X-Sim-Seed", "77")
-        .json(&json!({"owner_id": "SYN-100"}))
+        .json(&json!({"quote_id": "SHADOWED", "owner_id": "SYN-100"}))
         .send()
         .await
         .unwrap();
     assert_eq!(fin_resp.status(), 200);
     let fin_body: Value = fin_resp.json().await.unwrap();
     assert_eq!(fin_body["status"], json!("finalized"));
+    assert_eq!(fin_body["quote_id"], json!(q2_id));
+    {
+        let seen = captured.lock().await;
+        let len = seen.len();
+        let conflict_sys = seen[len - 2].1["messages"][0]["content"].as_str().unwrap();
+        let success_sys = seen[len - 1].1["messages"][0]["content"].as_str().unwrap();
+        assert!(conflict_sys.contains("Error Schema:"));
+        assert_eq!(
+            conflict_sys, success_sys,
+            "Radix system prefix must stay 100% byte-identical across error and success calls"
+        );
+    }
 
     // Negative control over real TCP: drifted pinned fact -> `shell_violation = true` + D0 fallback!
     let drift_resp = http
@@ -609,7 +667,22 @@ async fn serve_api_full_lifecycle_faults_shell_violation_and_replay_cache_e2e() 
         .await
         .unwrap();
     assert_eq!(metrics["shell_violations"], json!(1));
-    assert_eq!(metrics["faults_injected"], json!(1));
+    assert_eq!(metrics["faults_injected"], json!(2));
+
+    // Verify new audit telemetry fields (`raw_body_sha256`, `state_sha256`, `prompt_sha256`, `changed_paths`).
+    let trace_lines: Vec<Value> = fs::read_to_string(&trace_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let q1_rec = trace_lines
+        .iter()
+        .find(|r| r["endpoint_id"] == json!("open_quote") && r["replayed_from_cache"] == json!(false) && r["fault_id"].is_null())
+        .expect("q1 trace receipt present");
+    assert!(q1_rec["raw_body_sha256"].as_str().unwrap().starts_with("sha256:"));
+    assert!(q1_rec["prompt_sha256"].as_str().unwrap().starts_with("sha256:"));
+    assert!(q1_rec["state_sha256"].as_str().unwrap().starts_with("sha256:"));
+    assert!(!q1_rec["changed_paths"].as_array().unwrap().is_empty());
 
     let _ = child.kill();
     let _ = child.wait();
@@ -708,7 +781,7 @@ telescope_mode = "d0"
             "persona": {
                 "id": "buyer",
                 "patience": 5,
-                "scripted_turns": [],
+                "scripted_turns": ["Please open my quote.", "Now finalize it.", "Thanks."],
                 "rules": []
             },
             "fixtures": [],
@@ -774,7 +847,7 @@ telescope_mode = "d0"
         &mut stdin,
         &mut reader,
         WorldRpcRequest::Step {
-            session_id: sid,
+            session_id: sid.clone(),
             agent_reply: "Total is 440.00.".into(),
             tool_calls: vec![AgentToolCall {
                 id: "tc-1".into(),
@@ -793,6 +866,82 @@ telescope_mode = "d0"
             assert_eq!(tool_results[0].payload["total_minor"], json!(44000));
         }
         other => panic!("unexpected step response: {other:?}"),
+    }
+
+    // Verify `world.checkpoint` + `world.restore` snapshots and rolls back `EpisodeApiState`!
+    let cp_id = match rpc_call(
+        &mut stdin,
+        &mut reader,
+        WorldRpcRequest::Checkpoint {
+            session_id: sid.clone(),
+            label: Some("before-quote".into()),
+        },
+    )
+    .await
+    {
+        WorldRpcResponse::CheckpointResult { checkpoint_id } => checkpoint_id,
+        other => panic!("unexpected checkpoint response: {other:?}"),
+    };
+
+    // Open a quote after checkpoint -> creates entity `qid` in `EpisodeApiState`.
+    let opened = rpc_call(
+        &mut stdin,
+        &mut reader,
+        WorldRpcRequest::Step {
+            session_id: sid.clone(),
+            agent_reply: "Opening quote.".into(),
+            tool_calls: vec![AgentToolCall {
+                id: "tc-2".into(),
+                name: "open_quote".into(),
+                arguments: json!({ "owner_id": "SYN-CP", "region": "SP" }),
+            }],
+            latency_ms: Some(5),
+            kv_hit_rate: None,
+        },
+    )
+    .await;
+    let qid = match opened {
+        WorldRpcResponse::StepResult { tool_results, .. } => {
+            assert!(tool_results[0].ok);
+            tool_results[0].payload["quote_id"].as_str().unwrap().to_string()
+        }
+        other => panic!("unexpected open step response: {other:?}"),
+    };
+
+    // Restore back to checkpoint -> `EpisodeApiState` rolls back so `qid` is NO LONGER issued -> 404!
+    let restored = rpc_call(
+        &mut stdin,
+        &mut reader,
+        WorldRpcRequest::Restore {
+            session_id: sid.clone(),
+            checkpoint_id: cp_id,
+        },
+    )
+    .await;
+    assert!(matches!(restored, WorldRpcResponse::RestoreResult { .. }));
+
+    let after_restore = rpc_call(
+        &mut stdin,
+        &mut reader,
+        WorldRpcRequest::Step {
+            session_id: sid,
+            agent_reply: "Finalizing rolled-back quote.".into(),
+            tool_calls: vec![AgentToolCall {
+                id: "tc-3".into(),
+                name: "finalize_quote".into(),
+                arguments: json!({ "quote_id": qid, "owner_id": "SYN-CP" }),
+            }],
+            latency_ms: Some(5),
+            kv_hit_rate: None,
+        },
+    )
+    .await;
+    match after_restore {
+        WorldRpcResponse::StepResult { tool_results, .. } => {
+            assert!(!tool_results[0].ok, "rolled-back quote ID must fail closed after world.restore");
+            assert_eq!(tool_results[0].payload["error"], json!("entity_not_found"));
+        }
+        other => panic!("unexpected post-restore step response: {other:?}"),
     }
 
     drop(stdin);
