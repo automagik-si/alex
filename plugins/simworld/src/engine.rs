@@ -22,6 +22,7 @@ use crate::config::{
 use crate::oracles::{
     evaluate_step_oracles_with_options, evaluate_trajectory_oracles_with_options,
 };
+use crate::population::{CitizenQuery, PopulationStore};
 use crate::sim_api::{SessionApiCheckpoint, SimulatedApiMode, SimulatedApiRuntime};
 use crate::util::{SplitMix64, stable_str_seed};
 
@@ -122,6 +123,7 @@ pub struct SimWorldEngine {
     next_session_seq: u64,
     external_proxy: Option<ExternalWorldProxy>,
     sim_api: Option<Arc<SimulatedApiRuntime>>,
+    population: Option<Arc<PopulationStore>>,
 }
 
 impl SimWorldEngine {
@@ -144,12 +146,40 @@ impl SimWorldEngine {
         } else {
             None
         };
+        let population = if workspace.config.population.enabled {
+            let dir_rel = workspace
+                .config
+                .population
+                .population_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    anyhow!("population.population_dir is required when population.enabled=true")
+                })?;
+            let pop_dir = crate::config::resolve_rel(&workspace.project_root, dir_rel);
+            let hist_path = workspace
+                .config
+                .population
+                .history_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| crate::config::resolve_rel(&workspace.project_root, p));
+            Some(Arc::new(PopulationStore::load_and_verify(
+                &pop_dir,
+                workspace.config.population.expected_population_sha256.as_deref(),
+                workspace.config.population.require_zero_pii,
+                hist_path.as_deref(),
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             workspace,
             sessions: BTreeMap::new(),
             next_session_seq: 1,
             external_proxy,
             sim_api,
+            population,
         })
     }
 
@@ -339,8 +369,36 @@ impl SimWorldEngine {
         if !merged_array_unwrap.is_empty() {
             extra.insert("tool_arg_array_unwrap".into(), json!(merged_array_unwrap));
         }
+        let mut initial_world_state = scenario.initial_state.clone();
+        let selected_citizen = if let Some(pop) = &self.population {
+            let allow_holdout = self.workspace.is_locked_holdout(scenario_id);
+            let picked = if let Some(cid) = config.get("citizen_id").and_then(Value::as_str) {
+                pop.get(cid)
+                    .filter(|c| allow_holdout || c.split != crate::population::PopulationSplit::Holdout)
+            } else if let Some(q_val) = config.get("citizen_query") {
+                let q: CitizenQuery = serde_json::from_value(q_val.clone()).unwrap_or_default();
+                pop.select_citizen(&q, scenario_id, seed, allow_holdout)
+            } else {
+                pop.select_citizen(&CitizenQuery::default(), scenario_id, seed, allow_holdout)
+            };
+            if let Some(c) = picked {
+                extra.insert("citizen_id".into(), json!(c.citizen_id));
+                extra.insert("population_sha256".into(), json!(pop.lock.population_sha256));
+                if let Some(obj) = initial_world_state.as_object_mut() {
+                    obj.insert("citizen".into(), serde_json::to_value(c).unwrap_or(Value::Null));
+                }
+            }
+            picked.cloned()
+        } else {
+            None
+        };
+
         if let Some(sim_api) = &self.sim_api {
-            sim_api.reset_session(&session_id, scenario_id, seed);
+            if let Some(citizen) = &selected_citizen {
+                sim_api.reset_session_with_citizen(&session_id, scenario_id, seed, citizen);
+            } else {
+                sim_api.reset_session(&session_id, scenario_id, seed);
+            }
             extra.insert(
                 "simulated_api_bundle_sha256".into(),
                 json!(sim_api.bundle_sha256),
@@ -362,8 +420,11 @@ impl SimWorldEngine {
         };
 
         let session = WorldSession {
-            patience: scenario.persona.patience,
-            world_state: scenario.initial_state.clone(),
+            patience: selected_citizen
+                .as_ref()
+                .map(|c| c.temperament.patience)
+                .unwrap_or(scenario.persona.patience),
+            world_state: initial_world_state,
             scenario,
             seed,
             actor,

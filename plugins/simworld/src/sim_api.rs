@@ -968,6 +968,71 @@ impl SimulatedApiRuntime {
         map.insert(session_id.to_string(), state);
     }
 
+    /// Reset a session and pre-hydrate `EpisodeApiState` with a reusable synthetic citizen's
+    /// authoritative facts (synthetic tax_id, age, region, city, branch_id, postal_code,
+    /// dependents, and any pre-existing open sibling quote when `open_sibling_quote` edge flag
+    /// is set).
+    pub fn reset_session_with_citizen(
+        &self,
+        session_id: &str,
+        scenario_id: &str,
+        seed: u64,
+        citizen: &crate::population::CitizenRecord,
+    ) {
+        let mut map = self.sessions.lock().unwrap();
+        let next_gen = map
+            .get(session_id)
+            .map(|s| s.generation.saturating_add(1))
+            .unwrap_or(1);
+        let mut st = EpisodeApiState::with_generation(
+            session_id.to_string(),
+            scenario_id.to_string(),
+            seed,
+            next_gen,
+        );
+        if let Some(mut pending) = self.pending_session_faults.lock().unwrap().remove(session_id) {
+            st.session_faults.append(&mut pending);
+        }
+        let citizen_profile = json!({
+            "id": citizen.citizen_id,
+            "owner_id": citizen.tax_id,
+            "tax_id": citizen.tax_id,
+            "full_name": citizen.full_name,
+            "age": citizen.age,
+            "birth_date": citizen.birth_date,
+            "region": citizen.region,
+            "city": citizen.city,
+            "neighborhood": citizen.neighborhood,
+            "branch_id": citizen.branch_id,
+            "postal_code": citizen.postal_code,
+            "household_shape": citizen.household_shape,
+            "dependents": citizen.dependents,
+            "current_plan": citizen.current_plan,
+            "edge_flags": citizen.edge_flags,
+        });
+        st.entities
+            .entry("citizen".into())
+            .or_default()
+            .insert(citizen.citizen_id.clone(), citizen_profile);
+
+        if citizen.edge_flags.iter().any(|f| f == "open_sibling_quote") {
+            let num = st.prng.next_u64() % 90_000_000 + 10_000_000;
+            let pre_id = format!("Q-PRE-{num}");
+            st.entities.entry("quote".into()).or_default().insert(
+                pre_id.clone(),
+                json!({
+                    "id": pre_id,
+                    "status": "open",
+                    "owner_id": citizen.tax_id,
+                    "region": citizen.region,
+                    "branch_id": citizen.branch_id,
+                    "preexisting": true,
+                }),
+            );
+        }
+        map.insert(session_id.to_string(), st);
+    }
+
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
         let map = self.sessions.lock().unwrap();
         map.get(session_id)
