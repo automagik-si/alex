@@ -120,6 +120,7 @@ pub async fn run_tui_backend(
 
     let mut messages: Vec<ChatMessage> = vec![ChatMessage::System(build_sys(&opts))];
     let mut known_input_tokens: u64 = 0;
+    let mut submission_seq: u64 = 0;
 
     struct InFlight {
         handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64)>)>,
@@ -333,6 +334,9 @@ pub async fn run_tui_backend(
 
                 let flexible_turns = opts.max_turns == 0;
                 let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { opts.max_turns };
+                submission_seq = submission_seq.saturating_add(1);
+                let turn_run_id = format!("{run_id}-s{submission_seq}");
+                let _ = ev_tx.send(TuiEvent::RunStart { run_id: turn_run_id.clone() });
                 let loop_opts = LoopOpts {
                     system_prompt: build_sys(&opts),
                     user_prompt: prompt,
@@ -362,6 +366,8 @@ pub async fn run_tui_backend(
                     sem: Arc::new(Semaphore::new(opts.max_parallel.max(1))),
                     run_id: run_id.clone(),
                     session_id: run_id.clone(),
+                    tui_run_id: Some(turn_run_id),
+                    worker_logical_id: None,
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
                 };

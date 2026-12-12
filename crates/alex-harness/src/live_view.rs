@@ -368,10 +368,35 @@ impl LiveView {
     }
 
     pub fn on_tool_start(&self, agent: &str, turn: u64, name: &str, raw_args: &str) {
+        self.on_tool_start_with_id(agent, turn, None, name, raw_args);
+    }
+
+    pub fn on_tool_start_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
+        self.on_tool_start_scoped(agent, None, turn, call_id, name, raw_args);
+    }
+
+    pub fn on_tool_start_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
         let summary = summarize_tool_args(name, raw_args);
         self.emit_tui(TuiEvent::ToolStart {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             summary: summary.clone(),
         });
@@ -431,13 +456,50 @@ impl LiveView {
         error_line: Option<&str>,
         diff: Option<String>,
     ) {
+        self.on_tool_end_with_id(agent, turn, None, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
+        self.on_tool_end_scoped(agent, None, turn, call_id, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
         let png_summary = png.map(|(label, w, h, sha)| {
             let short = &sha[..sha.len().min(12)];
             format!("{label} ({w}×{h}, sha={short})")
         });
         self.emit_tui(TuiEvent::ToolEnd {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             elapsed_ms: elapsed.as_millis() as u64,
             ok,
@@ -492,13 +554,29 @@ impl LiveView {
     }
 
     pub fn on_subagent_start(&self, id: &str, role: &str) {
-        self.emit_tui(TuiEvent::SubagentStart { id: id.to_string(), role: role.to_string() });
+        self.on_subagent_start_scoped(id, None, None, role);
+    }
+
+    pub fn on_subagent_start_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        role: &str,
+    ) {
+        self.emit_tui(TuiEvent::SubagentStart {
+            id: id.to_string(),
+            role: role.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
                 "type": "subagent_start",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "role": role,
             })),
             ViewMode::Terminal { .. } => {
@@ -514,9 +592,119 @@ impl LiveView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress(
+        &self,
+        id: &str,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
+        self.on_subagent_progress_scoped(
+            id,
+            None,
+            None,
+            turn,
+            max_turns,
+            model,
+            effort,
+            ctx_pct,
+            active_tool,
+            handoff_pending,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
+        self.emit_tui(TuiEvent::SubagentProgress {
+            id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+            turn,
+            max_turns,
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            ctx_pct: ctx_pct.min(100),
+            active_tool: active_tool.map(str::to_string),
+            handoff_pending,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "subagent_progress",
+                "ts_utc_ms": utc_ms(),
+                "id": id,
+                "instance_id": instance_id,
+                "turn": turn,
+                "max_turns": max_turns,
+                "model": model,
+                "effort": effort,
+                "ctx_pct": ctx_pct.min(100),
+                "active_tool": active_tool,
+                "handoff_pending": handoff_pending,
+            }));
+        }
+    }
+
+    pub fn on_router_meta(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        escalated: bool,
+        spin_loop_cut: bool,
+    ) {
+        self.emit_tui(TuiEvent::RouterMeta {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            escalated,
+            spin_loop_cut,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "router_meta",
+                "ts_utc_ms": utc_ms(),
+                "model": model,
+                "effort": effort,
+                "escalated": escalated,
+                "spin_loop_cut": spin_loop_cut,
+            }));
+        }
+    }
+
     pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
+        self.on_subagent_end_scoped(id, None, None, ok, turns, elapsed, usage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_end_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        ok: bool,
+        turns: u64,
+        elapsed: Duration,
+        usage: &TokenUsage,
+    ) {
         self.emit_tui(TuiEvent::SubagentEnd {
             id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             ok,
             turns,
             elapsed_ms: elapsed.as_millis() as u64,
@@ -528,6 +716,7 @@ impl LiveView {
                 "type": "subagent_end",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "ok": ok,
                 "turns": turns,
                 "wall_ms": elapsed.as_millis() as u64,

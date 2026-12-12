@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use alex_agentd::alex_llm::{ThinkingLevel, TokenUsage, TurnTiming, validate_fast_mode_for_model};
+use alex_agentd::alex_llm::{
+    ThinkingLevel, TokenUsage, TurnTiming, WORKER_HARD_CONTEXT_WINDOW, validate_fast_mode_for_model,
+};
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,6 +16,7 @@ use crate::diff_render::render_diff_lines;
 use crate::file_search::{FileMatch, WorkspaceFileIndex};
 use crate::markdown::render_markdown;
 use crate::picker::{ModalPicker, ModelChoice, PickerKind, canonical_alex_models};
+use crate::reflow::TranscriptReflowState;
 use crate::slash::{SlashCommand, SlashKind, filter_slash_commands, parse_slash_line};
 use crate::streaming::StreamController;
 
@@ -32,6 +35,8 @@ pub struct TuiConfig {
     pub session_log_path: Option<PathBuf>,
     pub models: Vec<ModelChoice>,
     pub version: String,
+    /// Optional conversation column cap for ultrawide monitors (adopted from `codex-rs` #65216).
+    pub max_conversation_width: Option<u16>,
 }
 
 impl TuiConfig {
@@ -49,6 +54,7 @@ impl TuiConfig {
             session_log_path: None,
             models: canonical_alex_models(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            max_conversation_width: None,
         }
     }
 }
@@ -94,13 +100,17 @@ pub enum TuiEvent {
     },
     ToolStart {
         agent: String,
+        run_id: Option<String>,
         turn: u64,
+        call_id: Option<String>,
         name: String,
         summary: String,
     },
     ToolEnd {
         agent: String,
+        run_id: Option<String>,
         turn: u64,
+        call_id: Option<String>,
         name: String,
         elapsed_ms: u64,
         ok: bool,
@@ -112,13 +122,43 @@ pub enum TuiEvent {
     SubagentStart {
         id: String,
         role: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
+    },
+    /// Live per-worker composite telemetry update (model/effort, turn progress, context fill %,
+    /// active tool, and >=85% auto-handoff indicator).
+    SubagentProgress {
+        id: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
+        turn: u64,
+        max_turns: u64,
+        model: Option<String>,
+        effort: Option<String>,
+        ctx_pct: u8,
+        active_tool: Option<String>,
+        handoff_pending: bool,
     },
     SubagentEnd {
         id: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
         ok: bool,
         turns: u64,
         elapsed_ms: u64,
         usage: TokenUsage,
+    },
+    /// Scopes all worker/turn events of an interactive submission so late events from a
+    /// cancelled run can never bleed into the next run.
+    RunStart {
+        run_id: String,
+    },
+    /// Router / Mixture-of-Models per-turn metadata (effort tier, escalation, spin-loop cut).
+    RouterMeta {
+        model: Option<String>,
+        effort: Option<String>,
+        escalated: bool,
+        spin_loop_cut: bool,
     },
     Compaction {
         stage: String,
@@ -152,6 +192,7 @@ pub enum TuiEvent {
 #[derive(Debug, Clone)]
 pub struct ActiveTool {
     pub agent: String,
+    pub call_id: Option<String>,
     pub name: String,
     pub summary: String,
     pub started_at: Instant,
@@ -160,7 +201,18 @@ pub struct ActiveTool {
 #[derive(Debug, Clone)]
 pub struct ActiveSubagent {
     pub id: String,
+    pub instance_id: Option<String>,
+    pub run_id: Option<String>,
     pub role: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub turn: u64,
+    pub max_turns: u64,
+    pub ctx_pct: u8,
+    pub active_tool: Option<String>,
+    pub active_tools: Vec<(Option<String>, String, String)>,
+    pub handoff_pending: bool,
+    pub started_explicitly: bool,
     pub started_at: Instant,
 }
 
@@ -177,6 +229,13 @@ pub struct TelemetryMetrics {
     pub total_completion_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub context_window: u32,
+    pub active_router_model: Option<String>,
+    pub active_router_effort: Option<String>,
+    pub router_escalated: bool,
+    pub router_spin_cut: bool,
+    pub workers_completed: u64,
+    pub verifier_approves: u64,
+    pub verifier_rejects: u64,
 }
 
 impl TelemetryMetrics {
@@ -220,11 +279,13 @@ pub struct TuiApp {
     pub modal: Option<ModalPicker>,
 
     pub busy: bool,
+    pub active_run_id: Option<String>,
     pub active_turn: u64,
     pub active_phase: String,
     pub turn_started_at: Option<Instant>,
     pub active_reasoning: String,
     pub reasoning_expanded: bool,
+    pub lanes_expanded: bool,
     pub stream: StreamController,
     pub active_tools: Vec<ActiveTool>,
     pub active_subagents: Vec<ActiveSubagent>,
@@ -238,6 +299,7 @@ pub struct TuiApp {
     pub last_idle_ctrl_c: Option<Instant>,
     pub quit: bool,
     pub viewport_width: usize,
+    pub reflow: TranscriptReflowState,
 }
 
 impl TuiApp {
@@ -249,6 +311,8 @@ impl TuiApp {
         if let Some(m) = config.models.iter().find(|m| m.id == config.model) {
             telemetry.context_window = m.context_window;
         }
+        let reflow = TranscriptReflowState::new(100, config.max_conversation_width);
+        let init_width = reflow.effective_width();
         let mut app = Self {
             config,
             composer: Composer::new(),
@@ -257,11 +321,13 @@ impl TuiApp {
             popup_selected: 0,
             modal: None,
             busy: false,
+            active_run_id: None,
             active_turn: 0,
             active_phase: "Idle".into(),
             turn_started_at: None,
             active_reasoning: String::new(),
             reasoning_expanded: false,
+            lanes_expanded: true,
             stream: StreamController::new(),
             active_tools: Vec::new(),
             active_subagents: Vec::new(),
@@ -271,7 +337,8 @@ impl TuiApp {
             status_flash: None,
             last_idle_ctrl_c: None,
             quit: false,
-            viewport_width: 100,
+            viewport_width: init_width,
+            reflow,
         };
         app.push_welcome_banner();
         app
@@ -293,16 +360,40 @@ impl TuiApp {
         self.pending_scrollback.push(Line::default());
     }
 
-    /// Drain smoothly paced lines from Codex's `AdaptiveChunkingPolicy` into scrollback.
+    /// Drain smoothly paced lines from Codex's `AdaptiveChunkingPolicy` into scrollback and
+    /// commit any debounced resize reflow once its 75ms window elapses.
     pub fn on_commit_tick(&mut self) {
+        let now = Instant::now();
+        if let Some(w) = self.reflow.poll_ready(now) {
+            self.viewport_width = w;
+        }
         if self.stream.has_queued() {
-            let drained = self.stream.on_commit_tick(Instant::now());
+            let drained = self.stream.on_commit_tick(now);
             self.pending_scrollback.extend(drained);
         }
     }
 
+    /// Immediately apply a terminal width (used on startup and deterministic test renders).
     pub fn set_width(&mut self, width: u16) {
-        self.viewport_width = usize::from(width.max(40));
+        let now = Instant::now();
+        self.reflow.observe_width(width, now);
+        let _ = self.reflow.flush_now();
+        self.viewport_width = self.reflow.effective_width();
+    }
+
+    /// Record a live terminal resize through the 75ms debounced reflow state machine.
+    pub fn observe_width(&mut self, width: u16) {
+        let now = Instant::now();
+        self.reflow.observe_width(width, now);
+        if let Some(w) = self.reflow.poll_ready(now) {
+            self.viewport_width = w;
+        }
+    }
+
+    pub fn poll_reflow(&mut self) -> Option<usize> {
+        let w = self.reflow.poll_ready(Instant::now())?;
+        self.viewport_width = w;
+        Some(w)
     }
 
     pub fn flash(&mut self, msg: impl Into<String>) {
@@ -318,7 +409,7 @@ impl TuiApp {
     /// Handle a terminal event (key press, bracketed paste, resize).
     pub fn handle_term_event(&mut self, ev: TermEvent) {
         match ev {
-            TermEvent::Resize(w, _) => self.set_width(w),
+            TermEvent::Resize(w, _) => self.observe_width(w),
             TermEvent::Paste(text) => {
                 if self.modal.is_none() {
                     self.composer.insert_str(&text);
@@ -342,6 +433,17 @@ impl TuiApp {
                 "Reasoning drawer expanded (Ctrl+T to collapse)"
             } else {
                 "Reasoning drawer collapsed (Ctrl+T to expand)"
+            });
+            return;
+        }
+
+        // Global: Ctrl+O toggles compact vs expanded parallel worker-lane inspector.
+        if ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
+            self.lanes_expanded = !self.lanes_expanded;
+            self.flash(if self.lanes_expanded {
+                "Worker lanes expanded (Ctrl+O to compact)"
+            } else {
+                "Worker lanes compacted (Ctrl+O to expand)"
             });
             return;
         }
@@ -646,13 +748,22 @@ impl TuiApp {
                     self.outgoing_commands.push(TuiCommand::Cancel);
                 }
                 self.busy = false;
+                self.active_run_id = None;
                 self.active_reasoning.clear();
                 self.stream.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
                 self.telemetry.last_prompt_tokens = 0;
                 self.telemetry.last_cached_tokens = 0;
+                self.telemetry.last_cached_tokens_reported = false;
                 self.telemetry.turns = 0;
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
+                self.telemetry.workers_completed = 0;
+                self.telemetry.verifier_approves = 0;
+                self.telemetry.verifier_rejects = 0;
                 self.outgoing_commands.push(TuiCommand::Clear);
                 self.push_notice("Started a fresh conversation session.");
             }
@@ -718,6 +829,7 @@ impl TuiApp {
                     Line::from("  Enter            Submit prompt  (Shift+Enter / Alt+Enter / Ctrl+J: newline)"),
                     Line::from("  @<query>         Fuzzy-search workspace files (.gitignore-aware) and attach"),
                     Line::from("  Ctrl+T           Expand / collapse live Qwen4 reasoning_content drawer"),
+                    Line::from("  Ctrl+O           Expand / compact parallel worker-lane activity table"),
                     Line::from("  Ctrl+C / Esc     Cancel active turn cleanly (or double Ctrl+C when idle to exit)"),
                 ];
                 for cmd in crate::slash::SLASH_COMMANDS {
@@ -739,6 +851,9 @@ impl TuiApp {
 
     fn apply_model_switch(&mut self, model: &str) {
         self.config.model = model.to_string();
+        self.telemetry.active_router_model = None;
+        self.telemetry.router_escalated = false;
+        self.telemetry.router_spin_cut = false;
         if let Some(m) = self.config.models.iter().find(|m| m.id == model) {
             self.config.context_window = m.context_window;
             self.telemetry.context_window = m.context_window;
@@ -759,6 +874,9 @@ impl TuiApp {
         match ThinkingLevel::parse(raw) {
             Ok(lvl) => {
                 self.config.thinking = lvl;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.outgoing_commands.push(TuiCommand::SetThinking(lvl));
                 self.push_notice(format!("Set Qwen4 reasoning effort to `{}`.", lvl.as_str()));
             }
@@ -787,6 +905,26 @@ impl TuiApp {
                     self.turn_started_at = Some(Instant::now());
                     self.active_reasoning.clear();
                     self.stream.clear();
+                    let active_model = self
+                        .telemetry
+                        .active_router_model
+                        .as_deref()
+                        .unwrap_or(&self.config.model);
+                    let active_effort = self
+                        .telemetry
+                        .active_router_effort
+                        .as_deref()
+                        .unwrap_or_else(|| self.config.thinking.as_str());
+                    self.pending_scrollback.push(Line::from(vec![
+                        Span::styled("  ● ", Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
+                        Span::styled("orchestrator ", Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            format!("[t{turn} · {active_model}@{active_effort}]"),
+                            Style::default().fg(muted_gray()),
+                        ),
+                    ]));
+                } else if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                    sub.turn = turn;
                 }
             }
             TuiEvent::ReasoningDelta { agent, delta, .. } => {
@@ -803,12 +941,27 @@ impl TuiApp {
             }
             TuiEvent::TurnEnd {
                 agent,
+                turn,
                 usage,
                 timing,
                 tool_count,
                 ..
             } => {
                 if agent != "orchestrator" {
+                    if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                        sub.turn = sub.turn.max(turn);
+                        // Only estimate ctx_pct from default WORKER_HARD_CONTEXT_WINDOW when no
+                        // explicit SubagentProgress update has populated a more accurate figure.
+                        if sub.ctx_pct == 0 && usage.prompt_tokens > 0 && WORKER_HARD_CONTEXT_WINDOW > 0 {
+                            let pct = ((usage.prompt_tokens as f64 / f64::from(WORKER_HARD_CONTEXT_WINDOW)) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8;
+                            sub.ctx_pct = pct;
+                            if pct >= 85 {
+                                sub.handoff_pending = true;
+                            }
+                        }
+                    }
                     return;
                 }
                 self.telemetry.turns += 1;
@@ -853,17 +1006,28 @@ impl TuiApp {
                     self.active_phase = "Running tools".into();
                 }
             }
-            TuiEvent::ToolStart { agent, name, summary, .. } => {
-                self.active_tools.push(ActiveTool {
-                    agent: agent.clone(),
-                    name: name.clone(),
-                    summary: summary.clone(),
-                    started_at: Instant::now(),
-                });
-                self.active_phase = format!("Running {name}");
+            TuiEvent::ToolStart { agent, run_id, call_id, name, summary, .. } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                    sub.active_tools.push((call_id, name.clone(), summary.clone()));
+                    sub.active_tool = Some(summary.clone());
+                } else {
+                    self.active_tools.push(ActiveTool {
+                        agent: agent.clone(),
+                        call_id,
+                        name: name.clone(),
+                        summary: summary.clone(),
+                        started_at: Instant::now(),
+                    });
+                    self.active_phase = format!("Running {name}");
+                }
             }
             TuiEvent::ToolEnd {
                 agent,
+                run_id,
+                call_id,
                 name,
                 elapsed_ms,
                 ok,
@@ -873,10 +1037,40 @@ impl TuiApp {
                 error,
                 ..
             } => {
-                let matched_summary = if let Some(pos) = self.active_tools.iter().position(|t| t.name == name && t.agent == agent) {
-                    self.active_tools.remove(pos).summary
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                let matched_summary = if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                    let pos = match call_id.as_deref() {
+                        Some(cid) => sub
+                            .active_tools
+                            .iter()
+                            .position(|(id, _, _)| id.as_deref() == Some(cid)),
+                        None => sub.active_tools.iter().position(|(_, n, _)| n == &name),
+                    };
+                    let removed = if let Some(idx) = pos {
+                        sub.active_tools.remove(idx).2
+                    } else {
+                        name.clone()
+                    };
+                    sub.active_tool = sub.active_tools.last().map(|(_, _, s)| s.clone());
+                    removed
                 } else {
-                    name.clone()
+                    let pos = match call_id.as_deref() {
+                        Some(cid) => self
+                            .active_tools
+                            .iter()
+                            .position(|t| t.agent == agent && t.call_id.as_deref() == Some(cid)),
+                        None => self
+                            .active_tools
+                            .iter()
+                            .position(|t| t.name == name && t.agent == agent),
+                    };
+                    if let Some(idx) = pos {
+                        self.active_tools.remove(idx).summary
+                    } else {
+                        name.clone()
+                    }
                 };
                 let prefix = if agent == "orchestrator" { "• " } else { "  └ " };
                 let dur = fmt_ms(elapsed_ms);
@@ -907,27 +1101,141 @@ impl TuiApp {
                     self.pending_scrollback.extend(render_diff_lines(&diff_text, "  "));
                 }
             }
-            TuiEvent::SubagentStart { id, role } => {
-                self.active_subagents.push(ActiveSubagent {
-                    id: id.clone(),
-                    role: role.clone(),
-                    started_at: Instant::now(),
+            TuiEvent::RunStart { run_id } => {
+                self.active_run_id = Some(run_id);
+            }
+            TuiEvent::SubagentStart { id, role, instance_id, run_id } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                // If an out-of-order SubagentProgress already created a placeholder lane for this
+                // worker instance, upgrade its role in place cleanly.
+                let placeholder_pos = self.active_subagents.iter().position(|s| {
+                    !s.started_explicitly
+                        && match instance_id.as_deref() {
+                            Some(iid) => s.instance_id.as_deref() == Some(iid),
+                            None => s.id == id && s.instance_id.is_none(),
+                        }
                 });
+                if let Some(pos) = placeholder_pos {
+                    self.active_subagents[pos].role = role.clone();
+                    self.active_subagents[pos].started_explicitly = true;
+                } else {
+                    self.active_subagents.push(ActiveSubagent {
+                        id: id.clone(),
+                        instance_id,
+                        run_id,
+                        role: role.clone(),
+                        model: None,
+                        effort: None,
+                        turn: 0,
+                        max_turns: 0,
+                        ctx_pct: 0,
+                        active_tool: None,
+                        active_tools: Vec::new(),
+                        handoff_pending: false,
+                        started_explicitly: true,
+                        started_at: Instant::now(),
+                    });
+                }
                 self.pending_scrollback.push(Line::from(vec![
-                    Span::styled("    ▸ subagent ", Style::default().fg(accent_violet())),
-                    Span::styled(format!("[{id}]"), Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" ({role}) started"), Style::default().fg(muted_gray())),
+                    Span::styled("    ▸ ", Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("[{id}]"), Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(" {role} started"), Style::default().fg(muted_gray())),
                 ]));
             }
-            TuiEvent::SubagentEnd { id, ok, turns, elapsed_ms, usage } => {
-                self.active_subagents.retain(|s| s.id != id);
+            TuiEvent::SubagentProgress {
+                id,
+                instance_id,
+                run_id,
+                turn,
+                max_turns,
+                model,
+                effort,
+                ctx_pct,
+                active_tool,
+                handoff_pending,
+            } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                // Ignore stray progress emitted by a cancelled worker after the run has ended.
+                if !self.busy && self.active_subagents.is_empty() {
+                    return;
+                }
+                let matched_pos = match instance_id.as_deref() {
+                    Some(iid) => self
+                        .active_subagents
+                        .iter()
+                        .position(|s| s.instance_id.as_deref() == Some(iid)),
+                    None => self.active_subagents.iter().position(|s| s.id == id),
+                };
+                if let Some(pos) = matched_pos {
+                    let sub = &mut self.active_subagents[pos];
+                    sub.turn = turn;
+                    sub.max_turns = max_turns;
+                    if model.is_some() {
+                        sub.model = model;
+                    }
+                    if effort.is_some() {
+                        sub.effort = effort;
+                    }
+                    sub.ctx_pct = ctx_pct.min(100);
+                    if active_tool.is_some() || sub.active_tools.is_empty() {
+                        sub.active_tool = active_tool;
+                    }
+                    sub.handoff_pending = handoff_pending || sub.ctx_pct >= 85;
+                } else if self.busy {
+                    self.active_subagents.push(ActiveSubagent {
+                        id,
+                        instance_id,
+                        run_id,
+                        role: "worker".into(),
+                        model,
+                        effort,
+                        turn,
+                        max_turns,
+                        ctx_pct: ctx_pct.min(100),
+                        active_tool,
+                        active_tools: Vec::new(),
+                        handoff_pending: handoff_pending || ctx_pct >= 85,
+                        started_explicitly: false,
+                        started_at: Instant::now(),
+                    });
+                }
+            }
+            TuiEvent::SubagentEnd {
+                id,
+                instance_id,
+                run_id,
+                ok,
+                turns,
+                elapsed_ms,
+                usage,
+            } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                let remove_pos = match instance_id.as_deref() {
+                    Some(iid) => self
+                        .active_subagents
+                        .iter()
+                        .position(|s| s.instance_id.as_deref() == Some(iid)),
+                    None => self.active_subagents.iter().position(|s| s.id == id),
+                };
+                let prev = remove_pos.map(|i| self.active_subagents.remove(i));
+                self.telemetry.workers_completed = self.telemetry.workers_completed.saturating_add(1);
                 let (icon, color) = if ok { ("✓", Color::Green) } else { ("✗", Color::Red) };
+                let role_part = prev
+                    .as_ref()
+                    .map(|s| format!("{} · ", s.role))
+                    .unwrap_or_default();
                 self.pending_scrollback.push(Line::from(vec![
                     Span::raw("    "),
-                    Span::styled(format!("{icon} subagent [{id}] "), Style::default().fg(color)),
+                    Span::styled(format!("{icon} [{id}] "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
                     Span::styled(
                         format!(
-                            "{turns}t · {} · in={} out={}",
+                            "{role_part}{turns}t · {} · in={} out={}",
                             fmt_ms(elapsed_ms),
                             fmt_count(usage.prompt_tokens),
                             fmt_count(usage.completion_tokens),
@@ -935,6 +1243,21 @@ impl TuiApp {
                         Style::default().fg(muted_gray()),
                     ),
                 ]));
+            }
+            TuiEvent::RouterMeta {
+                model,
+                effort,
+                escalated,
+                spin_loop_cut,
+            } => {
+                if model.is_some() {
+                    self.telemetry.active_router_model = model;
+                }
+                if effort.is_some() {
+                    self.telemetry.active_router_effort = effort;
+                }
+                self.telemetry.router_escalated = escalated;
+                self.telemetry.router_spin_cut = spin_loop_cut;
             }
             TuiEvent::Compaction { stage, before_tokens, after_tokens, reason } => {
                 self.telemetry.last_prompt_tokens = after_tokens;
@@ -960,8 +1283,14 @@ impl TuiApp {
             }
             TuiEvent::VisualVerifier { turn, decision, rejects, max_rejects, detail } => {
                 let (badge, color) = match decision.as_str() {
-                    "approve" => (format!("◈ verifier APPROVED [t{turn}]"), Color::Green),
-                    "reject" => (format!("◈ verifier REJECTED [{rejects}/{max_rejects} · t{turn}]"), Color::Red),
+                    "approve" => {
+                        self.telemetry.verifier_approves = self.telemetry.verifier_approves.saturating_add(1);
+                        (format!("◈ verifier APPROVED [t{turn}]"), Color::Green)
+                    }
+                    "reject" => {
+                        self.telemetry.verifier_rejects = self.telemetry.verifier_rejects.saturating_add(1);
+                        (format!("◈ verifier REJECTED [{rejects}/{max_rejects} · t{turn}]"), Color::Red)
+                    }
                     "skipped_low_headroom" => (format!("◈ verifier SKIPPED [t{turn}]"), Color::Yellow),
                     "unverified" => (format!("◈ verifier UNVERIFIED [t{turn}]"), Color::Yellow),
                     other => (format!("◈ verifier {other} [t{turn}]"), muted_gray()),
@@ -976,22 +1305,32 @@ impl TuiApp {
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunCancelled => {
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.pending_scrollback.push(Line::from(Span::styled(
                     "  ■ interrupted",
                     Style::default().fg(Color::Yellow),
@@ -1001,11 +1340,16 @@ impl TuiApp {
             TuiEvent::RunError(err) => {
                 self.stream.clear();
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 for line in render_markdown(&format!("**Error:** {err}"), width.saturating_sub(2)) {
                     self.pending_scrollback.push(line);
                 }
@@ -1058,4 +1402,50 @@ pub fn fmt_ms(ms: u64) -> String {
     } else {
         format!("{ms}ms")
     }
+}
+
+fn run_id_matches(active_run_id: Option<&str>, event_run_id: Option<&str>) -> bool {
+    match (active_run_id, event_run_id) {
+        (Some(active), Some(ev)) => active == ev,
+        // If no run scope is active yet, reject explicitly scoped stale events from prior runs.
+        (None, Some(_)) => false,
+        (_, None) => true,
+    }
+}
+
+/// Resolve a non-orchestrator `agent` event label to its active worker lane.
+/// Strictly ignores `"orchestrator"` and prefers exact `task:{instance_id}` / `task:{id}` matches.
+fn find_subagent_mut<'a>(
+    subagents: &'a mut [ActiveSubagent],
+    agent: &str,
+) -> Option<&'a mut ActiveSubagent> {
+    if agent == "orchestrator" {
+        return None;
+    }
+    if let Some(stripped) = agent.strip_prefix("task:") {
+        if let Some(pos) = subagents
+            .iter()
+            .position(|s| s.instance_id.as_deref() == Some(stripped))
+        {
+            return subagents.get_mut(pos);
+        }
+        if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
+            return subagents.get_mut(pos);
+        }
+    }
+    if let Some(stripped) = agent.strip_prefix("worker:") {
+        if let Some(pos) = subagents
+            .iter()
+            .position(|s| s.instance_id.as_deref() == Some(stripped))
+        {
+            return subagents.get_mut(pos);
+        }
+        if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
+            return subagents.get_mut(pos);
+        }
+    }
+    let pos = subagents
+        .iter()
+        .position(|s| s.instance_id.as_deref() == Some(agent) || s.id == agent)?;
+    subagents.get_mut(pos)
 }
