@@ -72,11 +72,12 @@ export function Competition({ board }: { board: Board }) {
   const [active, setActive] = useState(board.rows[0]);
   const [cityReady, setCityReady] = useState(false);
   useEffect(() => {
+    setCityReady(false);
     if (!board.population_sha256) return;
     const controller = new AbortController();
     void fetchCitySummary(controller.signal).then(summary => {
       if (!controller.signal.aborted) setCityReady(summary.zero_pii_verified && summary.population_sha256 === board.population_sha256);
-    }).catch(() => {});
+    }).catch(() => { if (!controller.signal.aborted) setCityReady(false); });
     return () => controller.abort();
   }, [board.population_sha256]);
   const [diff, setDiff] = useState(false);
@@ -188,12 +189,15 @@ function Draft({ row, board, close }: { row: ThesisRow; board: Board; close: () 
     e.preventDefault();
     const data = Object.fromEntries(new FormData(e.currentTarget));
     const refs = [data.persona_ref, data.harness_ref, data.interaction_policy_ref].map(String);
-    if (board.rows.some(r => r.thesis_id === data.thesis_id) || !String(data.label).trim() ||
-        refs.some(r => !r.trim() || r.split('/').some(p => !p || p === '..' || p === '.'))) {
+    const id = String(data.thesis_id);
+    const label = String(data.label).trim();
+    if (!id || id.trim() !== id || id.includes('\\') || board.rows.some(r => r.thesis_id === id) || !label ||
+        refs.some(r => !r || r.trim() !== r || r.includes('\\') || r.split('/').some(p => !p || p === '..' || p === '.'))) {
       setError(true);
       return;
     }
-    const spec = { ...data, generation: row.generation + 1, parent_thesis_id: row.thesis_id };
+    setError(false);
+    const spec = { ...data, label, generation: row.generation + 1, parent_thesis_id: row.thesis_id };
     const link = document.createElement('a');
     link.href = URL.createObjectURL(new Blob([JSON.stringify(spec, null, 2)], { type: 'application/json' }));
     link.download = data.thesis_id + '.json';

@@ -81,3 +81,15 @@ test('operator-only progress restarts at a revision boundary and cannot return a
   expect(await arenaRoute(request(''),route.replace('/run/', '/holdout/'),root)).toBeNull();
   expect(await arenaRoute(request(''),route,undefined)).toBeNull();
 });
+
+test('tie order matches Rust UTF-8 sorting and a veto cannot be labeled Champion', () => {
+  const raw = fixture(1);
+  const tampered = {...raw, rows: raw.rows.map(r => ({...r, tier:'Champion'}))};
+  expect(() => projectReport(tampered)).toThrow();
+  const tied = JSON.parse(JSON.stringify(raw).replaceAll('"original"', '"a"').replaceAll('"variant"', '"Z"'));
+  tied.episodes[1].compliance_pass = true;
+  for (const r of tied.rows) Object.assign(r, {gate:{hard_breaches:0,vetoed:false}, rank:1, slot:'review_tie',tier:'Active'});
+  const data = projectReport(tied);
+  if (data.status !== 'diagnostic') throw new Error('missing board');
+  expect(data.rows.map(r => r.thesis_id)).toEqual(['Z', 'a']);
+});

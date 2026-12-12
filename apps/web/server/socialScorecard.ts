@@ -28,6 +28,7 @@ const report = z.discriminatedUnion('status', [
       thesis_id: id, config_sha256: hash, episodes: count.positive(), objective_passes: count,
       gate: z.object({ hard_breaches: count, vetoed: z.boolean() }),
       rank: count.positive().nullable(), slot: z.enum(['retain', 'keep', 'replace', 'review_tie']),
+      tier: z.enum(['Champion', 'ReplaceQueue', 'Disqualified', 'Active']).optional(),
       holdout_status: z.literal('withheld'),
     })),
     episodes: z.array(z.object({
@@ -93,6 +94,9 @@ export function projectReport(raw: unknown): SocialScorecard {
     cells[row.thesis_id] = list;
     requireValid(passes === row.objective_passes && breaches === row.gate.hard_breaches &&
       row.gate.vetoed === (breaches > 0) && (breaches ? row.rank === null && row.slot === 'replace' : row.rank !== null));
+    const tier = breaches ? 'Disqualified' : row.slot === 'retain' ? 'Champion'
+      : row.slot === 'replace' ? 'ReplaceQueue' : 'Active';
+    requireValid(row.tier === undefined || row.tier === tier);
     return {
       ...config.thesis, config_sha256: config.config_sha256, episodes: pairs.size, objective_passes: passes,
       breaches, rank: row.rank, slot: row.slot, paired_delta_vs_baseline: baseline ? diff / pairs.size : null,
@@ -107,7 +111,7 @@ export function projectReport(raw: unknown): SocialScorecard {
       : first < doc.retain_top || end > cutoff ? 'review_tie' : 'keep';
     requireValid(row.rank === first + 1 && row.slot === slot);
   }
-  rows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || a.thesis_id.localeCompare(b.thesis_id));
+  rows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || Buffer.compare(Buffer.from(a.thesis_id), Buffer.from(b.thesis_id)));
   return {
     status: doc.status, population_sha256: doc.population_sha256, campaign_sha256: doc.campaign_sha256, baseline_thesis_id: doc.baseline_thesis_id,
     retain_top: doc.retain_top, replace_bottom: doc.replace_bottom, rows, cells,
