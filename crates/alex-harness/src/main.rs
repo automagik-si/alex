@@ -318,6 +318,9 @@ fn render_help(topics: &[&str]) -> String {
 struct HeadlessArgs {
     model: String,
     base_url: String,
+    /// Original pre-`--roles-file` base URL so `apply_to_orchestrator_config` can detect
+    /// cross-origin changes and strip ambient credentials when a roles file targets another host.
+    ambient_base_url: String,
     api_key_env: Option<String>,
     thinking: ThinkingLevel,
     max_tokens: Option<u32>,
@@ -388,7 +391,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
 
     let mut out = HeadlessArgs {
         model: env_model,
-        base_url: env_base,
+        base_url: env_base.clone(),
+        ambient_base_url: env_base,
         api_key_env: None,
         thinking: env_thinking,
         max_tokens: env_max_tokens,
@@ -439,7 +443,9 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--fast" => out.fast = true,
             "--no-fast" => out.fast = false,
             "--base-url" => {
-                out.base_url = next(&mut i, arg)?;
+                let bu = next(&mut i, arg)?;
+                out.base_url = bu.clone();
+                out.ambient_base_url = bu;
                 explicit_base_url = true;
             }
             "--api-key-env" => out.api_key_env = Some(next(&mut i, arg)?),
@@ -988,7 +994,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
     let in_realism_bench = realism_env_run_id.is_some();
     let run_id = realism_env_run_id.unwrap_or_else(|| format!("alex-{}-{}", utc_ms(), std::process::id()));
 
-    let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
+    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
     llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
     // Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
     if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
@@ -1088,7 +1094,7 @@ async fn run_tui(args: &[String]) -> Result<()> {
         None => std::env::current_dir().context("current dir")?,
     };
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
-    let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
+    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
     llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
     if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;

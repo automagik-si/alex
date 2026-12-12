@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ChatMessage, SamplingProfile, estimate_messages_tokens,
+    validate_fast_mode_for_model,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::utc_ms;
@@ -164,7 +165,13 @@ pub async fn run_tui_backend(
                             active = Some(flight);
                         }
                         Some(TuiCommand::SetFast(f)) => {
-                            opts.fast = f;
+                            if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
+                                opts.fast = f;
+                            } else {
+                                let _ = ev_tx.send(TuiEvent::SystemNotice(
+                                    "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
+                                ));
+                            }
                             active = Some(flight);
                         }
                         Some(TuiCommand::SetThinking(lvl)) => {
@@ -234,7 +241,13 @@ pub async fn run_tui_backend(
                 apply_model(&mut opts.llm, &m);
             }
             TuiCommand::SetFast(f) => {
-                opts.fast = f;
+                if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
+                    opts.fast = f;
+                } else {
+                    let _ = ev_tx.send(TuiEvent::SystemNotice(
+                        "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
+                    ));
+                }
             }
             TuiCommand::SetThinking(lvl) => {
                 opts.llm.thinking = lvl;
@@ -355,7 +368,10 @@ pub async fn run_tui_backend(
                     } else {
                         GateConfig::disabled()
                     },
-                    verifier: VerifierConfig::for_visual_qc(opts.visual_qc, opts.no_visual_verifier),
+                    verifier: VerifierConfig::for_visual_qc(
+                        opts.enable_tools && opts.visual_qc,
+                        opts.no_visual_verifier,
+                    ),
                     max_turns: effective_max_turns,
                     flexible_turns,
                     max_parallel: opts.max_parallel.max(1),
@@ -395,6 +411,26 @@ pub async fn run_tui_backend(
             }
         }
     }
+}
+
+fn can_enable_fast_for_policy(orch_model: &str, policy: &RolePolicy) -> bool {
+    if validate_fast_mode_for_model(orch_model, true).is_err() {
+        return false;
+    }
+    if let Some(w) = &policy.worker
+        && validate_fast_mode_for_model(&w.model, true).is_err()
+    {
+        return false;
+    }
+    if let Some(v) = &policy.verifier
+        && validate_fast_mode_for_model(&v.model, true).is_err()
+    {
+        return false;
+    }
+    policy
+        .allowed_worker_tuples
+        .iter()
+        .all(|t| validate_fast_mode_for_model(&t.model, true).is_ok())
 }
 
 fn apply_model(llm: &mut AlexLlmConfig, model: &str) {

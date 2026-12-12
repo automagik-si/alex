@@ -227,32 +227,32 @@ fn validate_base_url(raw: &str) -> Result<String> {
         bail!("base_url must not be empty");
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("base_url `{trimmed}` must not contain whitespace or control characters");
+        bail!("base_url must not contain whitespace or control characters");
     }
     if trimmed.contains('#') || trimmed.contains('?') {
-        bail!("base_url `{trimmed}` must not contain query or fragment components");
+        bail!("base_url must not contain query or fragment components");
     }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| anyhow::anyhow!("base_url `{trimmed}` must start with http:// or https://"))?;
+        .ok_or_else(|| anyhow::anyhow!("base_url must start with http:// or https://"))?;
     let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
-        bail!("base_url `{trimmed}` is missing host");
+        bail!("base_url is missing host");
     }
     if authority.contains('@') {
-        bail!("base_url `{trimmed}` must not contain embedded userinfo credentials");
+        bail!("base_url must not contain embedded userinfo credentials");
     }
     let host_only = if authority.starts_with('[') {
         let end = authority
             .find(']')
-            .ok_or_else(|| anyhow::anyhow!("base_url `{trimmed}` has unclosed IPv6 literal"))?;
+            .ok_or_else(|| anyhow::anyhow!("base_url has unclosed IPv6 literal"))?;
         &authority[1..end]
     } else {
         authority.split(':').next().unwrap_or("")
     };
     if host_only.is_empty() {
-        bail!("base_url `{trimmed}` is missing host");
+        bail!("base_url is missing host");
     }
     Ok(trimmed.trim_end_matches('/').to_string())
 }
@@ -397,16 +397,14 @@ fn resolve_route_fields(
             if !same_origin(&new_url, &base_url) {
                 api_key_env = None;
             }
-            // Explicit base_url override invalidates the named route label.
+            // Explicit base_url override invalidates the named route and its route-scoped limits.
             route_name = None;
+            max_tokens = None;
+            context_window = None;
+            supports_vision = None;
             base_url = new_url;
         }
-        if let Some(ev) = a
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(ev) = a.api_key_env.as_deref() {
             api_key_env = Some(validate_env_var_name(ev)?);
         }
     }
@@ -428,7 +426,7 @@ impl RolePolicy {
         let rf = file.unwrap_or(&empty);
 
         // 1. Orchestrator target (CLI overrides file; file overrides env/default).
-        let (mut orch_route, mut orch_base, mut orch_key_env, orch_mt, orch_cw, orch_vis) =
+        let (mut orch_route, mut orch_base, mut orch_key_env, mut orch_mt, mut orch_cw, mut orch_vis) =
             resolve_route_fields(
                 "orchestrator",
                 rf.orchestrator.as_ref(),
@@ -442,6 +440,9 @@ impl RolePolicy {
                 orch_key_env = None;
             }
             orch_route = None;
+            orch_mt = None;
+            orch_cw = None;
+            orch_vis = None;
             orch_base = new_url;
         }
         if let Some(ev) = cli.orchestrator_api_key_env.as_deref() {
@@ -495,7 +496,7 @@ impl RolePolicy {
             || cli.worker_base_url.is_some();
         let worker_explicit = has_worker_target || !rf.allowed_worker_tuples.is_empty();
         let worker = if has_worker_target {
-            let (mut w_route, mut w_base, mut w_key_env, w_mt, w_cw, w_vis) = resolve_route_fields(
+            let (mut w_route, mut w_base, mut w_key_env, mut w_mt, mut w_cw, mut w_vis) = resolve_route_fields(
                 "worker",
                 rf.worker.as_ref(),
                 &rf.routes,
@@ -508,6 +509,9 @@ impl RolePolicy {
                     w_key_env = None;
                 }
                 w_route = None;
+                w_mt = None;
+                w_cw = None;
+                w_vis = None;
                 w_base = new_url;
             }
             let w_model = if let Some(m) = cli
@@ -569,7 +573,7 @@ impl RolePolicy {
             || cli.verifier_effort.is_some()
             || cli.verifier_base_url.is_some();
         let verifier = if verifier_explicit {
-            let (mut v_route, mut v_base, mut v_key_env, v_mt, v_cw, v_vis) = resolve_route_fields(
+            let (mut v_route, mut v_base, mut v_key_env, mut v_mt, mut v_cw, mut v_vis) = resolve_route_fields(
                 "verifier",
                 rf.verifier.as_ref(),
                 &rf.routes,
@@ -582,6 +586,9 @@ impl RolePolicy {
                     v_key_env = None;
                 }
                 v_route = None;
+                v_mt = None;
+                v_cw = None;
+                v_vis = None;
                 v_base = new_url;
             }
             if v_vis == Some(false) {
@@ -1126,16 +1133,35 @@ mod tests {
         assert_eq!(resolved_t.max_tokens, Some(4096));
         assert_eq!(resolved_t.context_window, Some(32768));
 
-        // 5. Strict URL validation rejects whitespace, control chars, userinfo@, ?, and #.
+        // 5. Strict URL validation rejects whitespace, control chars, userinfo@, ?, and # without echoing secrets.
         for bad in [
-            "http://user:pass@127.0.0.1:8400/v1",
+            "http://user:supersecretpass@127.0.0.1:8400/v1",
             "http://127.0.0.1:8400/v1?foo=bar",
             "http://127.0.0.1:8400/v1#frag",
             "http://127.0.0.1:8400/v1 bad",
             "http://127.0.0.1:8400/v1\nX-Inject: 1",
         ] {
-            assert!(validate_base_url(bad).is_err(), "URL should be rejected: {bad:?}");
+            let err = validate_base_url(bad).unwrap_err().to_string();
+            assert!(!err.contains("supersecretpass"), "rejected URL must not echo embedded credentials: {err}");
         }
+
+        // Blank role-level api_key_env must fail closed instead of silently inheriting credentials.
+        let blank_env_rf = RolesFile::parse_json(
+            r#"{"worker":{"base_url":"http://127.0.0.1:8400/v1","model":"w","api_key_env":"   "}}"#,
+        )
+        .unwrap();
+        assert!(
+            RolePolicy::resolve(
+                Some(&blank_env_rf),
+                &RoleCliOverrides {
+                    orchestrator_model: "orch".into(),
+                    orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                    ..RoleCliOverrides::default()
+                },
+            )
+            .is_err(),
+            "blank role api_key_env must fail closed"
+        );
 
         // 6. RolesFile::load_from_path rejects files > 1 MiB.
         let oversized = std::env::temp_dir().join(format!("alex-oversized-roles-{}.json", std::process::id()));

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, CONTEXT_SAFETY_MARGIN, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS,
     GatewayHeaders, LlmError, RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDef, WORKER_HARD_CONTEXT_WINDOW, clamp_max_tokens, compute_tok_s,
-    estimate_messages_tokens, stub_images_in_messages,
+    ToolDef, clamp_max_tokens, compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
+    validate_fast_mode_for_model,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use alex_protocol::utc_ms;
@@ -1073,7 +1073,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 delegation_latched_off: false,
                             });
                         }
-                        verifier_task_prompt = scrubbed_text.clone();
+                        verifier_task_prompt = strip_harness_context_prefixes(&scrubbed_text);
                         let mut final_user_text = scrubbed_text;
                         if let Some(tail) = alex_protocol::dataguard::format_turn_tail_injection(
                             &unlocked_tools,
@@ -1117,6 +1117,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
     }
     let mut last_seen_digest = gate.initial_digest.digest.clone();
+    let mut last_png_digest: Option<String> = None;
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
     let mut status = "completed".to_string();
@@ -1888,10 +1889,19 @@ pub(crate) fn run_loop_on_messages<'a>(
                     match decision {
                         VerifierDecision::Approve { reason } => {
                             let post_digest = compute_workspace_digest(&opts.workspace).digest;
-                            if post_digest != cur_digest {
-                                let race_reason = format!(
-                                    "workspace modified concurrently during visual verification (pre={cur_digest}, post={post_digest})"
-                                );
+                            let stale_png_digest = opts.role_policy.strict_verifier_gate
+                                && last_png_digest.as_deref() != Some(cur_digest.as_str());
+                            if post_digest != cur_digest || stale_png_digest {
+                                let race_reason = if post_digest != cur_digest {
+                                    format!(
+                                        "workspace modified concurrently during visual verification (pre={cur_digest}, post={post_digest})"
+                                    )
+                                } else {
+                                    format!(
+                                        "workspace modified after PNG checkpoint capture (png_digest={:?}, candidate_digest={cur_digest})",
+                                        last_png_digest
+                                    )
+                                };
                                 verifier.status = "unverified".to_string();
                                 verifier.record_round_with_meta(
                                     turn,
@@ -2383,6 +2393,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             let cur_digest = compute_workspace_digest(&opts.workspace).digest;
             if cur_digest != last_seen_digest {
                 last_seen_digest = cur_digest;
+                last_png_digest = None;
                 verifier.clear_stale_pngs();
             }
         }
@@ -2444,6 +2455,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
                 if tc.name != "zoom_image" && !label.contains("#zoom(") {
                     verifier.record_png(label.clone(), png.clone());
+                    last_png_digest = Some(last_seen_digest.clone());
                 }
                 pending_pngs.push((label, png));
             }
@@ -2683,8 +2695,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         handoff_msgs.push(handoff_user_msg);
         let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
             .max(est_before_handoff.saturating_add(handoff_msg_delta));
+        let handoff_max_tokens = HANDOFF_MAX_TOKENS.min(client.config.max_tokens);
         if est_handoff_input
-            .saturating_add(HANDOFF_MAX_TOKENS as u64)
+            .saturating_add(handoff_max_tokens as u64)
             .saturating_add(CONTEXT_SAFETY_MARGIN)
             <= (handoff_window as u64)
         {
@@ -2693,7 +2706,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 context_window_override: Some(handoff_window),
                 overrides: RequestOverrides {
                     thinking_override: Some(ThinkingLevel::Off),
-                    max_tokens_override: Some(HANDOFF_MAX_TOKENS),
+                    max_tokens_override: Some(handoff_max_tokens),
                     disable_tools: true,
                     ..RequestOverrides::default()
                 },
@@ -2969,6 +2982,40 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
         String::new()
     };
     Some((rel, candidate, before))
+}
+
+/// Strip harness-injected XML context blocks (`<workspace_context>`, `<available_capabilities>`,
+/// `<project_instructions>`, `<available_skills>`, `<available_task_types>`, `<available_workflows>`)
+/// from a DataGuard-scrubbed initial user message so an independent Visual Verifier receives only
+/// the scrubbed user task text without local workspace metadata leakage or prefix truncation.
+fn strip_harness_context_prefixes(scrubbed: &str) -> String {
+    let mut rest = scrubbed.trim_start();
+    const TAGS: &[&str] = &[
+        "workspace_context",
+        "available_capabilities",
+        "project_instructions",
+        "available_skills",
+        "available_task_types",
+        "available_workflows",
+    ];
+    loop {
+        let mut stripped = false;
+        for tag in TAGS {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            if rest.starts_with(&open)
+                && let Some(end_idx) = rest.find(&close)
+            {
+                rest = rest[end_idx + close.len()..].trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    rest.to_string()
 }
 
 fn looks_like_truncated_json(s: &str) -> bool {
@@ -3288,7 +3335,10 @@ async fn run_single_subagent_worker(
         fast,
         alex_role: "subagent",
         parent_session_id: Some(parent_session_id.clone()),
-        single_window_budget: Some((soft_context_tokens, WORKER_HARD_CONTEXT_WINDOW)),
+        single_window_budget: Some((
+            soft_context_tokens.min(worker_client.config.context_window as u64),
+            worker_client.config.context_window,
+        )),
         task_types: task_types_c.clone(),
         workflows: workflows_c.clone(),
         agent_label: format!("task:{id}"),
@@ -3342,7 +3392,8 @@ async fn run_single_subagent_worker(
                 summarize_run_latency(&res.turn_latencies, &res.usage, wall_ms);
             let kv_hit = compute_overall_kv_hit_pct(&res.usage);
             let cap_reason = cap_exit_reason_for_status(&res.status);
-            let peak_pct = compute_context_pct(res.peak_context_tokens, WORKER_HARD_CONTEXT_WINDOW);
+            let worker_ctx_win = worker_client.config.context_window;
+            let peak_pct = compute_context_pct(res.peak_context_tokens, worker_ctx_win);
             let single_win = res.recovery_stats.compactions == 0 && res.status == "completed";
             sub_log.record_summary(
                 &res.status,
@@ -3396,7 +3447,7 @@ async fn run_single_subagent_worker(
                     res.turns,
                     max_turns,
                     res.peak_context_tokens,
-                    WORKER_HARD_CONTEXT_WINDOW,
+                    worker_ctx_win,
                     peak_pct,
                     task_mutated,
                     truncated_output,
@@ -3719,7 +3770,13 @@ async fn execute_workflow_task(
                         .model
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("worker"))
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !matches!(
+                                    s.to_ascii_lowercase().as_str(),
+                                    "worker" | "fast" | "light" | "haiku" | "sonnet" | "flash" | "flash_lite"
+                                )
+                        })
                         .map(|m| resolve_workflow_agent_model(&parent_cfg.model, Some(m)));
                     let req_effort_opt = match request
                         .effort
@@ -3749,7 +3806,19 @@ async fn execute_workflow_task(
                         req_model_opt.as_deref(),
                         req_effort_opt,
                     ) {
-                        Ok(t) => t,
+                        Ok(t) => {
+                            if let Err(err) = validate_fast_mode_for_model(&t.model, fast) {
+                                let _ = tx_reply.send(CoreToPlugin::AgentResult {
+                                    id: call_id,
+                                    ok: false,
+                                    value: None,
+                                    raw_text: None,
+                                    error: Some(format!("worker role routing rejected: {err:#}")),
+                                });
+                                return;
+                            }
+                            t
+                        }
                         Err(err) => {
                             let _ = tx_reply.send(CoreToPlugin::AgentResult {
                                 id: call_id,
@@ -4217,7 +4286,18 @@ async fn execute_task_tool_with_caps(
             req_model,
             req_effort,
         ) {
-            Ok(t) => t,
+            Ok(t) => {
+                if let Err(err) = validate_fast_mode_for_model(&t.model, fast) {
+                    return (
+                        ToolOutcome::err_with_class(
+                            format!("task {id:?} worker role routing rejected: {err:#}"),
+                            "role_routing_rejected",
+                        ),
+                        Vec::new(),
+                    );
+                }
+                t
+            }
             Err(err) => {
                 return (
                     ToolOutcome::err_with_class(
