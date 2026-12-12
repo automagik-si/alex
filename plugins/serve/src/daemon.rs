@@ -847,7 +847,6 @@ impl Daemon {
                 .await;
                 let est_after = estimate_messages_tokens(&messages, &tools);
                 known_input_tokens = est_after;
-                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
                 self.stamp_and_publish(
                     Event::Log {
@@ -982,13 +981,11 @@ impl Daemon {
                 last_kv_pressure = Some(kv_p);
             }
             let u = &turn_res.usage;
-            if u.prompt_tokens > 0 {
-                last_kv_hit_pct = if u.cached_tokens_reported {
-                    Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
-                } else {
-                    None
-                };
-            }
+            last_kv_hit_pct = if u.cached_tokens_reported && u.prompt_tokens > 0 {
+                Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            };
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
@@ -2619,7 +2616,7 @@ impl Daemon {
 
         let kv_hit_rate = {
             let s = self.session.lock().await;
-            let inp = s.telemetry.usage.prompt_tokens;
+            let inp = s.telemetry.usage.measured_prompt_tokens();
             if inp == 0 {
                 1.0
             } else {

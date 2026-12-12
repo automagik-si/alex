@@ -421,7 +421,6 @@ pub async fn handle_anthropic_messages<S: AsyncWrite + Unpin>(
                 "usage": {
                     "input_tokens": est_in,
                     "cache_creation_input_tokens": 0,
-                    "cache_read_input_tokens": 0,
                     "output_tokens": 1,
                 }
             }

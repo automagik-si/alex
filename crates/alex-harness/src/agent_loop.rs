@@ -1106,7 +1106,6 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut last_seen_digest = gate.initial_digest.digest.clone();
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
-    let mut last_finish_reason: Option<String> = None;
     let mut status = "completed".to_string();
     let mut turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
@@ -1627,7 +1626,6 @@ pub(crate) fn run_loop_on_messages<'a>(
         let tool_calls = result.tool_calls.clone();
         final_answer = result.content.clone();
         final_reasoning = result.reasoning_content.clone();
-        last_finish_reason = result.finish_reason.clone();
 
         // CRITICAL: Always push the full assistant turn including verbatim `reasoning_content`!
         messages.push(result.into_assistant_message());
@@ -2347,8 +2345,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     // disposable subagent hits `max_turns_reached` or finishes with a truncated JSON fragment
     // (NOT on `llm_error` or `worker_window_exhausted`). Always bounded by a wall-clock deadline
     // and paired with the deterministic `<worker_handoff>` block in `run_single_subagent_worker`.
-    let mut final_is_truncated =
-        looks_like_truncated_json(&final_answer, last_finish_reason.as_deref());
+    let mut final_is_truncated = looks_like_truncated_json(&final_answer);
     let needs_llm_handoff = (status == "max_turns_reached" && turns > 0)
         || (status == "completed" && final_is_truncated);
     if let Some((_, hard_window)) = opts.single_window_budget
@@ -2357,9 +2354,8 @@ pub(crate) fn run_loop_on_messages<'a>(
         const HANDOFF_MAX_TOKENS: u32 = 1_024;
         const HANDOFF_WALL_TIMEOUT: Duration = Duration::from_secs(30);
         let handoff_window = effective_ctx_window.min(hard_window);
-        let mut handoff_msgs = messages.clone();
         let est_before_handoff = estimate_messages_tokens(messages, &[]).max(*known_input_tokens);
-        handoff_msgs.push(ChatMessage::user_text(format_user_turn_with_context(
+        let handoff_user_msg = ChatMessage::user_text(format_user_turn_with_context(
             &[format!(
                 "<auto_handoff status=\"{status}\" turns=\"{turns}/{}\" context_tokens=\"{est_before_handoff}/{handoff_window}\">\n\
                  Your worker budget ended before a normal completion. Tools are now disabled.\n\
@@ -2367,8 +2363,12 @@ pub(crate) fn run_loop_on_messages<'a>(
                 opts.max_turns
             )],
             "Provide a concise plain-text handoff (NO tool calls, NO raw partial JSON) listing: (1) completed edits/files touched, (2) verification status, and (3) exact remaining work for the orchestrator.",
-        )));
-        let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[]).max(est_before_handoff);
+        ));
+        let handoff_msg_delta = estimate_messages_tokens(std::slice::from_ref(&handoff_user_msg), &[]);
+        let mut handoff_msgs = messages.clone();
+        handoff_msgs.push(handoff_user_msg);
+        let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
+            .max(est_before_handoff.saturating_add(handoff_msg_delta));
         if est_handoff_input
             .saturating_add(HANDOFF_MAX_TOKENS as u64)
             .saturating_add(CONTEXT_SAFETY_MARGIN)
@@ -2395,63 +2395,74 @@ pub(crate) fn run_loop_on_messages<'a>(
                 max_transient_attempts: 1,
                 ..StreamTurnOpts::default()
             };
-            if let Ok(Ok(h_turn)) = tokio::time::timeout(
+            let h_started = Instant::now();
+            match tokio::time::timeout(
                 HANDOFF_WALL_TIMEOUT,
                 client.stream_turn_with_opts(&handoff_msgs, &[], handoff_opts, |_| {}),
             )
             .await
             {
-                transport_retries = transport_retries.saturating_add(h_turn.timing.transport_retries);
-                time_breakdown.llm_wall_ms =
-                    time_breakdown.llm_wall_ms.saturating_add(h_turn.timing.wall_ms);
-                time_breakdown.retry_outage_ms = time_breakdown
-                    .retry_outage_ms
-                    .saturating_add(h_turn.timing.retry_outage_ms);
-                if let Some(sa) = &h_turn.timing.gateway_headers.x_alex_speed_applied {
-                    economics.speed_applied = Some(sa.clone());
+                Ok(Ok(h_turn)) => {
+                    transport_retries =
+                        transport_retries.saturating_add(h_turn.timing.transport_retries);
+                    time_breakdown.llm_wall_ms =
+                        time_breakdown.llm_wall_ms.saturating_add(h_turn.timing.wall_ms);
+                    time_breakdown.retry_outage_ms = time_breakdown
+                        .retry_outage_ms
+                        .saturating_add(h_turn.timing.retry_outage_ms);
+                    if let Some(sa) = &h_turn.timing.gateway_headers.x_alex_speed_applied {
+                        economics.speed_applied = Some(sa.clone());
+                    }
+                    if let Some(c) = h_turn.timing.gateway_headers.x_alex_cost_usd {
+                        *economics.parent_cost_usd.get_or_insert(0.0) += c;
+                    }
+                    if let Some(w) = h_turn.timing.gateway_headers.x_alex_energy_wh {
+                        *economics.parent_energy_wh.get_or_insert(0.0) += w;
+                    }
+                    economics.kv_cache_avoided_prefill_tokens = economics
+                        .kv_cache_avoided_prefill_tokens
+                        .saturating_add(h_turn.usage.cached_tokens);
+                    peak_context_tokens = peak_context_tokens.max(h_turn.usage.prompt_tokens);
+                    total_usage.add(&h_turn.usage);
+                    turn_latencies.push(TurnLatency {
+                        turn: turns.saturating_add(1),
+                        wall_ms: h_turn.timing.wall_ms,
+                        http_headers_ms: h_turn.timing.http_headers_ms,
+                        ttft_ms: h_turn.timing.ttft_ms,
+                        first_answer_ms: h_turn.timing.first_answer_ms,
+                        decode_tok_s: h_turn.timing.decode_tok_s,
+                        e2e_tok_s: h_turn.timing.e2e_tok_s,
+                        prompt_tokens: h_turn.usage.prompt_tokens,
+                        cached_tokens: h_turn.usage.cached_tokens,
+                        kv_hit_pct: if h_turn.usage.cached_tokens_reported
+                            && h_turn.usage.prompt_tokens > 0
+                        {
+                            Some(
+                                ((h_turn.usage.cached_tokens as f64
+                                    / h_turn.usage.prompt_tokens as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0),
+                            )
+                        } else {
+                            None
+                        },
+                        predicted_kv_hit_pct: None,
+                        compacted_before_turn: false,
+                        completion_tokens: h_turn.usage.completion_tokens,
+                        reasoning_tokens: h_turn.usage.reasoning_tokens,
+                        gateway_headers: h_turn.timing.gateway_headers.clone(),
+                    });
+                    let h_text = h_turn.content.trim();
+                    let h_length_cut = h_turn.finish_reason.as_deref() == Some("length");
+                    if !h_text.is_empty() && !h_length_cut && !looks_like_truncated_json(h_text) {
+                        final_answer = h_text.to_string();
+                        final_is_truncated = false;
+                    }
                 }
-                if let Some(c) = h_turn.timing.gateway_headers.x_alex_cost_usd {
-                    *economics.parent_cost_usd.get_or_insert(0.0) += c;
-                }
-                if let Some(w) = h_turn.timing.gateway_headers.x_alex_energy_wh {
-                    *economics.parent_energy_wh.get_or_insert(0.0) += w;
-                }
-                economics.kv_cache_avoided_prefill_tokens = economics
-                    .kv_cache_avoided_prefill_tokens
-                    .saturating_add(h_turn.usage.cached_tokens);
-                peak_context_tokens = peak_context_tokens.max(h_turn.usage.prompt_tokens);
-                total_usage.add(&h_turn.usage);
-                turn_latencies.push(TurnLatency {
-                    turn: turns.saturating_add(1),
-                    wall_ms: h_turn.timing.wall_ms,
-                    http_headers_ms: h_turn.timing.http_headers_ms,
-                    ttft_ms: h_turn.timing.ttft_ms,
-                    first_answer_ms: h_turn.timing.first_answer_ms,
-                    decode_tok_s: h_turn.timing.decode_tok_s,
-                    e2e_tok_s: h_turn.timing.e2e_tok_s,
-                    prompt_tokens: h_turn.usage.prompt_tokens,
-                    cached_tokens: h_turn.usage.cached_tokens,
-                    kv_hit_pct: if h_turn.usage.cached_tokens_reported && h_turn.usage.prompt_tokens > 0 {
-                        Some(
-                            ((h_turn.usage.cached_tokens as f64 / h_turn.usage.prompt_tokens as f64)
-                                * 100.0)
-                                .clamp(0.0, 100.0),
-                        )
-                    } else {
-                        None
-                    },
-                    predicted_kv_hit_pct: None,
-                    compacted_before_turn: false,
-                    completion_tokens: h_turn.usage.completion_tokens,
-                    reasoning_tokens: h_turn.usage.reasoning_tokens,
-                    gateway_headers: h_turn.timing.gateway_headers.clone(),
-                });
-                let h_text = h_turn.content.trim();
-                if !h_text.is_empty()
-                    && !looks_like_truncated_json(h_text, h_turn.finish_reason.as_deref())
-                {
-                    final_answer = h_text.to_string();
-                    final_is_truncated = false;
+                Ok(Err(_)) | Err(_) => {
+                    time_breakdown.llm_wall_ms = time_breakdown
+                        .llm_wall_ms
+                        .saturating_add(h_started.elapsed().as_millis() as u64);
                 }
             }
         }
@@ -2641,37 +2652,33 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
     Some((rel, candidate, before))
 }
 
-fn looks_like_truncated_json(s: &str, finish_reason: Option<&str>) -> bool {
+fn looks_like_truncated_json(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() {
         return false;
     }
-    let is_length_cut = finish_reason == Some("length");
     if t.starts_with('{') {
-        return match serde_json::from_str::<Value>(t) {
-            Ok(_) => false,
-            Err(err) => err.is_eof() || is_length_cut,
-        };
+        return matches!(serde_json::from_str::<Value>(t), Err(err) if err.is_eof());
     }
     if t.starts_with('[') {
         // Avoid false positives on bracket-prefixed prose such as `[P1] Fix ...`, `[Summary] ...`,
         // `[1] Done`, or Markdown links `[docs](...)`. Only treat `[` as a truncated JSON array
-        // when it is literally `[` or its first inner non-whitespace token starts a JSON element
-        // AND JSON parsing hits unexpected EOF (or the turn was explicitly cut by `length`).
+        // when it is literally `[` or starts a JSON element (`{`, `[`, `"`, `-`, digit, `true`,
+        // `false`, `null`) AND `serde_json` hits unexpected EOF.
         let rest = t[1..].trim_start();
         let json_elem_prefix = rest.is_empty()
             || rest.starts_with('{')
             || rest.starts_with('[')
             || rest.starts_with('"')
             || rest.starts_with('-')
+            || rest.starts_with("true")
+            || rest.starts_with("false")
+            || rest.starts_with("null")
             || rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
         if !json_elem_prefix {
             return false;
         }
-        return match serde_json::from_str::<Value>(t) {
-            Ok(_) => false,
-            Err(err) => err.is_eof() || is_length_cut,
-        };
+        return matches!(serde_json::from_str::<Value>(t), Err(err) if err.is_eof());
     }
     false
 }
@@ -2992,7 +2999,7 @@ async fn run_single_subagent_worker(
             );
             // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
             let truncated_output =
-                res.status == "truncated_output" || looks_like_truncated_json(&res.final_answer, None);
+                res.status == "truncated_output" || looks_like_truncated_json(&res.final_answer);
             let worker_ok = res.status == "completed" && !truncated_output;
             view_c.on_subagent_end(&id, worker_ok, res.turns, elapsed, &res.usage);
             let reason_line = if worker_ok {
@@ -3516,16 +3523,15 @@ async fn execute_task_tool_with_caps(
         "objective",
         "prompt",
         "id",
+        "role",
         "files",
         "task_type",
         "read_only",
         "max_turns",
     ];
-    let has_workflow_field = args.get("workflow").is_some_and(|v| !v.is_null());
-    let has_tasks_field = args.get("tasks").is_some_and(|v| !v.is_null());
-    let has_shorthand_field = SHORTHAND_KEYS
-        .iter()
-        .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+    let has_workflow_field = args.get("workflow").is_some();
+    let has_tasks_field = args.get("tasks").is_some();
+    let has_shorthand_field = SHORTHAND_KEYS.iter().any(|k| args.get(*k).is_some());
 
     if has_workflow_field {
         let Some(wf_name) = args
@@ -3542,7 +3548,7 @@ async fn execute_task_tool_with_caps(
         if has_tasks_field || has_shorthand_field {
             return (
                 ToolOutcome::err(
-                    "task cannot combine `workflow` with `tasks` or single-task worker fields (`objective`, `read_only`, `files`, etc.); invoke either `workflow` or worker tasks",
+                    "task cannot combine `workflow` with `tasks` or single-task worker fields (`objective`, `role`, `read_only`, `files`, etc.); invoke either `workflow` or worker tasks",
                 ),
                 Vec::new(),
             );
@@ -3583,7 +3589,7 @@ async fn execute_task_tool_with_caps(
         if has_shorthand_field {
             return (
                 ToolOutcome::err(
-                    "task cannot combine `tasks` array with top-level single-task fields (`objective`, `prompt`, `read_only`, `files`, etc.)",
+                    "task cannot combine `tasks` array with top-level single-task fields (`objective`, `prompt`, `role`, `read_only`, `files`, etc.)",
                 ),
                 Vec::new(),
             );
@@ -3610,7 +3616,7 @@ async fn execute_task_tool_with_caps(
         );
     };
     // Ergonomic fallback: if a model wraps a single workflow invocation inside `tasks: [{ workflow, args }]`.
-    if tasks.len() == 1 && tasks[0].get("workflow").is_some_and(|v| !v.is_null()) {
+    if tasks.len() == 1 && tasks[0].get("workflow").is_some() {
         let Some(wf_name) = tasks[0]
             .get("workflow")
             .and_then(Value::as_str)
@@ -3625,11 +3631,11 @@ async fn execute_task_tool_with_caps(
         let has_conflicting_worker_fields = SHORTHAND_KEYS
             .iter()
             .filter(|&&k| k != "id")
-            .any(|k| tasks[0].get(*k).is_some_and(|v| !v.is_null()));
+            .any(|k| tasks[0].get(*k).is_some());
         if has_conflicting_worker_fields {
             return (
                 ToolOutcome::err(
-                    "task workflow wrapper `tasks: [{ workflow, ... }]` cannot combine `workflow` with worker fields (`objective`, `read_only`, `files`, etc.)",
+                    "task workflow wrapper `tasks: [{ workflow, ... }]` cannot combine `workflow` with worker fields (`objective`, `role`, `read_only`, `files`, etc.)",
                 ),
                 Vec::new(),
             );
@@ -3656,6 +3662,14 @@ async fn execute_task_tool_with_caps(
             wf_args,
         )
         .await;
+    }
+    if tasks.iter().any(|item| item.get("workflow").is_some()) {
+        return (
+            ToolOutcome::err(
+                "task batch `tasks` cannot mix `workflow` items with multi-worker tasks; invoke each `workflow` as its own top-level `task({ workflow, args })` call",
+            ),
+            Vec::new(),
+        );
     }
 
     // Validate ALL tasks BEFORE spawning any worker (fixes B2 leaked workers + B4 duplicate IDs).

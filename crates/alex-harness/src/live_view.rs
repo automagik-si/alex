@@ -750,7 +750,10 @@ impl LiveView {
                     report.pngs_inspected,
                     report.session_log
                 );
-                if (report.status == "verifier_rejected" || report.verifier_status == "rejected" || report.verifier_status == "unverified")
+                if (report.status == "verifier_rejected"
+                    || report.verifier_status == "rejected"
+                    || report.verifier_status == "unverified"
+                    || report.verifier_status == "skipped_low_headroom")
                     && let Some(reason) = report.verifier_last_reason.as_deref()
                     && !reason.trim().is_empty()
                 {

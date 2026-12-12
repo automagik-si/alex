@@ -32,6 +32,65 @@ pub fn is_workspace_scratch_path(workspace: &Path, resolved: &Path) -> bool {
     resolved == scratch_root || resolved.starts_with(&scratch_root)
 }
 
+/// Atomically write `bytes` to `verified_target` via an exclusively created sibling temp file
+/// (`O_CREAT | O_EXCL`, refusing pre-planted symlinks), then rename into place.
+fn write_atomic_exclusive(verified_target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = verified_target
+        .parent()
+        .context("target path has no parent directory")?;
+    let base_name = verified_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base_name}.alex-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| format!("writing {}", tmp.display()));
+                }
+                drop(file);
+                if let Err(err) = std::fs::rename(&tmp, verified_target) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err)
+                        .with_context(|| format!("renaming into {}", verified_target.display()));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating temp file {}", tmp.display()));
+            }
+        }
+    }
+    Err(anyhow!(
+        "failed to create exclusive temp file beside {}: {}",
+        verified_target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "exhausted retries".into())
+    ))
+}
+
 use crate::codex_exec::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, run_shell_command,
 };
@@ -794,13 +853,7 @@ impl ToolContext {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let (verified_real, is_scratch) = self.verify_real_workspace_target(raw_path, &path)?;
-        let tmp = verified_real.with_file_name(format!(
-            ".{}.tmp-{}",
-            verified_real.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, content.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &verified_real).with_context(|| format!("renaming into {}", verified_real.display()))?;
+        write_atomic_exclusive(&verified_real, content.as_bytes())?;
         self.record_file_digest(&path, content.as_bytes());
         let lines = content.lines().count();
         Ok(ToolOutcome {
@@ -899,14 +952,9 @@ impl ToolContext {
             });
         }
 
-        // Atomic temp-file + rename write so failed hunks or crashes never leave half-edited files.
-        let tmp = verified_real.with_file_name(format!(
-            ".{}.edit-tmp-{}",
-            verified_real.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, working.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &verified_real).with_context(|| format!("renaming into {}", verified_real.display()))?;
+        // Atomic exclusive temp-file + rename write so failed hunks, pre-planted symlinks, or
+        // crashes never follow symlinks or leave half-edited files.
+        write_atomic_exclusive(&verified_real, working.as_bytes())?;
         self.record_file_digest(&path, working.as_bytes());
 
         let reported_kind = if multi { "multi_hunk" } else { last_match_kind };

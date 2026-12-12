@@ -1713,7 +1713,6 @@ impl CodexRpcServer {
                 );
                 turn_items.push(item);
                 known_input_tokens = estimate_messages_tokens(&messages, &tools);
-                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
             }
 
@@ -1938,13 +1937,11 @@ impl CodexRpcServer {
                 last_kv_pressure = Some(kv_p);
             }
             let u = &turn_res.usage;
-            if u.prompt_tokens > 0 {
-                last_kv_hit_pct = if u.cached_tokens_reported {
-                    Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
-                } else {
-                    None
-                };
-            }
+            last_kv_hit_pct = if u.cached_tokens_reported && u.prompt_tokens > 0 {
+                Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            };
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 // Exclude internal `reasoning_tokens` from next-turn prompt size estimates: chat

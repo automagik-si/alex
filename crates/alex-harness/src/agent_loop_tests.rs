@@ -1949,20 +1949,22 @@ fn kv_miss_waterfall_follows_job38_deterministic_priority() {
 
 #[test]
 fn trace_audit_helpers_and_scratch_write_contract() {
-    // 1) Truncated JSON detector catches bare `{` / partial JSON, NEVER false-positives on prose
-    //    or `[P1]` / `[Summary]` / `[1]` / `[PASS]` / Markdown links.
-    assert!(looks_like_truncated_json("{", None));
-    assert!(looks_like_truncated_json("  {\"path\": \"src/main.rs\"", None));
-    assert!(looks_like_truncated_json("[{\"id\": 1", None));
-    assert!(looks_like_truncated_json("[", None));
-    assert!(!looks_like_truncated_json("{\"ok\": true}", None));
-    assert!(!looks_like_truncated_json("[P1] Fix the bounds check", None));
-    assert!(!looks_like_truncated_json("[Summary] Completed all edits.", None));
-    assert!(!looks_like_truncated_json("[1] Verified shaders.", None));
-    assert!(!looks_like_truncated_json("[PASS] All tests green.", None));
-    assert!(!looks_like_truncated_json("[docs](https://example.com) updated.", None));
-    assert!(!looks_like_truncated_json("Completed edits to scene.js and verified.", None));
-    assert!(!looks_like_truncated_json("", None));
+    // 1) Truncated JSON detector catches bare `{` / partial JSON (including `[true,`, `[null`),
+    //    NEVER false-positives on prose or `[P1]` / `[Summary]` / `[1]` / `[PASS]` / Markdown links.
+    assert!(looks_like_truncated_json("{"));
+    assert!(looks_like_truncated_json("  {\"path\": \"src/main.rs\""));
+    assert!(looks_like_truncated_json("[{\"id\": 1"));
+    assert!(looks_like_truncated_json("[true,"));
+    assert!(looks_like_truncated_json("[null"));
+    assert!(looks_like_truncated_json("["));
+    assert!(!looks_like_truncated_json("{\"ok\": true}"));
+    assert!(!looks_like_truncated_json("[P1] Fix the bounds check"));
+    assert!(!looks_like_truncated_json("[Summary] Completed all edits."));
+    assert!(!looks_like_truncated_json("[1] Verified shaders."));
+    assert!(!looks_like_truncated_json("[PASS] All tests green."));
+    assert!(!looks_like_truncated_json("[docs](https://example.com) updated."));
+    assert!(!looks_like_truncated_json("Completed edits to scene.js and verified."));
+    assert!(!looks_like_truncated_json(""));
 
     // 2) Unreported cached_tokens returns None for KV hit %; mixed reported + unreported turns
     //    compute KV hit % strictly over measured prompt tokens (never diluted by unreported turns).
@@ -2085,7 +2087,7 @@ fn trace_audit_helpers_and_scratch_write_contract() {
 
 #[tokio::test]
 async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_handoff_on_truncation() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2126,16 +2128,8 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
             else {
                 break;
             };
-            let mut buf = vec![0u8; 64 * 1024];
-            let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or(0);
-            captured_srv
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let raw_req = read_full_http_request(&mut sock).await;
+            captured_srv.lock().unwrap().push(raw_req);
             let _ = sock.write_all(body.as_bytes()).await;
             let _ = sock.shutdown().await;
         }
@@ -2180,15 +2174,35 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
 
     let reqs = captured_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 4, "expected 4 HTTP calls (parent -> worker -> handoff -> parent)");
+    let handoff_body: Value = serde_json::from_str(
+        reqs[2].split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(""),
+    )
+    .expect("handoff HTTP body must be valid JSON");
     assert!(
-        reqs[2].contains("worker_handoff") && !reqs[2].contains("\"tools\":["),
-        "handoff call must be zero-tool and tagged worker_handoff:\n{}",
+        reqs[2].to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+        "handoff call must carry x-alex-turn-kind: worker_handoff:\n{}",
         reqs[2]
     );
     assert!(
-        reqs[3].contains("Handoff: inspected scene; remaining: adjust sun angle."),
-        "parent must receive structured handoff summary:\n{}",
-        reqs[3]
+        handoff_body.get("tools").is_none(),
+        "handoff JSON body must omit tools: {handoff_body}"
+    );
+    let parent_body: Value = serde_json::from_str(
+        reqs[3].split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(""),
+    )
+    .expect("parent HTTP body must be valid JSON");
+    let tool_msg_content = parent_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tool_msg_content.contains("<worker_handoff")
+            && tool_msg_content.contains("Handoff: inspected scene; remaining: adjust sun angle."),
+        "parent tool message must contain <worker_handoff> and recovered summary:\n{tool_msg_content}"
     );
     assert_eq!(report.status, "completed");
     assert_eq!(report.orchestration.subagents_spawned, 1);
@@ -2203,9 +2217,50 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut expected_total: Option<usize> = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(total) = expected_total
+            && raw.len() >= total
+        {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, sock.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let header_str = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
 #[tokio::test]
 async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2216,7 +2271,7 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         let responses = [
             concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"workflow\\\":\\\"demo\\\",\\\"objective\\\":\\\"fix\\\",\\\"read_only\\\":true}\"}},{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":\\\"not-an-array\\\",\\\"objective\\\":\\\"fix\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"workflow\\\":\\\"demo\\\",\\\"objective\\\":\\\"fix\\\",\\\"read_only\\\":true}\"}},{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":null,\\\"objective\\\":\\\"fix\\\"}\"}}]}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":10,\"prompt_tokens_details\":null}}\n\n",
                 "data: [DONE]\n\n"
             ),
@@ -2232,16 +2287,8 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
             else {
                 break;
             };
-            let mut buf = vec![0u8; 64 * 1024];
-            let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or(0);
-            captured_srv
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let raw_req = read_full_http_request(&mut sock).await;
+            captured_srv.lock().unwrap().push(raw_req);
             let _ = sock.write_all(body.as_bytes()).await;
             let _ = sock.shutdown().await;
         }
