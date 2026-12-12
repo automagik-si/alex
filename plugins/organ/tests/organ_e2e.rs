@@ -407,29 +407,26 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     //    initial attach + rollback both fail, AND detaching that TeardownPending organ MUST still
     //    execute `rollback_expert_slice` even when `rollback_expert_on_detach = false`!
     let verified_again = OrganManager.verify(&organ_dir, &pinned_pol, &full_caps).unwrap();
-    // Verify VerifiedAssetSnapshot Debug prints count/total_bytes ONLY (never raw Vec<u8> bytes!).
+    // Verify exact count-only VerifiedAssetSnapshot Debug rendering (never leaks extra fields/bytes!).
     let snap_dbg = format!("{:?}", verified_again.verified_assets());
-    assert!(
-        snap_dbg.starts_with("VerifiedAssetSnapshot { file_count: 5, total_bytes: ")
-            && snap_dbg.ends_with(" }")
-            && !snap_dbg.contains("files:")
-            && !snap_dbg.contains("[101, 120"),
-        "VerifiedAssetSnapshot Debug must be count-only without raw byte dump: {snap_dbg}"
+    assert_eq!(
+        snap_dbg,
+        "VerifiedAssetSnapshot { file_count: 5, total_bytes: 155 }"
     );
     let broken_init_host = RecordingHost::new(None);
     broken_init_host.set_fail_many(&["register_routes", "rollback_expert_slice"]);
     let init_err = OrganManager
         .attach(verified_again, &broken_init_host)
         .expect_err("failed attach + rollback must return AttachError");
-    assert!(init_err.to_string().contains("LIFO rollback step(s) failed"));
-    // Verify AttachError Debug reports cause + pending_cleanup_steps ONLY (omits asset/verified fields).
-    let dbg_str = format!("{init_err:?}");
-    assert!(
-        dbg_str.contains("pending_cleanup_steps: Some(1)")
-            && !dbg_str.contains("VerifiedAssetSnapshot")
-            && !dbg_str.contains("files:")
-            && !dbg_str.contains("[101, 120"),
-        "AttachError Debug MUST report pending_cleanup_steps only without asset bytes: {dbg_str}"
+    let expected_err_msg = "injected failure at register_routes; additionally 1 LIFO rollback step(s) failed: [\"rollback_expert_slice: injected failure at rollback_expert_slice\"]";
+    assert_eq!(init_err.to_string(), expected_err_msg);
+    // Verify complete AttachError Debug rendering contains ONLY `error` + `pending_cleanup_steps`.
+    assert_eq!(
+        format!("{init_err:?}"),
+        format!(
+            "AttachError {{ error: {:?}, pending_cleanup_steps: Some(1) }}",
+            init_err.error
+        )
     );
     let mut dirty_attached = init_err
         .pending_cleanup
@@ -572,10 +569,19 @@ fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hard
     );
 
     // 6. Signing MUST fail closed if SHA256SUMS lists `alex-organ.toml` (case-insensitive or `/.`!).
-    for (bad_entry, expected_diag) in [
-        ("alex-organ.toml", "must not include `alex-organ.toml`"),
-        ("ALEX-ORGAN.TOML", "must not include `alex-organ.toml`"),
-        ("alex-organ.toml/.", "must not contain `.`"),
+    for (bad_entry, expected_err) in [
+        (
+            "alex-organ.toml",
+            "SHA256SUMS must not include `alex-organ.toml` (signing mutates the manifest file and would self-invalidate)",
+        ),
+        (
+            "ALEX-ORGAN.TOML",
+            "SHA256SUMS must not include `alex-organ.toml` (signing mutates the manifest file and would self-invalidate)",
+        ),
+        (
+            "alex-organ.toml/.",
+            "SHA256SUMS entry `alex-organ.toml/.` must not contain `.`, `..`, or empty path segments",
+        ),
     ] {
         let self_ref_dir = base.join(format!("self-ref-{}", bad_entry.replace(['/', '.'], "_")));
         let _ = build_fixture_organ(&self_ref_dir, false, true);
@@ -590,10 +596,7 @@ fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hard
         fs::write(self_ref_dir.join("SHA256SUMS"), sums).unwrap();
         let err = sign_organ_directory(&self_ref_dir, &sec_path)
             .expect_err(&format!("SHA256SUMS listing `{bad_entry}` MUST fail closed"));
-        assert!(
-            err.to_string().contains(expected_diag),
-            "expected `{expected_diag}` for `{bad_entry}`, got: {err:#}"
-        );
+        assert_eq!(err.to_string(), expected_err);
     }
 }
 
