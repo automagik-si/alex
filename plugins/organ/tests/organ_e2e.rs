@@ -3,9 +3,39 @@
 //! Spatial Coeffects, Transactional LIFO Temporal Inverse with failed-cleanup retention).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let base_root = std::env::temp_dir();
+        loop {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base_root.join(format!("{prefix}-{}-{seq}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("creating exclusive temp dir {}: {err}", dir.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 use alex_organ::{
     CoeffectSnapshot, DataTier, ExpertSliceSpec, ORGAN_MANIFEST_SCHEMA_V1, OrganHost,
@@ -207,8 +237,8 @@ impl OrganHost for RecordingHost {
 
 #[test]
 fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert_false() {
-    let base = std::env::temp_dir().join(format!("alex-organ-e2e-lifo-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let tmp = TempDirGuard::new("alex-organ-e2e-lifo");
+    let base = tmp.path();
     let organ_dir = base.join("organ");
     let pub_path = base.join("pub.json");
     let sec_path = base.join("sec.key");
@@ -322,7 +352,7 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
         },
         "failed reactivation rollback MUST retain pending step in TeardownPending"
     );
-    assert_eq!(attached.teardown().steps.len(), 1);
+    assert_eq!(attached.pending_teardown_steps().len(), 1);
     // While `unregister_workflows` still fails, a subsequent coeffect event MUST refuse to
     // re-register resources!
     host.set_fail_on(Some("unregister_workflows"));
@@ -383,6 +413,12 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
         .attach(verified_again, &broken_init_host)
         .expect_err("failed attach + rollback must return AttachError");
     assert!(init_err.to_string().contains("LIFO rollback step(s) failed"));
+    // Verify Debug output of AttachError omits raw verified asset contents.
+    let dbg_str = format!("{init_err:?}");
+    assert!(
+        !dbg_str.contains("export default function run"),
+        "AttachError Debug MUST NOT leak verified asset payload bytes"
+    );
     let mut dirty_attached = init_err
         .pending_cleanup
         .expect("dirty handle MUST be preserved in AttachError::pending_cleanup");
@@ -424,8 +460,8 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
 
 #[test]
 fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hardlinks() {
-    let base = std::env::temp_dir().join(format!("alex-organ-e2e-sec-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let tmp = TempDirGuard::new("alex-organ-e2e-sec");
+    let base = tmp.path();
     let organ_dir = base.join("organ");
     let pub_path = base.join("pub.json");
     let sec_path = base.join("sec.key");
@@ -525,26 +561,26 @@ fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hard
         "failed public write MUST roll back newly created secret key"
     );
 
-    // 6. Signing MUST fail closed if SHA256SUMS lists `alex-organ.toml` itself (would self-invalidate).
-    let self_ref_dir = base.join("self-ref-organ");
-    let _ = build_fixture_organ(&self_ref_dir, false, true);
-    let manifest_bytes = fs::read(self_ref_dir.join("alex-organ.toml")).unwrap();
-    let mut sums = fs::read_to_string(self_ref_dir.join("SHA256SUMS")).unwrap();
-    sums.push_str(&format!("{}  alex-organ.toml\n", sha256_hex(&manifest_bytes)));
-    fs::write(self_ref_dir.join("SHA256SUMS"), sums).unwrap();
-    assert!(
-        sign_organ_directory(&self_ref_dir, &sec_path).is_err(),
-        "SHA256SUMS listing alex-organ.toml MUST fail closed during sign"
-    );
-
-    let _ = fs::remove_dir_all(&base);
+    // 6. Signing MUST fail closed if SHA256SUMS lists `alex-organ.toml` (case-insensitive or `/.`!).
+    for bad_entry in ["alex-organ.toml", "ALEX-ORGAN.TOML", "alex-organ.toml/."] {
+        let self_ref_dir = base.join(format!("self-ref-{}", bad_entry.replace(['/', '.'], "_")));
+        let _ = build_fixture_organ(&self_ref_dir, false, true);
+        let manifest_bytes = fs::read(self_ref_dir.join("alex-organ.toml")).unwrap();
+        let mut sums = fs::read_to_string(self_ref_dir.join("SHA256SUMS")).unwrap();
+        sums.push_str(&format!("{}  {bad_entry}\n", sha256_hex(&manifest_bytes)));
+        fs::write(self_ref_dir.join("SHA256SUMS"), sums).unwrap();
+        assert!(
+            sign_organ_directory(&self_ref_dir, &sec_path).is_err(),
+            "SHA256SUMS listing `{bad_entry}` MUST fail closed during sign"
+        );
+    }
 }
 
 #[test]
 fn cli_keygen_sign_verify_attach_status_and_detach_e2e() {
     let bin = env!("CARGO_BIN_EXE_alex-organ");
-    let base = std::env::temp_dir().join(format!("alex-organ-cli-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
+    let tmp = TempDirGuard::new("alex-organ-cli-e2e");
+    let base = tmp.path();
     let organ_dir = base.join("organ");
     let pub_path = base.join("pub.json");
     let sec_path = base.join("sec.key");

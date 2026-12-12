@@ -291,9 +291,22 @@ pub struct PublisherPublicKeyFile {
 /// Immutable, cryptographically verified asset bytes captured through anchored directory FDs
 /// during `verify_organ_directory` so `OrganHost` consumes verified content without reopening
 /// mutable filesystem paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Custom `Debug` omits raw file contents so debug-logging errors or handles never discloses
+/// prompt/workflow/tool payload bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedAssetSnapshot {
     files: BTreeMap<String, Vec<u8>>,
+}
+
+impl std::fmt::Debug for VerifiedAssetSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let total_bytes: usize = self.files.values().map(Vec::len).sum();
+        f.debug_struct("VerifiedAssetSnapshot")
+            .field("file_count", &self.files.len())
+            .field("total_bytes", &total_bytes)
+            .finish()
+    }
 }
 
 impl VerifiedAssetSnapshot {
@@ -570,7 +583,14 @@ pub fn generate_ed25519_keypair_files(
     // Create secret key strictly exclusively (`O_CREAT | O_EXCL`, 0600) — never clobbers existing!
     write_new_file_exclusive(out_sec, sec_hex.as_bytes(), true)?;
     if let Err(err) = write_new_file_exclusive(out_pub, &pub_json, false) {
-        let _ = fs::remove_file(out_sec);
+        if let Err(rm_err) = fs::remove_file(out_sec)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.context(format!(
+                "additionally failed to remove newly created secret key {} during rollback: {rm_err}",
+                out_sec.display()
+            )));
+        }
         return Err(err);
     }
     Ok(pub_file)
@@ -610,9 +630,10 @@ fn write_new_file_exclusive(path: &Path, data: &[u8], private_0600: bool) -> Res
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
+    let mode: u32 = if private_0600 { 0o600 } else { 0o644 };
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mode = if private_0600 { 0o600 } else { 0o644 };
         opts.mode(mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
@@ -622,6 +643,17 @@ fn write_new_file_exclusive(path: &Path, data: &[u8], private_0600: bool) -> Res
             path.display()
         )
     })?;
+    // Explicitly enforce final mode on the opened FD (immune to restrictive process umasks).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err)
+                .with_context(|| format!("setting permissions {:04o} on {}", mode, path.display()));
+        }
+    }
     if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -705,7 +737,10 @@ pub fn sign_organ_directory(organ_dir: &Path, sign_key_path: &Path) -> Result<Or
 
     // Verify all declared assets + SHA256SUMS coverage BEFORE signing!
     let snapshot = collect_and_verify_assets(&root, &manifest, Some((&sums_bytes, &sums_digest)))?;
-    if snapshot.get("alex-organ.toml").is_some() {
+    if snapshot
+        .paths()
+        .any(|p| p.eq_ignore_ascii_case("alex-organ.toml"))
+    {
         bail!(
             "SHA256SUMS must not include `alex-organ.toml` (signing mutates the manifest file and would self-invalidate)"
         );
@@ -1670,12 +1705,20 @@ fn validate_relative_path_str(field: &str, raw: &str) -> Result<()> {
         || raw != raw.trim()
         || raw.contains('\0')
         || raw.contains('\\')
+        || raw.starts_with('/')
         || raw.ends_with('/')
         || raw.contains("//")
     {
         bail!(
-            "{field} `{raw}` must be a canonical relative POSIX path without trailing/duplicate slashes or whitespace"
+            "{field} `{raw}` must be a canonical relative POSIX path without leading/trailing/duplicate slashes or whitespace"
         );
+    }
+    // Reject raw `.` / `..` / empty segments BEFORE `Path::components()`, because Rust's
+    // `Path::components()` normalizes away trailing `/.` segments!
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            bail!("{field} `{raw}` must not contain `.`, `..`, or empty path segments");
+        }
     }
     let p = Path::new(raw);
     if p.is_absolute() {

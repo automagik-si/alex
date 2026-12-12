@@ -188,12 +188,12 @@ impl TeardownHandle {
     /// Unwind EVERY registered step in strict LIFO order (used on failed attach and coeffect
     /// suspension — ALWAYS rolls back mounted expert slices). Failed steps are retained on
     /// `self.steps` in their original LIFO order for retry!
-    pub fn unwind_all(&mut self, host: &dyn OrganHost) -> TeardownReceipt {
+    pub(crate) fn unwind_all(&mut self, host: &dyn OrganHost) -> TeardownReceipt {
         self.unwind_internal(host, false)
     }
 
     /// Unwind for explicit `detach()`, honoring `rollback_expert_on_detach`.
-    pub fn unwind_for_detach(
+    pub(crate) fn unwind_for_detach(
         &mut self,
         host: &dyn OrganHost,
         rollback_expert_on_detach: bool,
@@ -330,8 +330,10 @@ impl AttachedOrgan {
         &self.state
     }
 
-    pub fn teardown(&self) -> &TeardownHandle {
-        &self.teardown
+    /// Read-only view of pending LIFO teardown steps (executable teardown authority stays
+    /// strictly single-owner inside [`AttachedOrgan`]).
+    pub fn pending_teardown_steps(&self) -> &[TeardownStep] {
+        &self.teardown.steps
     }
 }
 
@@ -341,10 +343,26 @@ impl AttachedOrgan {
 /// is `None`. If any inverse step failed during rollback, `pending_cleanup` contains the live
 /// single-owner [`AttachedOrgan`] in [`OrganState::TeardownPending`] so callers can retry cleanup
 /// cleanly without losing teardown authority.
-#[derive(Debug)]
+///
+/// Custom `Debug` omits verified asset contents so logging errors never discloses payload bytes.
 pub struct AttachError {
     pub error: anyhow::Error,
     pub pending_cleanup: Option<AttachedOrgan>,
+}
+
+impl std::fmt::Debug for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachError")
+            .field("error", &self.error)
+            .field(
+                "pending_cleanup_steps",
+                &self
+                    .pending_cleanup
+                    .as_ref()
+                    .map(|a| a.pending_teardown_steps().len()),
+            )
+            .finish()
+    }
 }
 
 impl std::fmt::Display for AttachError {
