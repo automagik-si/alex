@@ -270,62 +270,51 @@ pub struct TeardownReceipt {
 /// Host runtime side-effect hooks implemented by live runtimes (`alex-serve`, `StimulusBusHost`,
 /// or test harnesses). Receives immutable [`VerifiedAssetSnapshot`] so implementations never
 /// need to reopen mutable filesystem paths after verification.
+///
+/// **Contract:**
+/// - Every hook is required (no silent `Ok(())` no-op defaults) so a host cannot omit subscription
+///   binding or expert mounting while reporting `OrganState::Active`.
+/// - Every forward hook (`mount_*`, `register_*`, `bind_*`) MUST be atomic on error: if it returns
+///   `Err`, it must leave host state unchanged (undoing any partial internal work before returning).
 pub trait OrganHost: Send + Sync {
     fn mount_expert_slice(
         &self,
-        _organ_id: &str,
-        _spec: &ExpertSliceSpec,
-        _assets: &VerifiedAssetSnapshot,
-    ) -> Result<()> {
-        Ok(())
-    }
+        organ_id: &str,
+        spec: &ExpertSliceSpec,
+        assets: &VerifiedAssetSnapshot,
+    ) -> Result<()>;
     fn rollback_expert_slice(
         &self,
-        _organ_id: &str,
-        _adapter: &str,
-        _release_dir: &Path,
-    ) -> Result<()> {
-        Ok(())
-    }
+        organ_id: &str,
+        adapter: &str,
+        release_dir: &Path,
+    ) -> Result<()>;
     fn register_workflows(
         &self,
-        _organ_id: &str,
-        _workflows_dir: &Path,
-        _assets: &VerifiedAssetSnapshot,
-    ) -> Result<()> {
-        Ok(())
-    }
-    fn unregister_workflows(&self, _organ_id: &str, _workflows_dir: &Path) -> Result<()> {
-        Ok(())
-    }
+        organ_id: &str,
+        workflows_dir: &Path,
+        assets: &VerifiedAssetSnapshot,
+    ) -> Result<()>;
+    fn unregister_workflows(&self, organ_id: &str, workflows_dir: &Path) -> Result<()>;
     fn register_prompts_and_tools(
         &self,
-        _organ_id: &str,
-        _prompts_dir: Option<&Path>,
-        _tools_manifest: Option<&Path>,
-        _assets: &VerifiedAssetSnapshot,
-    ) -> Result<()> {
-        Ok(())
-    }
-    fn unregister_prompts_and_tools(&self, _organ_id: &str) -> Result<()> {
-        Ok(())
-    }
-    fn register_routes(&self, _organ_id: &str, _subscribes: &[OrganSubscription]) -> Result<()> {
-        Ok(())
-    }
-    fn unregister_routes(&self, _organ_id: &str) -> Result<()> {
-        Ok(())
-    }
-    fn bind_subscriptions(&self, _organ_id: &str, _subscribes: &[OrganSubscription]) -> Result<()> {
-        Ok(())
-    }
-    fn unbind_subscriptions(&self, _organ_id: &str, _subscription_ids: &[String]) -> Result<()> {
-        Ok(())
-    }
+        organ_id: &str,
+        prompts_dir: Option<&Path>,
+        tools_manifest: Option<&Path>,
+        assets: &VerifiedAssetSnapshot,
+    ) -> Result<()>;
+    fn unregister_prompts_and_tools(&self, organ_id: &str) -> Result<()>;
+    fn register_routes(&self, organ_id: &str, subscribes: &[OrganSubscription]) -> Result<()>;
+    fn unregister_routes(&self, organ_id: &str) -> Result<()>;
+    fn bind_subscriptions(&self, organ_id: &str, subscribes: &[OrganSubscription]) -> Result<()>;
+    fn unbind_subscriptions(&self, organ_id: &str, subscription_ids: &[String]) -> Result<()>;
 }
 
-/// Live attached organ paired with its transactional LIFO [`TeardownHandle`].
-#[derive(Debug, Clone)]
+/// Live single-owner attached organ paired with its transactional LIFO [`TeardownHandle`].
+///
+/// Intentionally NOT `Clone` so every live attachment has strictly one teardown owner (preventing
+/// duplicate unwind or post-detach reactivation through a stale handle copy).
+#[derive(Debug)]
 pub struct AttachedOrgan {
     verified: VerifiedOrgan,
     state: OrganState,
@@ -346,6 +335,30 @@ impl AttachedOrgan {
     }
 }
 
+/// Non-lossy error returned by [`OrganLifecycle::attach`].
+///
+/// If activation fails AND its LIFO rollback cleanly unwound all prior stages, `pending_cleanup`
+/// is `None`. If any inverse step failed during rollback, `pending_cleanup` contains the live
+/// single-owner [`AttachedOrgan`] in [`OrganState::TeardownPending`] so callers can retry cleanup
+/// cleanly without losing teardown authority.
+#[derive(Debug)]
+pub struct AttachError {
+    pub error: anyhow::Error,
+    pub pending_cleanup: Option<AttachedOrgan>,
+}
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for AttachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
 /// Core Cordis Organ Lifecycle contract (RFC 0006 Primitive A).
 pub trait OrganLifecycle {
     fn verify(
@@ -355,16 +368,14 @@ pub trait OrganLifecycle {
         coeffects: &CoeffectSnapshot,
     ) -> Result<VerifiedOrgan>;
 
-    fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan>;
-
-    /// Transactional attach that preserves any dirty [`TeardownHandle`] inside a returned
-    /// `Some(AttachedOrgan)` in [`OrganState::TeardownPending`] if both registration AND its
-    /// LIFO rollback fail, so callers never lose pending cleanup handles.
-    fn attach_recoverable(
+    /// Transactionally attach a verified organ. On failure, returns [`AttachError`] preserving
+    /// `pending_cleanup: Some(AttachedOrgan)` in [`OrganState::TeardownPending`] whenever any LIFO
+    /// rollback inverse failed.
+    fn attach(
         &self,
         verified: VerifiedOrgan,
         host: &dyn OrganHost,
-    ) -> std::result::Result<AttachedOrgan, (anyhow::Error, Option<AttachedOrgan>)>;
+    ) -> std::result::Result<AttachedOrgan, AttachError>;
 
     fn on_coeffect_change(
         &self,
@@ -401,15 +412,11 @@ impl OrganLifecycle for OrganManager {
         })
     }
 
-    fn attach(&self, verified: VerifiedOrgan, host: &dyn OrganHost) -> Result<AttachedOrgan> {
-        self.attach_recoverable(verified, host).map_err(|(err, _)| err)
-    }
-
-    fn attach_recoverable(
+    fn attach(
         &self,
         verified: VerifiedOrgan,
         host: &dyn OrganHost,
-    ) -> std::result::Result<AttachedOrgan, (anyhow::Error, Option<AttachedOrgan>)> {
+    ) -> std::result::Result<AttachedOrgan, AttachError> {
         let organ_id = verified.manifest.organ.id.clone();
         if !verified.missing_capabilities.is_empty() {
             let missing = verified.missing_capabilities.clone();
@@ -427,23 +434,24 @@ impl OrganLifecycle for OrganManager {
                 state: OrganState::Active,
                 teardown,
             }),
-            Err((err, dirty)) => {
-                if dirty.is_empty() {
-                    Err((err, None))
+            Err((error, dirty)) => {
+                let pending_cleanup = if dirty.is_empty() {
+                    None
                 } else {
                     let pending_steps = dirty.steps.len();
-                    Err((
-                        err,
-                        Some(AttachedOrgan {
-                            verified,
-                            state: OrganState::TeardownPending {
-                                missing_capabilities: Vec::new(),
-                                pending_steps,
-                            },
-                            teardown: dirty,
-                        }),
-                    ))
-                }
+                    Some(AttachedOrgan {
+                        verified,
+                        state: OrganState::TeardownPending {
+                            missing_capabilities: Vec::new(),
+                            pending_steps,
+                        },
+                        teardown: dirty,
+                    })
+                };
+                Err(AttachError {
+                    error,
+                    pending_cleanup,
+                })
             }
         }
     }
@@ -577,6 +585,9 @@ impl OrganLifecycle for OrganManager {
                             };
                         } else {
                             attached.teardown = dirty;
+                            attached.state = OrganState::Dormant {
+                                missing_capabilities: Vec::new(),
+                            };
                         }
                         Err(err)
                     }

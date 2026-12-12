@@ -40,7 +40,7 @@ algorithm = "ed25519"
 publisher_pks_hash = "sha256:..."
 publisher_pubkey_hex = "..."          # 64-hex Ed25519 public key (matches pinned host pubkey when configured)
 manifest_sha256 = "sha256:..."        # SHA-256 of canonical manifest JSON excluding [signature]
-sig_hex = "..."                       # 128-hex Ed25519 signature over domain || "\0" || manifest_sha256
+sig_hex = "..."                       # 128-hex Ed25519 signature over domain || "\0" || raw_32_byte_manifest_sha256
 
 [requires]
 capabilities = [
@@ -74,8 +74,8 @@ id = "inbound-messages"
 topics = ["omni.message.*", "sip.inbound", "cron.followup"]
 priority = 800                        # 0..=1000
 route_mode = "wake_fractal_router"    # "ignore" | "listen_passively" | "run_workflow" | "wake_fractal_router" | "invoke_organ"
-workflow_id = ""                      # Required when route_mode == "run_workflow"
-handler_id = ""                       # Required when route_mode == "invoke_organ"
+# workflow_id = "my_workflow"         # Required ONLY when route_mode == "run_workflow"
+# handler_id = "my_handler"           # Required ONLY when route_mode == "invoke_organ"
 default_effort = "low"                # "off" | "low" | "high" | "xhigh"
 declared_workflows = ["lookup_quote"] # <= 64, feeds POST /v1/fractal/turn directly
 debounce_ms = 800
@@ -89,15 +89,15 @@ rollback_expert_on_detach = true
 ### 2.2 Lifecycle Trait (`plugins/organ`)
 
 - `verify(root, policy, coeffects) -> Result<VerifiedOrgan>`: validates schema, fail-closed Ed25519 signature (against pinned host pubkeys when configured), relative path containment (rejecting `..`, symlinks via `O_NOFOLLOW | O_NONBLOCK`, and hardlinks `nlink > 1`), `SHA256SUMS` asset digests, and coeffect satisfaction.
-- `attach(verified, host) -> Result<AttachedOrgan>`: transactionally executes `mount_expert_slice -> register_workflows -> register_prompts_and_tools -> register_routes -> bind_subscriptions`, pushing each inverse onto `TeardownHandle`. Failure at step `k` immediately unwinds `k-1..0` in LIFO order.
-- `on_coeffect_change(attached, snapshot, host) -> Result<OrganState>`: reactively unwinds `Active -> Dormant(missing)` when a required capability vanishes, and re-attaches `Dormant -> Active` when all required capabilities return.
-- `detach(attached, host) -> Result<TeardownReceipt>`: runs `TeardownHandle::unwind()` strictly in LIFO order and removes the organ from the `0600` (`O_NOFOLLOW | O_NONBLOCK`) persistent registry.
+- `attach(verified, host) -> Result<AttachedOrgan, AttachError>`: transactionally executes `mount_expert_slice -> register_workflows -> register_prompts_and_tools -> register_routes -> bind_subscriptions`, pushing each inverse onto `TeardownHandle`. Failure at step `k` immediately unwinds `k-1..0` in LIFO order, returning any failed cleanup handle in `AttachError::pending_cleanup`.
+- `on_coeffect_change(attached, snapshot, host) -> Result<(OrganState, Option<TeardownReceipt>)>`: reactively unwinds `Active -> Dormant(missing)` when a required capability vanishes, and re-attaches `Dormant -> Active` when all required capabilities return.
+- `detach(attached, host) -> TeardownReceipt`: runs `TeardownHandle` unwind strictly in LIFO order on the live `AttachedOrgan` (moving it to `Detached` or `DetachingPending`). Offline CLI `alex-organ detach` separately removes the entry from the `flock`-locked `0600` (`O_NOFOLLOW | O_NONBLOCK`) persistent registry.
 
 ---
 
 ## 3. Primitive B — Real-Time Stimulus Bus & Ultra-Light Stimulus Router (`alex.stimulus.envelope.v1`)
 
-Implemented in `PR-C2`:
+> **Follow-up (`PR-C2`):** Not shipped in `PR-C1`; `PR-C1` ships Primitive A and the `OrganHost` subscription registration hooks consumed by `PR-C2`.
 
 - **`EventEnvelope` (`alex.stimulus.envelope.v1`):** `{ schema, event_id, source, topic, subject_id, thread_id?, payload_ref, payload_sha256, priority (0..=1000), ttl_ms, emitted_at_ms, data_tier }` — keeps raw PII off the bus via `payload_ref` + `payload_sha256`.
 - **`StimulusRouter` (CPU-only / Tier 0–2 gate, 0 GPU on ignore/listen/workflow):** checks TTL expiry, `data_tier` locality, per-subject debounce, topic glob + priority -> closed `StimulusDecision` (`ignore` | `listen_passively` | `run_workflow` | `wake_fractal_router(effort, declared_workflows)` | `invoke_organ`).

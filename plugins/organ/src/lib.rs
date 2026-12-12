@@ -4,8 +4,9 @@
 //! editing `OFFICIAL_PLUGINS` or forking the harness (`0 B` Core bloat):
 //! - Signed `alex-organ.toml` manifest verification (Ed25519 via `aws-lc-rs`, pinned publisher keys,
 //!   bound `SHA256SUMS` asset inventory digest covering all provided files)
-//! - Directory-FD anchored (`openat` + `O_NOFOLLOW | O_NONBLOCK`) path containment with zero
-//!   intermediate-component symlink TOCTOU and `nlink <= 1` hardlink rejection
+//! - Directory-FD anchored (`openat` + `O_NOFOLLOW | O_NONBLOCK`) path containment on Unix with
+//!   zero intermediate-component symlink TOCTOU and `nlink <= 1` hardlink rejection (canonicalized
+//!   root containment fallback on non-Unix targets)
 //! - Spatial Coeffects (`[requires]`): reactive `Active <-> Dormant(missing)` transitions gated on
 //!   clean teardown
 //! - Temporal Inverse (`[teardown]`): transactional LIFO `TeardownHandle` retaining failed inverses
@@ -17,8 +18,8 @@ pub mod manifest;
 pub mod registry;
 
 pub use lifecycle::{
-    AttachedOrgan, CoeffectSnapshot, OrganHost, OrganLifecycle, OrganManager, OrganState,
-    TeardownHandle, TeardownReceipt, TeardownStep, VerifiedOrgan,
+    AttachError, AttachedOrgan, CoeffectSnapshot, OrganHost, OrganLifecycle, OrganManager,
+    OrganState, TeardownHandle, TeardownReceipt, TeardownStep, VerifiedOrgan,
 };
 pub use manifest::{
     DataTier, ExpertSliceSpec, MAX_DECLARED_WORKFLOWS, MAX_DRAIN_TIMEOUT_MS, MAX_SUBSCRIPTIONS,

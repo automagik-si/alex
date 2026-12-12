@@ -535,10 +535,21 @@ pub fn canonical_manifest_sha256(manifest: &OrganManifest) -> Result<([u8; 32], 
 
 /// Generate a fresh Ed25519 publisher keypair (`aws-lc-rs`) writing the public key descriptor JSON
 /// and `0600` private PKCS#8 DER hex key file (never logs key bytes).
+///
+/// Refuses same-file destinations and refuses overwriting existing key files (`O_CREAT | O_EXCL`),
+/// cleaning up the secret key if creating the public descriptor fails so no existing key is ever
+/// clobbered or left mismatched.
 pub fn generate_ed25519_keypair_files(
     out_pub: &Path,
     out_sec: &Path,
 ) -> Result<PublisherPublicKeyFile> {
+    if paths_refer_to_same_destination(out_pub, out_sec)? {
+        bail!(
+            "refusing keygen with identical public and secret output paths ({} == {})",
+            out_pub.display(),
+            out_sec.display()
+        );
+    }
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
         .map_err(|_| anyhow!("generating Ed25519 keypair via aws-lc-rs"))?;
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
@@ -547,7 +558,6 @@ pub fn generate_ed25519_keypair_files(
     let pub_hex = hex_encode(pub_bytes);
     let pks_hash = format!("sha256:{}", hex_encode(&Sha256::digest(pub_bytes)));
 
-    write_private_atomic(out_sec, hex_encode(pkcs8.as_ref()).as_bytes())?;
     let pub_file = PublisherPublicKeyFile {
         schema: ORGAN_MANIFEST_SCHEMA_V1.into(),
         algorithm: "ed25519".into(),
@@ -555,8 +565,69 @@ pub fn generate_ed25519_keypair_files(
         publisher_pks_hash: pks_hash,
     };
     let pub_json = serde_json::to_vec_pretty(&pub_file)?;
-    write_regular_atomic(out_pub, &pub_json, false)?;
+    let sec_hex = hex_encode(pkcs8.as_ref());
+
+    // Create secret key strictly exclusively (`O_CREAT | O_EXCL`, 0600) — never clobbers existing!
+    write_new_file_exclusive(out_sec, sec_hex.as_bytes(), true)?;
+    if let Err(err) = write_new_file_exclusive(out_pub, &pub_json, false) {
+        let _ = fs::remove_file(out_sec);
+        return Err(err);
+    }
     Ok(pub_file)
+}
+
+fn paths_refer_to_same_destination(a: &Path, b: &Path) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let Some(a_name) = a.file_name() else {
+        bail!("output path `{}` must name a file", a.display());
+    };
+    let Some(b_name) = b.file_name() else {
+        bail!("output path `{}` must name a file", b.display());
+    };
+    let a_parent = match a.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let b_parent = match b.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a_parent), fs::canonicalize(b_parent)) {
+        return Ok(ca == cb && a_name == b_name);
+    }
+    Ok(false)
+}
+
+fn write_new_file_exclusive(path: &Path, data: &[u8], private_0600: bool) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory {}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mode = if private_0600 { 0o600 } else { 0o644 };
+        opts.mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).with_context(|| {
+        format!(
+            "creating new key file {} (refusing to overwrite existing file)",
+            path.display()
+        )
+    })?;
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 pub fn load_public_key_file(path: &Path) -> Result<PublisherPublicKeyFile> {
@@ -633,7 +704,12 @@ pub fn sign_organ_directory(organ_dir: &Path, sign_key_path: &Path) -> Result<Or
     manifest.provides.assets_sha256_digest = Some(sums_digest.clone());
 
     // Verify all declared assets + SHA256SUMS coverage BEFORE signing!
-    let _ = collect_and_verify_assets(&root, &manifest, Some((&sums_bytes, &sums_digest)))?;
+    let snapshot = collect_and_verify_assets(&root, &manifest, Some((&sums_bytes, &sums_digest)))?;
+    if snapshot.get("alex-organ.toml").is_some() {
+        bail!(
+            "SHA256SUMS must not include `alex-organ.toml` (signing mutates the manifest file and would self-invalidate)"
+        );
+    }
 
     let signed = sign_organ_manifest(&manifest, sign_key_path)?;
     let out_toml = toml::to_string_pretty(&signed)?;
@@ -1590,8 +1666,16 @@ fn validate_capability_list(field: &str, caps: &[String]) -> Result<()> {
 }
 
 fn validate_relative_path_str(field: &str, raw: &str) -> Result<()> {
-    if raw.is_empty() || raw != raw.trim() || raw.contains('\0') {
-        bail!("{field} must be a non-empty relative path without surrounding whitespace");
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || raw.ends_with('/')
+        || raw.contains("//")
+    {
+        bail!(
+            "{field} `{raw}` must be a canonical relative POSIX path without trailing/duplicate slashes or whitespace"
+        );
     }
     let p = Path::new(raw);
     if p.is_absolute() {

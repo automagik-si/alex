@@ -84,13 +84,16 @@ impl OrganRegistry {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            if let Ok(meta) = fs::symlink_metadata(path)
-                && meta.file_type().is_symlink()
-            {
-                bail!("refusing dangling symlink organ registry {}", path.display());
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting organ registry {}", path.display()));
             }
-            return Ok(Self::default());
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!("refusing symlink organ registry {}", path.display());
+            }
+            Ok(_) => {}
         }
         let bytes = read_regular_file_capped(path, MAX_MANIFEST_BYTES)?;
         let parsed: Self = serde_json::from_slice(&bytes)

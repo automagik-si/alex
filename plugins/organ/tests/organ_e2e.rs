@@ -245,9 +245,12 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     assert!(verified.missing_capabilities().is_empty());
 
     // 1. Transactional mid-attach failure at `register_routes` MUST unwind expert slice EVEN WHEN
-    //    `rollback_expert_on_detach = false`!
+    //    `rollback_expert_on_detach = false`, returning AttachError { pending_cleanup: None }!
     let failing_host = RecordingHost::new(Some("register_routes"));
-    assert!(OrganManager.attach(verified.clone(), &failing_host).is_err());
+    let clean_fail = OrganManager
+        .attach(verified.clone(), &failing_host)
+        .expect_err("mid-attach failure must return AttachError");
+    assert!(clean_fail.pending_cleanup.is_none());
     assert_eq!(
         failing_host.log(),
         vec![
@@ -370,17 +373,19 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     assert_eq!(final_state, OrganState::Detached);
     assert_eq!(attached.state(), &OrganState::Detached);
 
-    // 5. attach_recoverable preserves dirty TeardownHandle if initial attach + rollback both fail,
-    //    AND detaching that TeardownPending organ MUST still execute `rollback_expert_slice` even
-    //    when `rollback_expert_on_detach = false` (preserving failed-activation rollback obligation!).
+    // 5. OrganLifecycle::attach preserves dirty TeardownHandle in AttachError::pending_cleanup if
+    //    initial attach + rollback both fail, AND detaching that TeardownPending organ MUST still
+    //    execute `rollback_expert_slice` even when `rollback_expert_on_detach = false`!
     let verified_again = OrganManager.verify(&organ_dir, &pinned_pol, &full_caps).unwrap();
     let broken_init_host = RecordingHost::new(None);
     broken_init_host.set_fail_many(&["register_routes", "rollback_expert_slice"]);
-    let (init_err, dirty_attached) = OrganManager
-        .attach_recoverable(verified_again, &broken_init_host)
-        .expect_err("failed attach + rollback must return Err");
+    let init_err = OrganManager
+        .attach(verified_again, &broken_init_host)
+        .expect_err("failed attach + rollback must return AttachError");
     assert!(init_err.to_string().contains("LIFO rollback step(s) failed"));
-    let mut dirty_attached = dirty_attached.expect("dirty handle MUST be preserved");
+    let mut dirty_attached = init_err
+        .pending_cleanup
+        .expect("dirty handle MUST be preserved in AttachError::pending_cleanup");
     assert_eq!(
         dirty_attached.state(),
         &OrganState::TeardownPending {
@@ -489,6 +494,48 @@ fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hard
             "symlink inside organ root MUST fail closed"
         );
     }
+
+    // 5. Keygen safety regressions:
+    //    (a) identical --out-pub and --out-sec MUST fail closed without clobbering;
+    //    (b) re-running keygen onto existing files MUST fail closed leaving existing secret intact;
+    //    (c) failing on public output (e.g. parent is a file) MUST clean up newly created secret!
+    let same_path = base.join("same.key");
+    assert!(
+        generate_ed25519_keypair_files(&same_path, &same_path).is_err(),
+        "identical pub/sec paths MUST fail closed"
+    );
+    assert!(!same_path.exists());
+
+    let orig_sec = fs::read(&sec_path).unwrap();
+    assert!(
+        generate_ed25519_keypair_files(&base.join("new_pub.json"), &sec_path).is_err(),
+        "existing secret key MUST NOT be overwritten"
+    );
+    assert_eq!(fs::read(&sec_path).unwrap(), orig_sec);
+
+    let blocker_file = base.join("not-a-dir");
+    fs::write(&blocker_file, b"x").unwrap();
+    let partial_sec = base.join("partial.sec");
+    assert!(
+        generate_ed25519_keypair_files(&blocker_file.join("pub.json"), &partial_sec).is_err(),
+        "unwritable public parent MUST fail closed"
+    );
+    assert!(
+        !partial_sec.exists(),
+        "failed public write MUST roll back newly created secret key"
+    );
+
+    // 6. Signing MUST fail closed if SHA256SUMS lists `alex-organ.toml` itself (would self-invalidate).
+    let self_ref_dir = base.join("self-ref-organ");
+    let _ = build_fixture_organ(&self_ref_dir, false, true);
+    let manifest_bytes = fs::read(self_ref_dir.join("alex-organ.toml")).unwrap();
+    let mut sums = fs::read_to_string(self_ref_dir.join("SHA256SUMS")).unwrap();
+    sums.push_str(&format!("{}  alex-organ.toml\n", sha256_hex(&manifest_bytes)));
+    fs::write(self_ref_dir.join("SHA256SUMS"), sums).unwrap();
+    assert!(
+        sign_organ_directory(&self_ref_dir, &sec_path).is_err(),
+        "SHA256SUMS listing alex-organ.toml MUST fail closed during sign"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
