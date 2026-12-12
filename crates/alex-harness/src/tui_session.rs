@@ -129,7 +129,7 @@ pub async fn run_tui_backend(
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,
         progress: Arc<Mutex<TurnProgress>>,
-        steering_queue: Arc<Mutex<VecDeque<String>>>,
+        steering_queue: Arc<Mutex<VecDeque<(String, String)>>>,
     }
     struct InFlightCompaction {
         compaction_id: u64,
@@ -255,18 +255,18 @@ pub async fn run_tui_backend(
                         }
                         Some(TuiCommand::Steer { text, file_mentions }) => {
                             let steer_prompt = assemble_prompt_with_mentions(&opts.workspace, &text, &file_mentions);
-                            let accepted = {
+                            let rejected = {
                                 let mut g = flight.steering_queue.lock().unwrap_or_else(|e| e.into_inner());
                                 if g.len() < 4 {
-                                    g.push_back(steer_prompt);
-                                    true
+                                    g.push_back((text, steer_prompt));
+                                    None
                                 } else {
-                                    false
+                                    Some(text)
                                 }
                             };
-                            if !accepted {
+                            if let Some(unsent) = rejected {
                                 let _ = ev_tx.send(TuiEvent::SteeringRejected {
-                                    text,
+                                    text: unsent,
                                     reason: "steering queue full (4 max)".into(),
                                 });
                             }
@@ -304,6 +304,10 @@ pub async fn run_tui_backend(
                     }
                 }
                 joined = &mut flight.handle => {
+                    let undrained: Vec<String> = {
+                        let mut g = flight.steering_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        g.drain(..).map(|(raw, _)| raw).collect()
+                    };
                     match joined {
                         Ok((new_msgs, new_tokens, Ok((turns, wall_ms)))) => {
                             messages = new_msgs;
@@ -330,6 +334,12 @@ pub async fn run_tui_backend(
                             known_input_tokens = flight.rollback_tokens;
                             let _ = ev_tx.send(TuiEvent::RunError(format!("agent task failed: {join_err}")));
                         }
+                    }
+                    for raw_text in undrained {
+                        let _ = ev_tx.send(TuiEvent::SteeringRejected {
+                            text: raw_text,
+                            reason: "turn finished before steering could apply".into(),
+                        });
                     }
                 }
             }
@@ -471,7 +481,7 @@ pub async fn run_tui_backend(
                 turn_messages.push(ChatMessage::user_text(user_text));
                 let mut turn_tokens = known_input_tokens;
                 let progress = Arc::new(Mutex::new(TurnProgress::new(turn_messages.clone(), turn_tokens)));
-                let steering_queue = Arc::new(Mutex::new(VecDeque::<String>::new()));
+                let steering_queue = Arc::new(Mutex::new(VecDeque::<(String, String)>::new()));
 
                 let flexible_turns = opts.max_turns == 0;
                 let effective_max_turns = if flexible_turns { FLEXIBLE_MAX_TURNS_CEILING } else { opts.max_turns };

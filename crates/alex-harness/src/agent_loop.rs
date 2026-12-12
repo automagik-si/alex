@@ -874,9 +874,9 @@ pub(crate) struct LoopOpts {
     pub workspace: PathBuf,
     /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
-    /// Optional interactive user steering queue populated during automatic mid-turn compaction
-    /// (`codex-rs` #66531) and drained right before the next LLM call.
-    pub steering_queue: Option<Arc<std::sync::Mutex<VecDeque<String>>>>,
+    /// Optional interactive user steering queue `(raw_user_text, assembled_prompt)` populated
+    /// during automatic mid-turn compaction (`codex-rs` #66531) and drained right before the next LLM call.
+    pub steering_queue: Option<Arc<std::sync::Mutex<VecDeque<(String, String)>>>>,
 }
 
 #[allow(dead_code)]
@@ -1282,14 +1282,14 @@ pub(crate) fn run_loop_on_messages<'a>(
         // next model call (`codex-rs` #66531) so steering applies immediately without waiting
         // for `RunComplete`.
         if let Some(sq) = opts.steering_queue.as_ref() {
-            let drained: Vec<String> = {
+            let drained: Vec<(String, String)> = {
                 let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
                 g.drain(..).collect()
             };
             if !drained.is_empty() {
-                for steer in drained {
-                    let preview: String = steer.lines().next().unwrap_or("").chars().take(72).collect();
-                    messages.push(ChatMessage::user_text(steer));
+                for (raw_text, steer_prompt) in drained {
+                    let preview: String = raw_text.lines().next().unwrap_or("").chars().take(72).collect();
+                    messages.push(ChatMessage::user_text(steer_prompt));
                     opts.view.on_steering_accepted(&preview);
                 }
                 *known_input_tokens = estimate_messages_tokens(messages, &tools);
@@ -1425,13 +1425,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                         );
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
                         if let Some(sq) = opts.steering_queue.as_ref() {
-                            let drained: Vec<String> = {
+                            let drained: Vec<(String, String)> = {
                                 let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
                                 g.drain(..).collect()
                             };
-                            for steer in drained {
-                                let preview: String = steer.lines().next().unwrap_or("").chars().take(72).collect();
-                                messages.push(ChatMessage::user_text(steer));
+                            for (raw_text, steer_prompt) in drained {
+                                let preview: String = raw_text.lines().next().unwrap_or("").chars().take(72).collect();
+                                messages.push(ChatMessage::user_text(steer_prompt));
                                 opts.view.on_steering_accepted(&preview);
                             }
                         }

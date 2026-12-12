@@ -228,7 +228,9 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 )));
             }
         }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        // Render without soft-wrapping: every row is width-fitted so a narrow 60×10 busy
+        // status line can never wrap onto a second row and clip the newest worker line.
+        frame.render_widget(Paragraph::new(lines), area);
         return;
     }
 

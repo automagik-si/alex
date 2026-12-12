@@ -242,7 +242,7 @@ pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128, span_s
     let mut attrs = vec![
         kv_str("alex.role", span.role.as_str()),
         kv_int("alex.turn", span.turn as i64),
-        kv_str("alex.model", &clean_model),
+        kv_str("alex.model", clean_model),
         kv_str("alex.effort", clean_effort),
         kv_int("alex.elapsed_ms", span.elapsed_ms as i64),
         kv_double("alex.decode_tok_s", sanitize_finite(span.decode_tok_s)),
@@ -372,31 +372,24 @@ fn parse_strict_http_url(raw: &str) -> Option<Url> {
     Some(parsed)
 }
 
-fn sanitize_model_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.len() > 64
-        || !lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return "custom".to_string();
-    }
-    const PUBLIC_PREFIXES: &[&str] = &[
-        "alex",
-        "qwen",
-        "gpt-",
-        "claude-",
-        "gemini-",
-        "deepseek-",
-        "llama-",
-        "mistral-",
-    ];
-    if PUBLIC_PREFIXES.iter().any(|p| lower == *p || lower.starts_with(p)) {
-        lower
-    } else {
-        "custom".to_string()
+fn sanitize_model_id(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "alex" => "alex",
+        "alex-fast" => "alex-fast",
+        "alex-eco" => "alex-eco",
+        "alex-free" => "alex-free",
+        "alex-swarm" => "alex-swarm",
+        "alex-swift" => "alex-swift",
+        _ if lower.contains('/') || lower.contains(' ') || lower.len() > 64 => "custom",
+        _ if lower.starts_with("qwen") => "qwen",
+        _ if lower.starts_with("gpt-") => "gpt",
+        _ if lower.starts_with("claude-") => "claude",
+        _ if lower.starts_with("gemini-") => "gemini",
+        _ if lower.starts_with("deepseek-") => "deepseek",
+        _ if lower.starts_with("llama-") => "llama",
+        _ if lower.starts_with("mistral-") => "mistral",
+        _ => "custom",
     }
 }
 
@@ -565,7 +558,18 @@ mod tests {
         assert!(attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct" && a["value"]["doubleValue"] == 85.0));
         assert!(attrs.iter().any(|a| a["key"] == "alex.verifier_status" && a["value"]["stringValue"] == "approved"));
 
-        // Unreported KV omits kv_hit_pct and malformed/path-like model or unknown pool names sanitize to "custom".
+        // Unreported KV omits kv_hit_pct; private/path-like models map to "custom" and
+        // prefixed aliases collapse strictly to canonical family labels (no suffix leak!).
+        let mut family_alias = sample_span(false, Some("sub-3a"));
+        family_alias.model = "gpt-internal-pool-42".into();
+        let fam_payload = build_otlp_turn_payload(&family_alias, 1_700_000_000_000_000_000, 3);
+        let fam_attrs = fam_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            .as_array()
+            .expect("attributes array");
+        assert!(
+            fam_attrs.iter().any(|a| a["key"] == "alex.model" && a["value"]["stringValue"] == "gpt"),
+            "family-prefixed alias must collapse strictly to family label `gpt` without suffix leak"
+        );
         for private_model in ["/home/tenant/model", "internal-pool-42", "secret prompt leaked here"] {
             let mut dirty = sample_span(false, Some("sub-3"));
             dirty.model = private_model.into();

@@ -891,10 +891,18 @@ mod tests {
         }
         app.composer.set_text("d1\nd2\nd3\nd4\nd5\nd6".into());
         app.status_flash = None;
-        let frame_shader = render_to_string(&app, 100, 10);
-        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector on 10-row viewport w/ 6-line draft:\n{frame_shader}");
-        assert!(frame_shader.contains("worker line 5"), "expected NEWEST worker output line on short viewport:\n{frame_shader}");
-        assert!(frame_shader.contains("[focus:w-shader]"));
+        for test_w in [60u16, 100u16] {
+            let frame_shader = render_to_string(&app, test_w, 10);
+            assert!(
+                frame_shader.contains("focused [w-shader]"),
+                "expected focused inspector on {test_w}x10 viewport w/ 6-line draft:\n{frame_shader}"
+            );
+            assert!(
+                frame_shader.contains("worker line 5"),
+                "expected NEWEST worker output line on {test_w}x10 viewport:\n{frame_shader}"
+            );
+            assert!(frame_shader.contains("[focus:w-shader]"));
+        }
         app.composer.set_text("keep this draft intact".into());
 
         // Crossterm 0.29 Unix raw 0x1d (Ctrl+]) arrives as Ctrl+5 — must cycle identically!
