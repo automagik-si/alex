@@ -3626,6 +3626,7 @@ mod tests {
             completion_tokens: 42_000,
             cached_tokens: 45_000,
             reasoning_tokens: 40_000,
+            cached_tokens_reported: true,
         };
         assert_eq!(next_known_input_tokens(&u), 52_000);
         // Must not trigger premature 78% compaction on a 100K window (92K would have!).

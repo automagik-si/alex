@@ -343,6 +343,7 @@ mod tests {
                 cached_tokens: 9_800,
                 completion_tokens: 180,
                 reasoning_tokens: 60,
+                cached_tokens_reported: true,
             },
             timing: TurnTiming {
                 wall_ms: 820,
@@ -363,6 +364,30 @@ mod tests {
         assert!(footer_frame.contains("96.4 t/s"), "{footer_frame}");
         assert!(footer_frame.contains("98%"), "{footer_frame}");
         assert!(!footer_frame.contains("thoug "), "footer must never clip mid-word:\n{footer_frame}");
+
+        // 6b. When backend omits cached_tokens (`cached_tokens_reported == false`), footer must not
+        //     fabricate a misleading `kv 0%`.
+        app.handle_tui_event(TuiEvent::TurnEnd {
+            agent: "orchestrator".into(),
+            turn: 2,
+            elapsed_ms: 400,
+            usage: TokenUsage {
+                prompt_tokens: 12_000,
+                cached_tokens: 0,
+                completion_tokens: 120,
+                reasoning_tokens: 0,
+                cached_tokens_reported: false,
+            },
+            timing: TurnTiming::default(),
+            tool_count: 0,
+            finish_reason: Some("stop".into()),
+        });
+        assert!(app.telemetry.kv_cache_pct().is_none());
+        let unreported_footer = render_to_string(&app, 100, 6);
+        assert!(
+            !unreported_footer.contains("kv 0%"),
+            "footer must not fabricate kv 0% when unreported:\n{unreported_footer}"
+        );
 
         // 7. `/fast` enables speed mode on `alex`, shows badge in footer, then `/model` switching
         //    to `alex-eco` automatically turns `/fast` off to honor tier economics.

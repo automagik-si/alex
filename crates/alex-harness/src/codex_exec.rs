@@ -99,7 +99,8 @@ pub async fn run_shell_command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
-        .env("DEBIAN_FRONTEND", "noninteractive");
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("ALEX_SCRATCH_DIR", cwd.join(".alex-scratch"));
     if std::env::var_os("CI").is_none() {
         cmd.env("CI", "1");
     }

@@ -1152,12 +1152,21 @@ impl ToolDef {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
+    /// True iff the upstream inference engine explicitly reported a numeric cached-token count
+    /// (including `0`). When `false` (e.g. `prompt_tokens_details: null` or omitted), callers
+    /// MUST NOT treat `cached_tokens == 0` as a confirmed 0% KV-cache hit or cache thrash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_tokens_reported: bool,
 }
 
 impl TokenUsage {
@@ -1166,6 +1175,7 @@ impl TokenUsage {
         self.completion_tokens += other.completion_tokens;
         self.cached_tokens += other.cached_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
+        self.cached_tokens_reported |= other.cached_tokens_reported;
     }
 
     /// Non-cached input tokens (matching `omp` / `realism-bench` accounting).
@@ -1562,8 +1572,16 @@ impl SseAccumulator {
             .and_then(|d| d.get("cached_tokens"))
             .and_then(Value::as_u64)
             .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .or_else(|| u.get("cached_tokens").and_then(Value::as_u64))
+            .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_u64))
+            .or_else(|| {
+                u.get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+            })
         {
             self.usage.cached_tokens = cached;
+            self.usage.cached_tokens_reported = true;
         }
         if let Some(rt) = u
             .get("completion_tokens_details")
@@ -2584,7 +2602,19 @@ mod tests {
         assert_eq!(res.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0], ToolCall { id: "c1".into(), name: "read".into(), arguments: r#"{"path":"a.rs"}"#.into() });
-        assert_eq!(res.usage, TokenUsage { prompt_tokens: 1000, completion_tokens: 120, cached_tokens: 900, reasoning_tokens: 80 });
+        assert_eq!(res.usage, TokenUsage { prompt_tokens: 1000, completion_tokens: 120, cached_tokens: 900, reasoning_tokens: 80, cached_tokens_reported: true });
+
+        // Verify unreported/null prompt_tokens_details does NOT set cached_tokens_reported,
+        // while alternative cache_read_input_tokens / top-level cached_tokens DO.
+        let mut acc_null = SseAccumulator::default();
+        acc_null.feed_json(&json!({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,"prompt_tokens_details":null}}), &mut |_| {});
+        assert!(!acc_null.usage.cached_tokens_reported);
+        assert_eq!(acc_null.usage.cached_tokens, 0);
+
+        let mut acc_alt = SseAccumulator::default();
+        acc_alt.feed_json(&json!({"choices":[],"usage":{"prompt_tokens":500,"completion_tokens":20,"cache_read_input_tokens":420}}), &mut |_| {});
+        assert!(acc_alt.usage.cached_tokens_reported);
+        assert_eq!(acc_alt.usage.cached_tokens, 420);
     }
 
     async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {

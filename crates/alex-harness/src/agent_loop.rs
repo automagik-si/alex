@@ -1,7 +1,7 @@
 //! Automagik-native append-only agent loop with Full-Think replay, native lossless PNG vision,
 //! parallel N-slot subagent orchestration, and mandatory Visual QC loop gating.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -52,7 +52,8 @@ use crate::turn_guard::{
     RecoveryAction, TurnGuardState, TurnRetryStats, classify_turn, is_mutating_or_side_effect_tool,
 };
 use crate::verifier::{
-    MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierState, run_visual_verifier,
+    MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierRound, VerifierState,
+    run_visual_verifier,
 };
 use crate::workflows::{
     WorkflowRegistry, resolve_workflow_agent_model, resolve_workflow_agent_thinking,
@@ -194,6 +195,10 @@ pub struct RunReport {
     pub verifier_rejects: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub verifier_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_last_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verifier_history: Vec<VerifierRound>,
     #[serde(default)]
     pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
@@ -419,6 +424,8 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         verifier_calls: outcome.verifier_calls,
         verifier_rejects: outcome.verifier_rejects,
         verifier_status: outcome.verifier_status,
+        verifier_last_reason: outcome.verifier_last_reason,
+        verifier_history: outcome.verifier_history,
         verifier_prefill_tokens: outcome.verifier_prefill_tokens,
         pngs_inspected: outcome.pngs_inspected,
         session_log: session_log.path().display().to_string(),
@@ -448,7 +455,7 @@ fn compute_context_pct(tokens: u64, context_window: u32) -> f64 {
 }
 
 fn compute_overall_kv_hit_pct(usage: &TokenUsage) -> Option<f64> {
-    if usage.prompt_tokens == 0 {
+    if usage.prompt_tokens == 0 || !usage.cached_tokens_reported {
         return None;
     }
     Some(((usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
@@ -575,6 +582,7 @@ fn classify_kv_miss(
     compacted_before_turn: bool,
     had_prev_turn: bool,
     cached_tokens: u64,
+    cached_tokens_reported: bool,
     prefix_mutated: bool,
     header_changed: bool,
     media_set_changed: bool,
@@ -583,6 +591,9 @@ fn classify_kv_miss(
 ) -> Option<&'static str> {
     if compacted_before_turn || !had_prev_turn {
         return None;
+    }
+    if !cached_tokens_reported {
+        return Some("unreported");
     }
     if !kv_thrash && cached_tokens > 0 {
         return None;
@@ -666,6 +677,7 @@ fn compute_turn_kv_metrics(
         compacted_before_turn,
         prev_fp.is_some(),
         usage.cached_tokens,
+        usage.cached_tokens_reported,
         prefix_mutated,
         header_changed,
         media_set_changed,
@@ -879,9 +891,13 @@ pub(crate) struct LoopOutcome {
     pub verifier_calls: u64,
     pub verifier_rejects: u64,
     pub verifier_status: String,
+    pub verifier_last_reason: Option<String>,
+    pub verifier_history: Vec<VerifierRound>,
     pub verifier_prefill_tokens: u64,
     pub pngs_inspected: u64,
     pub turn_latencies: Vec<TurnLatency>,
+    pub mutated_files: Vec<String>,
+    pub recent_tool_outcomes: Vec<String>,
 }
 
 fn run_loop<'a>(
@@ -1035,9 +1051,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 verifier_calls: 0,
                                 verifier_rejects: 0,
                                 verifier_status: verifier.status,
+                                verifier_last_reason: None,
+                                verifier_history: Vec::new(),
                                 verifier_prefill_tokens: 0,
                                 pngs_inspected: 0,
                                 turn_latencies: Vec::new(),
+                                mutated_files: Vec::new(),
+                                recent_tool_outcomes: Vec::new(),
                             });
                         }
                         let mut final_user_text = scrubbed_text;
@@ -1103,6 +1123,8 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
     let mut worker_soft_notice_sent = false;
+    let mut mutated_files: BTreeSet<String> = BTreeSet::new();
+    let mut recent_tool_outcomes: VecDeque<String> = VecDeque::new();
     // Radix-Native Compaction state: live KV hit/pressure telemetry + background zero-stall pre-warm.
     let mut last_kv_hit_pct: Option<f64> = None;
     let mut last_kv_pressure: Option<f64> = None;
@@ -1122,20 +1144,27 @@ pub(crate) fn run_loop_on_messages<'a>(
             let hard_cutoff = (hard_window as u64).saturating_sub(CONTEXT_SAFETY_MARGIN);
             if est_before >= hard_cutoff {
                 status = "worker_window_exhausted".to_string();
+                let pct = compute_context_pct(est_before, hard_window);
+                let files_list = if mutated_files.is_empty() {
+                    "none".to_string()
+                } else {
+                    mutated_files.iter().cloned().collect::<Vec<_>>().join(", ")
+                };
                 final_answer = format!(
-                    "Disposable task reached its single-window context limit ({est_before}/{hard_window} tokens) without compaction; split into smaller scoped tasks or summarize partial progress."
+                    "Disposable task reached its single-window context limit ({est_before}/{hard_window} tokens, {pct:.0}%) without compaction. Files touched: {files_list}. Split remaining work into a fresh scoped task."
                 );
                 break;
             }
             if est_before >= soft_tokens && !worker_soft_notice_sent {
                 worker_soft_notice_sent = true;
+                let pct = compute_context_pct(est_before, hard_window);
                 let notice = ChatMessage::user_text(format_user_turn_with_context(
                     &[format!(
-                        "<worker_budget used_tokens=\"{est_before}\" soft_tokens=\"{soft_tokens}\" hard_window=\"{hard_window}\">\n\
-                         You have reached your single-window soft context budget (disposable task workers do not compact).\n\
+                        "<worker_budget used_tokens=\"{est_before}\" soft_tokens=\"{soft_tokens}\" hard_window=\"{hard_window}\" pct=\"{pct:.0}\">\n\
+                         You have reached {pct:.0}% of your single-window worker context budget (disposable task workers do not compact).\n\
                          </worker_budget>"
                     )],
-                    "Finish any remaining minimal check and deliver your concise final report now before hitting the hard window limit.",
+                    "Stop opening large new files and deliver a concise structured handoff report NOW covering: (1) files modified/created, (2) checks/tests verified, and (3) any remaining work before hitting the hard window limit.",
                 ));
                 *known_input_tokens =
                     known_input_tokens.saturating_add(estimate_messages_tokens(std::slice::from_ref(&notice), &[]));
@@ -1642,7 +1671,18 @@ pub(crate) fn run_loop_on_messages<'a>(
             if verifier.config.enabled && !verifier.latest_fresh_pngs.is_empty() {
                 let remaining_turns = opts.max_turns.saturating_sub(turn);
                 if remaining_turns < MIN_VERIFIER_HEADROOM_TURNS {
+                    let reason = format!(
+                        "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
+                    );
                     verifier.status = "skipped_low_headroom".to_string();
+                    verifier.record_round(turn, "skipped_low_headroom", &reason);
+                    opts.view.on_visual_verifier(
+                        turn,
+                        "skipped_low_headroom",
+                        verifier.rejects,
+                        verifier.config.max_rejects,
+                        &reason,
+                    );
                     log.write_record(&json!({
                         "type": "visual_verifier",
                         "ts_utc_ms": utc_ms(),
@@ -1650,14 +1690,20 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "decision": "skipped_low_headroom",
                         "remaining_turns": remaining_turns,
                         "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
-                        "reason": format!(
-                            "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
-                        ),
+                        "reason": reason,
                         "prefill_tokens": verifier.prefill_tokens,
                     }));
                 } else {
                     match run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await {
                         VerifierDecision::Approve { reason } => {
+                            verifier.record_round(turn, "approve", &reason);
+                            opts.view.on_visual_verifier(
+                                turn,
+                                "approve",
+                                verifier.rejects,
+                                verifier.config.max_rejects,
+                                &reason,
+                            );
                             log.write_record(&json!({
                                 "type": "visual_verifier",
                                 "ts_utc_ms": utc_ms(),
@@ -1668,6 +1714,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                             }));
                         }
                         VerifierDecision::Unverified { reason } => {
+                            verifier.record_round(turn, "unverified", &reason);
+                            opts.view.on_visual_verifier(
+                                turn,
+                                "unverified",
+                                verifier.rejects,
+                                verifier.config.max_rejects,
+                                &reason,
+                            );
                             log.write_record(&json!({
                                 "type": "visual_verifier",
                                 "ts_utc_ms": utc_ms(),
@@ -1678,6 +1732,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                             }));
                         }
                         VerifierDecision::Reject { reason } => {
+                            verifier.record_round(turn, "reject", &reason);
+                            opts.view.on_visual_verifier(
+                                turn,
+                                "reject",
+                                verifier.rejects,
+                                verifier.config.max_rejects,
+                                &reason,
+                            );
                             log.write_record(&json!({
                                 "type": "visual_verifier",
                                 "ts_utc_ms": utc_ms(),
@@ -2115,6 +2177,13 @@ pub(crate) fn run_loop_on_messages<'a>(
             if out.ok {
                 last_fail_sig = None;
                 consecutive_fail_streak = 0;
+                if out.mutated_workspace
+                    && matches!(tc.name.as_str(), "write" | "edit")
+                    && let Ok(v) = serde_json::from_str::<Value>(&tc.arguments)
+                    && let Some(p) = v.get("path").or_else(|| v.get("file_path")).and_then(Value::as_str)
+                {
+                    mutated_files.insert(p.trim().to_string());
+                }
             } else {
                 let err_head = first_error_line(&tool_content);
                 let sig = (tc.name.clone(), fnv1a_64(tc.arguments.as_bytes()), fnv1a_64(err_head.as_bytes()));
@@ -2143,6 +2212,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                     ));
                 }
             }
+            let rec_label = if out.ok {
+                format!("t{turn}:{} ok", tc.name)
+            } else {
+                format!("t{turn}:{} err({})", tc.name, first_error_line(&tool_content))
+            };
+            if recent_tool_outcomes.len() >= 5 {
+                recent_tool_outcomes.pop_front();
+            }
+            recent_tool_outcomes.push_back(rec_label);
+
             let msg = ChatMessage::Tool {
                 tool_call_id: tc.id,
                 name: tc.name,
@@ -2339,6 +2418,53 @@ pub(crate) fn run_loop_on_messages<'a>(
     recovery_stats.empty_nudges = turn_guard.stats.empty_nudges;
     recovery_stats.verification_reminders = verification_reminders_sent as u64;
 
+    // Structured zero-tool worker auto-handoff when a disposable subagent hits `max_turns_reached`
+    // or ends with a truncated partial JSON fragment like `{` (NOT on `llm_error` or
+    // `worker_window_exhausted`, where another LLM call would fail or overflow). Always paired
+    // with the deterministic harness-computed `<worker_handoff>` block in `run_single_subagent_worker`.
+    let needs_llm_handoff = (status == "max_turns_reached" && turns > 0)
+        || (status == "completed" && looks_like_truncated_json(&final_answer));
+    if let Some((_, hard_window)) = opts.single_window_budget
+        && needs_llm_handoff
+    {
+        let est_now = estimate_messages_tokens(messages, &[]).max(*known_input_tokens);
+        if est_now.saturating_add(CONTEXT_SAFETY_MARGIN) < (hard_window as u64) {
+            let mut handoff_msgs = messages.clone();
+            handoff_msgs.push(ChatMessage::user_text(format_user_turn_with_context(
+                &[format!(
+                    "<auto_handoff status=\"{status}\" turns=\"{turns}/{}\" context_tokens=\"{est_now}/{hard_window}\">\n\
+                     Your worker budget ended before a normal completion. Tools are now disabled.\n\
+                     </auto_handoff>",
+                    opts.max_turns
+                )],
+                "Provide a concise plain-text handoff (NO tool calls, NO raw partial JSON) listing: (1) completed edits/files touched, (2) verification status, and (3) exact remaining work for the orchestrator.",
+            )));
+            let handoff_opts = StreamTurnOpts {
+                overrides: RequestOverrides {
+                    thinking_override: Some(ThinkingLevel::Off),
+                    max_tokens_override: Some(1_024),
+                    disable_tools: true,
+                    ..RequestOverrides::default()
+                },
+                alex_role: Some(opts.alex_role),
+                alex_turn_kind: Some("worker_handoff"),
+                replay_after_deltas: false,
+                max_transient_attempts: 1,
+                ..StreamTurnOpts::default()
+            };
+            if let Ok(h_turn) = client
+                .stream_turn_with_opts(&handoff_msgs, &[], handoff_opts, |_| {})
+                .await
+            {
+                total_usage.add(&h_turn.usage);
+                let h_text = h_turn.content.trim();
+                if !h_text.is_empty() && !looks_like_truncated_json(h_text) {
+                    final_answer = h_text.to_string();
+                }
+            }
+        }
+    }
+
     economics.finalize(&task_bench);
     let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
     Ok(LoopOutcome {
@@ -2366,9 +2492,13 @@ pub(crate) fn run_loop_on_messages<'a>(
         verifier_calls: verifier.calls,
         verifier_rejects: verifier.rejects,
         verifier_status: verifier.status,
+        verifier_last_reason: verifier.last_reason,
+        verifier_history: verifier.history,
         verifier_prefill_tokens: verifier.prefill_tokens,
         pngs_inspected: gate.pngs_inspected,
         turn_latencies,
+        mutated_files: mutated_files.into_iter().collect(),
+        recent_tool_outcomes: recent_tool_outcomes.into_iter().collect(),
     })
     })
 }
@@ -2423,6 +2553,17 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
         String::new()
     };
     Some((rel, candidate, before))
+}
+
+fn looks_like_truncated_json(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<Value>(t).is_err() {
+        return true;
+    }
+    false
 }
 
 fn is_task_tool(name: &str) -> bool {
@@ -2745,9 +2886,41 @@ async fn run_single_subagent_worker(
             let reason_line = if worker_ok {
                 String::new()
             } else {
-                format!("reason=task did not complete cleanly (status={})\n", res.status)
+                let touched = if res.mutated_files.is_empty() {
+                    "none".to_string()
+                } else {
+                    res.mutated_files.join(", ")
+                };
+                let recent = if res.recent_tool_outcomes.is_empty() {
+                    "none".to_string()
+                } else {
+                    res.recent_tool_outcomes.join(" | ")
+                };
+                format!(
+                    "reason=task did not complete cleanly (status={})\n<worker_handoff status=\"{}\" turns=\"{}/{}\" ctx=\"{}/{} ({:.0}%)\" mutated_workspace={} truncated_output={}>\nfiles_touched: {}\nrecent_tools: {}\n</worker_handoff>\n",
+                    res.status,
+                    res.status,
+                    res.turns,
+                    max_turns,
+                    res.peak_context_tokens,
+                    WORKER_HARD_CONTEXT_WINDOW,
+                    peak_pct,
+                    task_mutated,
+                    looks_like_truncated_json(&res.final_answer),
+                    touched,
+                    recent,
+                )
             };
-            let bounded_answer = truncate_worker_summary_tail(&res.final_answer, MAX_WORKER_SUMMARY_CHARS);
+            let bounded_answer = if looks_like_truncated_json(&res.final_answer) {
+                "[truncated partial JSON omitted; see <worker_handoff> and session log]".to_string()
+            } else {
+                truncate_worker_summary_tail(&res.final_answer, MAX_WORKER_SUMMARY_CHARS)
+            };
+            let cached_s = if res.usage.cached_tokens_reported {
+                res.usage.cached_tokens.to_string()
+            } else {
+                "n/a".to_string()
+            };
             let summary = format!(
                 "status={} ok={} task_type={} worker_model={} turns={} wall_ms={} tokens(in={},cached={},out={}) session={}\n{}{}",
                 res.status,
@@ -2757,7 +2930,7 @@ async fn run_single_subagent_worker(
                 res.turns,
                 wall_ms,
                 res.usage.uncached_input(),
-                res.usage.cached_tokens,
+                cached_s,
                 res.usage.completion_tokens,
                 log_path,
                 reason_line,
@@ -3269,15 +3442,44 @@ async fn execute_task_tool_with_caps(
         .await;
     }
 
-    let Some(tasks) = args.get("tasks").and_then(Value::as_array) else {
+    // Accept either `tasks: [...]` array OR a single top-level task object `{ objective, id?, ... }`
+    // (models frequently pass a single task object when dispatching 1 scoped worker).
+    let has_top_objective = args
+        .get("objective")
+        .or_else(|| args.get("prompt"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let single_task_storage: [Value; 1];
+    let tasks: &[Value] = if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
+        if has_top_objective && !arr.is_empty() {
+            return (
+                ToolOutcome::err(
+                    "task cannot combine top-level `objective`/`prompt` and non-empty `tasks` array in one call",
+                ),
+                Vec::new(),
+            );
+        }
+        if arr.is_empty() {
+            if has_top_objective {
+                single_task_storage = [args.clone()];
+                &single_task_storage
+            } else {
+                return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
+            }
+        } else {
+            arr.as_slice()
+        }
+    } else if has_top_objective {
+        single_task_storage = [args.clone()];
+        &single_task_storage
+    } else {
         return (
-            ToolOutcome::err("task requires either `workflow` or a non-empty `tasks` array"),
+            ToolOutcome::err(
+                "task requires `workflow`, a non-empty `tasks` array, or a single top-level task object with `objective`",
+            ),
             Vec::new(),
         );
     };
-    if tasks.is_empty() {
-        return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
-    }
     // Ergonomic fallback: if a model wraps a single workflow invocation inside `tasks: [{ workflow, args }]`.
     if tasks.len() == 1
         && let Some(wf_name) = tasks[0]

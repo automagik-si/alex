@@ -1901,43 +1901,185 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
 
 #[test]
 fn kv_miss_waterfall_follows_job38_deterministic_priority() {
-    // 1) Client prefix/header mutation takes top priority.
+    // 0) Unreported cached_tokens (e.g. vLLM null prompt_tokens_details) -> "unreported", never false eviction!
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, true, false, true, true, &[1000]),
+        classify_kv_miss(false, false, true, 0, false, false, false, false, false, &[1000]),
+        Some("unreported")
+    );
+    // 1) Client prefix/header mutation takes top priority when cached_tokens is reported.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 0, true, true, false, true, true, &[1000]),
         Some("client")
     );
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, false, true, true, true, &[1000]),
+        classify_kv_miss(true, false, true, 0, true, false, true, true, true, &[1000]),
         Some("client")
     );
     // 2) New media set with 0 cached tokens -> engine_image_namespace.
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, false, false, true, true, &[1000]),
+        classify_kv_miss(true, false, true, 0, true, false, false, true, true, &[1000]),
         Some("engine_image_namespace")
     );
     // 3) Replica bounce when served_by changed.
     assert_eq!(
-        classify_kv_miss(true, false, true, 500, false, false, false, true, &[1000]),
+        classify_kv_miss(true, false, true, 500, true, false, false, false, true, &[1000]),
         Some("replica_bounce")
     );
     // 4) Earlier turn boundary match -> engine_checkpoint_fallback.
     assert_eq!(
-        classify_kv_miss(true, false, true, 1024, false, false, false, false, &[1000, 4096]),
+        classify_kv_miss(true, false, true, 1024, true, false, false, false, false, &[1000, 4096]),
         Some("engine_checkpoint_fallback")
     );
     // 5) Otherwise -> engine_eviction.
     assert_eq!(
-        classify_kv_miss(true, false, true, 256, false, false, false, false, &[4096]),
+        classify_kv_miss(true, false, true, 256, true, false, false, false, false, &[4096]),
         Some("engine_eviction")
     );
     // Warm turn (not thrashing, cached > 0) -> None.
     assert_eq!(
-        classify_kv_miss(false, false, true, 4096, false, false, false, false, &[4096]),
+        classify_kv_miss(false, false, true, 4096, true, false, false, false, false, &[4096]),
         None
     );
     // Post-compaction turn -> None (expected cold rebuild).
     assert_eq!(
-        classify_kv_miss(true, true, true, 0, true, false, false, false, &[4096]),
+        classify_kv_miss(true, true, true, 0, true, true, false, false, false, &[4096]),
         None
     );
+}
+
+#[test]
+fn trace_audit_helpers_and_scratch_write_contract() {
+    // 1) Truncated JSON detector catches bare `{` / partial tool JSON, accepts valid JSON & prose.
+    assert!(looks_like_truncated_json("{"));
+    assert!(looks_like_truncated_json("  {\"path\": \"src/main.rs\""));
+    assert!(!looks_like_truncated_json("{\"ok\": true}"));
+    assert!(!looks_like_truncated_json("Completed edits to scene.js and verified."));
+    assert!(!looks_like_truncated_json(""));
+
+    // 2) Unreported cached_tokens returns None for KV hit % (never falsely triggers cold 60% compaction).
+    let unreported = TokenUsage {
+        prompt_tokens: 20_000,
+        completion_tokens: 200,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens_reported: false,
+    };
+    assert_eq!(compute_overall_kv_hit_pct(&unreported), None);
+    let reported_zero = TokenUsage { cached_tokens_reported: true, ..unreported };
+    assert_eq!(compute_overall_kv_hit_pct(&reported_zero), Some(0.0));
+
+    // 3) Single-task summarize_tool_args renders single-object calls cleanly.
+    assert_eq!(
+        crate::live_view::summarize_tool_args("task", r#"{"id":"fix-sky","objective":"fix cloud shader"}"#),
+        "task ×1 [fix-sky]"
+    );
+    assert_eq!(
+        crate::live_view::summarize_tool_args("task", r#"{"objective":"default id task"}"#),
+        "task ×1 [task-1]"
+    );
+
+    // 4) Scratch path `.alex-scratch/` does not dirty workspace mutation state, while `/tmp/...`
+    //    refuses escape with an actionable `.alex-scratch/` hint.
+    let ws = std::env::temp_dir().join(format!("alex-scratch-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let media = Arc::new(MediaStore::open(&ws.join(".media")).unwrap());
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), Some(media)).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let scratch_out = rt
+        .block_on(ctx.execute("write", r#"{"path":".alex-scratch/probe.py","content":"print(1)\n"}"#));
+    assert!(scratch_out.ok, "{}", scratch_out.output);
+    assert!(!scratch_out.mutated_workspace, "scratch write must not dirty workspace mutation epoch");
+
+    let escape_out = rt
+        .block_on(ctx.execute("write", r#"{"path":"/tmp/outside-probe.py","content":"print(1)\n"}"#));
+    assert!(!escape_out.ok);
+    assert!(
+        escape_out.output.contains(".alex-scratch/"),
+        "outside-workspace error must suggest .alex-scratch/: {}",
+        escape_out.output
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_handoff_on_truncation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        // Call 1: orchestrator calls `task` with a SINGLE top-level object (NO `tasks` array!).
+        // Call 2: worker hits `max_turns = 1` returning truncated `{` partial JSON.
+        // Call 3: automatic zero-tool `worker_handoff` pass returns clean structured summary!
+        // Call 4: orchestrator finishes with final answer after receiving `<worker_handoff>`.
+        let responses = [
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_single\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"micro-fix\\\",\\\"objective\\\":\\\"inspect scene\\\",\\\"max_turns\\\":1}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":5,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Handoff: inspected scene; remaining: adjust sun angle.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":12,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Received single-task handoff cleanly.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":220,\"completion_tokens\":10,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ];
+        for body in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let ws = std::env::temp_dir().join(format!("alex-single-task-handoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://127.0.0.1:{port}/v1"), "test-model", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: ws.join(".sessions"),
+        run_id: "single-task-handoff".into(),
+        prompt: "Run one micro task".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 4,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.orchestration.subagents_spawned, 1);
+    assert!(!report.usage.cached_tokens_reported);
+    assert_eq!(report.kv_cache_hit_pct, None);
+    assert_eq!(report.kv_thrash_turns, 0, "unreported cached_tokens must NEVER trip kv_thrash");
+    let _ = std::fs::remove_dir_all(&ws);
 }

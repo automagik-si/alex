@@ -23,6 +23,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
+/// Workspace-contained scratch directory name for temporary diagnostic scripts and probes.
+pub const ALEX_SCRATCH_DIR_NAME: &str = ".alex-scratch";
+
+/// Returns true iff `resolved` lies inside `<workspace>/.alex-scratch`.
+pub fn is_workspace_scratch_path(workspace: &Path, resolved: &Path) -> bool {
+    let scratch_root = workspace.join(ALEX_SCRATCH_DIR_NAME);
+    resolved == scratch_root || resolved.starts_with(&scratch_root)
+}
+
 use crate::codex_exec::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, run_shell_command,
 };
@@ -206,7 +215,10 @@ impl ToolContext {
         let candidate = if p.is_absolute() { p.to_path_buf() } else { self.workspace.join(p) };
         let normalized = normalize_lexical(&candidate);
         if !normalized.starts_with(&self.workspace) {
-            bail!("path {raw:?} resolves outside workspace {}", self.workspace.display());
+            bail!(
+                "path {raw:?} resolves outside workspace {} — for temporary or diagnostic files, write under workspace-relative `{ALEX_SCRATCH_DIR_NAME}/<filename>` instead",
+                self.workspace.display()
+            );
         }
         Ok(normalized)
     }
@@ -754,11 +766,12 @@ impl ToolContext {
         std::fs::write(&tmp, content.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
         self.record_file_digest(&path, content.as_bytes());
+        let is_scratch = is_workspace_scratch_path(&self.workspace, &path);
         let lines = content.lines().count();
         Ok(ToolOutcome {
             output: format!("Wrote {raw_path} ({} bytes, {lines} lines)", content.len()),
             ok: true,
-            mutated_workspace: true,
+            mutated_workspace: !is_scratch,
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
@@ -1189,11 +1202,11 @@ pub fn tool_definitions_with_capabilities(
         },
         ToolDef {
             name: "write".into(),
-            description: "Create or overwrite a file atomically inside the workspace.".into(),
+            description: "Create or overwrite a file atomically inside the workspace. For temporary diagnostic scripts or scratch outputs, write to `.alex-scratch/<name>` inside the workspace (paths outside the workspace such as `/tmp/...` are refused).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Relative path inside the workspace." },
+                    "path": { "type": "string", "description": "Relative path inside the workspace (use `.alex-scratch/<name>` for temporary scratch files)." },
                     "content": { "type": "string", "description": "Complete file contents." }
                 },
                 "required": ["path", "content"]
@@ -1324,7 +1337,7 @@ pub fn tool_definitions_with_capabilities(
     if include_subagents {
         defs.push(ToolDef {
             name: "task".into(),
-            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (`tasks`), OR spawn a dynamic workflow (`workflow` + optional `args`, from <available_workflows>). Use situationally: execute small surgical edits directly, batch independent modules into `tasks`, and invoke a workflow when a reusable multi-stage orchestration matches.".into(),
+            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (pass either a `tasks` array OR a single top-level task object with `objective` + optional `id`/`files`/`task_type`/`read_only`/`max_turns`), OR spawn a dynamic workflow (`workflow` + optional `args`, from <available_workflows>). Use situationally: execute small surgical edits directly, batch independent modules into `tasks`, and invoke a workflow when a reusable multi-stage orchestration matches.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1335,6 +1348,16 @@ pub fn tool_definitions_with_capabilities(
                     "args": {
                         "description": "Optional JSON arguments passed to `workflow` (read-only inside the workflow)."
                     },
+                    "id": { "type": "string", "description": "Optional short task id when dispatching a single top-level task object without wrapping in `tasks`." },
+                    "task_type": { "type": "string", "description": "Optional task plugin type name for a single top-level task object (default: 'standard')." },
+                    "objective": { "type": "string", "description": "Single-task objective (shorthand alternative to `tasks: [{ id, objective, ... }]`)." },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional owned file or directory paths for a single top-level task object."
+                    },
+                    "read_only": { "type": "boolean", "description": "Optional read-only restriction for a single top-level task object." },
+                    "max_turns": { "type": "integer", "description": "Optional turn cap for a single top-level task object." },
                     "tasks": {
                         "type": "array",
                         "description": "Independent disposable tasks to run concurrently (each gets one bounded single-window context without compaction).",

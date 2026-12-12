@@ -553,6 +553,65 @@ impl LiveView {
         }
     }
 
+    pub fn on_visual_verifier(
+        &self,
+        turn: u64,
+        decision: &str,
+        rejects: u64,
+        max_rejects: u32,
+        reason: &str,
+    ) {
+        let passed = decision == "approve" || decision == "skipped_low_headroom";
+        self.emit_tui(TuiEvent::VisualQc {
+            turn,
+            passed,
+            attempt: rejects as u32,
+            max_attempts: max_rejects,
+            detail: format!("verifier:{decision} — {}", truncate_single_line(reason, 180)),
+        });
+        match self.mode {
+            ViewMode::Quiet => {}
+            ViewMode::EventsJsonl => self.emit_json(json!({
+                "type": "visual_verifier",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "decision": decision,
+                "rejects": rejects,
+                "max_rejects": max_rejects,
+                "reason": reason,
+            })),
+            ViewMode::Terminal { .. } => {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut err = std::io::stderr().lock();
+                self.finish_inline_locked(&mut st, &mut err);
+                let green = self.style("\x1b[1;32m");
+                let yellow = self.style("\x1b[1;33m");
+                let red = self.style("\x1b[1;31m");
+                let dim = self.style("\x1b[2m");
+                let reset = self.style("\x1b[0m");
+                let snip = truncate_single_line(reason, 160);
+                match decision {
+                    "approve" => {
+                        let _ = writeln!(err, "  {green}✓ visual verifier approved{reset} {dim}(turn {turn}): {snip}{reset}");
+                    }
+                    "reject" => {
+                        let _ = writeln!(
+                            err,
+                            "  {red}✗ visual verifier rejected{reset} {dim}(turn {turn}, reject {rejects}/{max_rejects}): {snip}{reset}"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "  {yellow}⚠ visual verifier {decision}{reset} {dim}(turn {turn}): {snip}{reset}"
+                        );
+                    }
+                }
+                let _ = err.flush();
+            }
+        }
+    }
+
     pub fn on_visual_qc(&self, turn: u64, passed: bool, attempt: u32, max_attempts: u32, detail: &str) {
         self.emit_tui(TuiEvent::VisualQc {
             turn,
@@ -656,9 +715,22 @@ impl LiveView {
                         gw_s.push_str(&format!(" gw={gw}"));
                     }
                 }
+                let cached_s = if report.usage.cached_tokens_reported {
+                    report.usage.cached_tokens.to_string()
+                } else {
+                    "n/a".to_string()
+                };
+                let verifier_s = if report.verifier_calls > 0 || report.status == "verifier_rejected" {
+                    format!(
+                        " verifier={}({}/{})",
+                        report.verifier_status, report.verifier_rejects, report.verifier_calls
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     err,
-                    "{bold}{green}■ alex{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={} session={}",
+                    "{bold}{green}■ alex{reset}: status={} turns={} wall_ms={} ttft={} ans={} dec={:.1}t/s e2e={:.1}t/s{gw_s} tokens(in={},cached={},out={},reason={}) tools={} subagents={} pngs={}{verifier_s} session={}",
                     report.status,
                     report.turns,
                     report.wall_ms,
@@ -667,7 +739,7 @@ impl LiveView {
                     report.decode_tok_s,
                     report.e2e_tok_s,
                     report.usage.uncached_input(),
-                    report.usage.cached_tokens,
+                    cached_s,
                     report.usage.completion_tokens,
                     report.usage.reasoning_tokens,
                     report.orchestration.tool_calls_total,
@@ -675,6 +747,16 @@ impl LiveView {
                     report.pngs_inspected,
                     report.session_log
                 );
+                if (report.status == "verifier_rejected" || report.verifier_status == "rejected" || report.verifier_status == "unverified")
+                    && let Some(reason) = report.verifier_last_reason.as_deref()
+                    && !reason.trim().is_empty()
+                {
+                    let _ = writeln!(
+                        err,
+                        "  verifier_reason: {}",
+                        truncate_single_line(reason, 240)
+                    );
+                }
                 let _ = err.flush();
             }
         }
@@ -724,6 +806,9 @@ pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             format!("view_image({p})")
         }
         "task" | "spawn_agent" => {
+            if let Some(wf) = v.get("workflow").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return format!("{name}(workflow={wf})");
+            }
             let ids: Vec<String> = v
                 .get("tasks")
                 .and_then(Value::as_array)
@@ -733,7 +818,20 @@ pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
                         .map(|(i, t)| t.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("t{}", i + 1)))
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if v.get("objective").or_else(|| v.get("prompt")).and_then(Value::as_str).is_some() {
+                        vec![
+                            v.get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("task-1")
+                                .to_string(),
+                        ]
+                    } else {
+                        Vec::new()
+                    }
+                });
             format!("{name} ×{} [{}]", ids.len(), ids.join(", "))
         }
         _ => format!("{name}({})", truncate_single_line(raw_args, 80)),
