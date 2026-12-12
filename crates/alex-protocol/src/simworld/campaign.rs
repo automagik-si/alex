@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReplayArm {
+    Candidate,
+    Baseline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InferenceSource {
     Live,
     Script,
@@ -27,12 +34,14 @@ impl BackendReceipt {
     /// serialization, including nested metadata and tool arguments.
     pub fn signing_bytes(
         &self,
+        arm: ReplayArm,
         scenario: &str,
         seed: u64,
         turn: &super::TrajectoryTurn,
     ) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(&(
-            "alex.simworld.backend.v1",
+            "alex.simworld.backend.v2",
+            arm,
             &self.request_id,
             scenario,
             seed,

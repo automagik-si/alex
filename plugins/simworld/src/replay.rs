@@ -15,7 +15,9 @@ use alex_protocol::evolution::{
     FailureTaxonomyCode, GenerationArtifacts, HealthzReport, PromotedBy, ShadowProof,
     TransitionState, is_valid_gen_id, is_valid_sha256_ref,
 };
-use alex_protocol::simworld::campaign::{BackendReceipt, CampaignEvidence, TurnEvidence};
+use alex_protocol::simworld::campaign::{
+    BackendReceipt, CampaignEvidence, ReplayArm, TurnEvidence,
+};
 use alex_protocol::simworld::{
     AgentToolCall, OracleSignal, RolloutOutcome, ScenarioSplit, WorldObservation, WorldRpcRequest,
     WorldRpcResponse, WorldTrajectory,
@@ -144,10 +146,17 @@ impl ShadowReplayReport {
             "unpaired scenarios or seeds"
         );
         let mut ids = HashSet::new();
-        evidence::verify_rows(rows, key, &mut ids)?;
-        evidence::verify_rows(base, key, &mut ids)?;
+        evidence::verify_rows(rows, ReplayArm::Candidate, key, &mut ids)?;
+        evidence::verify_rows(base, ReplayArm::Baseline, key, &mut ids)?;
         // Never let an edited aggregate overwrite the measurements.
         let proof = compute_shadow_proof(rows, base);
+        ensure!(
+            self.shadow_proof.candidate.as_ref().map(|m| m.turns)
+                == proof.candidate.as_ref().map(|m| m.turns)
+                && self.shadow_proof.baseline.as_ref().map(|m| m.turns)
+                    == proof.baseline.as_ref().map(|m| m.turns),
+            "turn coverage does not match report"
+        );
         ensure!(
             proof.rankable,
             "unranked replay cannot supply an evolution proof"
@@ -184,8 +193,17 @@ pub async fn run_shadow_replay(
 
     let mut candidate_results = Vec::with_capacity(scenario_ids.len());
     for sid in &scenario_ids {
-        candidate_results
-            .push(run_single_episode(&mut engine, sid, seed, candidate, backend_key).await?);
+        candidate_results.push(
+            run_single_episode(
+                &mut engine,
+                sid,
+                seed,
+                ReplayArm::Candidate,
+                candidate,
+                backend_key,
+            )
+            .await?,
+        );
     }
 
     let mut baseline_results = Vec::with_capacity(if baseline.is_some() {
@@ -195,8 +213,17 @@ pub async fn run_shadow_replay(
     });
     if let Some(base_driver) = baseline {
         for sid in &scenario_ids {
-            baseline_results
-                .push(run_single_episode(&mut engine, sid, seed, base_driver, backend_key).await?);
+            baseline_results.push(
+                run_single_episode(
+                    &mut engine,
+                    sid,
+                    seed,
+                    ReplayArm::Baseline,
+                    base_driver,
+                    backend_key,
+                )
+                .await?,
+            );
         }
     }
 
@@ -219,6 +246,7 @@ async fn run_single_episode(
     engine: &mut SimWorldEngine,
     scenario_id: &str,
     seed: u64,
+    arm: ReplayArm,
     driver: &AgentDriver,
     backend_key: Option<&[u8; 32]>,
 ) -> Result<ScenarioEvalRecord> {
@@ -267,12 +295,13 @@ async fn run_single_episode(
             &current_obs,
             &request_id,
             seed,
+            arm,
         )
         .await?;
-        let elapsed = u64::try_from(start.elapsed().as_nanos().div_ceil(1_000_000))?;
         let (latency_ms, item) = match driver {
             AgentDriver::Script(_) => (None, TurnEvidence::Script),
             AgentDriver::Command(_) => {
+                let elapsed = command_latency_ms(start.elapsed())?;
                 let receipt = backend_key.and(action.backend_receipt);
                 (
                     Some(elapsed),
@@ -323,6 +352,10 @@ async fn run_single_episode(
         .session_trajectory(&session_id)
         .ok_or_else(|| anyhow!("missing trajectory for session `{session_id}`"))?;
 
+    ensure!(
+        trajectory.turns.len() == evidence.len(),
+        "turn and evidence counts differ for {scenario_id}"
+    );
     if let Some(key) = backend_key {
         for (turn, item) in trajectory.turns.iter_mut().zip(&evidence) {
             if matches!(
@@ -332,7 +365,7 @@ async fn run_single_episode(
                     ..
                 }
             ) {
-                evidence::verify_signature(key, scenario_id, seed, turn, item)?;
+                evidence::verify_signature(key, arm, scenario_id, seed, turn, item)?;
                 turn.kv_hit_rate =
                     evidence::usage(item).map(|(hits, total)| hits as f64 / total as f64);
             }
@@ -370,6 +403,23 @@ async fn run_single_episode(
     })
 }
 
+// Only called after successful command completion. Coarse monotonic clocks
+// can return the same timestamp twice. Zero in an imported report stays invalid.
+fn command_latency_ms(elapsed: std::time::Duration) -> Result<u64> {
+    Ok(u64::try_from(elapsed.as_nanos().div_ceil(1_000_000))?.max(1))
+}
+
+#[test]
+fn completed_commands_round_up_even_below_clock_resolution() {
+    use std::time::Duration;
+    assert_eq!(command_latency_ms(Duration::ZERO).unwrap(), 1);
+    assert_eq!(command_latency_ms(Duration::from_millis(1)).unwrap(), 1);
+    assert_eq!(
+        command_latency_ms(Duration::from_nanos(1_000_001)).unwrap(),
+        2
+    );
+}
+
 async fn next_agent_action(
     driver: &AgentDriver,
     scenario_id: &str,
@@ -377,6 +427,7 @@ async fn next_agent_action(
     obs: &WorldObservation,
     request_id: &str,
     seed: u64,
+    arm: ReplayArm,
 ) -> Result<AgentTurnAction> {
     match driver {
         AgentDriver::Script(script) => {
@@ -408,6 +459,7 @@ async fn next_agent_action(
                 "turn": turn_idx + 1,
                 "observation": obs,
                 "request_id": request_id,
+                "arm": arm,
                 "seed": seed,
             }))?;
             if let Some(mut stdin) = child.stdin.take() {

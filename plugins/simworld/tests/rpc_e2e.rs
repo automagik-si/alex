@@ -1895,7 +1895,7 @@ fn backend_fixture(root: &Path) -> PathBuf {
     let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = backend.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        for (prompt, hits) in [(10, 10), (90, 0)] {
+        for (prompt, hits) in [(10, 10), (90, 0), (10, 0), (90, 0)] {
             let (mut peer, _) = backend.accept().unwrap();
             let mut line = String::new();
             BufReader::new(&peer).read_line(&mut line).unwrap();
@@ -1912,7 +1912,12 @@ fn backend_fixture(root: &Path) -> PathBuf {
                 signature_hex: String::new(),
             };
             let msg = r
-                .signing_bytes("cache", input["seed"].as_u64().unwrap(), &turn)
+                .signing_bytes(
+                    serde_json::from_value(input["arm"].clone()).unwrap(),
+                    "cache",
+                    input["seed"].as_u64().unwrap(),
+                    &turn,
+                )
                 .unwrap();
             r.signature_hex = hex::encode(key.sign(&msg));
             writeln!(
@@ -1938,6 +1943,8 @@ with socket.create_connection(("127.0.0.1",{port}),timeout=5) as sock:
             ".",
             "--agent-cmd",
             &cmd,
+            "--baseline-cmd",
+            &cmd,
             "--backend-key",
             "backend.pub",
             "--out",
@@ -1954,6 +1961,7 @@ with socket.create_connection(("127.0.0.1",{port}),timeout=5) as sock:
     let proof: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(proof["simworld_pass"], true, "{proof}");
     assert_eq!(proof["rankable"], true);
+    assert_eq!(proof["baseline"]["kv_hit_rate"], 0.0);
     assert_eq!(proof["candidate"]["timed_turns"], 2);
     assert_eq!(proof["candidate"]["live_usage_turns"], 2);
     assert_eq!(proof["kv_hit_rate"], 0.1);
@@ -1979,4 +1987,79 @@ fn evidence_untrusted_command_metrics_and_mixed_drivers_do_not_rank() {
         report["candidate_results"][0]["trajectory"]["turns"][0]["kv_hit_rate"],
         Value::Null
     );
+}
+
+#[test]
+fn evidence_rejects_inconsistent_paired_reports() {
+    let root = temp_dir("paired-proof");
+    let path = backend_fixture(&root);
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let rejects = |report: Value, reason: &str| {
+        fs::write(&path, report.to_string()).unwrap();
+        let result = Command::new(simworld_bin())
+            .current_dir(&root)
+            .args([
+                "evolution",
+                "init-gen",
+                "--state-dir",
+                ".",
+                "--gen-id",
+                "gen-0001",
+                "--repo-commit",
+                "550ab31",
+                "--alex-bin",
+            ])
+            .arg(simworld_bin())
+            .args([
+                "--backend-key",
+                "backend.pub",
+                "--replay-report",
+                "proof.json",
+            ])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && err.contains(reason),
+            "expected {reason}, got {err}"
+        );
+        assert!(!root.join("evolution/gen-0001.json").exists());
+    };
+
+    let mut reused = original.clone();
+    reused["baseline_results"][0]["evidence"][0] =
+        original["candidate_results"][0]["evidence"][0].clone();
+    rejects(reused, "duplicate request");
+
+    let mut unpaired = original.clone();
+    unpaired["baseline_results"][0]["scenario_id"] = json!("other");
+    rejects(unpaired, "unpaired scenarios");
+
+    let mut missing = original.clone();
+    missing["baseline_results"][0]["trajectory"]["turns"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    rejects(missing.clone(), "inconsistent replay trajectory");
+    missing["baseline_results"][0]["evidence"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    rejects(missing, "turn coverage does not match report");
+
+    let mut contradictory = original.clone();
+    contradictory["candidate_results"][0]["hard_pass"] = json!(false);
+    rejects(contradictory, "failed oracle contradicts pass_all");
+
+    let mut soft = original.clone();
+    let signal = &mut soft["baseline_results"][0]["hard_oracles"][0];
+    signal["hard"] = json!(false);
+    signal["passed"] = json!(false);
+    rejects(soft, "failed oracle contradicts pass_all");
+
+    let mut swapped = original.clone();
+    swapped["candidate_results"] = original["baseline_results"].clone();
+    swapped["baseline_results"] = original["candidate_results"].clone();
+    rejects(swapped, "invalid backend signature");
+    fs::remove_dir_all(root).unwrap();
 }

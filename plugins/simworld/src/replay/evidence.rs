@@ -1,7 +1,7 @@
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use std::collections::HashSet;
 
-use alex_protocol::simworld::campaign::{CampaignEvidence, TurnEvidence};
+use alex_protocol::simworld::campaign::{CampaignEvidence, ReplayArm, TurnEvidence};
 use alex_protocol::simworld::{TrajectoryTurn, WorldTrajectory};
 use anyhow::{Context, Result, ensure};
 use uuid::Uuid;
@@ -13,6 +13,7 @@ use crate::oracles::compute_p95_latency_ms;
 /// driver's stdout is transport only, never the authority on source or usage.
 pub(super) fn verify_signature(
     key: &[u8; 32],
+    arm: ReplayArm,
     scenario: &str,
     seed: u64,
     turn: &TrajectoryTurn,
@@ -29,7 +30,7 @@ pub(super) fn verify_signature(
         Uuid::try_parse(request_id).is_ok() && r.request_id == *request_id,
         "receipt request id mismatch"
     );
-    let bytes = r.signing_bytes(scenario, seed, turn)?;
+    let bytes = r.signing_bytes(arm, scenario, seed, turn)?;
     let sig = hex::decode(&r.signature_hex).context("invalid receipt signature encoding")?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&bytes, &sig)
@@ -96,6 +97,7 @@ pub(super) fn arm(rows: &[ScenarioEvalRecord]) -> CampaignEvidence {
 /// summary, a missing baseline turn or a reused receipt must never suffice.
 pub(super) fn verify_rows(
     rows: &[ScenarioEvalRecord],
+    arm: ReplayArm,
     key: &[u8; 32],
     ids: &mut HashSet<String>,
 ) -> Result<()> {
@@ -113,6 +115,10 @@ pub(super) fn verify_rows(
             !row.hard_pass || row.hard_oracles.iter().all(|sig| !sig.hard || sig.passed),
             "failed oracle contradicts replay result"
         );
+        ensure!(
+            !row.pass_all || (row.hard_pass && row.hard_oracles.iter().all(|sig| sig.passed)),
+            "failed oracle contradicts pass_all"
+        );
         for (index, (turn, item)) in trajectory.turns.iter().zip(&row.evidence).enumerate() {
             let TurnEvidence::Command { request_id, .. } = item else {
                 anyhow::bail!("missing backend evidence for {}", row.scenario_id)
@@ -121,7 +127,7 @@ pub(super) fn verify_rows(
                 turn.turn as usize == index + 1 && ids.insert(request_id.clone()),
                 "duplicate request or out-of-order turn"
             );
-            verify_signature(key, &row.scenario_id, row.seed, turn, item)?;
+            verify_signature(key, arm, &row.scenario_id, row.seed, turn, item)?;
             ensure!(usage(item).is_some(), "incomplete backend evidence");
         }
     }
