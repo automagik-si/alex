@@ -53,6 +53,7 @@ pub struct TuiSessionOptions {
     pub enable_tools: bool,
     pub enable_subagents: bool,
     pub visual_qc: bool,
+    pub no_visual_verifier: bool,
     pub max_turns: u64,
     pub max_parallel: usize,
     pub fast: bool,
@@ -124,7 +125,7 @@ pub async fn run_tui_backend(
     let mut known_input_tokens: u64 = 0;
 
     struct InFlight {
-        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64)>)>,
+        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64, String)>)>,
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,
         progress: Arc<Mutex<TurnProgress>>,
@@ -187,9 +188,14 @@ pub async fn run_tui_backend(
                 }
                 joined = &mut flight.handle => {
                     match joined {
-                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms)))) => {
+                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms, status)))) => {
                             messages = new_msgs;
                             known_input_tokens = new_tokens;
+                            if status != "completed" && status != "ok" {
+                                let _ = ev_tx.send(TuiEvent::SystemNotice(format!(
+                                    "Turn ended with status `{status}`."
+                                )));
+                            }
                             let _ = ev_tx.send(TuiEvent::RunComplete { turns, wall_ms });
                         }
                         Ok((_new_msgs, _new_tokens, Err(err))) => {
@@ -349,7 +355,7 @@ pub async fn run_tui_backend(
                     } else {
                         GateConfig::disabled()
                     },
-                    verifier: VerifierConfig::disabled(),
+                    verifier: VerifierConfig::for_visual_qc(opts.visual_qc, opts.no_visual_verifier),
                     max_turns: effective_max_turns,
                     flexible_turns,
                     max_parallel: opts.max_parallel.max(1),
@@ -382,7 +388,7 @@ pub async fn run_tui_backend(
                         &mut turn_tokens,
                     )
                     .await
-                    .map(|out| (out.turns, started.elapsed().as_millis() as u64));
+                    .map(|out| (out.turns, started.elapsed().as_millis() as u64, out.status));
                     (turn_messages, turn_tokens, res)
                 });
                 active = Some(InFlight { handle, rollback_messages, rollback_tokens, progress });
@@ -776,6 +782,7 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 8,
             max_parallel: 2,
             fast: false,
@@ -929,6 +936,7 @@ mod tests {
             enable_tools: false,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 4,
             max_parallel: 1,
             fast: false,
@@ -1065,6 +1073,7 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 8,
             max_parallel: 2,
             fast: false,

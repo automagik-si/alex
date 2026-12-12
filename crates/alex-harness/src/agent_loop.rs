@@ -57,8 +57,7 @@ use crate::verifier::{
     run_visual_verifier_with_effort,
 };
 use crate::workflows::{
-    WorkflowRegistry, resolve_workflow_agent_model, resolve_workflow_agent_thinking,
-    resolve_workflow_plugin_bin,
+    WorkflowRegistry, resolve_workflow_agent_model, resolve_workflow_plugin_bin,
 };
 
 pub const DEFAULT_MAX_TURNS: u64 = 300;
@@ -976,6 +975,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let dg_session_id = opts.run_id.clone();
     let mut turn_tool_payloads: Vec<Value> = Vec::new();
 
+    let mut verifier_task_prompt = opts.raw_task_prompt.clone();
     if let Some(dg) = dataguard.as_mut() {
         // Apply Inbound System-1 waves strictly to the latest User message (NEVER mutates H_0!).
         if let Some(ChatMessage::User { parts }) = messages.last_mut() {
@@ -1073,6 +1073,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 delegation_latched_off: false,
                             });
                         }
+                        verifier_task_prompt = scrubbed_text.clone();
                         let mut final_user_text = scrubbed_text;
                         if let Some(tail) = alex_protocol::dataguard::format_turn_tail_injection(
                             &unlocked_tools,
@@ -1685,8 +1686,44 @@ pub(crate) fn run_loop_on_messages<'a>(
 
             // Fresh-context Visual Verifier (runs ONLY after deterministic completion gate passes).
             // Under strict role-policy verifier gates, only explicit `Approve` on a fresh candidate
-            // digest clears completion; low headroom or `Unverified` terminates as `unverified`.
+            // digest with full-frame PNG evidence clears completion; missing full-frame PNGs
+            // (e.g. zoom-only inspection), low headroom, concurrent workspace mutation, or
+            // `Unverified` terminates as `status = "unverified"`.
             // Under legacy mode (`strict_verifier_gate == false`), preserves `skipped_low_headroom`.
+            if verifier.config.enabled && verifier.latest_fresh_pngs.is_empty() && opts.role_policy.strict_verifier_gate {
+                let cur_digest = compute_workspace_digest(&opts.workspace).digest;
+                let reason = "unverified: strict visual verifier requires fresh full-frame PNG checkpoints (zoom-only or empty evidence is insufficient)".to_string();
+                verifier.status = "unverified".to_string();
+                verifier.record_round_with_meta(
+                    turn,
+                    "unverified",
+                    0,
+                    &reason,
+                    Some(cur_digest.clone()),
+                    None,
+                    None,
+                    None,
+                );
+                opts.view.on_visual_verifier(
+                    turn,
+                    "unverified",
+                    verifier.rejects,
+                    verifier.config.max_rejects,
+                    &reason,
+                );
+                log.write_record(&json!({
+                    "type": "visual_verifier",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "decision": "unverified",
+                    "candidate_digest": cur_digest,
+                    "reason": reason,
+                    "round_prefill_tokens": 0,
+                    "prefill_tokens": verifier.prefill_tokens,
+                }));
+                status = "unverified".to_string();
+                break;
+            }
             if verifier.config.enabled && !verifier.latest_fresh_pngs.is_empty() {
                 let cur_digest = compute_workspace_digest(&opts.workspace).digest;
                 let remaining_turns = opts.max_turns.saturating_sub(turn);
@@ -1841,7 +1878,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     let decision = run_visual_verifier_with_effort(
                         &v_client,
                         &mut verifier,
-                        &opts.raw_task_prompt,
+                        &verifier_task_prompt,
                         &final_answer,
                         v_effort,
                     )
@@ -1850,36 +1887,78 @@ pub(crate) fn run_loop_on_messages<'a>(
                     let v_effort_s = v_effort.as_str().to_string();
                     match decision {
                         VerifierDecision::Approve { reason } => {
-                            verifier.record_round_with_meta(
-                                turn,
-                                "approve",
-                                round_prefill,
-                                &reason,
-                                Some(cur_digest.clone()),
-                                Some(v_model.clone()),
-                                Some(v_effort_s.clone()),
-                                v_route.clone(),
-                            );
-                            opts.view.on_visual_verifier(
-                                turn,
-                                "approve",
-                                verifier.rejects,
-                                verifier.config.max_rejects,
-                                &reason,
-                            );
-                            log.write_record(&json!({
-                                "type": "visual_verifier",
-                                "ts_utc_ms": utc_ms(),
-                                "turn": turn,
-                                "decision": "approve",
-                                "model": v_model,
-                                "effort": v_effort_s,
-                                "route": v_route,
-                                "candidate_digest": cur_digest,
-                                "reason": reason,
-                                "round_prefill_tokens": round_prefill,
-                                "prefill_tokens": verifier.prefill_tokens,
-                            }));
+                            let post_digest = compute_workspace_digest(&opts.workspace).digest;
+                            if post_digest != cur_digest {
+                                let race_reason = format!(
+                                    "workspace modified concurrently during visual verification (pre={cur_digest}, post={post_digest})"
+                                );
+                                verifier.status = "unverified".to_string();
+                                verifier.record_round_with_meta(
+                                    turn,
+                                    "unverified",
+                                    round_prefill,
+                                    &race_reason,
+                                    Some(post_digest.clone()),
+                                    Some(v_model.clone()),
+                                    Some(v_effort_s.clone()),
+                                    v_route.clone(),
+                                );
+                                opts.view.on_visual_verifier(
+                                    turn,
+                                    "unverified",
+                                    verifier.rejects,
+                                    verifier.config.max_rejects,
+                                    &race_reason,
+                                );
+                                log.write_record(&json!({
+                                    "type": "visual_verifier",
+                                    "ts_utc_ms": utc_ms(),
+                                    "turn": turn,
+                                    "decision": "unverified",
+                                    "model": v_model,
+                                    "effort": v_effort_s,
+                                    "route": v_route,
+                                    "candidate_digest": post_digest,
+                                    "reason": race_reason,
+                                    "round_prefill_tokens": round_prefill,
+                                    "prefill_tokens": verifier.prefill_tokens,
+                                }));
+                                if opts.role_policy.strict_verifier_gate {
+                                    status = "unverified".to_string();
+                                    break;
+                                }
+                            } else {
+                                verifier.record_round_with_meta(
+                                    turn,
+                                    "approve",
+                                    round_prefill,
+                                    &reason,
+                                    Some(cur_digest.clone()),
+                                    Some(v_model.clone()),
+                                    Some(v_effort_s.clone()),
+                                    v_route.clone(),
+                                );
+                                opts.view.on_visual_verifier(
+                                    turn,
+                                    "approve",
+                                    verifier.rejects,
+                                    verifier.config.max_rejects,
+                                    &reason,
+                                );
+                                log.write_record(&json!({
+                                    "type": "visual_verifier",
+                                    "ts_utc_ms": utc_ms(),
+                                    "turn": turn,
+                                    "decision": "approve",
+                                    "model": v_model,
+                                    "effort": v_effort_s,
+                                    "route": v_route,
+                                    "candidate_digest": cur_digest,
+                                    "reason": reason,
+                                    "round_prefill_tokens": round_prefill,
+                                    "prefill_tokens": verifier.prefill_tokens,
+                                }));
+                            }
                         }
                         VerifierDecision::Unverified { reason } => {
                             verifier.record_round_with_meta(
@@ -2802,7 +2881,6 @@ pub(crate) fn run_loop_on_messages<'a>(
         && status == "completed"
         && (!opts.role_policy.strict_verifier_gate
             || !verifier.config.enabled
-            || verifier.latest_fresh_pngs.is_empty()
             || verifier.status == "approved");
     Ok(LoopOutcome {
         status,
@@ -3237,6 +3315,7 @@ async fn run_single_subagent_worker(
             model: parent_model.clone(),
             base_url: parent_cfg.base_url.clone(),
             route: None,
+            api_key_env: None,
             ..resolved_target.clone()
         };
         if let Ok(fallback_client) = role_policy.build_worker_client(&parent_cfg, &fallback_target) {
@@ -3640,14 +3719,31 @@ async fn execute_workflow_task(
                         .model
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("worker"))
                         .map(|m| resolve_workflow_agent_model(&parent_cfg.model, Some(m)));
-                    let req_effort_opt = request
+                    let req_effort_opt = match request
                         .effort
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|eff| resolve_workflow_agent_thinking(parent_cfg.thinking, Some(eff)));
+                    {
+                        None => None,
+                        Some(eff) => match ThinkingLevel::parse(eff) {
+                            Ok(lvl) => Some(lvl),
+                            Err(err) => {
+                                let _ = tx_reply.send(CoreToPlugin::AgentResult {
+                                    id: call_id,
+                                    ok: false,
+                                    value: None,
+                                    raw_text: None,
+                                    error: Some(format!(
+                                        "invalid workflow agent effort `{eff}`: {err:#}"
+                                    )),
+                                });
+                                return;
+                            }
+                        },
+                    };
                     let resolved_target = match role_policy_c.resolve_worker_for_task(
                         &parent_cfg,
                         req_model_opt.as_deref(),

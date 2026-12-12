@@ -17,15 +17,18 @@
 //!   before spawning any worker.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ThinkingLevel, WORKER_DEFAULT_MAX_TOKENS,
-    WORKER_HARD_CONTEXT_WINDOW, resolve_api_key, resolve_worker_model,
-    validate_fast_mode_for_model,
+    WORKER_HARD_CONTEXT_WINDOW, resolve_worker_model, validate_fast_mode_for_model,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+/// Hard cap on `--roles-file` size (1 MiB) to prevent memory exhaustion on hostile/accidental inputs.
+pub const MAX_ROLES_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Trusted endpoint profile declared in `--roles-file` under `"routes"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +157,10 @@ pub struct ResolvedWorkerTuple {
     pub api_key_env: Option<String>,
     pub model: String,
     pub effort: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 /// Resolved multi-role policy shared identically by `RunConfig`, `LoopOpts`, and `TuiSessionOptions`.
@@ -180,8 +187,20 @@ pub struct RolePolicy {
 
 impl RolesFile {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("opening roles file {}", path.display()))?;
+        let mut raw = String::new();
+        let mut limited = file.take(MAX_ROLES_FILE_BYTES + 1);
+        limited
+            .read_to_string(&mut raw)
             .with_context(|| format!("reading roles file {}", path.display()))?;
+        if (raw.len() as u64) > MAX_ROLES_FILE_BYTES {
+            bail!(
+                "roles file {} exceeds maximum allowed size of {} bytes",
+                path.display(),
+                MAX_ROLES_FILE_BYTES
+            );
+        }
         Self::parse_json(&raw).with_context(|| format!("parsing roles file {}", path.display()))
     }
 
@@ -207,15 +226,87 @@ fn validate_base_url(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("base_url must not be empty");
     }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("base_url `{trimmed}` must not contain whitespace or control characters");
+    }
+    if trimmed.contains('#') || trimmed.contains('?') {
+        bail!("base_url `{trimmed}` must not contain query or fragment components");
+    }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| anyhow::anyhow!("base_url `{trimmed}` must start with http:// or https://"))?;
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() {
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("base_url `{trimmed}` is missing host");
+    }
+    if authority.contains('@') {
+        bail!("base_url `{trimmed}` must not contain embedded userinfo credentials");
+    }
+    let host_only = if authority.starts_with('[') {
+        let end = authority
+            .find(']')
+            .ok_or_else(|| anyhow::anyhow!("base_url `{trimmed}` has unclosed IPv6 literal"))?;
+        &authority[1..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host_only.is_empty() {
         bail!("base_url `{trimmed}` is missing host");
     }
     Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+/// Canonical `(scheme, host, port)` origin tuple for cross-origin credential isolation.
+fn url_origin(base_url: &str) -> Option<(String, String, u16)> {
+    let trimmed = base_url.trim();
+    let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r, 80u16)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let h = &authority[..=end];
+        let tail = &authority[end + 1..];
+        let p = if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>().ok()?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        (h.to_ascii_lowercase(), p)
+    } else if let Some((h, ps)) = authority.rsplit_once(':') {
+        (h.to_ascii_lowercase(), ps.parse::<u16>().ok()?)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    Some((scheme.to_string(), host, port))
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url_origin(a), url_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => false,
+    }
+}
+
+/// Strictly resolve an explicitly configured role `api_key_env` variable with ZERO fallback to
+/// ambient global keys or `~/.alex/credentials.json` (prevents silent cross-provider key leakage).
+fn resolve_explicit_env_key(env_name: &str) -> Result<String> {
+    let clean = validate_env_var_name(env_name)?;
+    match std::env::var(&clean) {
+        Ok(val) if !val.trim().is_empty() => Ok(val.trim().to_string()),
+        Ok(_) => bail!("explicit role api_key_env `{clean}` is set but empty"),
+        Err(_) => bail!("explicit role api_key_env `{clean}` is not set in environment"),
+    }
 }
 
 fn validate_env_var_name(raw: &str) -> Result<String> {
@@ -234,16 +325,30 @@ fn validate_env_var_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn is_restricted_tier(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    matches!(m.as_str(), "alex-free" | "alex-eco")
-        || m.ends_with("/alex-free")
-        || m.ends_with("/alex-eco")
+fn canonical_alex_tier(model: &str) -> Option<&str> {
+    let m = model.trim();
+    let leaf = m.rsplit('/').next().unwrap_or(m);
+    if leaf.eq_ignore_ascii_case("alex-free") {
+        Some("alex-free")
+    } else if leaf.eq_ignore_ascii_case("alex-eco") {
+        Some("alex-eco")
+    } else if leaf.eq_ignore_ascii_case("alex")
+        || leaf.to_ascii_lowercase().starts_with("alex-")
+    {
+        Some("alex-paid")
+    } else {
+        None
+    }
 }
 
-fn is_paid_primary_tier(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
-    m == "alex" || m.ends_with("/alex") || m == "alex-fast" || m.ends_with("/alex-fast")
+/// Enforce that restricted orchestrator tiers (`alex-free`, `alex-eco`) cannot escalate to
+/// higher/paid `alex*` tiers (including `alex`, `alex-fast`, `alex-swarm`, `alex-swift`, etc.).
+fn exceeds_tier_ceiling(orch_model: &str, target_model: &str) -> bool {
+    match (canonical_alex_tier(orch_model), canonical_alex_tier(target_model)) {
+        (Some("alex-free"), Some("alex-eco" | "alex-paid")) => true,
+        (Some("alex-eco"), Some("alex-paid")) => true,
+        _ => false,
+    }
 }
 
 fn resolve_route_fields(
@@ -273,14 +378,28 @@ fn resolve_route_fields(
                 anyhow::anyhow!("role `{role_name}` references unknown route `{rname}`")
             })?;
             route_name = Some(rname.to_string());
-            base_url = validate_base_url(&prof.base_url)?;
-            api_key_env = prof.api_key_env.clone();
+            let new_url = validate_base_url(&prof.base_url)?;
+            // Do not carry fallback credentials across an origin change.
+            api_key_env = if prof.api_key_env.is_some() {
+                prof.api_key_env.clone()
+            } else if same_origin(&new_url, &base_url) {
+                api_key_env
+            } else {
+                None
+            };
+            base_url = new_url;
             max_tokens = prof.max_tokens;
             context_window = prof.context_window;
             supports_vision = prof.supports_vision;
         }
         if let Some(bu) = a.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            base_url = validate_base_url(bu)?;
+            let new_url = validate_base_url(bu)?;
+            if !same_origin(&new_url, &base_url) {
+                api_key_env = None;
+            }
+            // Explicit base_url override invalidates the named route label.
+            route_name = None;
+            base_url = new_url;
         }
         if let Some(ev) = a
             .api_key_env
@@ -309,7 +428,7 @@ impl RolePolicy {
         let rf = file.unwrap_or(&empty);
 
         // 1. Orchestrator target (CLI overrides file; file overrides env/default).
-        let (mut orch_route, mut orch_base, orch_key_env, orch_mt, orch_cw, orch_vis) =
+        let (mut orch_route, mut orch_base, mut orch_key_env, orch_mt, orch_cw, orch_vis) =
             resolve_route_fields(
                 "orchestrator",
                 rf.orchestrator.as_ref(),
@@ -318,8 +437,15 @@ impl RolePolicy {
                 cli.orchestrator_api_key_env.as_deref(),
             )?;
         if cli.orchestrator_base_url_explicit {
+            let new_url = validate_base_url(&cli.orchestrator_base_url)?;
+            if !same_origin(&new_url, &orch_base) {
+                orch_key_env = None;
+            }
             orch_route = None;
-            orch_base = validate_base_url(&cli.orchestrator_base_url)?;
+            orch_base = new_url;
+        }
+        if let Some(ev) = cli.orchestrator_api_key_env.as_deref() {
+            orch_key_env = Some(validate_env_var_name(ev)?);
         }
         let orch_model = if cli.orchestrator_model_explicit {
             cli.orchestrator_model.trim().to_string()
@@ -354,10 +480,7 @@ impl RolePolicy {
             role: "orchestrator".into(),
             route: orch_route,
             base_url: orch_base.clone(),
-            api_key_env: cli
-                .orchestrator_api_key_env
-                .clone()
-                .or(orch_key_env),
+            api_key_env: orch_key_env,
             model: orch_model.clone(),
             effort: orch_effort,
             max_tokens: orch_mt,
@@ -365,13 +488,14 @@ impl RolePolicy {
             supports_vision: orch_vis,
         });
 
-        // 2. Worker target (explicit if set via CLI or roles file).
-        let worker_explicit = rf.worker.is_some()
+        // 2. Worker target (explicit if set via CLI, roles file worker, or allowed_worker_tuples).
+        let has_worker_target = rf.worker.is_some()
             || cli.worker_model.is_some()
             || cli.worker_effort.is_some()
             || cli.worker_base_url.is_some();
-        let worker = if worker_explicit {
-            let (mut w_route, mut w_base, w_key_env, w_mt, w_cw, w_vis) = resolve_route_fields(
+        let worker_explicit = has_worker_target || !rf.allowed_worker_tuples.is_empty();
+        let worker = if has_worker_target {
+            let (mut w_route, mut w_base, mut w_key_env, w_mt, w_cw, w_vis) = resolve_route_fields(
                 "worker",
                 rf.worker.as_ref(),
                 &rf.routes,
@@ -379,8 +503,12 @@ impl RolePolicy {
                 orchestrator.as_ref().and_then(|o| o.api_key_env.as_deref()),
             )?;
             if let Some(bu) = cli.worker_base_url.as_deref() {
+                let new_url = validate_base_url(bu).context("invalid --worker-base-url")?;
+                if !same_origin(&new_url, &w_base) {
+                    w_key_env = None;
+                }
                 w_route = None;
-                w_base = validate_base_url(bu).context("invalid --worker-base-url")?;
+                w_base = new_url;
             }
             let w_model = if let Some(m) = cli
                 .worker_model
@@ -414,11 +542,12 @@ impl RolePolicy {
             } else {
                 orch_effort
             };
-            if is_restricted_tier(&orch_model) && is_paid_primary_tier(&w_model) {
+            if exceeds_tier_ceiling(&orch_model, &w_model) {
                 bail!(
                     "worker model `{w_model}` cannot exceed orchestrator tier `{orch_model}` ceiling"
                 );
             }
+            validate_fast_mode_for_model(&w_model, cli.fast)?;
             Some(ResolvedRoleTarget {
                 role: "worker".into(),
                 route: w_route,
@@ -440,7 +569,7 @@ impl RolePolicy {
             || cli.verifier_effort.is_some()
             || cli.verifier_base_url.is_some();
         let verifier = if verifier_explicit {
-            let (mut v_route, mut v_base, v_key_env, v_mt, v_cw, v_vis) = resolve_route_fields(
+            let (mut v_route, mut v_base, mut v_key_env, v_mt, v_cw, v_vis) = resolve_route_fields(
                 "verifier",
                 rf.verifier.as_ref(),
                 &rf.routes,
@@ -448,8 +577,12 @@ impl RolePolicy {
                 orchestrator.as_ref().and_then(|o| o.api_key_env.as_deref()),
             )?;
             if let Some(bu) = cli.verifier_base_url.as_deref() {
+                let new_url = validate_base_url(bu).context("invalid --verifier-base-url")?;
+                if !same_origin(&new_url, &v_base) {
+                    v_key_env = None;
+                }
                 v_route = None;
-                v_base = validate_base_url(bu).context("invalid --verifier-base-url")?;
+                v_base = new_url;
             }
             if v_vis == Some(false) {
                 bail!("verifier route explicitly declares supports_vision=false");
@@ -486,11 +619,12 @@ impl RolePolicy {
             } else {
                 ThinkingLevel::Low
             };
-            if is_restricted_tier(&orch_model) && is_paid_primary_tier(&v_model) {
+            if exceeds_tier_ceiling(&orch_model, &v_model) {
                 bail!(
                     "verifier model `{v_model}` cannot exceed orchestrator tier `{orch_model}` ceiling"
                 );
             }
+            validate_fast_mode_for_model(&v_model, cli.fast)?;
             Some(ResolvedRoleTarget {
                 role: "verifier".into(),
                 route: v_route,
@@ -513,12 +647,13 @@ impl RolePolicy {
             if model.is_empty() {
                 bail!("allowed_worker_tuples entry has empty model");
             }
-            if is_restricted_tier(&orch_model) && is_paid_primary_tier(model) {
+            if exceeds_tier_ceiling(&orch_model, model) {
                 bail!(
                     "allowed_worker_tuples model `{model}` exceeds orchestrator tier `{orch_model}` ceiling"
                 );
             }
-            let (route, base_url, api_key_env) = if let Some(rname) =
+            validate_fast_mode_for_model(model, cli.fast)?;
+            let (route, base_url, api_key_env, max_tokens, context_window) = if let Some(rname) =
                 rule.route.as_deref().map(str::trim).filter(|s| !s.is_empty())
             {
                 let prof = rf.routes.get(rname).ok_or_else(|| {
@@ -530,9 +665,11 @@ impl RolePolicy {
                     Some(rname.to_string()),
                     Some(validate_base_url(&prof.base_url)?),
                     prof.api_key_env.clone(),
+                    prof.max_tokens,
+                    prof.context_window,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None, None)
             };
             let effort = rule
                 .effort
@@ -548,6 +685,8 @@ impl RolePolicy {
                 api_key_env,
                 model: model.to_string(),
                 effort,
+                max_tokens,
+                context_window,
             });
         }
 
@@ -564,9 +703,11 @@ impl RolePolicy {
     }
 
     /// Apply resolved orchestrator role target onto an `AlexLlmConfig` (using `with_thinking` so
-    /// sampling profile stays consistent).
-    pub fn apply_to_orchestrator_config(&self, mut cfg: AlexLlmConfig) -> AlexLlmConfig {
+    /// sampling profile stays consistent, clearing cross-origin keys, and failing closed on
+    /// explicit `api_key_env`).
+    pub fn apply_to_orchestrator_config(&self, mut cfg: AlexLlmConfig) -> Result<AlexLlmConfig> {
         if let Some(orch) = &self.orchestrator {
+            let origin_changed = !same_origin(&cfg.base_url, &orch.base_url);
             cfg.base_url = orch.base_url.clone();
             cfg.model = orch.model.clone();
             cfg = cfg.with_thinking(orch.effort);
@@ -576,11 +717,13 @@ impl RolePolicy {
             if let Some(cw) = orch.context_window {
                 cfg.context_window = cw;
             }
-            if orch.api_key_env.is_some() {
-                cfg.api_key = resolve_api_key(None, orch.api_key_env.as_deref());
+            if let Some(env_name) = orch.api_key_env.as_deref() {
+                cfg.api_key = Some(resolve_explicit_env_key(env_name)?);
+            } else if origin_changed {
+                cfg.api_key = None;
             }
         }
-        cfg
+        Ok(cfg)
     }
 
     /// Validate and resolve the exact worker target for a task/workflow call BEFORE spawning.
@@ -593,33 +736,40 @@ impl RolePolicy {
     ) -> Result<ResolvedRoleTarget> {
         let req_model_clean = req_model.map(str::trim).filter(|s| !s.is_empty());
 
-        let (mut route, mut base_url, mut api_key_env, default_model, default_effort, max_tokens, context_window) =
-            if let Some(w) = &self.worker {
-                (
-                    w.route.clone(),
-                    w.base_url.clone(),
-                    w.api_key_env.clone(),
-                    w.model.clone(),
-                    w.effort,
-                    w.max_tokens,
-                    w.context_window,
-                )
-            } else {
-                (
-                    None,
-                    parent_cfg.base_url.clone(),
-                    None,
-                    resolve_worker_model(&parent_cfg.model),
-                    parent_cfg.thinking,
-                    None,
-                    None,
-                )
-            };
+        let (
+            mut route,
+            mut base_url,
+            mut api_key_env,
+            default_model,
+            default_effort,
+            mut max_tokens,
+            mut context_window,
+        ) = if let Some(w) = &self.worker {
+            (
+                w.route.clone(),
+                w.base_url.clone(),
+                w.api_key_env.clone(),
+                w.model.clone(),
+                w.effort,
+                w.max_tokens,
+                w.context_window,
+            )
+        } else {
+            (
+                None,
+                parent_cfg.base_url.clone(),
+                None,
+                resolve_worker_model(&parent_cfg.model),
+                parent_cfg.thinking,
+                None,
+                None,
+            )
+        };
 
         let model = req_model_clean.map(str::to_string).unwrap_or(default_model);
         let effort = req_effort.unwrap_or(default_effort);
 
-        if is_restricted_tier(&parent_cfg.model) && is_paid_primary_tier(&model) {
+        if exceeds_tier_ceiling(&parent_cfg.model, &model) {
             bail!(
                 "task worker model `{model}` cannot exceed parent tier `{}` ceiling",
                 parent_cfg.model
@@ -640,20 +790,40 @@ impl RolePolicy {
                 route = Some(tr.clone());
             }
             if let Some(tb) = &tuple.base_url {
+                if !same_origin(tb, &base_url) && tuple.api_key_env.is_none() {
+                    api_key_env = None;
+                }
                 base_url = tb.clone();
             }
             if let Some(tk) = &tuple.api_key_env {
                 api_key_env = Some(tk.clone());
             }
+            if tuple.max_tokens.is_some() {
+                max_tokens = tuple.max_tokens;
+            }
+            if tuple.context_window.is_some() {
+                context_window = tuple.context_window;
+            }
         } else if self.worker_explicit
             && let Some(w) = &self.worker
-            && let Some(explicit_req) = req_model_clean
-            && explicit_req != w.model
         {
-            bail!(
-                "task requested unapproved worker model `{explicit_req}` (configured worker policy pins `{}`; add allowed_worker_tuples in --roles-file to permit overrides)",
-                w.model
-            );
+            if let Some(explicit_req) = req_model_clean
+                && explicit_req != w.model
+            {
+                bail!(
+                    "task requested unapproved worker model `{explicit_req}` (configured worker policy pins `{}`; add allowed_worker_tuples in --roles-file to permit overrides)",
+                    w.model
+                );
+            }
+            if let Some(explicit_eff) = req_effort
+                && explicit_eff != w.effort
+            {
+                bail!(
+                    "task requested unapproved worker effort `{}` (configured worker policy pins `{}`; add allowed_worker_tuples in --roles-file to permit overrides)",
+                    explicit_eff.as_str(),
+                    w.effort.as_str()
+                );
+            }
         }
 
         Ok(ResolvedRoleTarget {
@@ -670,18 +840,22 @@ impl RolePolicy {
     }
 
     /// Build a worker `AlexLlmClient` from a resolved worker target, using `with_thinking` so
-    /// `SamplingProfile` is always fresh and enforcing worker 65,536 context / 16,384 output caps.
+    /// `SamplingProfile` is always fresh, enforcing worker 65,536 context / 16,384 output caps,
+    /// isolating credentials across origins, and failing closed on unset explicit `api_key_env`.
     pub fn build_worker_client(
         &self,
         parent_cfg: &AlexLlmConfig,
         target: &ResolvedRoleTarget,
     ) -> Result<AlexLlmClient> {
         let mut wcfg = parent_cfg.clone();
+        let origin_changed = !same_origin(&parent_cfg.base_url, &target.base_url);
         wcfg.base_url = target.base_url.clone();
         wcfg.model = target.model.clone();
         wcfg = wcfg.with_thinking(target.effort);
         if let Some(env_name) = target.api_key_env.as_deref() {
-            wcfg.api_key = resolve_api_key(None, Some(env_name));
+            wcfg.api_key = Some(resolve_explicit_env_key(env_name)?);
+        } else if origin_changed {
+            wcfg.api_key = None;
         }
         let target_cw = target.context_window.unwrap_or(WORKER_HARD_CONTEXT_WINDOW);
         wcfg.context_window = target_cw.min(WORKER_HARD_CONTEXT_WINDOW);
@@ -705,11 +879,14 @@ impl RolePolicy {
             ));
         };
         let mut vcfg = parent_client.config.clone();
+        let origin_changed = !same_origin(&parent_client.config.base_url, &v.base_url);
         vcfg.base_url = v.base_url.clone();
         vcfg.model = v.model.clone();
         vcfg = vcfg.with_thinking(v.effort);
         if let Some(env_name) = v.api_key_env.as_deref() {
-            vcfg.api_key = resolve_api_key(None, Some(env_name));
+            vcfg.api_key = Some(resolve_explicit_env_key(env_name)?);
+        } else if origin_changed {
+            vcfg.api_key = None;
         }
         if let Some(mt) = v.max_tokens {
             vcfg.max_tokens = mt;
@@ -758,11 +935,13 @@ mod tests {
         assert_eq!(policy.worker.as_ref().unwrap().base_url, "http://127.0.0.1:8401/v1");
         assert_eq!(policy.verifier.as_ref().unwrap().effort, ThinkingLevel::High);
 
-        let parent_cfg = policy.apply_to_orchestrator_config(AlexLlmConfig::new(
-            "https://api.automagik.si/v1",
-            "alex",
-            ThinkingLevel::High,
-        ));
+        let parent_cfg = policy
+            .apply_to_orchestrator_config(AlexLlmConfig::new(
+                "https://api.automagik.si/v1",
+                "alex",
+                ThinkingLevel::High,
+            ))
+            .unwrap();
         let w_target = policy
             .resolve_worker_for_task(&parent_cfg, None, None)
             .unwrap();
@@ -818,5 +997,152 @@ mod tests {
             ..RoleCliOverrides::default()
         };
         assert!(RolePolicy::resolve(None, &free_cli).is_err());
+
+        // Free/eco tier ceiling also blocks `alex-swarm` / `alex-swift`, and `--fast` blocks restricted workers.
+        let free_swarm = RoleCliOverrides {
+            orchestrator_model_explicit: true,
+            orchestrator_model: "alex-free".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            orchestrator_base_url: "https://api.automagik.si/v1".into(),
+            worker_model: Some("alex-swarm".into()),
+            ..RoleCliOverrides::default()
+        };
+        assert!(RolePolicy::resolve(None, &free_swarm).is_err());
+
+        let eco_swift = RoleCliOverrides {
+            orchestrator_model_explicit: true,
+            orchestrator_model: "alex-eco".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            orchestrator_base_url: "https://api.automagik.si/v1".into(),
+            worker_model: Some("alex-swift".into()),
+            ..RoleCliOverrides::default()
+        };
+        assert!(RolePolicy::resolve(None, &eco_swift).is_err());
+
+        let fast_with_free_worker = RoleCliOverrides {
+            orchestrator_model_explicit: true,
+            orchestrator_model: "alex".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            orchestrator_base_url: "https://api.automagik.si/v1".into(),
+            fast: true,
+            worker_model: Some("alex-free".into()),
+            ..RoleCliOverrides::default()
+        };
+        assert!(RolePolicy::resolve(None, &fast_with_free_worker).is_err());
+    }
+
+    #[test]
+    fn cross_origin_key_isolation_fail_closed_env_and_tuple_limits() {
+        // 1. Cross-origin worker & verifier clear parent bearer key (zero secret leakage!).
+        let cli = RoleCliOverrides {
+            orchestrator_model_explicit: true,
+            orchestrator_model: "orch-model".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+            orchestrator_api_key_env: Some("PARENT_ONLY_KEY".into()),
+            worker_model: Some("worker-model".into()),
+            worker_effort: Some(ThinkingLevel::Low),
+            worker_base_url: Some("http://127.0.0.1:8401/v1".into()),
+            verifier_model: Some("verifier-model".into()),
+            verifier_effort: Some(ThinkingLevel::High),
+            verifier_base_url: Some("http://127.0.0.1:8402/v1".into()),
+            ..RoleCliOverrides::default()
+        };
+        let policy = RolePolicy::resolve(None, &cli).unwrap();
+        assert_eq!(policy.worker.as_ref().unwrap().api_key_env, None);
+        assert_eq!(policy.verifier.as_ref().unwrap().api_key_env, None);
+
+        let mut parent_cfg = AlexLlmConfig::new("http://127.0.0.1:8400/v1", "orch-model", ThinkingLevel::High);
+        parent_cfg.api_key = Some("sk-parent-secret".into());
+        let w_target = policy.resolve_worker_for_task(&parent_cfg, None, None).unwrap();
+        let w_client = policy.build_worker_client(&parent_cfg, &w_target).unwrap();
+        assert_eq!(w_client.config.api_key, None, "cross-origin worker must NEVER inherit parent bearer key");
+
+        let parent_client = AlexLlmClient::new(parent_cfg.clone()).unwrap();
+        let (v_client, _, _, _) = policy.build_verifier_client(&parent_client).unwrap();
+        assert_eq!(v_client.config.api_key, None, "cross-origin verifier must NEVER inherit parent bearer key");
+
+        // 2. Explicit worker policy without tuples pins BOTH model AND effort.
+        assert!(
+            policy
+                .resolve_worker_for_task(&parent_cfg, None, Some(ThinkingLevel::XHigh))
+                .is_err(),
+            "explicit worker without tuples must reject unapproved effort override"
+        );
+
+        // 3. Explicit missing api_key_env fails closed (never falls back to ambient keys).
+        let rf_missing_env = RolesFile::parse_json(
+            r#"{
+              "routes": {
+                "w": { "base_url": "http://127.0.0.1:8401/v1", "api_key_env": "ALEX_TEST_DEFINITELY_UNSET_KEY_95A" }
+              },
+              "worker": { "route": "w", "model": "worker-m", "effort": "high" }
+            }"#,
+        )
+        .unwrap();
+        let pol_missing = RolePolicy::resolve(
+            Some(&rf_missing_env),
+            &RoleCliOverrides {
+                orchestrator_model: "orch".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        let wt = pol_missing.resolve_worker_for_task(&parent_cfg, None, None).unwrap();
+        assert!(
+            pol_missing.build_worker_client(&parent_cfg, &wt).is_err(),
+            "unset explicit api_key_env must fail closed"
+        );
+
+        // 4. Tuple-only policy sets worker_explicit=true and propagates route max_tokens/context_window,
+        //    and RoleAssignment with route + base_url clears stale route label.
+        let rf_tuples = RolesFile::parse_json(
+            r#"{
+              "routes": {
+                "fast-small": { "base_url": "http://127.0.0.1:8409/v1", "max_tokens": 4096, "context_window": 32768 }
+              },
+              "orchestrator": { "route": "fast-small", "base_url": "http://127.0.0.1:8400/v1", "model": "orch" },
+              "allowed_worker_tuples": [
+                { "route": "fast-small", "model": "swift-w", "effort": "high" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let pol_tuples = RolePolicy::resolve(
+            Some(&rf_tuples),
+            &RoleCliOverrides {
+                orchestrator_model: "orch".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(pol_tuples.worker_explicit, "allowed_worker_tuples alone must disable silent parent fallback");
+        assert_eq!(pol_tuples.orchestrator.as_ref().unwrap().route, None, "base_url override must clear route label");
+        let resolved_t = pol_tuples
+            .resolve_worker_for_task(&parent_cfg, Some("swift-w"), Some(ThinkingLevel::High))
+            .unwrap();
+        assert_eq!(resolved_t.max_tokens, Some(4096));
+        assert_eq!(resolved_t.context_window, Some(32768));
+
+        // 5. Strict URL validation rejects whitespace, control chars, userinfo@, ?, and #.
+        for bad in [
+            "http://user:pass@127.0.0.1:8400/v1",
+            "http://127.0.0.1:8400/v1?foo=bar",
+            "http://127.0.0.1:8400/v1#frag",
+            "http://127.0.0.1:8400/v1 bad",
+            "http://127.0.0.1:8400/v1\nX-Inject: 1",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "URL should be rejected: {bad:?}");
+        }
+
+        // 6. RolesFile::load_from_path rejects files > 1 MiB.
+        let oversized = std::env::temp_dir().join(format!("alex-oversized-roles-{}.json", std::process::id()));
+        let blob = " ".repeat((MAX_ROLES_FILE_BYTES as usize) + 64);
+        std::fs::write(&oversized, blob).unwrap();
+        let err = RolesFile::load_from_path(&oversized).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&oversized);
+        assert!(err.contains("exceeds maximum allowed size"), "unexpected error: {err}");
     }
 }

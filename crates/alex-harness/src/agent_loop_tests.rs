@@ -2572,7 +2572,7 @@ async fn mom_routes_orchestrator_worker_and_verifier_to_separate_endpoints_with_
 
     let mut llm = AlexLlmConfig::new(format!("http://{orch_addr}/v1"), "orch-vanilla", ThinkingLevel::High);
     llm.api_key = Some("test-key".into());
-    llm = policy.apply_to_orchestrator_config(llm);
+    llm = policy.apply_to_orchestrator_config(llm).unwrap();
 
     let report = run_agent(RunConfig {
         llm,

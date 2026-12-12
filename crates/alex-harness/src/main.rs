@@ -321,7 +321,9 @@ struct HeadlessArgs {
     api_key_env: Option<String>,
     thinking: ThinkingLevel,
     max_tokens: Option<u32>,
+    max_tokens_explicit: bool,
     context_window: Option<u32>,
+    context_window_explicit: bool,
     max_turns: u64,
     max_parallel: usize,
     fast: bool,
@@ -390,7 +392,9 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         api_key_env: None,
         thinking: env_thinking,
         max_tokens: env_max_tokens,
+        max_tokens_explicit: false,
         context_window: env_context_window,
+        context_window_explicit: false,
         max_turns: DEFAULT_MAX_TURNS,
         max_parallel: DEFAULT_MAX_PARALLEL,
         fast: env_fast,
@@ -450,8 +454,14 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--verifier-model" => verifier_model = Some(next(&mut i, arg)?),
             "--verifier-effort" => verifier_effort = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
             "--verifier-base-url" => verifier_base_url = Some(next(&mut i, arg)?),
-            "--max-tokens" => out.max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
-            "--context-window" => out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
+            "--max-tokens" => {
+                out.max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?);
+                out.max_tokens_explicit = true;
+            }
+            "--context-window" => {
+                out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?);
+                out.context_window_explicit = true;
+            }
             "--max-turns" => out.max_turns = next(&mut i, arg)?.parse().context("--max-turns must be u64")?,
             "--max-parallel" => {
                 explicit_max_parallel = Some(next(&mut i, arg)?.parse().context("--max-parallel must be usize")?);
@@ -980,11 +990,18 @@ async fn run_headless(raw: &[String]) -> Result<()> {
 
     let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
     llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
-    llm = parsed.role_policy.apply_to_orchestrator_config(llm);
-    if let Some(mt) = parsed.max_tokens {
+    // Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
+    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;
     }
-    if let Some(cw) = parsed.context_window {
+    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
+    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
+    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
     }
 
@@ -1073,11 +1090,17 @@ async fn run_tui(args: &[String]) -> Result<()> {
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
     let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
     llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
-    llm = parsed.role_policy.apply_to_orchestrator_config(llm);
-    if let Some(mt) = parsed.max_tokens {
+    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;
     }
-    if let Some(cw) = parsed.context_window {
+    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
+    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
+    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
     }
 
@@ -1089,6 +1112,7 @@ async fn run_tui(args: &[String]) -> Result<()> {
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
+        no_visual_verifier: parsed.no_visual_verifier,
         max_turns: parsed.max_turns,
         max_parallel: parsed.max_parallel,
         fast: parsed.fast,

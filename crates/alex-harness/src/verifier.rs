@@ -236,11 +236,12 @@ pub async fn run_visual_verifier_with_effort(
         ChatMessage::System(sys.to_string()),
         ChatMessage::User { parts: user_parts },
     ];
-    let max_tokens_override = if matches!(effort, ThinkingLevel::High | ThinkingLevel::XHigh) {
-        Some(4_096)
+    let default_cap = if matches!(effort, ThinkingLevel::High | ThinkingLevel::XHigh) {
+        4_096
     } else {
-        Some(2_048)
+        2_048
     };
+    let max_tokens_override = Some(client.config.max_tokens.min(default_cap));
     let opts = StreamTurnOpts {
         overrides: RequestOverrides {
             thinking_override: Some(effort),
