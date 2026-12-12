@@ -227,6 +227,19 @@ impl GateState {
         }
     }
 
+    /// Record a native PNG inspection tied to an already-captured workspace digest (sampled at
+    /// `view_image` completion time so a later tool in the same batch cannot make a pre-edit PNG
+    /// appear fresh against post-edit files).
+    pub fn record_png_inspected_with_digest(&mut self, capture_digest: Option<&str>, workspace: &Path) {
+        self.pngs_inspected += 1;
+        if self.config.enabled {
+            self.last_png_digest = Some(match capture_digest {
+                Some(d) => d.to_string(),
+                None => compute_workspace_digest(workspace).digest,
+            });
+        }
+    }
+
     /// Run all configured completion checks directly from the harness before accepting a stop turn.
     pub async fn evaluate(&mut self, workspace: &Path) -> GateVerdict {
         if !self.config.enabled {

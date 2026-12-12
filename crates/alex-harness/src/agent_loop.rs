@@ -2462,7 +2462,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .map(|(_, p)| alex_agentd::alex_llm::estimate_image_tokens(p.width, p.height))
                 .unwrap_or(0);
             if let Some((label, png)) = out.attached_png {
-                gate.record_png_inspected(&opts.workspace);
+                gate.record_png_inspected_with_digest(capture_digest.as_deref(), &opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
                 // Bind each PNG to the workspace digest sampled at capture time: if a subsequent tool
                 // (including `bash`) mutated the workspace in the same batch, discard the stale PNG.
