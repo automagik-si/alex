@@ -514,6 +514,69 @@ impl LiveView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress(
+        &self,
+        id: &str,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
+        self.emit_tui(TuiEvent::SubagentProgress {
+            id: id.to_string(),
+            turn,
+            max_turns,
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            ctx_pct: ctx_pct.min(100),
+            active_tool: active_tool.map(str::to_string),
+            handoff_pending,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "subagent_progress",
+                "ts_utc_ms": utc_ms(),
+                "id": id,
+                "turn": turn,
+                "max_turns": max_turns,
+                "model": model,
+                "effort": effort,
+                "ctx_pct": ctx_pct.min(100),
+                "active_tool": active_tool,
+                "handoff_pending": handoff_pending,
+            }));
+        }
+    }
+
+    pub fn on_router_meta(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        escalated: bool,
+        spin_loop_cut: bool,
+    ) {
+        self.emit_tui(TuiEvent::RouterMeta {
+            model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
+            escalated,
+            spin_loop_cut,
+        });
+        if self.mode == ViewMode::EventsJsonl {
+            self.emit_json(json!({
+                "type": "router_meta",
+                "ts_utc_ms": utc_ms(),
+                "model": model,
+                "effort": effort,
+                "escalated": escalated,
+                "spin_loop_cut": spin_loop_cut,
+            }));
+        }
+    }
+
     pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
         self.emit_tui(TuiEvent::SubagentEnd {
             id: id.to_string(),

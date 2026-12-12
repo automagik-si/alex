@@ -18,6 +18,7 @@ pub mod file_search;
 pub mod insert_history;
 pub mod markdown;
 pub mod picker;
+pub mod reflow;
 pub mod render;
 pub mod shimmer;
 pub mod slash;
@@ -41,6 +42,7 @@ use crate::custom_terminal::CustomTerminal;
 pub use diff_render::{DiffStats, compute_unified_diff, render_diff_lines};
 pub use file_search::{FileMatch, WorkspaceFileIndex};
 pub use picker::{ModelChoice, canonical_alex_models};
+pub use reflow::TranscriptReflowState;
 pub use state::{TuiApp, TuiCommand, TuiConfig, TuiEvent};
 
 /// RAII terminal guard ensuring raw mode and bracketed paste are ALWAYS restored on exit or panic.
@@ -171,7 +173,8 @@ fn draw_synchronized(
 ) -> io::Result<()> {
     let (tw, th) = crossterm::terminal::size().unwrap_or((100, 30));
     let screen_size = Size::new(tw.max(20), th.max(8));
-    app.set_width(screen_size.width);
+    app.observe_width(screen_size.width);
+    let _ = app.poll_reflow();
 
     let desired_h = render::desired_viewport_height(app, screen_size.height);
 
@@ -422,6 +425,173 @@ mod tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.config.fast);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composite_tui_golden_width_fixtures_across_60_80_120_160_cols() {
+        let dir = std::env::temp_dir().join(format!("alex-tui-composite-golden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = TuiConfig::with_defaults(
+            dir.clone(),
+            "qwen4-35b-a3b".into(),
+            ThinkingLevel::High,
+            "https://llm.automagik.si/v1".into(),
+        );
+        cfg.max_conversation_width = Some(110);
+        let idx = WorkspaceFileIndex::build_sync(dir.clone());
+        let mut app = TuiApp::new(cfg, idx);
+        app.pending_scrollback.clear();
+
+        // Start a composite turn with Router metadata, 5 parallel workers (normal, Amber 78%, Red 86% handoff!),
+        // and Visual Verifier reject -> approve history.
+        app.busy = true;
+        app.handle_tui_event(TuiEvent::RouterMeta {
+            model: Some("qwen4-35b-a3b".into()),
+            effort: Some("high".into()),
+            escalated: true,
+            spin_loop_cut: false,
+        });
+        app.handle_tui_event(TuiEvent::TurnStart {
+            agent: "orchestrator".into(),
+            turn: 4,
+        });
+        let orch_header: String = app
+            .pending_scrollback
+            .last()
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(
+            orch_header.contains("● orchestrator [t4 · qwen4-35b-a3b@high]"),
+            "organ-1 orchestrator turn header mismatch: {orch_header}"
+        );
+
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-shader".into(),
+            role: "code".into(),
+        });
+        app.handle_tui_event(TuiEvent::SubagentProgress {
+            id: "w-shader".into(),
+            turn: 3,
+            max_turns: 12,
+            model: Some("qwen4-swift".into()),
+            effort: Some("high".into()),
+            ctx_pct: 48,
+            active_tool: Some("edit(scene.wgsl)".into()),
+            handoff_pending: false,
+        });
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-camera".into(),
+            role: "code".into(),
+        });
+        app.handle_tui_event(TuiEvent::SubagentProgress {
+            id: "w-camera".into(),
+            turn: 6,
+            max_turns: 8,
+            model: Some("qwen4-swift".into()),
+            effort: Some("low".into()),
+            ctx_pct: 86,
+            active_tool: Some("bash(cargo test)".into()),
+            handoff_pending: true,
+        });
+        for extra_idx in 1..=3 {
+            app.handle_tui_event(TuiEvent::SubagentStart {
+                id: format!("w-extra-{extra_idx}"),
+                role: "verify".into(),
+            });
+        }
+
+        // Record Visual Verifier reject -> approve band into scrollback.
+        app.handle_tui_event(TuiEvent::VisualVerifier {
+            turn: 4,
+            decision: "reject".into(),
+            rejects: 1,
+            max_rejects: 1,
+            detail: "specular clipped".into(),
+        });
+        app.handle_tui_event(TuiEvent::VisualVerifier {
+            turn: 5,
+            decision: "approve".into(),
+            rejects: 1,
+            max_rejects: 1,
+            detail: "lighting calibrated".into(),
+        });
+        let scrollback_dump: String = app
+            .pending_scrollback
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(scrollback_dump.contains("◈ verifier REJECTED [1/1 · t4]"), "{scrollback_dump}");
+        assert!(scrollback_dump.contains("◈ verifier APPROVED [t5]"), "{scrollback_dump}");
+        assert_eq!(app.telemetry.verifier_rejects, 1);
+        assert_eq!(app.telemetry.verifier_approves, 1);
+
+        // Attach TurnEnd telemetry with reported KV hit.
+        app.handle_tui_event(TuiEvent::TurnEnd {
+            agent: "orchestrator".into(),
+            turn: 4,
+            elapsed_ms: 900,
+            usage: TokenUsage {
+                prompt_tokens: 40_000,
+                cached_tokens: 38_800,
+                completion_tokens: 240,
+                reasoning_tokens: 80,
+                cached_tokens_reported: true,
+                cached_reported_prompt_tokens: None,
+            },
+            timing: TurnTiming {
+                wall_ms: 900,
+                ttft_ms: Some(140),
+                decode_tok_s: 94.2,
+                ..TurnTiming::default()
+            },
+            tool_count: 1,
+            finish_reason: Some("tool_calls".into()),
+        });
+
+        // Verify deterministic golden renders across all 4 target widths: 60 / 80 / 120 / 160 cols.
+        for width in [60u16, 80, 120, 160] {
+            app.set_width(width);
+            if width >= 120 {
+                assert_eq!(app.viewport_width, 110, "max_conversation_width must cap ultrawide wraps");
+            } else {
+                assert_eq!(app.viewport_width, usize::from(width));
+            }
+            let h = render::desired_viewport_height(&app, 30);
+            let frame = render_to_string(&app, width, h);
+            let lines: Vec<&str> = frame.lines().collect();
+            assert_eq!(lines.len(), usize::from(h), "exact viewport height at width={width}");
+            assert!(frame.contains("5 workers active"), "worker summary missing at width={width}:\n{frame}");
+            assert!(frame.contains("[w-shader]"), "visible worker lane 1 missing at width={width}:\n{frame}");
+            assert!(frame.contains("[w-camera]"), "visible worker lane 2 missing at width={width}:\n{frame}");
+            assert!(frame.contains("86%"), "high-ctx worker % missing at width={width}:\n{frame}");
+            assert!(frame.contains("handoff!"), "86% handoff badge missing at width={width}:\n{frame}");
+            assert!(frame.contains("+1 more worker"), "overflow row (>4 workers) missing at width={width}:\n{frame}");
+            let footer = lines.last().copied().unwrap_or("");
+            assert!(footer.contains("qwen4-35b-a3b"), "model missing in footer at width={width}: {footer}");
+            assert!(footer.contains("workers 5"), "worker count missing in footer at width={width}: {footer}");
+            assert!(!footer.contains("thoug "), "mid-word clipping in footer at width={width}: {footer}");
+            if width >= 120 {
+                assert!(footer.contains("kv 97%"), "real KV % missing on wide footer at width={width}: {footer}");
+                assert!(frame.contains("qwen4-swift@high"), "model@effort missing on wide lane at width={width}:\n{frame}");
+            }
+        }
+
+        // Ctrl+O compacts parallel worker lanes to a single summary row and toggles back cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!app.lanes_expanded);
+        let compact = render_to_string(&app, 100, render::desired_viewport_height(&app, 30));
+        assert!(compact.contains("max ctx 86%"), "compact lane summary missing:\n{compact}");
+        assert!(!compact.contains("[w-shader]"), "compact mode must collapse individual lanes:\n{compact}");
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.lanes_expanded);
 
         let _ = fs::remove_dir_all(&dir);
     }
