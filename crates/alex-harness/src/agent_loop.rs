@@ -2214,7 +2214,8 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         let record_live_tools = dataguard.is_none();
-        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
+        let track_png_digest = gate.config.enabled || verifier.config.enabled;
+        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 let ctx = tool_ctx.clone();
@@ -2282,8 +2283,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
+                    let capture_digest = if track_png_digest && out.attached_png.is_some() {
+                        Some(compute_workspace_digest(&ws).digest)
+                    } else {
+                        None
+                    };
                     view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
-                    (tc, out, elapsed.as_millis() as u64, bench_rows)
+                    (tc, out, elapsed.as_millis() as u64, bench_rows, capture_digest)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -2294,7 +2300,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         } else {
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
-            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
+            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
@@ -2372,6 +2378,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
+                let capture_digest = if track_png_digest && out.attached_png.is_some() {
+                    Some(compute_workspace_digest(&opts.workspace).digest)
+                } else {
+                    None
+                };
                 opts.view.on_tool_end_with_diff(
                     &opts.agent_label,
                     turn,
@@ -2383,7 +2394,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows));
+                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows, capture_digest));
             }
             ordered_out
         };
@@ -2399,7 +2410,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         let turn_tool_count = outcomes.len();
-        for (tc, out, tool_wall_ms, bench_rows) in outcomes {
+        for (tc, out, tool_wall_ms, bench_rows, capture_digest) in outcomes {
             for rec in bench_rows {
                 for f in &rec.mutated_files {
                     mutated_files.insert(f.clone());
@@ -2453,9 +2464,15 @@ pub(crate) fn run_loop_on_messages<'a>(
             if let Some((label, png)) = out.attached_png {
                 gate.record_png_inspected(&opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
+                // Bind each PNG to the workspace digest sampled at capture time: if a subsequent tool
+                // (including `bash`) mutated the workspace in the same batch, discard the stale PNG.
                 if tc.name != "zoom_image" && !label.contains("#zoom(") {
-                    verifier.record_png(label.clone(), png.clone());
-                    last_png_digest = Some(last_seen_digest.clone());
+                    if capture_digest.as_deref() == Some(last_seen_digest.as_str()) {
+                        verifier.record_png(label.clone(), png.clone());
+                        last_png_digest = capture_digest;
+                    } else {
+                        last_png_digest = None;
+                    }
                 }
                 pending_pngs.push((label, png));
             }
