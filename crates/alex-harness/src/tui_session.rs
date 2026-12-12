@@ -168,6 +168,7 @@ pub async fn run_tui_backend(
                             if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
                                 opts.fast = f;
                             } else {
+                                let _ = ev_tx.send(TuiEvent::FastModeSync(opts.fast));
                                 let _ = ev_tx.send(TuiEvent::SystemNotice(
                                     "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
                                 ));
@@ -244,6 +245,7 @@ pub async fn run_tui_backend(
                 if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
                     opts.fast = f;
                 } else {
+                    let _ = ev_tx.send(TuiEvent::FastModeSync(opts.fast));
                     let _ = ev_tx.send(TuiEvent::SystemNotice(
                         "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
                     ));

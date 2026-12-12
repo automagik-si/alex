@@ -2459,6 +2459,12 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 pending_pngs.push((label, png));
             }
+            // If a mutating tool ran AFTER an earlier `view_image` in the SAME sequential tool batch,
+            // invalidate the pre-edit PNG so strict verification never approves a stale capture.
+            if out.ok && out.mutated_workspace {
+                last_png_digest = None;
+                verifier.clear_stale_pngs();
+            }
             if !out.attached_media.is_empty() {
                 pending_media.extend(out.attached_media);
             }
@@ -2991,6 +2997,8 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
 fn strip_harness_context_prefixes(scrubbed: &str) -> String {
     let mut rest = scrubbed.trim_start();
     const TAGS: &[&str] = &[
+        "environment",
+        "workspace_instructions",
         "workspace_context",
         "available_capabilities",
         "project_instructions",
@@ -3003,7 +3011,11 @@ fn strip_harness_context_prefixes(scrubbed: &str) -> String {
         for tag in TAGS {
             let open = format!("<{tag}");
             let close = format!("</{tag}>");
-            if rest.starts_with(&open)
+            if let Some(after_open) = rest.strip_prefix(&open)
+                && after_open
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
                 && let Some(end_idx) = rest.find(&close)
             {
                 rest = rest[end_idx + close.len()..].trim_start();

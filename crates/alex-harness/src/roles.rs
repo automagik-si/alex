@@ -794,7 +794,21 @@ impl RolePolicy {
                 );
             };
             if let Some(tr) = &tuple.route {
+                let switched_route = route.as_deref() != Some(tr.as_str());
                 route = Some(tr.clone());
+                if switched_route {
+                    // Switching to another named route replaces route-scoped limits cleanly
+                    // (clearing old limits if the destination route omits them).
+                    max_tokens = tuple.max_tokens;
+                    context_window = tuple.context_window;
+                } else {
+                    if tuple.max_tokens.is_some() {
+                        max_tokens = tuple.max_tokens;
+                    }
+                    if tuple.context_window.is_some() {
+                        context_window = tuple.context_window;
+                    }
+                }
             }
             if let Some(tb) = &tuple.base_url {
                 if !same_origin(tb, &base_url) && tuple.api_key_env.is_none() {
@@ -804,12 +818,6 @@ impl RolePolicy {
             }
             if let Some(tk) = &tuple.api_key_env {
                 api_key_env = Some(tk.clone());
-            }
-            if tuple.max_tokens.is_some() {
-                max_tokens = tuple.max_tokens;
-            }
-            if tuple.context_window.is_some() {
-                context_window = tuple.context_window;
             }
         } else if self.worker_explicit
             && let Some(w) = &self.worker

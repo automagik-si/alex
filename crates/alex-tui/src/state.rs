@@ -147,6 +147,7 @@ pub enum TuiEvent {
     RunCancelled,
     RunError(String),
     SystemNotice(String),
+    FastModeSync(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -1013,6 +1014,9 @@ impl TuiApp {
             }
             TuiEvent::SystemNotice(msg) => {
                 self.push_notice(msg);
+            }
+            TuiEvent::FastModeSync(fast) => {
+                self.config.fast = fast;
             }
         }
     }
