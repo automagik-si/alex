@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, ChatMessage, SamplingProfile, estimate_messages_tokens,
+    validate_fast_mode_for_model,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::utc_ms;
@@ -33,6 +34,7 @@ use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
 use crate::live_view::LiveView;
+use crate::roles::RolePolicy;
 use crate::session_log::SessionLog;
 use crate::skills::SkillRegistry;
 use crate::task_types::TaskTypeRegistry;
@@ -52,9 +54,11 @@ pub struct TuiSessionOptions {
     pub enable_tools: bool,
     pub enable_subagents: bool,
     pub visual_qc: bool,
+    pub no_visual_verifier: bool,
     pub max_turns: u64,
     pub max_parallel: usize,
     pub fast: bool,
+    pub role_policy: RolePolicy,
 }
 
 /// Launch the interactive Codex-grade inline Ratatui TUI wired onto the Alex harness.
@@ -122,7 +126,7 @@ pub async fn run_tui_backend(
     let mut known_input_tokens: u64 = 0;
 
     struct InFlight {
-        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64)>)>,
+        handle: JoinHandle<(Vec<ChatMessage>, u64, Result<(u64, u64, String)>)>,
         rollback_messages: Vec<ChatMessage>,
         rollback_tokens: u64,
         progress: Arc<Mutex<TurnProgress>>,
@@ -161,7 +165,14 @@ pub async fn run_tui_backend(
                             active = Some(flight);
                         }
                         Some(TuiCommand::SetFast(f)) => {
-                            opts.fast = f;
+                            if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
+                                opts.fast = f;
+                            } else {
+                                let _ = ev_tx.send(TuiEvent::FastModeSync(opts.fast));
+                                let _ = ev_tx.send(TuiEvent::SystemNotice(
+                                    "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
+                                ));
+                            }
                             active = Some(flight);
                         }
                         Some(TuiCommand::SetThinking(lvl)) => {
@@ -185,9 +196,14 @@ pub async fn run_tui_backend(
                 }
                 joined = &mut flight.handle => {
                     match joined {
-                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms)))) => {
+                        Ok((new_msgs, new_tokens, Ok((turns, wall_ms, status)))) => {
                             messages = new_msgs;
                             known_input_tokens = new_tokens;
+                            if status != "completed" && status != "ok" {
+                                let _ = ev_tx.send(TuiEvent::SystemNotice(format!(
+                                    "Turn ended with status `{status}`."
+                                )));
+                            }
                             let _ = ev_tx.send(TuiEvent::RunComplete { turns, wall_ms });
                         }
                         Ok((_new_msgs, _new_tokens, Err(err))) => {
@@ -226,7 +242,14 @@ pub async fn run_tui_backend(
                 apply_model(&mut opts.llm, &m);
             }
             TuiCommand::SetFast(f) => {
-                opts.fast = f;
+                if !f || can_enable_fast_for_policy(&opts.llm.model, &opts.role_policy) {
+                    opts.fast = f;
+                } else {
+                    let _ = ev_tx.send(TuiEvent::FastModeSync(opts.fast));
+                    let _ = ev_tx.send(TuiEvent::SystemNotice(
+                        "Cannot enable `/fast` when a configured role uses a restricted tier (`alex-free`/`alex-eco`).".into(),
+                    ));
+                }
             }
             TuiCommand::SetThinking(lvl) => {
                 opts.llm.thinking = lvl;
@@ -347,7 +370,10 @@ pub async fn run_tui_backend(
                     } else {
                         GateConfig::disabled()
                     },
-                    verifier: VerifierConfig::disabled(),
+                    verifier: VerifierConfig::for_visual_qc(
+                        opts.enable_tools && opts.visual_qc,
+                        opts.no_visual_verifier,
+                    ),
                     max_turns: effective_max_turns,
                     flexible_turns,
                     max_parallel: opts.max_parallel.max(1),
@@ -364,6 +390,7 @@ pub async fn run_tui_backend(
                     session_id: run_id.clone(),
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
+                    role_policy: Arc::new(opts.role_policy.clone()),
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);
                 let log_c = session_log.clone();
@@ -379,13 +406,33 @@ pub async fn run_tui_backend(
                         &mut turn_tokens,
                     )
                     .await
-                    .map(|out| (out.turns, started.elapsed().as_millis() as u64));
+                    .map(|out| (out.turns, started.elapsed().as_millis() as u64, out.status));
                     (turn_messages, turn_tokens, res)
                 });
                 active = Some(InFlight { handle, rollback_messages, rollback_tokens, progress });
             }
         }
     }
+}
+
+fn can_enable_fast_for_policy(orch_model: &str, policy: &RolePolicy) -> bool {
+    if validate_fast_mode_for_model(orch_model, true).is_err() {
+        return false;
+    }
+    if let Some(w) = &policy.worker
+        && validate_fast_mode_for_model(&w.model, true).is_err()
+    {
+        return false;
+    }
+    if let Some(v) = &policy.verifier
+        && validate_fast_mode_for_model(&v.model, true).is_err()
+    {
+        return false;
+    }
+    policy
+        .allowed_worker_tuples
+        .iter()
+        .all(|t| validate_fast_mode_for_model(&t.model, true).is_ok())
 }
 
 fn apply_model(llm: &mut AlexLlmConfig, model: &str) {
@@ -773,9 +820,11 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 8,
             max_parallel: 2,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-test").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -925,9 +974,11 @@ mod tests {
             enable_tools: false,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 4,
             max_parallel: 1,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-stream").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1060,9 +1111,11 @@ mod tests {
             enable_tools: true,
             enable_subagents: false,
             visual_qc: false,
+            no_visual_verifier: false,
             max_turns: 8,
             max_parallel: 2,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-tool").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

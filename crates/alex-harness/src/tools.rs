@@ -1442,6 +1442,8 @@ pub fn tool_definitions_with_capabilities(
                     },
                     "read_only": { "type": "boolean", "description": "Optional read-only restriction for a single top-level task object." },
                     "max_turns": { "type": "integer", "description": "Optional turn cap for a single top-level task object." },
+                    "model": { "type": "string", "description": "Optional approved worker model override for a single top-level task object." },
+                    "effort": { "type": "string", "description": "Optional reasoning effort override (`off` | `low` | `medium` | `high` | `xhigh`) for a single top-level task object." },
                     "tasks": {
                         "type": "array",
                         "description": "Independent disposable tasks to run concurrently (each gets one bounded single-window context without compaction).",
@@ -1457,7 +1459,9 @@ pub fn tool_definitions_with_capabilities(
                                     "description": "Optional non-overlapping file or directory paths owned by this task."
                                 },
                                 "read_only": { "type": "boolean", "description": "Optional override to restrict this task strictly to read/search/inspection tools." },
-                                "max_turns": { "type": "integer", "description": "Optional per-task turn cap (default from task_type, typically 40)." }
+                                "max_turns": { "type": "integer", "description": "Optional per-task turn cap (default from task_type, typically 40)." },
+                                "model": { "type": "string", "description": "Optional approved worker model override (validated against role policy before spawn)." },
+                                "effort": { "type": "string", "description": "Optional reasoning effort override (`off` | `low` | `medium` | `high` | `xhigh`)." }
                             },
                             "required": ["id", "objective"]
                         }

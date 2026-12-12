@@ -47,6 +47,14 @@ pub struct VerifierRound {
     pub rejects: u64,
     pub prefill_tokens: u64,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +84,21 @@ impl VerifierState {
     }
 
     pub fn record_round(&mut self, turn: u64, decision: &str, prefill_tokens: u64, reason: &str) {
+        self.record_round_with_meta(turn, decision, prefill_tokens, reason, None, None, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_round_with_meta(
+        &mut self,
+        turn: u64,
+        decision: &str,
+        prefill_tokens: u64,
+        reason: &str,
+        candidate_digest: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        route: Option<String>,
+    ) {
         self.last_reason = Some(reason.to_string());
         self.history.push(VerifierRound {
             turn,
@@ -83,6 +106,10 @@ impl VerifierState {
             rejects: self.rejects,
             prefill_tokens,
             reason: reason.to_string(),
+            candidate_digest,
+            model,
+            effort,
+            route,
         });
     }
 
@@ -153,6 +180,19 @@ pub async fn run_visual_verifier(
     task_summary: &str,
     agent_final_answer: &str,
 ) -> VerifierDecision {
+    run_visual_verifier_with_effort(client, state, task_summary, agent_final_answer, ThinkingLevel::Low).await
+}
+
+/// Run the fresh-context Visual Verifier side query with an explicit `effort` level and client
+/// (supporting independent cross-family verifier endpoints configured via `--roles-file` /
+/// `--verifier-model` / `--verifier-effort`).
+pub async fn run_visual_verifier_with_effort(
+    client: &AlexLlmClient,
+    state: &mut VerifierState,
+    task_summary: &str,
+    agent_final_answer: &str,
+    effort: ThinkingLevel,
+) -> VerifierDecision {
     if !state.config.enabled || state.latest_fresh_pngs.is_empty() {
         return VerifierDecision::Approve {
             reason: "verifier skipped (disabled or no fresh PNGs)".to_string(),
@@ -196,11 +236,17 @@ pub async fn run_visual_verifier(
         ChatMessage::System(sys.to_string()),
         ChatMessage::User { parts: user_parts },
     ];
+    let default_cap = if matches!(effort, ThinkingLevel::High | ThinkingLevel::XHigh) {
+        4_096
+    } else {
+        2_048
+    };
+    let max_tokens_override = Some(client.config.max_tokens.min(default_cap));
     let opts = StreamTurnOpts {
         overrides: RequestOverrides {
-            thinking_override: Some(ThinkingLevel::Low),
+            thinking_override: Some(effort),
             temperature_override: Some(0.2),
-            max_tokens_override: Some(2_048),
+            max_tokens_override,
             disable_tools: true,
         },
         alex_turn_kind: Some("verifier"),

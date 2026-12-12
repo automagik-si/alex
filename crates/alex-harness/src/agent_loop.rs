@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, CONTEXT_SAFETY_MARGIN, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS,
     GatewayHeaders, LlmError, RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDef, WORKER_DEFAULT_MAX_TOKENS, WORKER_HARD_CONTEXT_WINDOW, clamp_max_tokens, compute_tok_s,
-    estimate_messages_tokens, resolve_worker_model, stub_images_in_messages,
+    ToolDef, clamp_max_tokens, compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
+    validate_fast_mode_for_model,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
 use alex_protocol::utc_ms;
@@ -41,6 +41,7 @@ use crate::prompt::{
     build_task_worker_initial_user_message, build_worker_system_prompt, format_user_turn_with_context,
     resolve_system_prompt,
 };
+use crate::roles::{ResolvedRoleTarget, RolePolicy};
 use crate::session_log::{
     EditStats, EconomicsLedger, IncidentStats, OrchestrationStats, RecoveryStats, SessionLog, TaskBenchRecord,
     TimeBreakdown, ToolExecStats, TurnKvMetrics, bounded_tool_preview, env_checkpoint_gen_id,
@@ -53,11 +54,10 @@ use crate::turn_guard::{
 };
 use crate::verifier::{
     MIN_VERIFIER_HEADROOM_TURNS, VerifierConfig, VerifierDecision, VerifierRound, VerifierState,
-    run_visual_verifier,
+    run_visual_verifier_with_effort,
 };
 use crate::workflows::{
-    WorkflowRegistry, resolve_workflow_agent_model, resolve_workflow_agent_thinking,
-    resolve_workflow_plugin_bin,
+    WorkflowRegistry, resolve_workflow_agent_model, resolve_workflow_plugin_bin,
 };
 
 pub const DEFAULT_MAX_TURNS: u64 = 300;
@@ -94,6 +94,9 @@ pub struct RunConfig {
     /// Delivery attempt counter (1 = zero-shot Mr. Meeseeks attempt, 2+ = follow-up retry).
     pub delivery_attempt: u32,
     pub view_mode: ViewMode,
+    /// Optional multi-role routing policy (`--roles-file` / `--worker-*` / `--verifier-*`).
+    /// `RolePolicy::default()` preserves unchanged single-endpoint legacy behavior.
+    pub role_policy: RolePolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +204,8 @@ pub struct RunReport {
     pub verifier_history: Vec<VerifierRound>,
     #[serde(default)]
     pub verifier_prefill_tokens: u64,
+    #[serde(default)]
+    pub delegation_latched_off: bool,
     pub pngs_inspected: u64,
     pub session_log: String,
 }
@@ -338,6 +343,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             session_id: cfg.run_id.clone(),
             workspace: cfg.workspace.clone(),
             turn_progress: None,
+            role_policy: Arc::new(cfg.role_policy.clone()),
         },
     )
     .await?;
@@ -427,6 +433,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
         verifier_last_reason: outcome.verifier_last_reason,
         verifier_history: outcome.verifier_history,
         verifier_prefill_tokens: outcome.verifier_prefill_tokens,
+        delegation_latched_off: outcome.delegation_latched_off,
         pngs_inspected: outcome.pngs_inspected,
         session_log: session_log.path().display().to_string(),
     };
@@ -864,6 +871,8 @@ pub(crate) struct LoopOpts {
     pub workspace: PathBuf,
     /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
+    /// Resolved multi-role routing policy shared by parent, workers, and verifier.
+    pub role_policy: Arc<RolePolicy>,
 }
 
 #[allow(dead_code)]
@@ -895,6 +904,7 @@ pub(crate) struct LoopOutcome {
     pub verifier_last_reason: Option<String>,
     pub verifier_history: Vec<VerifierRound>,
     pub verifier_prefill_tokens: u64,
+    pub delegation_latched_off: bool,
     pub pngs_inspected: u64,
     pub turn_latencies: Vec<TurnLatency>,
     pub mutated_files: Vec<String>,
@@ -965,6 +975,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let dg_session_id = opts.run_id.clone();
     let mut turn_tool_payloads: Vec<Value> = Vec::new();
 
+    let mut verifier_task_prompt = opts.raw_task_prompt.clone();
     if let Some(dg) = dataguard.as_mut() {
         // Apply Inbound System-1 waves strictly to the latest User message (NEVER mutates H_0!).
         if let Some(ChatMessage::User { parts }) = messages.last_mut() {
@@ -1059,8 +1070,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 turn_latencies: Vec::new(),
                                 mutated_files: Vec::new(),
                                 recent_tool_outcomes: Vec::new(),
+                                delegation_latched_off: false,
                             });
                         }
+                        verifier_task_prompt = strip_harness_context_prefixes(&scrubbed_text);
                         let mut final_user_text = scrubbed_text;
                         if let Some(tail) = alex_protocol::dataguard::format_turn_tail_injection(
                             &unlocked_tools,
@@ -1104,6 +1117,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
     }
     let mut last_seen_digest = gate.initial_digest.digest.clone();
+    let mut last_png_digest: Option<String> = None;
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
     let mut status = "completed".to_string();
@@ -1120,6 +1134,8 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut last_verified_epoch: u64 = 0;
     let mut last_reminded_epoch: u64 = 0;
     let mut verification_reminders_sent: u32 = 0;
+    let mut delegation_latched_off = false;
+    let mut last_rejected_digest: Option<String> = None;
     let mut last_fail_sig: Option<(String, u64, u64)> = None;
     let mut consecutive_fail_streak: u32 = 0;
     let mut budget_notice_sent = false;
@@ -1670,16 +1686,136 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
 
             // Fresh-context Visual Verifier (runs ONLY after deterministic completion gate passes).
-            // Skip (auto-approve with note) when fewer than `MIN_VERIFIER_HEADROOM_TURNS` remain
-            // so the agent is never forced into a mid-refactor cutoff at `max_turns`.
+            // Under strict role-policy verifier gates, only explicit `Approve` on a fresh candidate
+            // digest with full-frame PNG evidence clears completion; missing full-frame PNGs
+            // (e.g. zoom-only inspection), low headroom, concurrent workspace mutation, or
+            // `Unverified` terminates as `status = "unverified"`.
+            // Under legacy mode (`strict_verifier_gate == false`), preserves `skipped_low_headroom`.
+            if verifier.config.enabled && verifier.latest_fresh_pngs.is_empty() && opts.role_policy.strict_verifier_gate {
+                let cur_digest = compute_workspace_digest(&opts.workspace).digest;
+                let reason = "unverified: strict visual verifier requires fresh full-frame PNG checkpoints (zoom-only or empty evidence is insufficient)".to_string();
+                verifier.status = "unverified".to_string();
+                verifier.record_round_with_meta(
+                    turn,
+                    "unverified",
+                    0,
+                    &reason,
+                    Some(cur_digest.clone()),
+                    None,
+                    None,
+                    None,
+                );
+                opts.view.on_visual_verifier(
+                    turn,
+                    "unverified",
+                    verifier.rejects,
+                    verifier.config.max_rejects,
+                    &reason,
+                );
+                log.write_record(&json!({
+                    "type": "visual_verifier",
+                    "ts_utc_ms": utc_ms(),
+                    "turn": turn,
+                    "decision": "unverified",
+                    "candidate_digest": cur_digest,
+                    "reason": reason,
+                    "round_prefill_tokens": 0,
+                    "prefill_tokens": verifier.prefill_tokens,
+                }));
+                status = "unverified".to_string();
+                break;
+            }
             if verifier.config.enabled && !verifier.latest_fresh_pngs.is_empty() {
+                let cur_digest = compute_workspace_digest(&opts.workspace).digest;
                 let remaining_turns = opts.max_turns.saturating_sub(turn);
-                if remaining_turns < MIN_VERIFIER_HEADROOM_TURNS {
+                if last_rejected_digest.as_deref() == Some(cur_digest.as_str()) {
+                    let reason = format!(
+                        "refusing to replay identical rejected workspace digest ({cur_digest}) without fresh edits"
+                    );
+                    verifier.rejects += 1;
+                    verifier.status = "rejected".to_string();
+                    verifier.record_round_with_meta(
+                        turn,
+                        "reject",
+                        0,
+                        &reason,
+                        Some(cur_digest.clone()),
+                        None,
+                        None,
+                        None,
+                    );
+                    opts.view.on_visual_verifier(
+                        turn,
+                        "reject",
+                        verifier.rejects,
+                        verifier.config.max_rejects,
+                        &reason,
+                    );
+                    log.write_record(&json!({
+                        "type": "visual_verifier",
+                        "ts_utc_ms": utc_ms(),
+                        "turn": turn,
+                        "decision": "reject",
+                        "rejects": verifier.rejects,
+                        "candidate_digest": cur_digest,
+                        "reason": reason,
+                        "round_prefill_tokens": 0,
+                        "prefill_tokens": verifier.prefill_tokens,
+                    }));
+                    status = "verifier_rejected".to_string();
+                    break;
+                } else if remaining_turns < MIN_VERIFIER_HEADROOM_TURNS {
+                    if opts.role_policy.strict_verifier_gate {
+                        let reason = format!(
+                            "unverified: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
+                        );
+                        verifier.status = "unverified".to_string();
+                        verifier.record_round_with_meta(
+                            turn,
+                            "unverified",
+                            0,
+                            &reason,
+                            Some(cur_digest.clone()),
+                            None,
+                            None,
+                            None,
+                        );
+                        opts.view.on_visual_verifier(
+                            turn,
+                            "unverified",
+                            verifier.rejects,
+                            verifier.config.max_rejects,
+                            &reason,
+                        );
+                        log.write_record(&json!({
+                            "type": "visual_verifier",
+                            "ts_utc_ms": utc_ms(),
+                            "turn": turn,
+                            "decision": "unverified",
+                            "remaining_turns": remaining_turns,
+                            "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
+                            "candidate_digest": cur_digest,
+                            "reason": reason,
+                            "round_prefill_tokens": 0,
+                            "prefill_tokens": verifier.prefill_tokens,
+                        }));
+                        status = "unverified".to_string();
+                        break;
+                    }
                     let reason = format!(
                         "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
                     );
                     verifier.status = "skipped_low_headroom".to_string();
-                    verifier.record_round(turn, "skipped_low_headroom", 0, &reason);
+                    verifier.record_round_with_meta(
+                        turn,
+                        "skipped_low_headroom",
+                        0,
+                        &reason,
+                        Some(cur_digest.clone()),
+                        None,
+                        None,
+                        None,
+                    );
                     opts.view.on_visual_verifier(
                         turn,
                         "skipped_low_headroom",
@@ -1694,36 +1830,157 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "decision": "skipped_low_headroom",
                         "remaining_turns": remaining_turns,
                         "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
+                        "candidate_digest": cur_digest,
                         "reason": reason,
                         "round_prefill_tokens": 0,
                         "prefill_tokens": verifier.prefill_tokens,
                     }));
                 } else {
+                    let (v_client, v_effort, v_model, v_route) =
+                        match opts.role_policy.build_verifier_client(client) {
+                            Ok(built) => built,
+                            Err(err) => {
+                                let reason = format!("verifier client init failed: {err:#}");
+                                verifier.status = "unverified".to_string();
+                                verifier.record_round_with_meta(
+                                    turn,
+                                    "unverified",
+                                    0,
+                                    &reason,
+                                    Some(cur_digest.clone()),
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                opts.view.on_visual_verifier(
+                                    turn,
+                                    "unverified",
+                                    verifier.rejects,
+                                    verifier.config.max_rejects,
+                                    &reason,
+                                );
+                                log.write_record(&json!({
+                                    "type": "visual_verifier",
+                                    "ts_utc_ms": utc_ms(),
+                                    "turn": turn,
+                                    "decision": "unverified",
+                                    "candidate_digest": cur_digest,
+                                    "reason": reason,
+                                    "round_prefill_tokens": 0,
+                                    "prefill_tokens": verifier.prefill_tokens,
+                                }));
+                                if opts.role_policy.strict_verifier_gate {
+                                    status = "unverified".to_string();
+                                }
+                                break;
+                            }
+                        };
                     let prefill_before = verifier.prefill_tokens;
-                    let decision = run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await;
+                    let decision = run_visual_verifier_with_effort(
+                        &v_client,
+                        &mut verifier,
+                        &verifier_task_prompt,
+                        &final_answer,
+                        v_effort,
+                    )
+                    .await;
                     let round_prefill = verifier.prefill_tokens.saturating_sub(prefill_before);
+                    let v_effort_s = v_effort.as_str().to_string();
                     match decision {
                         VerifierDecision::Approve { reason } => {
-                            verifier.record_round(turn, "approve", round_prefill, &reason);
-                            opts.view.on_visual_verifier(
-                                turn,
-                                "approve",
-                                verifier.rejects,
-                                verifier.config.max_rejects,
-                                &reason,
-                            );
-                            log.write_record(&json!({
-                                "type": "visual_verifier",
-                                "ts_utc_ms": utc_ms(),
-                                "turn": turn,
-                                "decision": "approve",
-                                "reason": reason,
-                                "round_prefill_tokens": round_prefill,
-                                "prefill_tokens": verifier.prefill_tokens,
-                            }));
+                            let post_digest = compute_workspace_digest(&opts.workspace).digest;
+                            let stale_png_digest = opts.role_policy.strict_verifier_gate
+                                && last_png_digest.as_deref() != Some(cur_digest.as_str());
+                            if post_digest != cur_digest || stale_png_digest {
+                                let race_reason = if post_digest != cur_digest {
+                                    format!(
+                                        "workspace modified concurrently during visual verification (pre={cur_digest}, post={post_digest})"
+                                    )
+                                } else {
+                                    format!(
+                                        "workspace modified after PNG checkpoint capture (png_digest={:?}, candidate_digest={cur_digest})",
+                                        last_png_digest
+                                    )
+                                };
+                                verifier.status = "unverified".to_string();
+                                verifier.record_round_with_meta(
+                                    turn,
+                                    "unverified",
+                                    round_prefill,
+                                    &race_reason,
+                                    Some(post_digest.clone()),
+                                    Some(v_model.clone()),
+                                    Some(v_effort_s.clone()),
+                                    v_route.clone(),
+                                );
+                                opts.view.on_visual_verifier(
+                                    turn,
+                                    "unverified",
+                                    verifier.rejects,
+                                    verifier.config.max_rejects,
+                                    &race_reason,
+                                );
+                                log.write_record(&json!({
+                                    "type": "visual_verifier",
+                                    "ts_utc_ms": utc_ms(),
+                                    "turn": turn,
+                                    "decision": "unverified",
+                                    "model": v_model,
+                                    "effort": v_effort_s,
+                                    "route": v_route,
+                                    "candidate_digest": post_digest,
+                                    "reason": race_reason,
+                                    "round_prefill_tokens": round_prefill,
+                                    "prefill_tokens": verifier.prefill_tokens,
+                                }));
+                                if opts.role_policy.strict_verifier_gate {
+                                    status = "unverified".to_string();
+                                    break;
+                                }
+                            } else {
+                                verifier.record_round_with_meta(
+                                    turn,
+                                    "approve",
+                                    round_prefill,
+                                    &reason,
+                                    Some(cur_digest.clone()),
+                                    Some(v_model.clone()),
+                                    Some(v_effort_s.clone()),
+                                    v_route.clone(),
+                                );
+                                opts.view.on_visual_verifier(
+                                    turn,
+                                    "approve",
+                                    verifier.rejects,
+                                    verifier.config.max_rejects,
+                                    &reason,
+                                );
+                                log.write_record(&json!({
+                                    "type": "visual_verifier",
+                                    "ts_utc_ms": utc_ms(),
+                                    "turn": turn,
+                                    "decision": "approve",
+                                    "model": v_model,
+                                    "effort": v_effort_s,
+                                    "route": v_route,
+                                    "candidate_digest": cur_digest,
+                                    "reason": reason,
+                                    "round_prefill_tokens": round_prefill,
+                                    "prefill_tokens": verifier.prefill_tokens,
+                                }));
+                            }
                         }
                         VerifierDecision::Unverified { reason } => {
-                            verifier.record_round(turn, "unverified", round_prefill, &reason);
+                            verifier.record_round_with_meta(
+                                turn,
+                                "unverified",
+                                round_prefill,
+                                &reason,
+                                Some(cur_digest.clone()),
+                                Some(v_model.clone()),
+                                Some(v_effort_s.clone()),
+                                v_route.clone(),
+                            );
                             opts.view.on_visual_verifier(
                                 turn,
                                 "unverified",
@@ -1736,13 +1993,30 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "ts_utc_ms": utc_ms(),
                                 "turn": turn,
                                 "decision": "unverified",
+                                "model": v_model,
+                                "effort": v_effort_s,
+                                "route": v_route,
+                                "candidate_digest": cur_digest,
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
                             }));
+                            if opts.role_policy.strict_verifier_gate {
+                                status = "unverified".to_string();
+                                break;
+                            }
                         }
                         VerifierDecision::Reject { reason } => {
-                            verifier.record_round(turn, "reject", round_prefill, &reason);
+                            verifier.record_round_with_meta(
+                                turn,
+                                "reject",
+                                round_prefill,
+                                &reason,
+                                Some(cur_digest.clone()),
+                                Some(v_model.clone()),
+                                Some(v_effort_s.clone()),
+                                v_route.clone(),
+                            );
                             opts.view.on_visual_verifier(
                                 turn,
                                 "reject",
@@ -1756,6 +2030,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "turn": turn,
                                 "decision": "reject",
                                 "rejects": verifier.rejects,
+                                "model": v_model,
+                                "effort": v_effort_s,
+                                "route": v_route,
+                                "candidate_digest": cur_digest,
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
@@ -1765,12 +2043,38 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 status = "verifier_rejected".to_string();
                                 break;
                             }
+                            // Deterministic escalation latch: 1st REJECT latches `task` delegation
+                            // OFF for this objective so the parent orchestrator performs the single
+                            // repair directly on retained workspace edits without re-delegating.
+                            delegation_latched_off = true;
+                            last_rejected_digest = Some(cur_digest.clone());
+                            let touched_list: Vec<String> = mutated_files.iter().cloned().collect();
+                            log.write_record(&json!({
+                                "type": "delegation_latch_engaged",
+                                "ts_utc_ms": utc_ms(),
+                                "turn": turn,
+                                "candidate_digest": cur_digest,
+                                "mutated_files": touched_list,
+                                "reason": reason,
+                            }));
+                            let files_note = if touched_list.is_empty() {
+                                "none recorded".to_string()
+                            } else {
+                                touched_list.join(", ")
+                            };
                             let msg = format_user_turn_with_context(
-                                &[format!(
-                                    "<visual_verifier_feedback attempt=\"{}/{}\">\n{reason}\n</visual_verifier_feedback>",
-                                    verifier.rejects, verifier.config.max_rejects
-                                )],
-                                "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect above, render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
+                                &[
+                                    format!(
+                                        "<visual_verifier_feedback attempt=\"{}/{}\">\n{reason}\n</visual_verifier_feedback>",
+                                        verifier.rejects, verifier.config.max_rejects
+                                    ),
+                                    format!(
+                                        "<delegation_latched_off candidate_digest=\"{cur_digest}\" files_touched=\"{files_note}\">\n\
+                                         Delegation via `task` is now latched OFF for this objective. Retain existing workspace edits, perform the surgical repair directly on the parent orchestrator, render fresh shots, inspect with `view_image`/`zoom_image`, and re-verify.\n\
+                                         </delegation_latched_off>"
+                                    ),
+                                ],
+                                "The independent Visual Verifier rejected the rendered checkpoint. Fix the specific visual defect directly on the parent orchestrator (do NOT delegate via `task`), render fresh shots, inspect them with `view_image`/`zoom_image`, and re-verify.",
                             );
                             messages.push(ChatMessage::user_text(msg));
                             TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
@@ -1910,7 +2214,8 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         let record_live_tools = dataguard.is_none();
-        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = if all_parallel_safe && tool_calls.len() > 1 {
+        let track_png_digest = gate.config.enabled || verifier.config.enabled;
+        let outcomes: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = if all_parallel_safe && tool_calls.len() > 1 {
             let mut handles = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 let ctx = tool_ctx.clone();
@@ -1921,9 +2226,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let progress_c = opts.turn_progress.clone();
                 let agent_c = opts.agent_label.clone();
                 let allow_sub = opts.allow_subagents;
+                let latched_off = delegation_latched_off;
                 let fast_c = opts.fast;
                 let task_types_c = opts.task_types.clone();
                 let workflows_c = opts.workflows.clone();
+                let role_policy_c = Arc::clone(&opts.role_policy);
                 let include_caps_c = opts.include_capabilities;
                 let run_id = opts.run_id.clone();
                 let ws = opts.workspace.clone();
@@ -1933,6 +2240,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                     let t0 = Instant::now();
                     let (out, bench_rows) = if let Some(msg) = denied_msg {
                         (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
+                    } else if is_task_tool(&tc.name) && latched_off {
+                        (
+                            ToolOutcome::err_with_class(
+                                "delegation via `task` is latched OFF after Visual Verifier rejection; perform the repair directly on the parent orchestrator using the retained workspace edits",
+                                "delegation_latched_off",
+                            ),
+                            Vec::new(),
+                        )
                     } else if is_task_tool(&tc.name) && allow_sub {
                         execute_task_tool_with_caps(
                             &client_c,
@@ -1944,6 +2259,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             include_caps_c,
                             task_types_c,
                             workflows_c,
+                            role_policy_c,
                             view_c.clone(),
                             &run_id,
                             &ws,
@@ -1967,8 +2283,13 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
+                    let capture_digest = if track_png_digest && out.attached_png.is_some() {
+                        Some(compute_workspace_digest(&ws).digest)
+                    } else {
+                        None
+                    };
                     view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
-                    (tc, out, elapsed.as_millis() as u64, bench_rows)
+                    (tc, out, elapsed.as_millis() as u64, bench_rows, capture_digest)
                 }));
             }
             let mut results = Vec::with_capacity(handles.len());
@@ -1979,7 +2300,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         } else {
             // Execute mixed-turn tool calls strictly in the model's emitted order (Lab Job 37 P0-7)
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
-            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
+            let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>, Option<String>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
                 opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
@@ -2002,6 +2323,14 @@ pub(crate) fn run_loop_on_messages<'a>(
                         ),
                         Vec::new(),
                     )
+                } else if is_task_tool(&tc.name) && delegation_latched_off {
+                    (
+                        ToolOutcome::err_with_class(
+                            "delegation via `task` is latched OFF after Visual Verifier rejection; perform the repair directly on the parent orchestrator using the retained workspace edits",
+                            "delegation_latched_off",
+                        ),
+                        Vec::new(),
+                    )
                 } else if is_task_tool(&tc.name) && opts.allow_subagents {
                     execute_task_tool_with_caps(
                         client,
@@ -2013,6 +2342,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         opts.include_capabilities,
                         opts.task_types.clone(),
                         opts.workflows.clone(),
+                        Arc::clone(&opts.role_policy),
                         opts.view.clone(),
                         &opts.run_id,
                         &opts.workspace,
@@ -2048,6 +2378,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
+                let capture_digest = if track_png_digest && out.attached_png.is_some() {
+                    Some(compute_workspace_digest(&opts.workspace).digest)
+                } else {
+                    None
+                };
                 opts.view.on_tool_end_with_diff(
                     &opts.agent_label,
                     turn,
@@ -2059,7 +2394,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     err_line.as_deref(),
                     diff_text,
                 );
-                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows));
+                ordered_out.push((tc, out, elapsed.as_millis() as u64, bench_rows, capture_digest));
             }
             ordered_out
         };
@@ -2069,13 +2404,17 @@ pub(crate) fn run_loop_on_messages<'a>(
             let cur_digest = compute_workspace_digest(&opts.workspace).digest;
             if cur_digest != last_seen_digest {
                 last_seen_digest = cur_digest;
+                last_png_digest = None;
                 verifier.clear_stale_pngs();
             }
         }
 
         let turn_tool_count = outcomes.len();
-        for (tc, out, tool_wall_ms, bench_rows) in outcomes {
+        for (tc, out, tool_wall_ms, bench_rows, capture_digest) in outcomes {
             for rec in bench_rows {
+                for f in &rec.mutated_files {
+                    mutated_files.insert(f.clone());
+                }
                 log.record_task_bench(turn, &rec);
                 task_bench.push(rec);
             }
@@ -2123,12 +2462,25 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .map(|(_, p)| alex_agentd::alex_llm::estimate_image_tokens(p.width, p.height))
                 .unwrap_or(0);
             if let Some((label, png)) = out.attached_png {
-                gate.record_png_inspected(&opts.workspace);
+                gate.record_png_inspected_with_digest(capture_digest.as_deref(), &opts.workspace);
                 // Only full-frame `view_image` PNGs feed the Visual Verifier (never `zoom_image` crops).
+                // Bind each PNG to the workspace digest sampled at capture time: if a subsequent tool
+                // (including `bash`) mutated the workspace in the same batch, discard the stale PNG.
                 if tc.name != "zoom_image" && !label.contains("#zoom(") {
-                    verifier.record_png(label.clone(), png.clone());
+                    if capture_digest.as_deref() == Some(last_seen_digest.as_str()) {
+                        verifier.record_png(label.clone(), png.clone());
+                        last_png_digest = capture_digest;
+                    } else {
+                        last_png_digest = None;
+                    }
                 }
                 pending_pngs.push((label, png));
+            }
+            // If a mutating tool ran AFTER an earlier `view_image` in the SAME sequential tool batch,
+            // invalidate the pre-edit PNG so strict verification never approves a stale capture.
+            if out.ok && out.mutated_workspace {
+                last_png_digest = None;
+                verifier.clear_stale_pngs();
             }
             if !out.attached_media.is_empty() {
                 pending_media.extend(out.attached_media);
@@ -2366,8 +2718,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         handoff_msgs.push(handoff_user_msg);
         let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
             .max(est_before_handoff.saturating_add(handoff_msg_delta));
+        let handoff_max_tokens = HANDOFF_MAX_TOKENS.min(client.config.max_tokens);
         if est_handoff_input
-            .saturating_add(HANDOFF_MAX_TOKENS as u64)
+            .saturating_add(handoff_max_tokens as u64)
             .saturating_add(CONTEXT_SAFETY_MARGIN)
             <= (handoff_window as u64)
         {
@@ -2376,7 +2729,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 context_window_override: Some(handoff_window),
                 overrides: RequestOverrides {
                     thinking_override: Some(ThinkingLevel::Off),
-                    max_tokens_override: Some(HANDOFF_MAX_TOKENS),
+                    max_tokens_override: Some(handoff_max_tokens),
                     disable_tools: true,
                     ..RequestOverrides::default()
                 },
@@ -2560,7 +2913,11 @@ pub(crate) fn run_loop_on_messages<'a>(
     recovery_stats.verification_reminders = verification_reminders_sent as u64;
 
     economics.finalize(&task_bench);
-    let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
+    let visual_qc_passed = (!gate.config.enabled || gate.passed)
+        && status == "completed"
+        && (!opts.role_policy.strict_verifier_gate
+            || !verifier.config.enabled
+            || verifier.status == "approved");
     Ok(LoopOutcome {
         status,
         turns,
@@ -2589,6 +2946,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         verifier_last_reason: verifier.last_reason,
         verifier_history: verifier.history,
         verifier_prefill_tokens: verifier.prefill_tokens,
+        delegation_latched_off,
         pngs_inspected: gate.pngs_inspected,
         turn_latencies,
         mutated_files: mutated_files.into_iter().collect(),
@@ -2649,6 +3007,46 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
     Some((rel, candidate, before))
 }
 
+/// Strip harness-injected XML context blocks (`<workspace_context>`, `<available_capabilities>`,
+/// `<project_instructions>`, `<available_skills>`, `<available_task_types>`, `<available_workflows>`)
+/// from a DataGuard-scrubbed initial user message so an independent Visual Verifier receives only
+/// the scrubbed user task text without local workspace metadata leakage or prefix truncation.
+fn strip_harness_context_prefixes(scrubbed: &str) -> String {
+    let mut rest = scrubbed.trim_start();
+    const TAGS: &[&str] = &[
+        "environment",
+        "workspace_instructions",
+        "workspace_context",
+        "available_capabilities",
+        "project_instructions",
+        "available_skills",
+        "available_task_types",
+        "available_workflows",
+    ];
+    loop {
+        let mut stripped = false;
+        for tag in TAGS {
+            let open = format!("<{tag}");
+            let close = format!("</{tag}>");
+            if let Some(after_open) = rest.strip_prefix(&open)
+                && after_open
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+                && let Some(end_idx) = rest.find(&close)
+            {
+                rest = rest[end_idx + close.len()..].trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    rest.to_string()
+}
+
 fn looks_like_truncated_json(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() || !(t.starts_with('{') || t.starts_with('[')) {
@@ -2690,6 +3088,7 @@ struct ValidatedWorkerTask {
     read_only: bool,
     max_turns: u64,
     soft_context_tokens: u64,
+    resolved_target: ResolvedRoleTarget,
 }
 
 struct SingleWorkerOutput {
@@ -2764,12 +3163,11 @@ async fn run_single_subagent_worker(
     batch_size: usize,
     task_types_c: Arc<TaskTypeRegistry>,
     workflows_c: Arc<WorkflowRegistry>,
+    role_policy: Arc<RolePolicy>,
     view_c: LiveView,
     parent_session_id: String,
     ws: PathBuf,
     task: ValidatedWorkerTask,
-    model_override: Option<String>,
-    thinking_override: Option<ThinkingLevel>,
     subagent_metrics: Arc<TurnSubagentMetrics>,
 ) -> SingleWorkerOutput {
     let ValidatedWorkerTask {
@@ -2782,9 +3180,10 @@ async fn run_single_subagent_worker(
         read_only,
         max_turns,
         soft_context_tokens,
+        resolved_target,
     } = task;
     let parent_model = parent_cfg.model.clone();
-    let target_worker_model = model_override.unwrap_or_else(|| resolve_worker_model(&parent_model));
+    let target_worker_model = resolved_target.model.clone();
     let rid = format!("{parent_session_id}-{id}-{}", utc_ms() % 100_000);
 
     let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
@@ -2799,6 +3198,8 @@ async fn run_single_subagent_worker(
                 task_type: task_type_name.clone(),
                 parent_model,
                 worker_model: target_worker_model.clone(),
+                worker_effort: Some(resolved_target.effort.as_str().to_string()),
+                worker_route: resolved_target.route.clone(),
                 fast,
                 speed_applied: None,
                 batch_size,
@@ -2816,6 +3217,7 @@ async fn run_single_subagent_worker(
                 ok: false,
                 exit_reason: "log_error".to_string(),
                 mutated_workspace: false,
+                mutated_files: Vec::new(),
             };
             return SingleWorkerOutput {
                 id,
@@ -2839,6 +3241,8 @@ async fn run_single_subagent_worker(
                 task_type: task_type_name.clone(),
                 parent_model,
                 worker_model: target_worker_model.clone(),
+                worker_effort: Some(resolved_target.effort.as_str().to_string()),
+                worker_route: resolved_target.route.clone(),
                 fast,
                 speed_applied: None,
                 batch_size,
@@ -2856,6 +3260,7 @@ async fn run_single_subagent_worker(
                 ok: false,
                 exit_reason: "ctx_error".to_string(),
                 mutated_workspace: false,
+                mutated_files: Vec::new(),
             };
             return SingleWorkerOutput {
                 id,
@@ -2871,19 +3276,8 @@ async fn run_single_subagent_worker(
         }
     };
 
-    let make_worker_client = |model_id: &str| -> Result<AlexLlmClient> {
-        let mut wcfg = parent_cfg.clone();
-        wcfg.model = model_id.to_string();
-        if let Some(thinking) = thinking_override {
-            wcfg.thinking = thinking;
-        }
-        wcfg.context_window = WORKER_HARD_CONTEXT_WINDOW;
-        wcfg.max_tokens = parent_cfg.max_tokens.min(WORKER_DEFAULT_MAX_TOKENS);
-        AlexLlmClient::new(wcfg)
-    };
-
     let mut effective_worker_model = target_worker_model.clone();
-    let worker_client = match make_worker_client(&effective_worker_model) {
+    let worker_client = match role_policy.build_worker_client(&parent_cfg, &resolved_target) {
         Ok(c) => c,
         Err(e) => {
             let rec = TaskBenchRecord {
@@ -2891,6 +3285,8 @@ async fn run_single_subagent_worker(
                 task_type: task_type_name.clone(),
                 parent_model,
                 worker_model: effective_worker_model.clone(),
+                worker_effort: Some(resolved_target.effort.as_str().to_string()),
+                worker_route: resolved_target.route.clone(),
                 fast,
                 speed_applied: None,
                 batch_size,
@@ -2908,6 +3304,7 @@ async fn run_single_subagent_worker(
                 ok: false,
                 exit_reason: "client_error".to_string(),
                 mutated_workspace: false,
+                mutated_files: Vec::new(),
             };
             return SingleWorkerOutput {
                 id,
@@ -2924,6 +3321,19 @@ async fn run_single_subagent_worker(
     };
 
     sub_log.record_meta(&rid, &ws, &worker_client.config, false, &display_role);
+    sub_log.write_record(&json!({
+        "type": "role_resolution",
+        "ts_utc_ms": utc_ms(),
+        "role": "worker",
+        "task_id": id,
+        "requested_model": target_worker_model,
+        "effective_model": worker_client.config.model,
+        "effort": worker_client.config.thinking.as_str(),
+        "route": resolved_target.route,
+        "base_url": worker_client.config.base_url,
+        "explicit_policy": role_policy.worker_explicit,
+        "fallback_reason": Value::Null,
+    }));
     // P1-2: byte-identical worker system prompt + shared tool schema; task_type & identity sit in tail.
     let sys = build_worker_system_prompt();
     let worker_prompt = build_task_worker_initial_user_message(
@@ -2954,7 +3364,10 @@ async fn run_single_subagent_worker(
         fast,
         alex_role: "subagent",
         parent_session_id: Some(parent_session_id.clone()),
-        single_window_budget: Some((soft_context_tokens, WORKER_HARD_CONTEXT_WINDOW)),
+        single_window_budget: Some((
+            soft_context_tokens.min(worker_client.config.context_window as u64),
+            worker_client.config.context_window,
+        )),
         task_types: task_types_c.clone(),
         workflows: workflows_c.clone(),
         agent_label: format!("task:{id}"),
@@ -2964,25 +3377,37 @@ async fn run_single_subagent_worker(
         session_id: parent_session_id.clone(),
         workspace: ws.clone(),
         turn_progress: None,
+        role_policy: Arc::clone(&role_policy),
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
 
-    // Graceful fallback when virtual key does not allowlist internal `alex-swarm` (t41h contract).
-    if let Ok(ref res) = loop_res
+    // Graceful fallback ONLY in legacy unconfigured mode when virtual key does not allowlist
+    // internal `alex-swarm` (t41h contract). Explicit worker policies NEVER silently fall back
+    // to the parent model/endpoint!
+    if !role_policy.worker_explicit
+        && let Ok(ref res) = loop_res
         && effective_worker_model != parent_model
         && should_fallback_worker_model(&res.status, res.turns, res.usage.prompt_tokens, &res.final_answer)
-        && let Ok(fallback_client) = make_worker_client(&parent_model)
     {
-        effective_worker_model = parent_model.clone();
-        sub_log.write_record(&json!({
-            "type": "worker_model_fallback",
-            "ts_utc_ms": utc_ms(),
-            "from": target_worker_model,
-            "to": effective_worker_model,
-            "reason": res.final_answer,
-        }));
-        loop_res = run_loop(&fallback_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
+        let fallback_target = ResolvedRoleTarget {
+            model: parent_model.clone(),
+            base_url: parent_cfg.base_url.clone(),
+            route: None,
+            api_key_env: None,
+            ..resolved_target.clone()
+        };
+        if let Ok(fallback_client) = role_policy.build_worker_client(&parent_cfg, &fallback_target) {
+            effective_worker_model = parent_model.clone();
+            sub_log.write_record(&json!({
+                "type": "worker_model_fallback",
+                "ts_utc_ms": utc_ms(),
+                "from": target_worker_model,
+                "to": effective_worker_model,
+                "reason": res.final_answer,
+            }));
+            loop_res = run_loop(&fallback_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
+        }
     }
 
     let task_after_digest = compute_workspace_digest(&ws);
@@ -2996,7 +3421,8 @@ async fn run_single_subagent_worker(
                 summarize_run_latency(&res.turn_latencies, &res.usage, wall_ms);
             let kv_hit = compute_overall_kv_hit_pct(&res.usage);
             let cap_reason = cap_exit_reason_for_status(&res.status);
-            let peak_pct = compute_context_pct(res.peak_context_tokens, WORKER_HARD_CONTEXT_WINDOW);
+            let worker_ctx_win = worker_client.config.context_window;
+            let peak_pct = compute_context_pct(res.peak_context_tokens, worker_ctx_win);
             let single_win = res.recovery_stats.compactions == 0 && res.status == "completed";
             sub_log.record_summary(
                 &res.status,
@@ -3050,7 +3476,7 @@ async fn run_single_subagent_worker(
                     res.turns,
                     max_turns,
                     res.peak_context_tokens,
-                    WORKER_HARD_CONTEXT_WINDOW,
+                    worker_ctx_win,
                     peak_pct,
                     task_mutated,
                     truncated_output,
@@ -3088,6 +3514,8 @@ async fn run_single_subagent_worker(
                 task_type: task_type_name.clone(),
                 parent_model,
                 worker_model: effective_worker_model.clone(),
+                worker_effort: Some(resolved_target.effort.as_str().to_string()),
+                worker_route: resolved_target.route.clone(),
                 fast,
                 speed_applied: res.economics.speed_applied.clone(),
                 batch_size,
@@ -3105,6 +3533,7 @@ async fn run_single_subagent_worker(
                 ok: worker_ok,
                 exit_reason: res.status.clone(),
                 mutated_workspace: task_mutated,
+                mutated_files: res.mutated_files,
             };
             SingleWorkerOutput {
                 id,
@@ -3126,6 +3555,8 @@ async fn run_single_subagent_worker(
                 task_type: task_type_name.clone(),
                 parent_model,
                 worker_model: effective_worker_model.clone(),
+                worker_effort: Some(resolved_target.effort.as_str().to_string()),
+                worker_route: resolved_target.route.clone(),
                 fast,
                 speed_applied: None,
                 batch_size,
@@ -3143,6 +3574,7 @@ async fn run_single_subagent_worker(
                 ok: false,
                 exit_reason: "error".to_string(),
                 mutated_workspace: task_mutated,
+                mutated_files: Vec::new(),
             };
             SingleWorkerOutput {
                 id,
@@ -3188,6 +3620,7 @@ async fn execute_workflow_task(
     include_capabilities: bool,
     task_types: Arc<TaskTypeRegistry>,
     workflows: Arc<WorkflowRegistry>,
+    role_policy: Arc<RolePolicy>,
     view: LiveView,
     run_id: &str,
     workspace: &PathBuf,
@@ -3332,6 +3765,7 @@ async fn execute_workflow_task(
                 let wf_name = spec.name.clone();
                 let bench_sink = bench_records.clone();
                 let worker_metrics = Arc::clone(&subagent_metrics);
+                let role_policy_c = Arc::clone(&role_policy);
 
                 agent_handles.push(tokio::spawn(async move {
                     let tt_spec = match task_types_c.resolve(request.task_type.as_deref()) {
@@ -3361,14 +3795,70 @@ async fn execute_workflow_task(
                         .label
                         .clone()
                         .unwrap_or_else(|| format!("{wf_name}:{call_id}"));
-                    let model_override = Some(resolve_workflow_agent_model(
-                        &parent_cfg.model,
-                        request.model.as_deref(),
-                    ));
-                    let thinking_override = request
+                    let req_model_opt = request
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && !matches!(
+                                    s.to_ascii_lowercase().as_str(),
+                                    "worker" | "fast" | "light" | "haiku" | "sonnet" | "flash" | "flash_lite"
+                                )
+                        })
+                        .map(|m| resolve_workflow_agent_model(&parent_cfg.model, Some(m)));
+                    let req_effort_opt = match request
                         .effort
                         .as_deref()
-                        .map(|eff| resolve_workflow_agent_thinking(parent_cfg.thinking, Some(eff)));
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        None => None,
+                        Some(eff) => match ThinkingLevel::parse(eff) {
+                            Ok(lvl) => Some(lvl),
+                            Err(err) => {
+                                let _ = tx_reply.send(CoreToPlugin::AgentResult {
+                                    id: call_id,
+                                    ok: false,
+                                    value: None,
+                                    raw_text: None,
+                                    error: Some(format!(
+                                        "invalid workflow agent effort `{eff}`: {err:#}"
+                                    )),
+                                });
+                                return;
+                            }
+                        },
+                    };
+                    let resolved_target = match role_policy_c.resolve_worker_for_task(
+                        &parent_cfg,
+                        req_model_opt.as_deref(),
+                        req_effort_opt,
+                    ) {
+                        Ok(t) => {
+                            if let Err(err) = validate_fast_mode_for_model(&t.model, fast) {
+                                let _ = tx_reply.send(CoreToPlugin::AgentResult {
+                                    id: call_id,
+                                    ok: false,
+                                    value: None,
+                                    raw_text: None,
+                                    error: Some(format!("worker role routing rejected: {err:#}")),
+                                });
+                                return;
+                            }
+                            t
+                        }
+                        Err(err) => {
+                            let _ = tx_reply.send(CoreToPlugin::AgentResult {
+                                id: call_id,
+                                ok: false,
+                                value: None,
+                                raw_text: None,
+                                error: Some(format!("worker role routing rejected: {err:#}")),
+                            });
+                            return;
+                        }
+                    };
                     let max_turns = request
                         .max_turns
                         .map(|n| n.clamp(1, 200))
@@ -3383,6 +3873,7 @@ async fn execute_workflow_task(
                         read_only: request.read_only.unwrap_or(false),
                         max_turns,
                         soft_context_tokens: tt_spec.soft_context_tokens,
+                        resolved_target,
                     };
                     let out = run_single_subagent_worker(
                         parent_cfg,
@@ -3395,12 +3886,11 @@ async fn execute_workflow_task(
                         1,
                         task_types_c,
                         workflows_c,
+                        role_policy_c,
                         view_c,
                         parent_session_id,
                         ws,
                         worker_task,
-                        model_override,
-                        thinking_override,
                         worker_metrics,
                     )
                     .await;
@@ -3519,6 +4009,7 @@ async fn execute_task_tool(
         false,
         task_types,
         Arc::new(WorkflowRegistry::default()),
+        Arc::new(RolePolicy::default()),
         view,
         run_id,
         workspace,
@@ -3539,6 +4030,7 @@ async fn execute_task_tool_with_caps(
     include_capabilities: bool,
     task_types: Arc<TaskTypeRegistry>,
     workflows: Arc<WorkflowRegistry>,
+    role_policy: Arc<RolePolicy>,
     view: LiveView,
     run_id: &str,
     workspace: &PathBuf,
@@ -3561,6 +4053,8 @@ async fn execute_task_tool_with_caps(
         "task_type",
         "read_only",
         "max_turns",
+        "model",
+        "effort",
     ];
     let has_workflow_field = args.get("workflow").is_some();
     let has_tasks_field = args.get("tasks").is_some();
@@ -3601,6 +4095,7 @@ async fn execute_task_tool_with_caps(
             include_capabilities,
             task_types,
             workflows,
+            Arc::clone(&role_policy),
             view,
             run_id,
             workspace,
@@ -3689,6 +4184,7 @@ async fn execute_task_tool_with_caps(
             include_capabilities,
             task_types,
             workflows,
+            Arc::clone(&role_policy),
             view,
             run_id,
             workspace,
@@ -3786,6 +4282,61 @@ async fn execute_task_tool_with_caps(
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok())))
             .map(|n| n.clamp(1, 200))
             .unwrap_or(spec.max_turns);
+        let req_model = match item.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+            Some(_) => {
+                return (
+                    ToolOutcome::err(format!("task {id:?} `model` must be a non-empty string")),
+                    Vec::new(),
+                );
+            }
+        };
+        let req_effort = match item.get("effort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => match ThinkingLevel::parse(s.trim()) {
+                Ok(lvl) => Some(lvl),
+                Err(err) => {
+                    return (
+                        ToolOutcome::err(format!("task {id:?} invalid `effort`: {err:#}")),
+                        Vec::new(),
+                    );
+                }
+            },
+            Some(_) => {
+                return (
+                    ToolOutcome::err(format!("task {id:?} `effort` must be a non-empty string")),
+                    Vec::new(),
+                );
+            }
+        };
+        let resolved_target = match role_policy.resolve_worker_for_task(
+            &client.config,
+            req_model,
+            req_effort,
+        ) {
+            Ok(t) => {
+                if let Err(err) = validate_fast_mode_for_model(&t.model, fast) {
+                    return (
+                        ToolOutcome::err_with_class(
+                            format!("task {id:?} worker role routing rejected: {err:#}"),
+                            "role_routing_rejected",
+                        ),
+                        Vec::new(),
+                    );
+                }
+                t
+            }
+            Err(err) => {
+                return (
+                    ToolOutcome::err_with_class(
+                        format!("task {id:?} worker role routing rejected: {err:#}"),
+                        "role_routing_rejected",
+                    ),
+                    Vec::new(),
+                );
+            }
+        };
         validated.push(ValidatedWorkerTask {
             id,
             task_type_name: spec.name.clone(),
@@ -3796,6 +4347,7 @@ async fn execute_task_tool_with_caps(
             read_only,
             max_turns,
             soft_context_tokens: spec.soft_context_tokens,
+            resolved_target,
         });
     }
 
@@ -3811,6 +4363,7 @@ async fn execute_task_tool_with_caps(
         let sem_batch = batch_sem.clone();
         let task_types_c = task_types.clone();
         let workflows_c = workflows.clone();
+        let role_policy_c = Arc::clone(&role_policy);
         let view_c = view.clone();
         let parent_session_id = run_id.to_string();
         let ws = workspace.clone();
@@ -3827,12 +4380,11 @@ async fn execute_task_tool_with_caps(
                 batch_size,
                 task_types_c,
                 workflows_c,
+                role_policy_c,
                 view_c,
                 parent_session_id,
                 ws,
                 task,
-                None,
-                None,
                 worker_metrics,
             )
             .await

@@ -24,6 +24,7 @@ use alex_harness::plugins::{
     list_plugins_status, lookup_official_plugin, plugins_dir, remove_plugin_in,
     resolve_plugin_binary, run_plugin_passthrough,
 };
+use alex_harness::roles::{RoleCliOverrides, RolePolicy, RolesFile};
 use alex_harness::session_log::default_sessions_root;
 use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
 use alex_protocol::utc_ms;
@@ -144,11 +145,26 @@ fn render_help(topics: &[&str]) -> String {
                --base-url <URL>            OpenAI-compatible base URL ({DEFAULT_BASE_URL})\n\n\
              SUBTOPICS:\n  \
                alex help run limits        turns, tokens, context window, parallel workers\n  \
+               alex help run roles         multi-role Mixture-of-Models (worker/verifier routes)\n  \
                alex help run output        JSON report, NDJSON events, session logs, quiet\n  \
                alex help run visual        Visual QC, lossless PNG verifier, completion checks\n  \
                alex help run prompt        SYSTEM.md, AGENTS.md, --system/--system-file, tasks\n  \
                alex help run env           environment variables, ~/.alex/, policy/plugin locks"
         ),
+        ["run", "roles"] | ["roles"] => "\
+            alex run roles — Multi-role Mixture-of-Models (MoM) routing & escalation\n\n\
+            OPTIONS:\n  \
+              --roles-file <PATH>         JSON policy mapping routes/orchestrator/worker/verifier\n  \
+              --worker-model <ID>         explicit disposable `task` worker model\n  \
+              --worker-effort <L>         worker reasoning effort (off|low|medium|high|xhigh)\n  \
+              --worker-base-url <URL>     dedicated worker OpenAI-compatible base URL\n  \
+              --verifier-model <ID>       independent Visual Verifier model\n  \
+              --verifier-effort <L>       independent Visual Verifier effort level\n  \
+              --verifier-base-url <URL>   dedicated verifier OpenAI-compatible base URL\n\n\
+            PRECEDENCE: explicit CLI flags > --roles-file > legacy single-endpoint defaults.\n\
+            Explicit worker policies disable silent fallback to the parent orchestrator model.\n\
+            On Visual Verifier REJECT, delegation latches OFF for 1 parent repair on retained edits."
+            .to_string(),
         ["run", "limits"] | ["limits"] => format!(
             "alex run limits — Context, output, turn & parallelism controls\n\n\
              OPTIONS:\n  \
@@ -302,10 +318,15 @@ fn render_help(topics: &[&str]) -> String {
 struct HeadlessArgs {
     model: String,
     base_url: String,
+    /// Original pre-`--roles-file` base URL so `apply_to_orchestrator_config` can detect
+    /// cross-origin changes and strip ambient credentials when a roles file targets another host.
+    ambient_base_url: String,
     api_key_env: Option<String>,
     thinking: ThinkingLevel,
     max_tokens: Option<u32>,
+    max_tokens_explicit: bool,
     context_window: Option<u32>,
+    context_window_explicit: bool,
     max_turns: u64,
     max_parallel: usize,
     fast: bool,
@@ -326,6 +347,8 @@ struct HeadlessArgs {
     show_thinking: bool,
     events_jsonl: bool,
     quiet: bool,
+    roles_file: Option<PathBuf>,
+    role_policy: RolePolicy,
 }
 
 fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
@@ -356,13 +379,26 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
     let mut explicit_max_parallel: Option<usize> = None;
+    let mut explicit_model = false;
+    let mut explicit_base_url = false;
+    let mut explicit_thinking = false;
+    let mut worker_model: Option<String> = None;
+    let mut worker_effort: Option<ThinkingLevel> = None;
+    let mut worker_base_url: Option<String> = None;
+    let mut verifier_model: Option<String> = None;
+    let mut verifier_effort: Option<ThinkingLevel> = None;
+    let mut verifier_base_url: Option<String> = None;
+
     let mut out = HeadlessArgs {
         model: env_model,
-        base_url: env_base,
+        base_url: env_base.clone(),
+        ambient_base_url: env_base,
         api_key_env: None,
         thinking: env_thinking,
         max_tokens: env_max_tokens,
+        max_tokens_explicit: false,
         context_window: env_context_window,
+        context_window_explicit: false,
         max_turns: DEFAULT_MAX_TURNS,
         max_parallel: DEFAULT_MAX_PARALLEL,
         fast: env_fast,
@@ -383,6 +419,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         show_thinking: env_show_thinking,
         events_jsonl: false,
         quiet: false,
+        roles_file: None,
+        role_policy: RolePolicy::default(),
     };
 
     let mut positional: Vec<String> = Vec::new();
@@ -398,14 +436,38 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
                 println!("{}", render_help(&["run"]));
                 std::process::exit(0);
             }
-            "-m" | "--model" => out.model = next(&mut i, arg)?,
+            "-m" | "--model" => {
+                out.model = next(&mut i, arg)?;
+                explicit_model = true;
+            }
             "--fast" => out.fast = true,
             "--no-fast" => out.fast = false,
-            "--base-url" => out.base_url = next(&mut i, arg)?,
+            "--base-url" => {
+                let bu = next(&mut i, arg)?;
+                out.base_url = bu.clone();
+                out.ambient_base_url = bu;
+                explicit_base_url = true;
+            }
             "--api-key-env" => out.api_key_env = Some(next(&mut i, arg)?),
-            "--thinking" | "--effort" => out.thinking = ThinkingLevel::parse(&next(&mut i, arg)?)?,
-            "--max-tokens" => out.max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?),
-            "--context-window" => out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?),
+            "--thinking" | "--effort" => {
+                out.thinking = ThinkingLevel::parse(&next(&mut i, arg)?)?;
+                explicit_thinking = true;
+            }
+            "--roles-file" => out.roles_file = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--worker-model" => worker_model = Some(next(&mut i, arg)?),
+            "--worker-effort" => worker_effort = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
+            "--worker-base-url" => worker_base_url = Some(next(&mut i, arg)?),
+            "--verifier-model" => verifier_model = Some(next(&mut i, arg)?),
+            "--verifier-effort" => verifier_effort = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
+            "--verifier-base-url" => verifier_base_url = Some(next(&mut i, arg)?),
+            "--max-tokens" => {
+                out.max_tokens = Some(next(&mut i, arg)?.parse().context("--max-tokens must be u32")?);
+                out.max_tokens_explicit = true;
+            }
+            "--context-window" => {
+                out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?);
+                out.context_window_explicit = true;
+            }
             "--max-turns" => out.max_turns = next(&mut i, arg)?.parse().context("--max-turns must be u64")?,
             "--max-parallel" => {
                 explicit_max_parallel = Some(next(&mut i, arg)?.parse().context("--max-parallel must be usize")?);
@@ -438,7 +500,49 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         }
         i += 1;
     }
-    validate_fast_mode_for_model(&out.model, out.fast)?;
+    let has_role_config = out.roles_file.is_some()
+        || worker_model.is_some()
+        || worker_effort.is_some()
+        || worker_base_url.is_some()
+        || verifier_model.is_some()
+        || verifier_effort.is_some()
+        || verifier_base_url.is_some();
+    if has_role_config {
+        let loaded_file = match out.roles_file.as_deref() {
+            Some(p) => Some(RolesFile::load_from_path(p)?),
+            None => None,
+        };
+        let policy = RolePolicy::resolve(
+            loaded_file.as_ref(),
+            &RoleCliOverrides {
+                orchestrator_model_explicit: explicit_model,
+                orchestrator_effort_explicit: explicit_thinking,
+                orchestrator_base_url_explicit: explicit_base_url,
+                orchestrator_model: out.model.clone(),
+                orchestrator_effort: out.thinking,
+                orchestrator_base_url: out.base_url.clone(),
+                orchestrator_api_key_env: out.api_key_env.clone(),
+                fast: out.fast,
+                worker_model,
+                worker_effort,
+                worker_base_url,
+                verifier_model,
+                verifier_effort,
+                verifier_base_url,
+            },
+        )?;
+        if let Some(orch) = &policy.orchestrator {
+            out.model = orch.model.clone();
+            out.thinking = orch.effort;
+            out.base_url = orch.base_url.clone();
+            if out.api_key_env.is_none() {
+                out.api_key_env = orch.api_key_env.clone();
+            }
+        }
+        out.role_policy = policy;
+    } else {
+        validate_fast_mode_for_model(&out.model, out.fast)?;
+    }
     out.max_parallel = explicit_max_parallel.unwrap_or_else(|| default_max_parallel_for_model(&out.model, out.fast));
     if out.prompt.is_none() && !positional.is_empty() {
         out.prompt = Some(positional.join(" "));
@@ -890,14 +994,22 @@ async fn run_headless(raw: &[String]) -> Result<()> {
     let in_realism_bench = realism_env_run_id.is_some();
     let run_id = realism_env_run_id.unwrap_or_else(|| format!("alex-{}-{}", utc_ms(), std::process::id()));
 
-    let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
-    if let Some(mt) = parsed.max_tokens {
+    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
+    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
+    // Precedence: explicit CLI flags > --roles-file > env vars > built-in defaults.
+    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;
     }
-    if let Some(cw) = parsed.context_window {
+    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
     }
-    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
+    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
+    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
 
     let view_mode = if parsed.events_jsonl {
         ViewMode::EventsJsonl
@@ -934,6 +1046,7 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         fast: parsed.fast,
         delivery_attempt: parsed.delivery_attempt,
         view_mode,
+        role_policy: parsed.role_policy,
     })
     .await?;
 
@@ -981,14 +1094,21 @@ async fn run_tui(args: &[String]) -> Result<()> {
         None => std::env::current_dir().context("current dir")?,
     };
     let sessions_root = parsed.sessions_dir.unwrap_or_else(default_sessions_root);
-    let mut llm = AlexLlmConfig::new(parsed.base_url, parsed.model, parsed.thinking);
-    if let Some(mt) = parsed.max_tokens {
+    let mut llm = AlexLlmConfig::new(parsed.ambient_base_url, parsed.model, parsed.thinking);
+    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
+    if !parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
         llm.max_tokens = mt;
     }
-    if let Some(cw) = parsed.context_window {
+    if !parsed.context_window_explicit && let Some(cw) = parsed.context_window {
         llm.context_window = cw;
     }
-    llm.api_key = resolve_api_key(None, parsed.api_key_env.as_deref());
+    llm = parsed.role_policy.apply_to_orchestrator_config(llm)?;
+    if parsed.max_tokens_explicit && let Some(mt) = parsed.max_tokens {
+        llm.max_tokens = mt;
+    }
+    if parsed.context_window_explicit && let Some(cw) = parsed.context_window {
+        llm.context_window = cw;
+    }
 
     launch_interactive_tui(TuiSessionOptions {
         llm,
@@ -998,9 +1118,11 @@ async fn run_tui(args: &[String]) -> Result<()> {
         enable_tools: parsed.enable_tools,
         enable_subagents: parsed.enable_subagents,
         visual_qc: parsed.visual_qc,
+        no_visual_verifier: parsed.no_visual_verifier,
         max_turns: parsed.max_turns,
         max_parallel: parsed.max_parallel,
         fast: parsed.fast,
+        role_policy: parsed.role_policy,
     })
     .await
 }
@@ -1116,5 +1238,67 @@ mod cli_tests {
         assert_eq!(exit_code_for_headless_status("spiral_exhausted"), 1);
         assert_eq!(exit_code_for_headless_status("gate_failed"), 1);
         assert_eq!(exit_code_for_headless_status("max_turns_reached"), 1);
+        assert_eq!(exit_code_for_headless_status("verifier_rejected"), 1);
+        assert_eq!(exit_code_for_headless_status("unverified"), 1);
+    }
+
+    #[test]
+    fn parses_multi_role_cli_flags_and_roles_file_precedence() {
+        let dir = std::env::temp_dir().join(format!(
+            "alex-cli-roles-test-{}-{}",
+            std::process::id(),
+            utc_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roles_path = dir.join("roles.json");
+        std::fs::write(
+            &roles_path,
+            r#"{
+              "routes": {
+                "orch": { "base_url": "http://127.0.0.1:8001/v1", "context_window": 131072 },
+                "worker": { "base_url": "http://127.0.0.1:8002/v1", "max_tokens": 12000 },
+                "verifier": { "base_url": "http://127.0.0.1:8003/v1", "supports_vision": true }
+              },
+              "orchestrator": { "route": "orch", "model": "orch-vanilla", "effort": "high" },
+              "worker": { "route": "worker", "model": "worker-swift", "effort": "high" },
+              "verifier": { "route": "verifier", "model": "verifier-vlm", "effort": "high" }
+            }"#,
+        )
+        .unwrap();
+
+        let args: Vec<String> = [
+            "--roles-file",
+            roles_path.to_str().unwrap(),
+            "--worker-effort",
+            "xhigh",
+            "--verifier-base-url",
+            "http://127.0.0.1:9003/v1",
+            "-p",
+            "build",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_headless_args(&args).unwrap();
+        assert_eq!(parsed.model, "orch-vanilla");
+        assert_eq!(parsed.base_url, "http://127.0.0.1:8001/v1");
+        assert_eq!(parsed.thinking, ThinkingLevel::High);
+        assert!(parsed.role_policy.worker_explicit);
+        assert!(parsed.role_policy.strict_verifier_gate);
+        let w = parsed.role_policy.worker.as_ref().unwrap();
+        assert_eq!(w.model, "worker-swift");
+        assert_eq!(w.effort, ThinkingLevel::XHigh);
+        assert_eq!(w.base_url, "http://127.0.0.1:8002/v1");
+        let v = parsed.role_policy.verifier.as_ref().unwrap();
+        assert_eq!(v.model, "verifier-vlm");
+        assert_eq!(v.base_url, "http://127.0.0.1:9003/v1");
+        assert_eq!(v.route, None, "explicit --verifier-base-url must clear file route label");
+
+        let help = render_help(&["run", "roles"]);
+        assert!(help.contains("--roles-file"));
+        assert!(help.contains("--worker-model"));
+        assert!(help.contains("--verifier-effort"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

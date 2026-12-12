@@ -162,6 +162,7 @@ async fn visual_qc_gate_blocks_premature_done_and_replays_full_think_and_inline_
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -271,6 +272,7 @@ async fn parallel_spawn_agent_fans_out_workers_and_writes_subagent_logs() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -397,6 +399,7 @@ async fn recovers_from_hard_http_400_context_overflow_via_compaction_and_dynamic
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -486,6 +489,7 @@ async fn mixed_turn_executes_tools_in_emitted_order() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -555,6 +559,7 @@ async fn exhausted_spiral_cap_exits_spiral_exhausted_never_empty_completed() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -651,6 +656,7 @@ async fn gate_rejects_substring_bypass_and_bash_sed_edits_without_real_pass() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -873,6 +879,7 @@ async fn media_bad_request_retries_once_with_stubbed_png_and_sets_media_degraded
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -966,6 +973,7 @@ async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_on
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1034,6 +1042,7 @@ async fn truncated_length_turn_refuses_mutating_write_with_error_tool_result() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1169,6 +1178,7 @@ async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_lo
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1237,6 +1247,7 @@ async fn visual_verifier_skips_when_remaining_turns_below_headroom() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1330,6 +1341,7 @@ async fn images_remain_append_only_below_compaction_threshold_without_mid_run_fo
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1416,6 +1428,7 @@ async fn verify_after_edit_reminds_once_without_blocking_when_bash_skipped_after
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1486,6 +1499,7 @@ async fn repeated_identical_tool_failures_inject_non_blocking_stuck_hint_without
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1613,6 +1627,7 @@ async fn task_tool_discovers_plugin_enforces_read_only_falls_back_from_swarm_and
         fast: true,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1708,6 +1723,7 @@ async fn disposable_eco_worker_stays_on_eco_and_exits_without_compaction_on_over
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -1808,6 +1824,7 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
         fast: true,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -2183,6 +2200,7 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
             fast: false,
             delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
+            role_policy: crate::roles::RolePolicy::default(),
         }),
     )
     .await
@@ -2340,6 +2358,7 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
     })
     .await
     .unwrap();
@@ -2365,4 +2384,544 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         report.task_bench
     );
     let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn mom_routes_orchestrator_worker_and_verifier_to_separate_endpoints_with_xhigh_sampling() {
+    use crate::roles::{RoleCliOverrides, RolePolicy, RolesFile};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-3role-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+    std::fs::write(ws.join("shot2.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let orch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let orch_addr = orch_listener.local_addr().unwrap();
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_addr = worker_listener.local_addr().unwrap();
+    let verifier_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let verifier_addr = verifier_listener.local_addr().unwrap();
+
+    let worker_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_hits_srv = Arc::clone(&worker_hits);
+
+    // 1. Dedicated Worker endpoint: receives `worker-swift` @ `xhigh`, edits `scene.js`.
+    let worker_srv = tokio::spawn(async move {
+        // Worker turn 1: write scene.js
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let req1 = read_body(&mut s).await;
+        worker_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(req1["model"], "worker-swift");
+        assert_eq!(req1["reasoning_effort"], "xhigh");
+        assert_eq!(req1["chat_template_kwargs"]["reasoning_effort"], "xhigh");
+        assert_eq!(req1["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(req1["max_tokens"].as_u64().unwrap() <= 16_384);
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ww1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"// worker draft v1\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Worker turn 2: complete
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote initial scene.js\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":15}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    // 2. Dedicated Verifier endpoint: receives `verifier-vlm` @ `high`, rejects round 1, approves round 2.
+    let verifier_srv = tokio::spawn(async move {
+        let (mut s, _) = verifier_listener.accept().await.unwrap();
+        let v1 = read_body(&mut s).await;
+        assert_eq!(v1["model"], "verifier-vlm");
+        assert_eq!(v1["reasoning_effort"], "high");
+        assert_eq!(v1["chat_template_kwargs"]["reasoning_effort"], "high");
+        assert_eq!(v1["max_tokens"], 4_096);
+        assert!(v1.get("tools").is_none());
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"underexposed hero specular\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":22}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+
+        let (mut s, _) = verifier_listener.accept().await.unwrap();
+        let v2 = read_body(&mut s).await;
+        assert_eq!(v2["model"], "verifier-vlm");
+        assert_eq!(v2["reasoning_effort"], "high");
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"approve\\\",\\\"reason\\\":\\\"specular highlights calibrated\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":950,\"completion_tokens\":18}}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    // 3. Dedicated Orchestrator endpoint: delegates once -> views shot1 -> gets REJECT & latch ->
+    //    attempts re-delegation (refused!) -> edits directly -> views shot2 -> gets APPROVE!
+    let orch_srv = tokio::spawn(async move {
+        // Turn 1: delegate via single-task shorthand
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r1 = read_body(&mut s).await;
+        assert_eq!(r1["model"], "orch-vanilla");
+        assert_eq!(r1["reasoning_effort"], "high");
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"scene\\\",\\\"objective\\\":\\\"Create scene.js\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2: inspect shot1.png
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 3: claim done -> triggers verifier round 1 (REJECT -> latches delegation OFF)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Draft v1 ready.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+
+        // Turn 4: receives <delegation_latched_off files_touched="scene.js">, tries calling `task` anyway!
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r4 = read_body(&mut s).await;
+        let last4 = r4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            last4.contains("<delegation_latched_off") && last4.contains("scene.js"),
+            "latch notice must list worker-mutated files: {last4}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"retry\\\",\\\"objective\\\":\\\"Fix specular\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 5: sees `delegation via task is latched OFF` error, repairs scene.js directly + views shot2.png
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r5 = read_body(&mut s).await;
+        let r5_dump = serde_json::to_string(&r5).unwrap();
+        assert!(
+            r5_dump.contains("latched OFF"),
+            "orchestrator must receive deterministic latch denial: {r5_dump}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e2\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"old_string\\\":\\\"draft v1\\\",\\\"new_string\\\":\\\"repaired v2\\\"}\"}},{\"index\":1,\"id\":\"v2\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot2.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 6: final answer -> triggers verifier round 2 (APPROVE)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Repaired v2 verified.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let roles_json = format!(
+        r#"{{
+          "routes": {{
+            "orch": {{ "base_url": "http://{orch_addr}/v1" }},
+            "worker": {{ "base_url": "http://{worker_addr}/v1" }},
+            "verifier": {{ "base_url": "http://{verifier_addr}/v1", "supports_vision": true }}
+          }},
+          "orchestrator": {{ "route": "orch", "model": "orch-vanilla", "effort": "high" }},
+          "worker": {{ "route": "worker", "model": "worker-swift", "effort": "xhigh" }},
+          "verifier": {{ "route": "verifier", "model": "verifier-vlm", "effort": "high" }}
+        }}"#
+    );
+    let rf = RolesFile::parse_json(&roles_json).unwrap();
+    let policy = RolePolicy::resolve(
+        Some(&rf),
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{orch_addr}/v1"),
+            orchestrator_model: "alex".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://{orch_addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    llm = policy.apply_to_orchestrator_config(llm).unwrap();
+
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-3role".into(),
+        prompt: "Build scene.js".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 40,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+    })
+    .await
+    .unwrap();
+
+    orch_srv.await.unwrap();
+    worker_srv.await.unwrap();
+    verifier_srv.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert!(report.visual_qc_passed);
+    assert!(report.delegation_latched_off);
+    assert_eq!(worker_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "latched task must never hit worker server");
+    assert_eq!(report.task_bench.len(), 1);
+    assert_eq!(report.task_bench[0].worker_model, "worker-swift");
+    assert_eq!(report.task_bench[0].worker_effort.as_deref(), Some("xhigh"));
+    assert_eq!(report.task_bench[0].worker_route.as_deref(), Some("worker"));
+    assert_eq!(report.task_bench[0].mutated_files, vec!["scene.js".to_string()]);
+    assert_eq!(report.verifier_history.len(), 2);
+    assert_eq!(report.verifier_history[0].decision, "reject");
+    assert_eq!(report.verifier_history[0].model.as_deref(), Some("verifier-vlm"));
+    assert_eq!(report.verifier_history[0].effort.as_deref(), Some("high"));
+    assert_eq!(report.verifier_history[0].route.as_deref(), Some("verifier"));
+    assert_eq!(report.verifier_history[1].decision, "approve");
+    assert_ne!(
+        report.verifier_history[0].candidate_digest,
+        report.verifier_history[1].candidate_digest,
+        "repair round must verify a fresh workspace digest"
+    );
+    assert_eq!(std::fs::read_to_string(ws.join("scene.js")).unwrap(), "// worker repaired v2\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_identical_digest_replay_after_reject_halts_as_verifier_rejected() {
+    let dir = std::env::temp_dir().join(format!("alex-mom-same-digest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        // Turn 1: write scene.js + view shot1.png
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok v1\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        // Turn 2: claim done -> verifier call 1 rejects
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done v1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        // Verifier call 1 -> REJECT
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"clipped frame\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+        // Turn 3: agent claims done AGAIN without modifying workspace -> must halt immediately without calling verifier!
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"retrying unchanged\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-same-digest".into(),
+        prompt: "Build scene".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 40,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: crate::roles::RolePolicy::default(),
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(report.status, "verifier_rejected");
+    assert!(!report.visual_qc_passed);
+    assert!(report.delegation_latched_off);
+    assert_eq!(report.verifier_calls, 1, "identical rejected digest must not re-query verifier");
+    assert_eq!(report.verifier_rejects, 2);
+    assert!(
+        report
+            .verifier_last_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("identical rejected workspace digest"),
+        "expected duplicate-digest rejection reason: {:?}",
+        report.verifier_last_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_rejects_unapproved_worker_override_and_disables_silent_parent_fallback() {
+    use crate::roles::{RoleCliOverrides, RolePolicy};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-no-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let orch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let orch_addr = orch_listener.local_addr().unwrap();
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_addr = worker_listener.local_addr().unwrap();
+
+    let worker_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let worker_hits_srv = Arc::clone(&worker_hits);
+    let orch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let orch_hits_srv = Arc::clone(&orch_hits);
+
+    // Worker endpoint returns HTTP 404 model_not_found to test no silent parent fallback.
+    let worker_srv = tokio::spawn(async move {
+        let (mut s, _) = worker_listener.accept().await.unwrap();
+        let req = read_body(&mut s).await;
+        worker_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(req["model"], "worker-swift");
+        let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"model worker-swift not found\",\"type\":\"invalid_request_error\"}}";
+        let _ = s.write_all(resp.as_bytes()).await;
+        let _ = s.shutdown().await;
+    });
+
+    let orch_srv = tokio::spawn(async move {
+        // Turn 1: call task with unapproved model override -> refused before spawning!
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"hi\\\",\\\"model\\\":\\\"rogue-model\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2: sees role_routing_rejected error, calls task with default explicit worker-swift -> 404 (NO parent fallback!)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let r2 = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let r2_dump = serde_json::to_string(&r2).unwrap();
+        assert!(
+            r2_dump.contains("unapproved worker model"),
+            "unapproved worker override must fail closed before spawn: {r2_dump}"
+        );
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ok1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w2\\\",\\\"objective\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 3: orchestrator sees failed worker result and finishes cleanly (no 4th call from silent fallback!)
+        let (mut s, _) = orch_listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        orch_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Worker endpoint unavailable; reported honestly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let policy = RolePolicy::resolve(
+        None,
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{orch_addr}/v1"),
+            orchestrator_model: "orch-vanilla".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            worker_model: Some("worker-swift".into()),
+            worker_effort: Some(ThinkingLevel::High),
+            worker_base_url: Some(format!("http://{worker_addr}/v1")),
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://{orch_addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-no-fallback".into(),
+        prompt: "Test worker routing".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 6,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+    })
+    .await
+    .unwrap();
+
+    orch_srv.await.unwrap();
+    worker_srv.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(worker_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        orch_hits.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "explicit worker failure must NEVER silently fall back to orchestrator endpoint"
+    );
+    assert_eq!(report.task_bench.len(), 1);
+    assert!(!report.task_bench[0].ok);
+    assert_eq!(report.task_bench[0].worker_model, "worker-swift");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mom_strict_verifier_gate_terminates_as_unverified_on_low_headroom() {
+    use crate::roles::{RoleCliOverrides, RolePolicy};
+
+    let dir = std::env::temp_dir().join(format!("alex-mom-strict-unverified-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("shot1.png"), valid_png_bytes(128, 128)).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"scene.js\\\",\\\"content\\\":\\\"ok\\\\n\\\"}\"}},{\"index\":1,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot1.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s).await;
+        send_sse(
+            &mut s,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let policy = RolePolicy::resolve(
+        None,
+        &RoleCliOverrides {
+            orchestrator_base_url: format!("http://{addr}/v1"),
+            orchestrator_model: "orch-vanilla".into(),
+            orchestrator_effort: ThinkingLevel::High,
+            verifier_model: Some("verifier-vlm".into()),
+            verifier_effort: Some(ThinkingLevel::High),
+            ..RoleCliOverrides::default()
+        },
+    )
+    .unwrap();
+    assert!(policy.strict_verifier_gate);
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "orch-vanilla", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "mom-strict-unverified".into(),
+        prompt: "Build scene".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: true,
+        visual_verifier: true,
+        verify_after_edit: false,
+        check_cmd: Some("true".into()),
+        in_realism_bench: false,
+        max_turns: 5, // < MIN_VERIFIER_HEADROOM_TURNS (20)
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: policy,
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(report.status, "unverified");
+    assert_eq!(report.verifier_status, "unverified");
+    assert!(!report.visual_qc_passed);
+    let _ = std::fs::remove_dir_all(&dir);
 }

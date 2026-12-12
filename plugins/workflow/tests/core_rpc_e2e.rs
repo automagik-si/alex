@@ -287,6 +287,7 @@ return {
         fast: false,
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
     })
     .await
     .unwrap();
