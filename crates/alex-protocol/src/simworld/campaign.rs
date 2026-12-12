@@ -82,6 +82,77 @@ pub struct CampaignEvidence {
     pub kv_hit_rate: Option<f64>,
 }
 
+/// Immutable candidate lineage. The campaign pins the contents of all three references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThesisSpec {
+    pub thesis_id: String,
+    pub label: String,
+    pub persona_ref: String,
+    pub harness_ref: String,
+    pub interaction_policy_ref: String,
+    pub generation: u32,
+    pub parent_thesis_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvolutionSlot {
+    Retain,
+    Keep,
+    Replace,
+    ReviewTie,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedThesis {
+    pub thesis: ThesisSpec,
+    /// SHA-256 of the exact persona, harness and interaction policy bytes in that order.
+    pub ref_hashes: [String; 3],
+    pub config_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComplianceGateResult {
+    pub vetoed: bool,
+    pub hard_breaches: usize,
+    pub transfer_accuracy: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier {
+    Champion,
+    Active,
+    ReplaceQueue,
+    Disqualified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldoutStatus {
+    Withheld,
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialScorecardRow {
+    pub thesis_id: String,
+    pub label: String,
+    pub config_sha256: String,
+    pub episodes: usize,
+    pub objective_passes: usize,
+    pub gate: ComplianceGateResult,
+    /// Diagnostic only until backend evidence and sealed evaluation are both verified.
+    pub rank: Option<usize>,
+    pub tier: Option<Tier>,
+    pub slot: Option<EvolutionSlot>,
+    pub primary_objective_score: Option<f64>,
+    pub paired_delta_vs_baseline: Option<f64>,
+    pub blind_human_score: Option<f64>,
+    pub holdout_status: HoldoutStatus,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

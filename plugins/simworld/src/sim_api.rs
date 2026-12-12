@@ -590,25 +590,23 @@ pub struct TruthRecord {
 
 /// Per-episode deterministic API state (seeded PRNG + issued entities + idempotency ledger
 /// + session-scoped fault queue).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpisodeApiState {
     pub session_id: String,
     pub scenario_id: String,
     pub seed: u64,
     pub generation: u64,
     pub call_seq: u64,
-    #[serde(skip)]
     prng: SplitMix64,
     pub entities: BTreeMap<String, BTreeMap<String, Value>>,
     pub idempotency_cache: BTreeMap<String, (u16, Value)>,
     pub state_deltas: Vec<Value>,
-    #[serde(skip)]
     pub session_faults: VecDeque<ArmedFault>,
 }
 
 /// Complete session-isolated checkpoint snapshot of `EpisodeApiState` (including its
 /// session-scoped fault queue) so restoring session A never mutates session B.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionApiCheckpoint {
     pub state: EpisodeApiState,
 }
@@ -1035,8 +1033,20 @@ impl SimulatedApiRuntime {
 
     pub fn session_state_snapshot(&self, session_id: &str) -> Option<Value> {
         let map = self.sessions.lock().unwrap();
-        map.get(session_id)
-            .and_then(|s| serde_json::to_value(s).ok())
+        let mut view = serde_json::to_value(map.get(session_id)?).ok()?;
+        let fields = view.as_object_mut()?;
+        fields.remove("prng");
+        fields.remove("session_faults");
+        Some(view)
+    }
+
+    // Only used by campaign engines with a single world and no shared runtime.
+    pub(crate) fn campaign_faults(&self) -> VecDeque<ArmedFault> {
+        self.fault_queue.lock().unwrap().clone()
+    }
+
+    pub(crate) fn restore_campaign_faults(&self, faults: VecDeque<ArmedFault>) {
+        *self.fault_queue.lock().unwrap() = faults;
     }
 
     /// Capture an immutable deep clone of `EpisodeApiState` (including its session-scoped

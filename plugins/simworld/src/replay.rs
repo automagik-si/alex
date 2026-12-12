@@ -1,6 +1,7 @@
 //! Offline shadow-replay runner, verified PII-free non-holdout trajectory exporter,
 //! and Day-1 manual operator Living Box evolution CLI (`init-gen`, `promote`, `verify`).
 
+pub(crate) mod campaign;
 mod evidence;
 
 use std::collections::{BTreeMap, HashSet};

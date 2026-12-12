@@ -85,6 +85,7 @@ async fn main() -> Result<()> {
         Some("sim-api") => run_sim_api_cmd(&args[1..]),
         Some("population") => run_population_cmd(&args[1..]),
         Some("city-serve") => run_city_serve(&args[1..]).await,
+        Some("campaign") => replay::campaign::run(&args[1..]).await,
         Some("replay") => run_replay_cmd(&args[1..]).await,
         Some("export-trajectories") => run_export_cmd(&args[1..]),
         Some("holdout") => run_holdout_cmd(&args[1..]),
@@ -110,6 +111,7 @@ fn print_help() {
            alex-simworld population generate --dist FILE --out DIR [--size 2000] [--seed 42] [--train-pct 70] [--eval-pct 20] [--deny-hashes FILE] [--json]\n  \
            alex-simworld population verify --dir DIR [--expected-sha256 sha256:...] [--json]\n  \
            alex-simworld city-serve --dir DIR [--history FILE] [--bind 127.0.0.1:8096] [--allow-non-loopback]\n  \
+           alex-simworld campaign --dir PATH --plan FILE (--cards-only | --state-dir DIR --alex-serve FILE [--jobs N] [--baseline ID])\n  \
            alex-simworld replay [--dir PATH] [--suite DIR] (--agent-script FILE | --agent-cmd CMD)\n                       \
                                 [--baseline-script FILE | --baseline-cmd CMD] [--backend-key FILE] [--seed N] [--out FILE]\n  \
            alex-simworld export-trajectories --report FILE --out FILE [--dpo-out FILE] [--holdout-lock FILE]\n  \
