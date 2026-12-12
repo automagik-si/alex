@@ -379,9 +379,22 @@ impl LiveView {
         name: &str,
         raw_args: &str,
     ) {
+        self.on_tool_start_scoped(agent, None, turn, call_id, name, raw_args);
+    }
+
+    pub fn on_tool_start_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
         let summary = summarize_tool_args(name, raw_args);
         self.emit_tui(TuiEvent::ToolStart {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
             call_id: call_id.map(str::to_string),
             name: name.to_string(),
@@ -460,12 +473,31 @@ impl LiveView {
         error_line: Option<&str>,
         diff: Option<String>,
     ) {
+        self.on_tool_end_scoped(agent, None, turn, call_id, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_scoped(
+        &self,
+        agent: &str,
+        run_id: Option<&str>,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
         let png_summary = png.map(|(label, w, h, sha)| {
             let short = &sha[..sha.len().min(12)];
             format!("{label} ({w}×{h}, sha={short})")
         });
         self.emit_tui(TuiEvent::ToolEnd {
             agent: agent.to_string(),
+            run_id: run_id.map(str::to_string),
             turn,
             call_id: call_id.map(str::to_string),
             name: name.to_string(),
@@ -544,6 +576,7 @@ impl LiveView {
                 "type": "subagent_start",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "role": role,
             })),
             ViewMode::Terminal { .. } => {
@@ -616,6 +649,7 @@ impl LiveView {
                 "type": "subagent_progress",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "turn": turn,
                 "max_turns": max_turns,
                 "model": model,
@@ -682,6 +716,7 @@ impl LiveView {
                 "type": "subagent_end",
                 "ts_utc_ms": utc_ms(),
                 "id": id,
+                "instance_id": instance_id,
                 "ok": ok,
                 "turns": turns,
                 "wall_ms": elapsed.as_millis() as u64,

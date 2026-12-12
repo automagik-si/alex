@@ -332,6 +332,7 @@ mod tests {
         let (diff, _) = compute_unified_diff("src/shader.glsl", "void main() {}\n", "void main() { gl_FragColor = vec4(1.0); }\n", 20);
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "orchestrator".into(),
+            run_id: None,
             turn: 1,
             call_id: Some("e1".into()),
             name: "edit".into(),
@@ -645,6 +646,7 @@ mod tests {
         app.pending_scrollback.clear();
         app.handle_tui_event(TuiEvent::ToolStart {
             agent: "task:run-1-w-shader-1".into(),
+            run_id: Some("run-1".into()),
             turn: 4,
             call_id: Some("tc-a".into()),
             name: "read".into(),
@@ -652,6 +654,7 @@ mod tests {
         });
         app.handle_tui_event(TuiEvent::ToolStart {
             agent: "task:run-1-w-shader-1".into(),
+            run_id: Some("run-1".into()),
             turn: 4,
             call_id: Some("tc-b".into()),
             name: "read".into(),
@@ -660,6 +663,7 @@ mod tests {
         // Unmatched explicit call_id must NOT remove tc-a or tc-b.
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "task:run-1-w-shader-1".into(),
+            run_id: Some("run-1".into()),
             turn: 4,
             call_id: Some("tc-stale".into()),
             name: "read".into(),
@@ -673,6 +677,7 @@ mod tests {
         assert_eq!(app.active_subagents.iter().find(|s| s.id == "w-shader").unwrap().active_tools.len(), 2);
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "task:run-1-w-shader-1".into(),
+            run_id: Some("run-1".into()),
             turn: 4,
             call_id: Some("tc-b".into()),
             name: "read".into(),
@@ -758,7 +763,9 @@ mod tests {
         assert!(!app.telemetry.router_escalated);
         assert!(!app.telemetry.router_spin_cut);
         app.busy = true;
+        app.active_phase = "Working".into();
         app.handle_tui_event(TuiEvent::RunStart { run_id: "run-2".into() });
+        app.pending_scrollback.clear();
         app.handle_tui_event(TuiEvent::SubagentProgress {
             id: "w-stale".into(),
             instance_id: Some("run-1-w-stale-1".into()),
@@ -772,6 +779,30 @@ mod tests {
             handoff_pending: true,
         });
         assert!(app.active_subagents.is_empty(), "run-2 must reject late SubagentProgress scoped to run-1");
+        app.handle_tui_event(TuiEvent::ToolStart {
+            agent: "task:run-1-w-stale-1".into(),
+            run_id: Some("run-1".into()),
+            turn: 9,
+            call_id: Some("tc-old".into()),
+            name: "bash".into(),
+            summary: "bash(echo stale)".into(),
+        });
+        app.handle_tui_event(TuiEvent::ToolEnd {
+            agent: "task:run-1-w-stale-1".into(),
+            run_id: Some("run-1".into()),
+            turn: 9,
+            call_id: Some("tc-old".into()),
+            name: "bash".into(),
+            elapsed_ms: 5,
+            ok: true,
+            output_bytes: 5,
+            diff: None,
+            png_summary: None,
+            error: None,
+        });
+        assert!(app.active_tools.is_empty(), "run-2 must reject late ToolStart from run-1 worker");
+        assert_eq!(app.active_phase, "Working", "late ToolStart from run-1 must not overwrite run-2 phase");
+        assert!(app.pending_scrollback.is_empty(), "run-2 must reject late ToolEnd scrollback from run-1 worker");
         app.handle_tui_event(TuiEvent::RunComplete { turns: 1, wall_ms: 10 });
 
         // `/thinking` independently clears stale effort AND router escalation/spin-cut flags.

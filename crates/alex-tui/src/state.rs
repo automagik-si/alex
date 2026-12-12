@@ -100,6 +100,7 @@ pub enum TuiEvent {
     },
     ToolStart {
         agent: String,
+        run_id: Option<String>,
         turn: u64,
         call_id: Option<String>,
         name: String,
@@ -107,6 +108,7 @@ pub enum TuiEvent {
     },
     ToolEnd {
         agent: String,
+        run_id: Option<String>,
         turn: u64,
         call_id: Option<String>,
         name: String,
@@ -1004,7 +1006,10 @@ impl TuiApp {
                     self.active_phase = "Running tools".into();
                 }
             }
-            TuiEvent::ToolStart { agent, call_id, name, summary, .. } => {
+            TuiEvent::ToolStart { agent, run_id, call_id, name, summary, .. } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
                 if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
                     sub.active_tools.push((call_id, name.clone(), summary.clone()));
                     sub.active_tool = Some(summary.clone());
@@ -1021,6 +1026,7 @@ impl TuiApp {
             }
             TuiEvent::ToolEnd {
                 agent,
+                run_id,
                 call_id,
                 name,
                 elapsed_ms,
@@ -1031,6 +1037,9 @@ impl TuiApp {
                 error,
                 ..
             } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
                 let matched_summary = if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
                     let pos = match call_id.as_deref() {
                         Some(cid) => sub

@@ -336,6 +336,8 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             sem,
             run_id: cfg.run_id.clone(),
             session_id: cfg.run_id.clone(),
+            tui_run_id: None,
+            worker_logical_id: None,
             workspace: cfg.workspace.clone(),
             turn_progress: None,
         },
@@ -861,6 +863,12 @@ pub(crate) struct LoopOpts {
     pub run_id: String,
     /// Stable session identifier sent via `X-Alex-Session-ID` (+ `X-Session-ID`) for KV replica affinity.
     pub session_id: String,
+    /// Optional interactive TUI submission ID used exclusively to fence late TUI events across
+    /// cancel -> resubmit boundaries without perturbing the stable gateway `session_id`.
+    pub tui_run_id: Option<String>,
+    /// Logical task ID for subagent workers (distinct from per-instance `run_id`) so JSONL and
+    /// TUI progress events preserve the same logical `id` as `subagent_start` / `subagent_end`.
+    pub worker_logical_id: Option<String>,
     pub workspace: PathBuf,
     /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
@@ -1484,10 +1492,11 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .x_alex_effort_applied
                 .as_deref()
                 .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
+            let logical_id = opts.worker_logical_id.as_deref().unwrap_or(sub_key);
             opts.view.on_subagent_progress_scoped(
-                sub_key,
+                logical_id,
                 Some(opts.run_id.as_str()),
-                opts.parent_session_id.as_deref(),
+                opts.tui_run_id.as_deref(),
                 turn,
                 opts.max_turns,
                 Some(&client.config.model),
@@ -1988,11 +1997,19 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let task_types_c = opts.task_types.clone();
                 let workflows_c = opts.workflows.clone();
                 let include_caps_c = opts.include_capabilities;
-                let run_id = opts.run_id.clone();
+                let session_id = opts.session_id.clone();
+                let tui_run_id_c = opts.tui_run_id.clone();
                 let ws = opts.workspace.clone();
                 let sub_metrics_c = Arc::clone(&turn_subagents);
                 handles.push(tokio::spawn(async move {
-                    view_c.on_tool_start_with_id(&agent_c, turn, Some(&tc.id), &tc.name, &tc.arguments);
+                    view_c.on_tool_start_scoped(
+                        &agent_c,
+                        tui_run_id_c.as_deref(),
+                        turn,
+                        Some(&tc.id),
+                        &tc.name,
+                        &tc.arguments,
+                    );
                     let t0 = Instant::now();
                     let (out, bench_rows) = if let Some(msg) = denied_msg {
                         (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
@@ -2008,7 +2025,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                             task_types_c,
                             workflows_c,
                             view_c.clone(),
-                            &run_id,
+                            &session_id,
+                            tui_run_id_c.as_deref(),
                             &ws,
                             &tc.arguments,
                             sub_metrics_c,
@@ -2030,8 +2048,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                    view_c.on_tool_end_with_id(
+                    view_c.on_tool_end_scoped(
                         &agent_c,
+                        tui_run_id_c.as_deref(),
                         turn,
                         Some(&tc.id),
                         &tc.name,
@@ -2055,7 +2074,14 @@ pub(crate) fn run_loop_on_messages<'a>(
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
-                opts.view.on_tool_start_with_id(&opts.agent_label, turn, Some(&tc.id), &tc.name, &tc.arguments);
+                opts.view.on_tool_start_scoped(
+                    &opts.agent_label,
+                    opts.tui_run_id.as_deref(),
+                    turn,
+                    Some(&tc.id),
+                    &tc.name,
+                    &tc.arguments,
+                );
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
                 } else {
@@ -2088,7 +2114,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                         opts.task_types.clone(),
                         opts.workflows.clone(),
                         opts.view.clone(),
-                        &opts.run_id,
+                        &opts.session_id,
+                        opts.tui_run_id.as_deref(),
                         &opts.workspace,
                         &tc.arguments,
                         Arc::clone(&turn_subagents),
@@ -2122,8 +2149,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                opts.view.on_tool_end_with_id(
+                opts.view.on_tool_end_scoped(
                     &opts.agent_label,
+                    opts.tui_run_id.as_deref(),
                     turn,
                     Some(&tc.id),
                     &tc.name,
@@ -2841,6 +2869,7 @@ async fn run_single_subagent_worker(
     workflows_c: Arc<WorkflowRegistry>,
     view_c: LiveView,
     parent_session_id: String,
+    tui_run_id: Option<String>,
     ws: PathBuf,
     task: ValidatedWorkerTask,
     model_override: Option<String>,
@@ -2867,7 +2896,7 @@ async fn run_single_subagent_worker(
     let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
     let _global_permit = sem_global.acquire_owned().await.expect("semaphore open");
     let _active_worker_guard = subagent_metrics.enter();
-    view_c.on_subagent_start_scoped(&id, Some(&rid), Some(&parent_session_id), &display_role);
+    view_c.on_subagent_start_scoped(&id, Some(&rid), tui_run_id.as_deref(), &display_role);
     let sub_log = match plog.open_subagent(&id) {
         Ok(l) => l,
         Err(e) => {
@@ -3004,7 +3033,7 @@ async fn run_single_subagent_worker(
     view_c.on_subagent_progress_scoped(
         &id,
         Some(&rid),
-        Some(&parent_session_id),
+        tui_run_id.as_deref(),
         0,
         max_turns,
         Some(&worker_client.config.model),
@@ -3051,6 +3080,8 @@ async fn run_single_subagent_worker(
         sem: Arc::new(Semaphore::new(1)),
         run_id: rid.clone(),
         session_id: parent_session_id.clone(),
+        tui_run_id: tui_run_id.clone(),
+        worker_logical_id: Some(id.clone()),
         workspace: ws.clone(),
         turn_progress: None,
     };
@@ -3121,7 +3152,7 @@ async fn run_single_subagent_worker(
             view_c.on_subagent_end_scoped(
                 &id,
                 Some(&rid),
-                Some(&parent_session_id),
+                tui_run_id.as_deref(),
                 worker_ok,
                 res.turns,
                 elapsed,
@@ -3220,7 +3251,7 @@ async fn run_single_subagent_worker(
             view_c.on_subagent_end_scoped(
                 &id,
                 Some(&rid),
-                Some(&parent_session_id),
+                tui_run_id.as_deref(),
                 false,
                 0,
                 started.elapsed(),
@@ -3294,7 +3325,8 @@ async fn execute_workflow_task(
     task_types: Arc<TaskTypeRegistry>,
     workflows: Arc<WorkflowRegistry>,
     view: LiveView,
-    run_id: &str,
+    parent_session_id: &str,
+    tui_run_id: Option<&str>,
     workspace: &PathBuf,
     workflow_name: &str,
     workflow_args: Value,
@@ -3432,7 +3464,8 @@ async fn execute_workflow_task(
                 let task_types_c = task_types.clone();
                 let workflows_c = workflows.clone();
                 let view_c = view.clone();
-                let parent_session_id = run_id.to_string();
+                let parent_session_id = parent_session_id.to_string();
+                let tui_run_id_c = tui_run_id.map(str::to_string);
                 let ws = workspace.clone();
                 let wf_name = spec.name.clone();
                 let bench_sink = bench_records.clone();
@@ -3502,6 +3535,7 @@ async fn execute_workflow_task(
                         workflows_c,
                         view_c,
                         parent_session_id,
+                        tui_run_id_c,
                         ws,
                         worker_task,
                         model_override,
@@ -3626,6 +3660,7 @@ async fn execute_task_tool(
         Arc::new(WorkflowRegistry::default()),
         view,
         run_id,
+        None,
         workspace,
         raw_args,
         Arc::new(TurnSubagentMetrics::default()),
@@ -3645,7 +3680,8 @@ async fn execute_task_tool_with_caps(
     task_types: Arc<TaskTypeRegistry>,
     workflows: Arc<WorkflowRegistry>,
     view: LiveView,
-    run_id: &str,
+    parent_session_id: &str,
+    tui_run_id: Option<&str>,
     workspace: &PathBuf,
     raw_args: &str,
     subagent_metrics: Arc<TurnSubagentMetrics>,
@@ -3707,7 +3743,8 @@ async fn execute_task_tool_with_caps(
             task_types,
             workflows,
             view,
-            run_id,
+            parent_session_id,
+            tui_run_id,
             workspace,
             wf_name,
             wf_args,
@@ -3795,7 +3832,8 @@ async fn execute_task_tool_with_caps(
             task_types,
             workflows,
             view,
-            run_id,
+            parent_session_id,
+            tui_run_id,
             workspace,
             wf_name,
             wf_args,
@@ -3917,7 +3955,8 @@ async fn execute_task_tool_with_caps(
         let task_types_c = task_types.clone();
         let workflows_c = workflows.clone();
         let view_c = view.clone();
-        let parent_session_id = run_id.to_string();
+        let parent_session_id = parent_session_id.to_string();
+        let tui_run_id_c = tui_run_id.map(str::to_string);
         let ws = workspace.clone();
         let worker_metrics = Arc::clone(&subagent_metrics);
         handles.push(tokio::spawn(async move {
@@ -3934,6 +3973,7 @@ async fn execute_task_tool_with_caps(
                 workflows_c,
                 view_c,
                 parent_session_id,
+                tui_run_id_c,
                 ws,
                 task,
                 None,

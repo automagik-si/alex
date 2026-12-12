@@ -364,8 +364,10 @@ pub async fn run_tui_backend(
                     agent_label: "orchestrator".to_string(),
                     view: LiveView::for_tui(ev_tx.clone()),
                     sem: Arc::new(Semaphore::new(opts.max_parallel.max(1))),
-                    run_id: turn_run_id,
+                    run_id: run_id.clone(),
                     session_id: run_id.clone(),
+                    tui_run_id: Some(turn_run_id),
+                    worker_logical_id: None,
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
                 };
