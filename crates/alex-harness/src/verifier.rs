@@ -11,7 +11,7 @@ use alex_agentd::alex_llm::{
     AlexLlmClient, ChatMessage, ContentPart, RequestOverrides, StreamTurnOpts, ThinkingLevel,
 };
 use alex_agentd::media::StoredPng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::prompt::REATTACH_BOUNDARY;
 
@@ -39,6 +39,16 @@ impl VerifierConfig {
     }
 }
 
+/// Structured audit record for one Visual Verifier evaluation round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierRound {
+    pub turn: u64,
+    pub decision: String,
+    pub rejects: u64,
+    pub prefill_tokens: u64,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifierState {
     pub config: VerifierConfig,
@@ -46,6 +56,8 @@ pub struct VerifierState {
     pub rejects: u64,
     pub prefill_tokens: u64,
     pub status: String,
+    pub last_reason: Option<String>,
+    pub history: Vec<VerifierRound>,
     pub latest_fresh_pngs: Vec<(String, StoredPng)>,
 }
 
@@ -57,8 +69,21 @@ impl VerifierState {
             rejects: 0,
             prefill_tokens: 0,
             status: "not_run".to_string(),
+            last_reason: None,
+            history: Vec::new(),
             latest_fresh_pngs: Vec::new(),
         }
+    }
+
+    pub fn record_round(&mut self, turn: u64, decision: &str, prefill_tokens: u64, reason: &str) {
+        self.last_reason = Some(reason.to_string());
+        self.history.push(VerifierRound {
+            turn,
+            decision: decision.to_string(),
+            rejects: self.rejects,
+            prefill_tokens,
+            reason: reason.to_string(),
+        });
     }
 
     pub fn record_png(&mut self, label: String, png: StoredPng) {

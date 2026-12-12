@@ -1901,43 +1901,468 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
 
 #[test]
 fn kv_miss_waterfall_follows_job38_deterministic_priority() {
-    // 1) Client prefix/header mutation takes top priority.
+    // 0) Unreported cached_tokens (e.g. vLLM null prompt_tokens_details) -> "unreported", never false eviction!
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, true, false, true, true, &[1000]),
+        classify_kv_miss(false, false, true, 0, false, false, false, false, false, &[1000]),
+        Some("unreported")
+    );
+    // 1) Client prefix/header mutation takes top priority when cached_tokens is reported.
+    assert_eq!(
+        classify_kv_miss(true, false, true, 0, true, true, false, true, true, &[1000]),
         Some("client")
     );
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, false, true, true, true, &[1000]),
+        classify_kv_miss(true, false, true, 0, true, false, true, true, true, &[1000]),
         Some("client")
     );
     // 2) New media set with 0 cached tokens -> engine_image_namespace.
     assert_eq!(
-        classify_kv_miss(true, false, true, 0, false, false, true, true, &[1000]),
+        classify_kv_miss(true, false, true, 0, true, false, false, true, true, &[1000]),
         Some("engine_image_namespace")
     );
     // 3) Replica bounce when served_by changed.
     assert_eq!(
-        classify_kv_miss(true, false, true, 500, false, false, false, true, &[1000]),
+        classify_kv_miss(true, false, true, 500, true, false, false, false, true, &[1000]),
         Some("replica_bounce")
     );
     // 4) Earlier turn boundary match -> engine_checkpoint_fallback.
     assert_eq!(
-        classify_kv_miss(true, false, true, 1024, false, false, false, false, &[1000, 4096]),
+        classify_kv_miss(true, false, true, 1024, true, false, false, false, false, &[1000, 4096]),
         Some("engine_checkpoint_fallback")
     );
     // 5) Otherwise -> engine_eviction.
     assert_eq!(
-        classify_kv_miss(true, false, true, 256, false, false, false, false, &[4096]),
+        classify_kv_miss(true, false, true, 256, true, false, false, false, false, &[4096]),
         Some("engine_eviction")
     );
     // Warm turn (not thrashing, cached > 0) -> None.
     assert_eq!(
-        classify_kv_miss(false, false, true, 4096, false, false, false, false, &[4096]),
+        classify_kv_miss(false, false, true, 4096, true, false, false, false, false, &[4096]),
         None
     );
     // Post-compaction turn -> None (expected cold rebuild).
     assert_eq!(
-        classify_kv_miss(true, true, true, 0, true, false, false, false, &[4096]),
+        classify_kv_miss(true, true, true, 0, true, true, false, false, false, &[4096]),
         None
     );
+}
+
+#[test]
+fn trace_audit_helpers_and_scratch_write_contract() {
+    // 1) Truncated JSON detector catches bare `{` / partial JSON (including `[true,`, `[null`),
+    //    NEVER false-positives on prose or `[P1]` / `[Summary]` / `[1]` / `[PASS]` / Markdown links.
+    assert!(looks_like_truncated_json("{"));
+    assert!(looks_like_truncated_json("  {\"path\": \"src/main.rs\""));
+    assert!(looks_like_truncated_json("[{\"id\": 1"));
+    assert!(looks_like_truncated_json("[true,"));
+    assert!(looks_like_truncated_json("[tru"));
+    assert!(looks_like_truncated_json("[fals"));
+    assert!(looks_like_truncated_json("[nu"));
+    assert!(looks_like_truncated_json("[null"));
+    assert!(looks_like_truncated_json("["));
+    assert!(!looks_like_truncated_json("{\"ok\": true}"));
+    assert!(!looks_like_truncated_json("[P1] Fix the bounds check"));
+    assert!(!looks_like_truncated_json("[Summary] Completed all edits."));
+    assert!(!looks_like_truncated_json("[1] Verified shaders."));
+    assert!(!looks_like_truncated_json("[PASS] All tests green."));
+    assert!(!looks_like_truncated_json("[docs](https://example.com) updated."));
+    assert!(!looks_like_truncated_json("Completed edits to scene.js and verified."));
+    assert!(!looks_like_truncated_json(""));
+
+    // 2) Unreported cached_tokens returns None for KV hit %; mixed reported + unreported turns
+    //    compute KV hit % strictly over measured prompt tokens (never diluted by unreported turns).
+    let unreported = TokenUsage {
+        prompt_tokens: 20_000,
+        completion_tokens: 200,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens_reported: false,
+        cached_reported_prompt_tokens: None,
+    };
+    assert_eq!(compute_overall_kv_hit_pct(&unreported), None);
+    let reported_zero = TokenUsage { cached_tokens_reported: true, ..unreported.clone() };
+    assert_eq!(compute_overall_kv_hit_pct(&reported_zero), Some(0.0));
+
+    let mut mixed = TokenUsage::default();
+    mixed.add(&TokenUsage {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cached_tokens: 100,
+        reasoning_tokens: 0,
+        cached_tokens_reported: true,
+        cached_reported_prompt_tokens: None,
+    });
+    mixed.add(&TokenUsage {
+        prompt_tokens: 100,
+        completion_tokens: 10,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+        cached_tokens_reported: false,
+        cached_reported_prompt_tokens: None,
+    });
+    assert_eq!(mixed.measured_prompt_tokens(), 100);
+    assert_eq!(compute_overall_kv_hit_pct(&mixed), Some(100.0));
+
+    // 3) Single-task summarize_tool_args renders single-object calls cleanly, including empty tasks:[].
+    assert_eq!(
+        crate::live_view::summarize_tool_args("task", r#"{"id":"fix-sky","objective":"fix cloud shader"}"#),
+        "task ×1 [fix-sky]"
+    );
+    assert_eq!(
+        crate::live_view::summarize_tool_args("task", r#"{"objective":"default id task"}"#),
+        "task ×1 [task-1]"
+    );
+    assert_eq!(
+        crate::live_view::summarize_tool_args("task", r#"{"tasks":[],"objective":"fallback"}"#),
+        "task ×1 [task-1]"
+    );
+
+    // 4) VerifierState records per-round prefill deltas (not cumulative lifetime totals).
+    let mut vst = crate::verifier::VerifierState::new(crate::verifier::VerifierConfig::for_visual_qc(true, false));
+    vst.prefill_tokens = 500;
+    vst.rejects = 1;
+    vst.record_round(2, "reject", 500, "dark corner");
+    vst.prefill_tokens = 1_100;
+    vst.record_round(4, "approve", 600, "fixed");
+    vst.record_round(5, "skipped_low_headroom", 0, "low headroom");
+    assert_eq!(vst.history.len(), 3);
+    assert_eq!(vst.history[0].prefill_tokens, 500);
+    assert_eq!(vst.history[1].prefill_tokens, 600);
+    assert_eq!(vst.history[2].prefill_tokens, 0);
+
+    // 4b) TurnSubagentMetrics tracks actual starts & true peak concurrency (sequential 2-step
+    //     workflow -> spawned=2, peak=1; parallel 2-start -> spawned=2, peak=2 even on early drop).
+    let seq_m = Arc::new(TurnSubagentMetrics::default());
+    {
+        let _g1 = seq_m.enter();
+    }
+    {
+        let _g2 = seq_m.enter();
+    }
+    assert_eq!(seq_m.snapshot(), (2, 1));
+    let par_m = Arc::new(TurnSubagentMetrics::default());
+    {
+        let g1 = par_m.enter();
+        let _g2 = par_m.enter();
+        drop(g1);
+    }
+    assert_eq!(par_m.snapshot(), (2, 2));
+
+    // 5) Scratch path `.alex-scratch/` write AND edit do not dirty workspace mutation state;
+    //    `/tmp/...` escapes fail with actionable hint; symlink escape out of workspace fails,
+    //    and symlink from `.alex-scratch/src-link -> ../src` counts as mutating!
+    let ws = std::env::temp_dir().join(format!("alex-scratch-test-{}", std::process::id()));
+    let outside = std::env::temp_dir().join(format!("alex-scratch-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let media = Arc::new(MediaStore::open(&ws.join(".media")).unwrap());
+    let ctx = ToolContext::new(ws.clone(), ws.join(".spill"), Some(media)).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let scratch_out = rt
+        .block_on(ctx.execute("write", r#"{"path":".alex-scratch/probe.py","content":"print(1)\n"}"#));
+    assert!(scratch_out.ok, "{}", scratch_out.output);
+    assert!(!scratch_out.mutated_workspace, "scratch write must not dirty workspace mutation epoch");
+
+    let scratch_edit = rt.block_on(ctx.execute(
+        "edit",
+        r#"{"path":".alex-scratch/probe.py","old_text":"print(1)","new_text":"print(2)"}"#,
+    ));
+    assert!(scratch_edit.ok, "{}", scratch_edit.output);
+    assert!(!scratch_edit.mutated_workspace, "scratch edit must not dirty workspace mutation epoch");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(ws.join("src"), ws.join(".alex-scratch/src-link")).unwrap();
+        let sneaky_in_ws = rt.block_on(ctx.execute(
+            "write",
+            r#"{"path":".alex-scratch/src-link/real.rs","content":"fn main() {}\n"}"#,
+        ));
+        assert!(sneaky_in_ws.ok, "{}", sneaky_in_ws.output);
+        assert!(
+            sneaky_in_ws.mutated_workspace,
+            "writing through symlink inside .alex-scratch into src/ MUST mark mutated_workspace=true"
+        );
+
+        symlink(&outside, ws.join(".alex-scratch/outside-link")).unwrap();
+        let symlink_escape = rt.block_on(ctx.execute(
+            "write",
+            r#"{"path":".alex-scratch/outside-link/evil.txt","content":"nope\n"}"#,
+        ));
+        assert!(!symlink_escape.ok, "symlink escaping workspace must be refused");
+    }
+
+    let escape_out = rt
+        .block_on(ctx.execute("write", r#"{"path":"/tmp/outside-probe.py","content":"print(1)\n"}"#));
+    assert!(!escape_out.ok);
+    assert!(
+        escape_out.output.contains(".alex-scratch/"),
+        "outside-workspace error must suggest .alex-scratch/: {}",
+        escape_out.output
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_handoff_on_truncation() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured_reqs: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+    let srv = tokio::spawn(async move {
+        // Call 1: orchestrator calls `task` with a SINGLE top-level object (NO `tasks` array!).
+        // Call 2: worker hits `max_turns = 1` returning truncated `{` partial JSON.
+        // Call 3: automatic zero-tool `worker_handoff` pass returns clean structured summary + cost header!
+        // Call 4: orchestrator finishes with final answer after receiving `<worker_handoff>`.
+        let responses = [
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_single\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"micro-fix\\\",\\\"objective\\\":\\\"inspect scene\\\",\\\"max_turns\\\":1}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":5,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Alex-Cost-USD: 0.0125\r\nX-Alex-Energy-Wh: 0.42\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Handoff: inspected scene; remaining: adjust sun angle.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":12,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Received single-task handoff cleanly.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":220,\"completion_tokens\":10,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ];
+        for body in responses {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await
+            else {
+                break;
+            };
+            let raw_req = read_full_http_request(&mut sock).await;
+            captured_srv.lock().unwrap().push(raw_req);
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let ws = std::env::temp_dir().join(format!("alex-single-task-handoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://127.0.0.1:{port}/v1"), "test-model", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        run_agent(RunConfig {
+            llm,
+            workspace: ws.clone(),
+            sessions_root: ws.join(".sessions"),
+            run_id: "single-task-handoff".into(),
+            prompt: "Run one micro task".into(),
+            system_prompt: Some("You are a test orchestrator.".into()),
+            enable_tools: true,
+            enable_subagents: true,
+            visual_qc: false,
+            visual_verifier: false,
+            verify_after_edit: false,
+            check_cmd: None,
+            in_realism_bench: false,
+            max_turns: 4,
+            max_parallel: 2,
+            fast: false,
+            delivery_attempt: 1,
+            view_mode: ViewMode::Quiet,
+        }),
+    )
+    .await
+    .expect("run_agent must finish within bounded deadline")
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), srv)
+        .await
+        .expect("mock server must exit within deadline")
+        .unwrap();
+
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "expected 4 HTTP calls (parent -> worker -> handoff -> parent)");
+    let handoff_body: Value = serde_json::from_str(
+        reqs[2].split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(""),
+    )
+    .expect("handoff HTTP body must be valid JSON");
+    assert!(
+        reqs[2].to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+        "handoff call must carry x-alex-turn-kind: worker_handoff:\n{}",
+        reqs[2]
+    );
+    assert!(
+        handoff_body.get("tools").is_none(),
+        "handoff JSON body must omit tools: {handoff_body}"
+    );
+    let parent_body: Value = serde_json::from_str(
+        reqs[3].split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(""),
+    )
+    .expect("parent HTTP body must be valid JSON");
+    let tool_msg_content = parent_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tool_msg_content.contains("<worker_handoff")
+            && tool_msg_content.contains("Handoff: inspected scene; remaining: adjust sun angle."),
+        "parent tool message must contain <worker_handoff> and recovered summary:\n{tool_msg_content}"
+    );
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.orchestration.subagents_spawned, 1);
+    assert!(!report.usage.cached_tokens_reported);
+    assert_eq!(report.kv_cache_hit_pct, None);
+    assert_eq!(report.kv_thrash_turns, 0, "unreported cached_tokens must NEVER trip kv_thrash");
+    assert!(
+        report.economics.total_cost_usd.unwrap_or(0.0) >= 0.012,
+        "handoff gateway cost must be included in worker economics: {:?}",
+        report.economics
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut expected_total: Option<usize> = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(total) = expected_total
+            && raw.len() >= total
+        {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, sock.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let header_str = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+#[tokio::test]
+async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let srv = tokio::spawn(async move {
+        let responses = [
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"workflow\\\":\\\"demo\\\",\\\"objective\\\":\\\"fix\\\",\\\"read_only\\\":true}\"}},{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"tasks\\\":null,\\\"objective\\\":\\\"fix\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":10,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Got both validation errors.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"prompt_tokens_details\":null}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        ];
+        for body in responses {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await
+            else {
+                break;
+            };
+            let raw_req = read_full_http_request(&mut sock).await;
+            captured_srv.lock().unwrap().push(raw_req);
+            let _ = sock.write_all(body.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let ws = std::env::temp_dir().join(format!("alex-ambig-task-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut llm = AlexLlmConfig::new(format!("http://127.0.0.1:{port}/v1"), "test-model", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: ws.join(".sessions"),
+        run_id: "ambig-task".into(),
+        prompt: "Test ambiguous task calls".into(),
+        system_prompt: Some("You are a test orchestrator.".into()),
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 3,
+        max_parallel: 2,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+    })
+    .await
+    .unwrap();
+    srv.await.unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1].contains("cannot combine `workflow`"),
+        "workflow + objective + read_only must be refused:\n{}",
+        reqs[1]
+    );
+    assert!(
+        reqs[1].contains("cannot combine `tasks` array"),
+        "wrongly-typed tasks + objective must be refused:\n{}",
+        reqs[1]
+    );
+    assert_eq!(report.orchestration.subagents_spawned, 0);
+    assert_eq!(report.orchestration.max_parallel_subagents, 0);
+    assert!(
+        report.task_bench.is_empty(),
+        "ambiguous task calls must not launch any workers: {:?}",
+        report.task_bench
+    );
+    let _ = std::fs::remove_dir_all(&ws);
 }

@@ -541,6 +541,7 @@ fn replay_holdout_lock_export_and_evolution_v1_operator_lifecycle_e2e() {
         repo_commit: "550ab31".into(),
         binary_sha256: "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
         kv_hit_rate: 0.995,
+        kv_hit_rate_measured: Some(true),
         system1_p95_ms: 32.0,
         compliance_block_rate: 0.0,
         uptime_s: 60,
