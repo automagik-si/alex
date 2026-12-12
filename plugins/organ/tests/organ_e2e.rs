@@ -407,17 +407,29 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
     //    initial attach + rollback both fail, AND detaching that TeardownPending organ MUST still
     //    execute `rollback_expert_slice` even when `rollback_expert_on_detach = false`!
     let verified_again = OrganManager.verify(&organ_dir, &pinned_pol, &full_caps).unwrap();
+    // Verify VerifiedAssetSnapshot Debug prints count/total_bytes ONLY (never raw Vec<u8> bytes!).
+    let snap_dbg = format!("{:?}", verified_again.verified_assets());
+    assert!(
+        snap_dbg.starts_with("VerifiedAssetSnapshot { file_count: 5, total_bytes: ")
+            && snap_dbg.ends_with(" }")
+            && !snap_dbg.contains("files:")
+            && !snap_dbg.contains("[101, 120"),
+        "VerifiedAssetSnapshot Debug must be count-only without raw byte dump: {snap_dbg}"
+    );
     let broken_init_host = RecordingHost::new(None);
     broken_init_host.set_fail_many(&["register_routes", "rollback_expert_slice"]);
     let init_err = OrganManager
         .attach(verified_again, &broken_init_host)
         .expect_err("failed attach + rollback must return AttachError");
     assert!(init_err.to_string().contains("LIFO rollback step(s) failed"));
-    // Verify Debug output of AttachError omits raw verified asset contents.
+    // Verify AttachError Debug reports cause + pending_cleanup_steps ONLY (omits asset/verified fields).
     let dbg_str = format!("{init_err:?}");
     assert!(
-        !dbg_str.contains("export default function run"),
-        "AttachError Debug MUST NOT leak verified asset payload bytes"
+        dbg_str.contains("pending_cleanup_steps: Some(1)")
+            && !dbg_str.contains("VerifiedAssetSnapshot")
+            && !dbg_str.contains("files:")
+            && !dbg_str.contains("[101, 120"),
+        "AttachError Debug MUST report pending_cleanup_steps only without asset bytes: {dbg_str}"
     );
     let mut dirty_attached = init_err
         .pending_cleanup
@@ -454,8 +466,6 @@ fn signed_attach_reactive_coeffects_failed_cleanup_retention_and_rollback_expert
         "host MUST actually receive rollback_expert_slice when cleaning up failed activation"
     );
     assert_eq!(dirty_attached.state(), &OrganState::Detached);
-
-    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -562,16 +572,27 @@ fn bound_sha256sums_blocks_co_tampering_and_unlisted_files_and_symlinks_and_hard
     );
 
     // 6. Signing MUST fail closed if SHA256SUMS lists `alex-organ.toml` (case-insensitive or `/.`!).
-    for bad_entry in ["alex-organ.toml", "ALEX-ORGAN.TOML", "alex-organ.toml/."] {
+    for (bad_entry, expected_diag) in [
+        ("alex-organ.toml", "must not include `alex-organ.toml`"),
+        ("ALEX-ORGAN.TOML", "must not include `alex-organ.toml`"),
+        ("alex-organ.toml/.", "must not contain `.`"),
+    ] {
         let self_ref_dir = base.join(format!("self-ref-{}", bad_entry.replace(['/', '.'], "_")));
         let _ = build_fixture_organ(&self_ref_dir, false, true);
         let manifest_bytes = fs::read(self_ref_dir.join("alex-organ.toml")).unwrap();
+        // On case-sensitive filesystems, create a readable uppercase file so the assertion proves
+        // the case-insensitive self-reference guard itself fires (not ENOENT!).
+        if bad_entry == "ALEX-ORGAN.TOML" && !self_ref_dir.join(bad_entry).exists() {
+            fs::write(self_ref_dir.join(bad_entry), &manifest_bytes).unwrap();
+        }
         let mut sums = fs::read_to_string(self_ref_dir.join("SHA256SUMS")).unwrap();
         sums.push_str(&format!("{}  {bad_entry}\n", sha256_hex(&manifest_bytes)));
         fs::write(self_ref_dir.join("SHA256SUMS"), sums).unwrap();
+        let err = sign_organ_directory(&self_ref_dir, &sec_path)
+            .expect_err(&format!("SHA256SUMS listing `{bad_entry}` MUST fail closed"));
         assert!(
-            sign_organ_directory(&self_ref_dir, &sec_path).is_err(),
-            "SHA256SUMS listing `{bad_entry}` MUST fail closed during sign"
+            err.to_string().contains(expected_diag),
+            "expected `{expected_diag}` for `{bad_entry}`, got: {err:#}"
         );
     }
 }
@@ -659,6 +680,4 @@ fn cli_keygen_sign_verify_attach_status_and_detach_e2e() {
     assert!(dt.status.success(), "{}", String::from_utf8_lossy(&dt.stderr));
     let dt_json: Value = serde_json::from_slice(&dt.stdout).unwrap();
     assert_eq!(dt_json["clean"], json!(true));
-
-    let _ = fs::remove_dir_all(&base);
 }

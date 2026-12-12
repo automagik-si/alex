@@ -649,15 +649,32 @@ fn write_new_file_exclusive(path: &Path, data: &[u8], private_0600: bool) -> Res
         use std::os::unix::fs::PermissionsExt as _;
         if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
             drop(file);
-            let _ = fs::remove_file(path);
-            return Err(err)
-                .with_context(|| format!("setting permissions {:04o} on {}", mode, path.display()));
+            let mut base_err = anyhow::Error::new(err)
+                .context(format!("setting permissions {:04o} on {}", mode, path.display()));
+            if let Err(rm_err) = fs::remove_file(path)
+                && rm_err.kind() != std::io::ErrorKind::NotFound
+            {
+                base_err = base_err.context(format!(
+                    "additionally failed to unlink partial key file {} during rollback: {rm_err}",
+                    path.display()
+                ));
+            }
+            return Err(base_err);
         }
     }
     if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
-        let _ = fs::remove_file(path);
-        return Err(err.into());
+        let mut base_err = anyhow::Error::new(err)
+            .context(format!("writing/syncing key file {}", path.display()));
+        if let Err(rm_err) = fs::remove_file(path)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            base_err = base_err.context(format!(
+                "additionally failed to unlink partial key file {} during rollback: {rm_err}",
+                path.display()
+            ));
+        }
+        return Err(base_err);
     }
     Ok(())
 }
