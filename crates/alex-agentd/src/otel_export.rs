@@ -374,15 +374,30 @@ fn parse_strict_http_url(raw: &str) -> Option<Url> {
 
 fn sanitize_model_id(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
-        || !trimmed
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.len() > 64
+        || !lower
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return "custom".to_string();
     }
-    trimmed.to_string()
+    const PUBLIC_PREFIXES: &[&str] = &[
+        "alex",
+        "qwen",
+        "gpt-",
+        "claude-",
+        "gemini-",
+        "deepseek-",
+        "llama-",
+        "mistral-",
+    ];
+    if PUBLIC_PREFIXES.iter().any(|p| lower == *p || lower.starts_with(p)) {
+        lower
+    } else {
+        "custom".to_string()
+    }
 }
 
 fn sanitize_effort(raw: &str) -> &'static str {
@@ -550,17 +565,22 @@ mod tests {
         assert!(attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct" && a["value"]["doubleValue"] == 85.0));
         assert!(attrs.iter().any(|a| a["key"] == "alex.verifier_status" && a["value"]["stringValue"] == "approved"));
 
-        // Unreported KV omits kv_hit_pct and malformed model/effort sanitize cleanly.
-        let mut dirty = sample_span(false, Some("sub-3"));
-        dirty.model = "secret prompt leaked here".into();
-        dirty.effort = "free-form prompt".into();
-        let unreported = build_otlp_turn_payload(&dirty, 1_700_000_000_000_000_000, 3);
-        let u_attrs = unreported["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
-            .as_array()
-            .expect("attributes array");
-        assert!(!u_attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct"));
-        assert!(u_attrs.iter().any(|a| a["key"] == "alex.model" && a["value"]["stringValue"] == "custom"));
-        assert!(u_attrs.iter().any(|a| a["key"] == "alex.effort" && a["value"]["stringValue"] == "unknown"));
+        // Unreported KV omits kv_hit_pct and malformed/path-like model or unknown pool names sanitize to "custom".
+        for private_model in ["/home/tenant/model", "internal-pool-42", "secret prompt leaked here"] {
+            let mut dirty = sample_span(false, Some("sub-3"));
+            dirty.model = private_model.into();
+            dirty.effort = "free-form prompt".into();
+            let unreported = build_otlp_turn_payload(&dirty, 1_700_000_000_000_000_000, 3);
+            let u_attrs = unreported["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+                .as_array()
+                .expect("attributes array");
+            assert!(!u_attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct"));
+            assert!(
+                u_attrs.iter().any(|a| a["key"] == "alex.model" && a["value"]["stringValue"] == "custom"),
+                "must map private/unknown model `{private_model}` to custom"
+            );
+            assert!(u_attrs.iter().any(|a| a["key"] == "alex.effort" && a["value"]["stringValue"] == "unknown"));
+        }
     }
 
     #[tokio::test]

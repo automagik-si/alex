@@ -1288,7 +1288,9 @@ pub(crate) fn run_loop_on_messages<'a>(
             };
             if !drained.is_empty() {
                 for steer in drained {
+                    let preview: String = steer.lines().next().unwrap_or("").chars().take(72).collect();
                     messages.push(ChatMessage::user_text(steer));
+                    opts.view.on_steering_accepted(&preview);
                 }
                 *known_input_tokens = estimate_messages_tokens(messages, &tools);
                 TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
@@ -1428,7 +1430,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 g.drain(..).collect()
                             };
                             for steer in drained {
+                                let preview: String = steer.lines().next().unwrap_or("").chars().take(72).collect();
                                 messages.push(ChatMessage::user_text(steer));
+                                opts.view.on_steering_accepted(&preview);
                             }
                         }
                         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);

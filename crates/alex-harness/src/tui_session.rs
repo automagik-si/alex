@@ -152,7 +152,9 @@ pub async fn run_tui_backend(
                             let _ = tokio::time::timeout(Duration::from_millis(150), comp.handle).await;
                             messages = comp.rollback_messages;
                             known_input_tokens = comp.rollback_tokens;
-                            let _ = ev_tx.send(TuiEvent::RunCancelled);
+                            let _ = ev_tx.send(TuiEvent::CompactionCancelled {
+                                compaction_id: comp.compaction_id,
+                            });
                         }
                         Some(TuiCommand::Clear) => {
                             comp.handle.abort();
@@ -207,12 +209,17 @@ pub async fn run_tui_backend(
                         Err(join_err) if join_err.is_cancelled() => {
                             messages = comp.rollback_messages;
                             known_input_tokens = comp.rollback_tokens;
-                            let _ = ev_tx.send(TuiEvent::RunCancelled);
+                            let _ = ev_tx.send(TuiEvent::CompactionCancelled {
+                                compaction_id: comp.compaction_id,
+                            });
                         }
                         Err(join_err) => {
                             messages = comp.rollback_messages;
                             known_input_tokens = comp.rollback_tokens;
-                            let _ = ev_tx.send(TuiEvent::RunError(format!("compaction failed: {join_err}")));
+                            let _ = ev_tx.send(TuiEvent::CompactionError {
+                                compaction_id: comp.compaction_id,
+                                error: format!("compaction failed: {join_err}"),
+                            });
                         }
                     }
                 }
@@ -248,11 +255,21 @@ pub async fn run_tui_backend(
                         }
                         Some(TuiCommand::Steer { text, file_mentions }) => {
                             let steer_prompt = assemble_prompt_with_mentions(&opts.workspace, &text, &file_mentions);
-                            let mut g = flight.steering_queue.lock().unwrap_or_else(|e| e.into_inner());
-                            if g.len() < 4 {
-                                g.push_back(steer_prompt);
+                            let accepted = {
+                                let mut g = flight.steering_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.len() < 4 {
+                                    g.push_back(steer_prompt);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if !accepted {
+                                let _ = ev_tx.send(TuiEvent::SteeringRejected {
+                                    text,
+                                    reason: "steering queue full (4 max)".into(),
+                                });
                             }
-                            drop(g);
                             active = Some(flight);
                         }
                         Some(TuiCommand::Diff) => {
@@ -328,9 +345,12 @@ pub async fn run_tui_backend(
             TuiCommand::Diff => {
                 spawn_workspace_diff(opts.workspace.clone(), ev_tx.clone(), Arc::clone(&diff_inflight));
             }
-            TuiCommand::Steer { text, file_mentions } => {
-                // If the active run already finished before steering arrived, ignore stale steer safely.
-                let _ = (text, file_mentions);
+            TuiCommand::Steer { text, .. } => {
+                // Active run already finished before steering arrived: restore text to composer so nothing is lost.
+                let _ = ev_tx.send(TuiEvent::SteeringRejected {
+                    text,
+                    reason: "turn already finished".into(),
+                });
             }
             TuiCommand::SetModel(m) => {
                 apply_model(&mut opts.llm, &m);
@@ -612,38 +632,24 @@ async fn run_git_bounded(
 }
 
 fn decode_utf8_prefix_lossy(bytes: &[u8], truncated: bool) -> String {
-    if !truncated {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    // Trim any incomplete trailing UTF-8 sequence split right at the 64 KiB cap.
-    let mut end = bytes.len();
-    while end > 0 && (bytes[end - 1] & 0b1100_0000) == 0b1000_0000 {
-        end -= 1;
-    }
-    if end > 0 && bytes[end - 1] >= 0b1100_0000 {
-        let lead = bytes[end - 1];
-        let expected_len = if lead >= 0b1111_0000 {
-            4
-        } else if lead >= 0b1110_0000 {
-            3
-        } else {
-            2
-        };
-        if bytes.len() - (end - 1) < expected_len {
-            end -= 1;
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(e) if truncated && e.error_len().is_none() => {
+            // Incomplete trailing multi-byte UTF-8 sequence split right at the 64 KiB cap.
+            String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()
         }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 /// Collect workspace git diff strictly excluding `.alex-scratch/` with a single shared 5s
-/// deadline, streaming 64 KiB byte cap, and proper unborn-HEAD empty-tree diffing.
+/// deadline, streaming 64 KiB byte cap, and SHA-1/SHA-256 unborn-HEAD empty-tree diffing.
 pub async fn collect_workspace_diff(workspace: &Path) -> (String, String) {
     const MAX_DIFF_LINES: usize = 200;
     const MAX_DIFF_BYTES: usize = 64 * 1024;
     const MAX_STATUS_BYTES: usize = 16 * 1024;
     const DIFF_TIMEOUT: Duration = Duration::from_secs(5);
-    const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const SHA1_EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
     let deadline = Instant::now() + DIFF_TIMEOUT;
     match run_git_bounded(workspace, &["rev-parse", "--is-inside-work-tree"], 64, deadline).await {
@@ -653,13 +659,23 @@ pub async fn collect_workspace_diff(workspace: &Path) -> (String, String) {
     }
 
     let diff_base = match run_git_bounded(workspace, &["rev-parse", "--verify", "HEAD"], 128, deadline).await {
-        BoundedGitResult::Ok { .. } => "HEAD",
-        BoundedGitResult::Failed(_) => EMPTY_TREE_SHA,
+        BoundedGitResult::Ok { .. } => "HEAD".to_string(),
         BoundedGitResult::TimedOut => return ("git diff timed out (5s limit)".into(), String::new()),
+        BoundedGitResult::Failed(_) => {
+            // Compute repo-native empty tree OID dynamically so both SHA-1 and SHA-256 repos work cleanly.
+            match run_git_bounded(workspace, &["hash-object", "-t", "tree", "/dev/null"], 128, deadline).await {
+                BoundedGitResult::Ok { bytes, .. } => {
+                    let oid = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if oid.is_empty() { SHA1_EMPTY_TREE.to_string() } else { oid }
+                }
+                BoundedGitResult::TimedOut => return ("git diff timed out (5s limit)".into(), String::new()),
+                BoundedGitResult::Failed(_) => SHA1_EMPTY_TREE.to_string(),
+            }
+        }
     };
 
     let pathspecs = ["--", ".", ":(exclude).alex-scratch", ":(exclude).alex-scratch/**"];
-    let mut diff_args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", diff_base];
+    let mut diff_args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", diff_base.as_str()];
     diff_args.extend_from_slice(&pathspecs);
     let (raw_diff, byte_truncated) = match run_git_bounded(workspace, &diff_args, MAX_DIFF_BYTES, deadline).await {
         BoundedGitResult::Ok { bytes, truncated } => (decode_utf8_prefix_lossy(&bytes, truncated), truncated),
@@ -671,20 +687,25 @@ pub async fn collect_workspace_diff(workspace: &Path) -> (String, String) {
 
     let mut status_args = vec!["status", "--short", "--untracked-files=normal"];
     status_args.extend_from_slice(&pathspecs);
-    let (untracked, status_truncated) = match run_git_bounded(workspace, &status_args, MAX_STATUS_BYTES, deadline).await {
-        BoundedGitResult::Ok { bytes, truncated } => {
-            let text = decode_utf8_prefix_lossy(&bytes, truncated);
-            let list = text
-                .lines()
-                .filter_map(|l| l.strip_prefix("?? ").map(str::trim).filter(|s| !s.is_empty()))
-                .map(str::to_string)
-                .collect();
-            (list, truncated)
-        }
-        _ => (Vec::new(), false),
-    };
+    let (untracked, status_truncated, status_error) =
+        match run_git_bounded(workspace, &status_args, MAX_STATUS_BYTES, deadline).await {
+            BoundedGitResult::Ok { bytes, truncated } => {
+                let text = decode_utf8_prefix_lossy(&bytes, truncated);
+                let list = text
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("?? ").map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect();
+                (list, truncated, None)
+            }
+            BoundedGitResult::TimedOut => (Vec::new(), false, Some("git status timed out (5s limit)".to_string())),
+            BoundedGitResult::Failed(code) => (Vec::new(), false, Some(format!("git status failed (exit {:?})", code))),
+        };
 
     if raw_diff.trim().is_empty() {
+        if let Some(err) = status_error {
+            return (err, String::new());
+        }
         if untracked.is_empty() {
             return ("clean worktree (excluding .alex-scratch/)".into(), String::new());
         }
@@ -714,7 +735,9 @@ pub async fn collect_workspace_diff(workspace: &Path) -> (String, String) {
         display.push_str("\n… (truncated at 64 KiB cap)");
     }
     let trunc_note = if byte_truncated { ", truncated at 64 KiB" } else { "" };
-    let summary = if untracked.is_empty() {
+    let summary = if let Some(err) = status_error {
+        format!("{total_lines} diff lines{trunc_note} ({err})")
+    } else if untracked.is_empty() {
         format!("{total_lines} diff lines{trunc_note} (excluding .alex-scratch/)")
     } else {
         format!(
@@ -1640,6 +1663,10 @@ mod tests {
         let (summary_big, diff_big) = collect_workspace_diff(&dir).await;
         assert!(summary_big.contains("truncated at 64 KiB"), "expected 64 KiB notice: {summary_big}");
         assert!(diff_big.contains("truncated at 64 KiB"));
+
+        // Complete UTF-8 `é` ending right at cap stays intact; split half-sequence trims cleanly without U+FFFD.
+        assert_eq!(decode_utf8_prefix_lossy("café".as_bytes(), true), "café");
+        assert_eq!(decode_utf8_prefix_lossy(&"café".as_bytes()[..4], true), "caf");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

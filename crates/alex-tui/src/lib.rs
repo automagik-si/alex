@@ -881,11 +881,21 @@ mod tests {
         assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-shader"));
         assert_eq!(app.composer.text(), "keep this draft intact", "Ctrl+] must preserve composer draft");
         app.status_flash = None;
-        // Even on a short 10-row viewport, focused worker transcript must remain visible without clipping!
+        // Even on a busy 10-row viewport with a 6-line draft and 6 worker lines, focused header & NEWEST line stay visible!
+        for n in 1..=5 {
+            app.handle_tui_event(TuiEvent::ContentDelta {
+                agent: "task:r1-w-shader-1".into(),
+                turn: 1,
+                delta: format!("worker line {n}\n"),
+            });
+        }
+        app.composer.set_text("d1\nd2\nd3\nd4\nd5\nd6".into());
+        app.status_flash = None;
         let frame_shader = render_to_string(&app, 100, 10);
-        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector on short viewport:\n{frame_shader}");
-        assert!(frame_shader.contains("compiled shader pass cleanly"));
+        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector on 10-row viewport w/ 6-line draft:\n{frame_shader}");
+        assert!(frame_shader.contains("worker line 5"), "expected NEWEST worker output line on short viewport:\n{frame_shader}");
         assert!(frame_shader.contains("[focus:w-shader]"));
+        app.composer.set_text("keep this draft intact".into());
 
         // Crossterm 0.29 Unix raw 0x1d (Ctrl+]) arrives as Ctrl+5 — must cycle identically!
         app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
@@ -1037,6 +1047,9 @@ mod tests {
             compaction_id: Some(cid2),
             reason: "manual /compact".into(),
         });
+        // Delayed CompactionCancelled for old cid1 MUST NOT clear active cid2!
+        app.handle_tui_event(TuiEvent::CompactionCancelled { compaction_id: cid1 });
+        assert!(app.compacting && app.active_compaction_id == Some(cid2), "late cancel from cid1 must not clobber cid2");
         for ch in "steer after compact".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -1076,6 +1089,13 @@ mod tests {
         ));
         app.handle_tui_event(TuiEvent::CompactionFinished { compaction_id: None });
         assert!(!app.compacting, "CompactionFinished must clear compacting on no-op compaction");
+        // SteeringRejected restores unsent text into composer so user input is never lost.
+        app.composer.clear();
+        app.handle_tui_event(TuiEvent::SteeringRejected {
+            text: "preserve my rejected steer".into(),
+            reason: "steering queue full (4 max)".into(),
+        });
+        assert_eq!(app.composer.text(), "preserve my rejected steer");
 
         let _ = fs::remove_dir_all(&dir);
     }

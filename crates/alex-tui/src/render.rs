@@ -110,9 +110,17 @@ pub fn render_viewport(frame: &mut Frame<'_>, app: &TuiApp) {
     let footer_h = 1u16;
 
     let available = area.height;
-    let comp_clamped = comp_h.min(available.saturating_sub(footer_h).max(1));
+    let min_focus_act = if app.focused_worker_lane().is_some() && available >= 6 {
+        // Guarantee room for status (if busy) + focused header + newest worker output line even with a 6-line draft.
+        let status_row = u16::from(app.busy || app.compacting);
+        (status_row + 2).min(available.saturating_sub(footer_h + 3))
+    } else {
+        0
+    };
+    let max_comp = available.saturating_sub(footer_h + min_focus_act).max(1);
+    let comp_clamped = comp_h.min(max_comp);
     let rem_after_comp = available.saturating_sub(comp_clamped + footer_h);
-    let ov_clamped = ov_h.min(rem_after_comp);
+    let ov_clamped = ov_h.min(rem_after_comp.saturating_sub(min_focus_act));
     let act_clamped = act_h.min(rem_after_comp.saturating_sub(ov_clamped));
 
     let chunks = Layout::default()
@@ -204,7 +212,8 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             truncate_display_width(&hdr, w),
             Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
         )));
-        let tail = lane.visible_tail_lines(6);
+        let max_tail = usize::from(area.height).saturating_sub(lines.len()).clamp(1, 6);
+        let tail = lane.visible_tail_lines(max_tail);
         if tail.is_empty() {
             lines.push(Line::from(Span::styled(
                 "    (no output yet)",

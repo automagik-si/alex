@@ -180,6 +180,26 @@ pub enum TuiEvent {
     CompactionFinished {
         compaction_id: Option<u64>,
     },
+    /// Scoped cancellation of a specific manual compaction so a late cancel from compaction A
+    /// never clears compaction B's state or steering queue.
+    CompactionCancelled {
+        compaction_id: u64,
+    },
+    /// Scoped error for a specific manual compaction.
+    CompactionError {
+        compaction_id: u64,
+        error: String,
+    },
+    /// Emitted when automatic mid-turn steering was actually drained into `messages` before the next model call.
+    SteeringAccepted {
+        preview: String,
+    },
+    /// Emitted when automatic mid-turn steering could not be accepted (queue full or turn already ended),
+    /// restoring the unsent text to the composer so user input is never silently dropped.
+    SteeringRejected {
+        text: String,
+        reason: String,
+    },
     DiffOutput {
         summary: String,
         diff: String,
@@ -940,15 +960,11 @@ impl TuiApp {
             let mentions = extract_file_mentions(trimmed);
             let preview: String = trimmed.lines().next().unwrap_or("").chars().take(72).collect();
             if self.busy {
-                self.pending_scrollback.push(Line::from(vec![
-                    Span::styled("  ↳ steering (post-compaction): ", Style::default().fg(Color::Yellow)),
-                    Span::styled(preview, Style::default().fg(muted_gray())),
-                ]));
                 self.outgoing_commands.push(TuiCommand::Steer {
                     text: trimmed.to_string(),
                     file_mentions: mentions,
                 });
-                self.flash("Steering queued — will apply right after compaction before the next model call.");
+                self.flash("Sending steering to active turn…");
                 return;
             }
             if self.queued_steering.len() >= MAX_QUEUED_STEERING {
@@ -1832,6 +1848,53 @@ impl TuiApp {
                     self.active_phase = "Working".into();
                 }
                 self.drain_queued_steering_if_ready();
+            }
+            TuiEvent::CompactionCancelled { compaction_id } => {
+                if self.active_compaction_id != Some(compaction_id) {
+                    return;
+                }
+                self.compacting = false;
+                self.active_compaction_id = None;
+                self.queued_steering.clear();
+                if !self.busy {
+                    self.active_phase = "Idle".into();
+                }
+                self.pending_scrollback.push(Line::from(Span::styled(
+                    "  ■ compaction cancelled",
+                    Style::default().fg(Color::Yellow),
+                )));
+                self.pending_scrollback.push(Line::default());
+            }
+            TuiEvent::CompactionError { compaction_id, error } => {
+                if self.active_compaction_id != Some(compaction_id) {
+                    return;
+                }
+                self.compacting = false;
+                self.active_compaction_id = None;
+                self.queued_steering.clear();
+                if !self.busy {
+                    self.active_phase = "Idle".into();
+                }
+                for line in render_markdown(&format!("**Error:** {error}"), width.saturating_sub(2)) {
+                    self.pending_scrollback.push(line);
+                }
+                self.pending_scrollback.push(Line::default());
+            }
+            TuiEvent::SteeringAccepted { preview } => {
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("  ↳ steering applied: ", Style::default().fg(Color::Yellow)),
+                    Span::styled(preview, Style::default().fg(muted_gray())),
+                ]));
+                self.flash("Steering applied before next model call.");
+            }
+            TuiEvent::SteeringRejected { text, reason } => {
+                if self.composer.is_empty() {
+                    self.composer.set_text(text);
+                } else {
+                    let existing = self.composer.text().to_string();
+                    self.composer.set_text(format!("{existing}\n{text}"));
+                }
+                self.flash(format!("Steering not applied ({reason}) — restored to composer."));
             }
             TuiEvent::DiffOutput { summary, diff } => {
                 self.pending_scrollback.push(Line::from(vec![

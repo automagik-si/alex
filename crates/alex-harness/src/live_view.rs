@@ -852,6 +852,12 @@ impl LiveView {
         }
     }
 
+    pub fn on_steering_accepted(&self, preview: &str) {
+        self.emit_tui(TuiEvent::SteeringAccepted {
+            preview: preview.to_string(),
+        });
+    }
+
     pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
         if agent == "orchestrator" {
             self.emit_tui(TuiEvent::Compaction {
