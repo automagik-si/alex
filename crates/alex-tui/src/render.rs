@@ -11,7 +11,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::color::{accent_cyan, accent_violet, hairline_gray, muted_gray, surface_bg};
 use crate::custom_terminal::Frame;
@@ -117,10 +117,11 @@ pub fn render_viewport(frame: &mut Frame<'_>, app: &TuiApp) {
 fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let w = usize::from(area.width).max(24);
+    let stream_w = app.viewport_width.max(24).min(w);
 
-    // 1. Live partial-line stream preview (strictly above the status shimmer so text flows seamlessly
-    //    into scrollback right above it!).
-    let tail = app.stream.live_tail_lines(w);
+    // 1. Live partial-line stream preview (strictly above the status shimmer, wrapped at the
+    //    committed conversation width so live partial lines match scrollback commits 1:1!).
+    let tail = app.stream.live_tail_lines(stream_w);
     if !tail.is_empty() {
         let take_from = tail.len().saturating_sub(3);
         lines.extend(tail.into_iter().skip(take_from));
@@ -259,28 +260,87 @@ fn render_ctx_bar(ctx_pct: u8) -> String {
     bar
 }
 
+fn truncate_display_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_cols {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut cols = 0usize;
+    let limit = max_cols.saturating_sub(1);
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cols + cw > limit {
+            break;
+        }
+        out.push(ch);
+        cols += cw;
+    }
+    if max_cols >= 1 {
+        out.push('…');
+    }
+    out
+}
+
+fn push_span_fit(spans: &mut Vec<Span<'static>>, used: &mut usize, width: usize, text: String, style: Style) {
+    if *used >= width || text.is_empty() {
+        return;
+    }
+    let remaining = width - *used;
+    let w = UnicodeWidthStr::width(text.as_str());
+    if w <= remaining {
+        *used += w;
+        spans.push(Span::styled(text, style));
+    } else if remaining >= 4 {
+        let clipped = truncate_display_width(&text, remaining);
+        *used += UnicodeWidthStr::width(clipped.as_str());
+        spans.push(Span::styled(clipped, style));
+    }
+}
+
 fn render_worker_lane(sub: &crate::state::ActiveSubagent, width: usize) -> Line<'static> {
     let secs = sub.started_at.elapsed().as_secs_f64();
     let ctx_color = worker_ctx_color(sub.ctx_pct);
-    let mut spans = vec![
-        Span::styled("  ▸ ", Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!("[{}]", sub.id),
-            Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {}", sub.role), Style::default().fg(Color::Reset)),
-    ];
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+
+    push_span_fit(
+        &mut spans,
+        &mut used,
+        width,
+        "  ▸ ".into(),
+        Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+    );
+    let id_budget = (width / 3).clamp(8, 22);
+    let id_text = format!("[{}]", truncate_display_width(&sub.id, id_budget));
+    push_span_fit(
+        &mut spans,
+        &mut used,
+        width,
+        id_text,
+        Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+    );
+    let role_budget = (width / 5).clamp(6, 16);
+    push_span_fit(
+        &mut spans,
+        &mut used,
+        width,
+        format!(" {}", truncate_display_width(&sub.role, role_budget)),
+        Style::default().fg(Color::Reset),
+    );
 
     // Show model@effort when width permits (>= 90 cols).
-    if width >= 90 {
-        if let Some(m) = sub.model.as_deref() {
-            let short_m = m.rsplit('/').next().unwrap_or(m);
-            let badge = match sub.effort.as_deref() {
-                Some(eff) => format!(" · {short_m}@{eff}"),
-                None => format!(" · {short_m}"),
-            };
-            spans.push(Span::styled(badge, Style::default().fg(muted_gray())));
-        }
+    if width >= 90
+        && let Some(m) = sub.model.as_deref()
+    {
+        let short_m = m.rsplit('/').next().unwrap_or(m);
+        let badge = match sub.effort.as_deref() {
+            Some(eff) => format!(" · {short_m}@{eff}"),
+            None => format!(" · {short_m}"),
+        };
+        push_span_fit(&mut spans, &mut used, width, badge, Style::default().fg(muted_gray()));
     }
 
     if sub.turn > 0 || sub.max_turns > 0 {
@@ -289,43 +349,49 @@ fn render_worker_lane(sub: &crate::state::ActiveSubagent, width: usize) -> Line<
         } else {
             format!(" t{}", sub.turn)
         };
-        spans.push(Span::styled(turn_str, Style::default().fg(muted_gray())));
+        push_span_fit(&mut spans, &mut used, width, turn_str, Style::default().fg(muted_gray()));
     }
 
     // Live context bar + percentage (Amber >=75%, Red + handoff badge >=85%).
     let bar = render_ctx_bar(sub.ctx_pct);
-    spans.push(Span::styled(
+    push_span_fit(
+        &mut spans,
+        &mut used,
+        width,
         format!(" {bar} {}%", sub.ctx_pct),
         Style::default().fg(ctx_color).add_modifier(if sub.ctx_pct >= 75 {
             Modifier::BOLD
         } else {
             Modifier::empty()
         }),
-    ));
+    );
     if sub.handoff_pending || sub.ctx_pct >= 85 {
-        spans.push(Span::styled(
-            " handoff!",
+        push_span_fit(
+            &mut spans,
+            &mut used,
+            width,
+            " handoff!".into(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ));
+        );
     }
 
+    let time_s = format!(" ({secs:.1}s)");
+    let time_w = UnicodeWidthStr::width(time_s.as_str());
     if let Some(tool) = sub.active_tool.as_deref().filter(|s| !s.is_empty()) {
-        let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-        let avail = width.saturating_sub(used + 10);
-        if avail >= 8 {
-            let clipped: String = if tool.chars().count() > avail {
-                let c: String = tool.chars().take(avail.saturating_sub(1)).collect();
-                format!("{c}…")
-            } else {
-                tool.to_string()
-            };
-            spans.push(Span::styled(format!(" {clipped}"), Style::default().fg(Color::Yellow)));
+        let avail = width.saturating_sub(used + time_w + 1);
+        if avail >= 6 {
+            let clipped = truncate_display_width(tool, avail);
+            push_span_fit(
+                &mut spans,
+                &mut used,
+                width,
+                format!(" {clipped}"),
+                Style::default().fg(Color::Yellow),
+            );
         }
     }
 
-    let used: usize = spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum();
-    let time_s = format!(" ({secs:.1}s)");
-    if used + time_s.len() <= width {
+    if used + time_w <= width {
         spans.push(Span::styled(time_s, Style::default().fg(muted_gray())));
     }
     Line::from(spans)

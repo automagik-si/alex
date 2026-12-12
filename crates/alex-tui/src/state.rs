@@ -192,7 +192,9 @@ pub struct ActiveSubagent {
     pub max_turns: u64,
     pub ctx_pct: u8,
     pub active_tool: Option<String>,
+    pub active_tools: Vec<(String, String)>,
     pub handoff_pending: bool,
+    pub started_explicitly: bool,
     pub started_at: Instant,
 }
 
@@ -732,7 +734,15 @@ impl TuiApp {
                 self.active_subagents.clear();
                 self.telemetry.last_prompt_tokens = 0;
                 self.telemetry.last_cached_tokens = 0;
+                self.telemetry.last_cached_tokens_reported = false;
                 self.telemetry.turns = 0;
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
+                self.telemetry.workers_completed = 0;
+                self.telemetry.verifier_approves = 0;
+                self.telemetry.verifier_rejects = 0;
                 self.outgoing_commands.push(TuiCommand::Clear);
                 self.push_notice("Started a fresh conversation session.");
             }
@@ -820,6 +830,9 @@ impl TuiApp {
 
     fn apply_model_switch(&mut self, model: &str) {
         self.config.model = model.to_string();
+        self.telemetry.active_router_model = None;
+        self.telemetry.router_escalated = false;
+        self.telemetry.router_spin_cut = false;
         if let Some(m) = self.config.models.iter().find(|m| m.id == model) {
             self.config.context_window = m.context_window;
             self.telemetry.context_window = m.context_window;
@@ -840,6 +853,7 @@ impl TuiApp {
         match ThinkingLevel::parse(raw) {
             Ok(lvl) => {
                 self.config.thinking = lvl;
+                self.telemetry.active_router_effort = None;
                 self.outgoing_commands.push(TuiCommand::SetThinking(lvl));
                 self.push_notice(format!("Set Qwen4 reasoning effort to `{}`.", lvl.as_str()));
             }
@@ -886,11 +900,7 @@ impl TuiApp {
                             Style::default().fg(muted_gray()),
                         ),
                     ]));
-                } else if let Some(sub) = self
-                    .active_subagents
-                    .iter_mut()
-                    .find(|s| matches_subagent_agent(&s.id, &agent))
-                {
+                } else if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
                     sub.turn = turn;
                 }
             }
@@ -915,13 +925,11 @@ impl TuiApp {
                 ..
             } => {
                 if agent != "orchestrator" {
-                    if let Some(sub) = self
-                        .active_subagents
-                        .iter_mut()
-                        .find(|s| matches_subagent_agent(&s.id, &agent))
-                    {
+                    if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
                         sub.turn = sub.turn.max(turn);
-                        if usage.prompt_tokens > 0 && WORKER_HARD_CONTEXT_WINDOW > 0 {
+                        // Only estimate ctx_pct from default WORKER_HARD_CONTEXT_WINDOW when no
+                        // explicit SubagentProgress update has populated a more accurate figure.
+                        if sub.ctx_pct == 0 && usage.prompt_tokens > 0 && WORKER_HARD_CONTEXT_WINDOW > 0 {
                             let pct = ((usage.prompt_tokens as f64 / f64::from(WORKER_HARD_CONTEXT_WINDOW)) * 100.0)
                                 .round()
                                 .clamp(0.0, 100.0) as u8;
@@ -976,11 +984,8 @@ impl TuiApp {
                 }
             }
             TuiEvent::ToolStart { agent, name, summary, .. } => {
-                if let Some(sub) = self
-                    .active_subagents
-                    .iter_mut()
-                    .find(|s| matches_subagent_agent(&s.id, &agent))
-                {
+                if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                    sub.active_tools.push((name.clone(), summary.clone()));
                     sub.active_tool = Some(summary.clone());
                 } else {
                     self.active_tools.push(ActiveTool {
@@ -1003,18 +1008,19 @@ impl TuiApp {
                 error,
                 ..
             } => {
-                let matched_summary = if let Some(pos) = self.active_tools.iter().position(|t| t.name == name && t.agent == agent) {
+                let matched_summary = if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
+                    let removed = if let Some(pos) = sub.active_tools.iter().position(|(n, _)| n == &name) {
+                        sub.active_tools.remove(pos).1
+                    } else {
+                        name.clone()
+                    };
+                    sub.active_tool = sub.active_tools.last().map(|(_, s)| s.clone());
+                    removed
+                } else if let Some(pos) = self.active_tools.iter().position(|t| t.name == name && t.agent == agent) {
                     self.active_tools.remove(pos).summary
                 } else {
                     name.clone()
                 };
-                if let Some(sub) = self
-                    .active_subagents
-                    .iter_mut()
-                    .find(|s| matches_subagent_agent(&s.id, &agent))
-                {
-                    sub.active_tool = None;
-                }
                 let prefix = if agent == "orchestrator" { "• " } else { "  └ " };
                 let dur = fmt_ms(elapsed_ms);
                 if let Some(png) = png_summary {
@@ -1045,7 +1051,16 @@ impl TuiApp {
                 }
             }
             TuiEvent::SubagentStart { id, role } => {
-                if !self.active_subagents.iter().any(|s| s.id == id) {
+                // If an out-of-order SubagentProgress already created a placeholder lane for `id`,
+                // upgrade its role in place rather than duplicating or leaving role="worker".
+                if let Some(placeholder) = self
+                    .active_subagents
+                    .iter_mut()
+                    .find(|s| s.id == id && !s.started_explicitly)
+                {
+                    placeholder.role = role.clone();
+                    placeholder.started_explicitly = true;
+                } else {
                     self.active_subagents.push(ActiveSubagent {
                         id: id.clone(),
                         role: role.clone(),
@@ -1055,7 +1070,9 @@ impl TuiApp {
                         max_turns: 0,
                         ctx_pct: 0,
                         active_tool: None,
+                        active_tools: Vec::new(),
                         handoff_pending: false,
+                        started_explicitly: true,
                         started_at: Instant::now(),
                     });
                 }
@@ -1075,7 +1092,7 @@ impl TuiApp {
                 active_tool,
                 handoff_pending,
             } => {
-                if let Some(sub) = self.active_subagents.iter_mut().find(|s| s.id == id) {
+                if let Some(sub) = self.active_subagents.iter_mut().rev().find(|s| s.id == id) {
                     sub.turn = turn;
                     sub.max_turns = max_turns;
                     if model.is_some() {
@@ -1085,7 +1102,9 @@ impl TuiApp {
                         sub.effort = effort;
                     }
                     sub.ctx_pct = ctx_pct.min(100);
-                    sub.active_tool = active_tool;
+                    if active_tool.is_some() || sub.active_tools.is_empty() {
+                        sub.active_tool = active_tool;
+                    }
                     sub.handoff_pending = handoff_pending || sub.ctx_pct >= 85;
                 } else {
                     self.active_subagents.push(ActiveSubagent {
@@ -1097,7 +1116,9 @@ impl TuiApp {
                         max_turns,
                         ctx_pct: ctx_pct.min(100),
                         active_tool,
+                        active_tools: Vec::new(),
                         handoff_pending: handoff_pending || ctx_pct >= 85,
+                        started_explicitly: false,
                         started_at: Instant::now(),
                     });
                 }
@@ -1190,6 +1211,10 @@ impl TuiApp {
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.pending_scrollback.push(Line::default());
             }
             TuiEvent::RunCancelled => {
@@ -1201,6 +1226,10 @@ impl TuiApp {
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.pending_scrollback.push(Line::from(Span::styled(
                     "  ■ interrupted",
                     Style::default().fg(Color::Yellow),
@@ -1215,6 +1244,10 @@ impl TuiApp {
                 self.active_reasoning.clear();
                 self.active_tools.clear();
                 self.active_subagents.clear();
+                self.telemetry.active_router_model = None;
+                self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 for line in render_markdown(&format!("**Error:** {err}"), width.saturating_sub(2)) {
                     self.pending_scrollback.push(line);
                 }
@@ -1269,8 +1302,26 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
-fn matches_subagent_agent(sub_id: &str, agent: &str) -> bool {
-    agent == sub_id
-        || agent.strip_prefix("task:") == Some(sub_id)
-        || agent.strip_prefix("worker:") == Some(sub_id)
+/// Resolve a non-orchestrator `agent` event label to its active worker lane.
+/// Strictly ignores `"orchestrator"` and prefers canonical `task:{id}` matches before
+/// falling back to `worker:{id}` or bare `{id}` so ambiguous IDs never misroute.
+fn find_subagent_mut<'a>(
+    subagents: &'a mut [ActiveSubagent],
+    agent: &str,
+) -> Option<&'a mut ActiveSubagent> {
+    if agent == "orchestrator" {
+        return None;
+    }
+    if let Some(stripped) = agent.strip_prefix("task:") {
+        if let Some(pos) = subagents.iter().rposition(|s| s.id == stripped) {
+            return subagents.get_mut(pos);
+        }
+    }
+    if let Some(stripped) = agent.strip_prefix("worker:") {
+        if let Some(pos) = subagents.iter().rposition(|s| s.id == stripped) {
+            return subagents.get_mut(pos);
+        }
+    }
+    let pos = subagents.iter().rposition(|s| s.id == agent)?;
+    subagents.get_mut(pos)
 }

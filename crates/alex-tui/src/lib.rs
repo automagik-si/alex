@@ -593,6 +593,114 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.lanes_expanded);
 
+        // CJK + oversized worker IDs/tools must fit on a single row at 60 cols without wrapping.
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "very-long-worker-identifier-alpha-beta-gamma".into(),
+            role: "verification-role".into(),
+        });
+        app.handle_tui_event(TuiEvent::SubagentProgress {
+            id: "very-long-worker-identifier-alpha-beta-gamma".into(),
+            turn: 2,
+            max_turns: 6,
+            model: Some("qwen4-swift".into()),
+            effort: Some("high".into()),
+            ctx_pct: 55,
+            active_tool: Some("edit(日本語の非常に長いファイル名テスト.rs)".into()),
+            handoff_pending: false,
+        });
+        app.set_width(60);
+        let narrow_h = render::desired_viewport_height(&app, 30);
+        let narrow_frame = render_to_string(&app, 60, narrow_h);
+        assert_eq!(narrow_frame.lines().count(), usize::from(narrow_h));
+
+        // Parallel tools on one worker must not clobber each other or lose summaries on ToolEnd.
+        app.pending_scrollback.clear();
+        app.handle_tui_event(TuiEvent::ToolStart {
+            agent: "task:w-shader".into(),
+            turn: 4,
+            name: "read".into(),
+            summary: "read(src/a.wgsl)".into(),
+        });
+        app.handle_tui_event(TuiEvent::ToolStart {
+            agent: "task:w-shader".into(),
+            turn: 4,
+            name: "grep".into(),
+            summary: "grep(specular)".into(),
+        });
+        app.handle_tui_event(TuiEvent::ToolEnd {
+            agent: "task:w-shader".into(),
+            turn: 4,
+            name: "read".into(),
+            elapsed_ms: 10,
+            ok: true,
+            output_bytes: 120,
+            diff: None,
+            png_summary: None,
+            error: None,
+        });
+        let w_shader = app.active_subagents.iter().find(|s| s.id == "w-shader").unwrap();
+        assert_eq!(w_shader.active_tool.as_deref(), Some("grep(specular)"));
+        let ended_line: String = app
+            .pending_scrollback
+            .last()
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(ended_line.contains("read(src/a.wgsl)"), "worker ToolEnd lost summary: {ended_line}");
+
+        // Out-of-order SubagentProgress before SubagentStart must upgrade role in place cleanly.
+        app.handle_tui_event(TuiEvent::SubagentProgress {
+            id: "w-early".into(),
+            turn: 1,
+            max_turns: 4,
+            model: Some("qwen4-swift".into()),
+            effort: Some("high".into()),
+            ctx_pct: 25,
+            active_tool: None,
+            handoff_pending: false,
+        });
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-early".into(),
+            role: "auditor".into(),
+        });
+        let early_lanes: Vec<_> = app.active_subagents.iter().filter(|s| s.id == "w-early").collect();
+        assert_eq!(early_lanes.len(), 1);
+        assert_eq!(early_lanes[0].role, "auditor");
+        assert_eq!(early_lanes[0].ctx_pct, 25);
+
+        // /model and /thinking immediately clear stale router model/effort overrides.
+        app.handle_tui_event(TuiEvent::RouterMeta {
+            model: Some("routed-heavy".into()),
+            effort: Some("xhigh".into()),
+            escalated: true,
+            spin_loop_cut: true,
+        });
+        app.handle_tui_event(TuiEvent::RunComplete { turns: 5, wall_ms: 4200 });
+        assert!(app.telemetry.active_router_model.is_none());
+        assert!(app.telemetry.active_router_effort.is_none());
+        assert!(!app.telemetry.router_escalated);
+        assert!(!app.telemetry.router_spin_cut);
+
+        app.handle_tui_event(TuiEvent::RouterMeta {
+            model: Some("routed-heavy".into()),
+            effort: Some("xhigh".into()),
+            escalated: true,
+            spin_loop_cut: false,
+        });
+        for ch in "/model alex-eco".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.telemetry.active_router_model.is_none());
+        assert!(!app.telemetry.router_escalated);
+        for ch in "/thinking low".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.telemetry.active_router_effort.is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1464,6 +1464,45 @@ pub(crate) fn run_loop_on_messages<'a>(
         if let Some(sa) = &result.timing.gateway_headers.x_alex_speed_applied {
             economics.speed_applied = Some(sa.clone());
         }
+        if opts.alex_role == "subagent"
+            && let Some(sub_id) = opts.agent_label.strip_prefix("task:")
+        {
+            let ctx_pct = if result.usage.prompt_tokens > 0 && effective_ctx_window > 0 {
+                ((result.usage.prompt_tokens as f64 / f64::from(effective_ctx_window)) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            } else {
+                0
+            };
+            let handoff_pending = ctx_pct >= 85
+                || opts
+                    .single_window_budget
+                    .is_some_and(|(soft, _)| result.usage.prompt_tokens >= soft);
+            opts.view.on_subagent_progress(
+                sub_id,
+                turn,
+                opts.max_turns,
+                Some(&client.config.model),
+                Some(client.config.thinking.as_str()),
+                ctx_pct,
+                None,
+                handoff_pending,
+            );
+        } else if opts.alex_role == "orchestrator" {
+            let served_model = result
+                .timing
+                .gateway_headers
+                .x_alex_pool_served
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&client.config.model);
+            opts.view.on_router_meta(
+                Some(served_model),
+                Some(client.config.thinking.as_str()),
+                false,
+                false,
+            );
+        }
         if let Some(c) = result.timing.gateway_headers.x_alex_cost_usd {
             *economics.parent_cost_usd.get_or_insert(0.0) += c;
         }
@@ -2924,6 +2963,16 @@ async fn run_single_subagent_worker(
     };
 
     sub_log.record_meta(&rid, &ws, &worker_client.config, false, &display_role);
+    view_c.on_subagent_progress(
+        &id,
+        0,
+        max_turns,
+        Some(&worker_client.config.model),
+        Some(worker_client.config.thinking.as_str()),
+        0,
+        None,
+        false,
+    );
     // P1-2: byte-identical worker system prompt + shared tool schema; task_type & identity sit in tail.
     let sys = build_worker_system_prompt();
     let worker_prompt = build_task_worker_initial_user_message(

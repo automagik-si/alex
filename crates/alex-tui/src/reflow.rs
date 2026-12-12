@@ -70,10 +70,12 @@ impl TranscriptReflowState {
         self.pending_since.is_some()
     }
 
-    /// Record a newly observed terminal width. Starts or resets the 75ms debounce window whenever
-    /// the clamped conversation width differs from `rebuilt_width`.
+    /// Record a newly observed terminal width. Starts or resets the 75ms debounce window ONLY
+    /// when the observed width changes and its clamped conversation width differs from
+    /// `rebuilt_width` (repeated redraws at the same width never starve the debounce timer).
     pub fn observe_width(&mut self, width: u16, now: Instant) -> bool {
         let next = width.max(MIN_CONVERSATION_WIDTH);
+        let prev_observed = self.observed_width;
         self.observed_width = next;
         let target_eff = clamp_conversation_width(next, self.max_conversation_width);
         let cur_eff = clamp_conversation_width(self.rebuilt_width, self.max_conversation_width);
@@ -82,7 +84,9 @@ impl TranscriptReflowState {
             self.pending_since = None;
             false
         } else {
-            self.pending_since = Some(now);
+            if next != prev_observed || self.pending_since.is_none() {
+                self.pending_since = Some(now);
+            }
             true
         }
     }
@@ -131,6 +135,11 @@ mod tests {
         assert_eq!(st.effective_width(), 100);
 
         // 75ms after last resize (40 + 75 = 115ms) commits width 80 once.
+        // Repeated redraw observations of the SAME width (e.g. 33ms render ticks) MUST NOT starve the timer!
+        assert!(st.observe_width(80, t0 + Duration::from_millis(73)));
+        assert!(st.poll_ready(t0 + Duration::from_millis(73)).is_none());
+        assert!(st.observe_width(80, t0 + Duration::from_millis(106)));
+        assert!(st.poll_ready(t0 + Duration::from_millis(106)).is_none());
         assert_eq!(st.poll_ready(t0 + Duration::from_millis(115)), Some(80));
         assert_eq!(st.effective_width(), 80);
         assert!(!st.has_pending_reflow());
