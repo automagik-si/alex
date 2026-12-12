@@ -10,6 +10,8 @@
 //!   4. `world.restore`
 //!   5. `world.score`
 
+pub mod campaign;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

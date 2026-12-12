@@ -310,6 +310,7 @@ version = "0.5.0"
 dependencies = [
  "alex-protocol",
  "anyhow",
+ "aws-lc-rs",
  "hex",
  "regex",
  "reqwest",

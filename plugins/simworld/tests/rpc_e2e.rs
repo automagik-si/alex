@@ -460,7 +460,10 @@ fn replay_holdout_lock_export_and_evolution_v1_operator_lifecycle_e2e() {
         .unwrap();
     assert!(replay_out.status.success(), "{}", String::from_utf8_lossy(&replay_out.stderr));
     let proof: Value = serde_json::from_slice(&replay_out.stdout).unwrap();
-    assert_eq!(proof["simworld_pass"], true);
+    assert_eq!(proof["behavioral_pass"], true);
+    assert_eq!(proof["simworld_pass"], false);
+    assert_eq!(proof["rankable"], false);
+    assert_eq!(proof["kv_hit_rate"], Value::Null);
     assert_eq!(proof["compliance_regressions"], 0);
     assert!((proof["promotion_split_delta"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 
@@ -492,8 +495,10 @@ fn replay_holdout_lock_export_and_evolution_v1_operator_lifecycle_e2e() {
     let fake_alex_bin = root.join("fake-alex");
     fs::write(&fake_alex_bin, b"fake-alex-binary-bytes").unwrap();
 
-    let init_out = Command::new(simworld_bin())
-        .args(["evolution", "init-gen", "--state-dir"])
+    let backend = root.join("test-backend");
+    fs::create_dir_all(&backend).unwrap();
+    let mut init = Command::new(simworld_bin());
+    init.args(["evolution", "init-gen", "--state-dir"])
         .arg(&state_dir)
         .args([
             "--gen-id",
@@ -504,14 +509,42 @@ fn replay_holdout_lock_export_and_evolution_v1_operator_lifecycle_e2e() {
             "550ab31",
             "--alex-bin",
         ])
-        .arg(&fake_alex_bin)
-        .args(["--replay-report"])
-        .arg(&report_path)
-        .output()
-        .unwrap();
+        .arg(&fake_alex_bin);
+    assert!(!init.output().unwrap().status.success());
+    let measured = backend_fixture(&backend);
+    init.arg("--backend-key")
+        .arg(backend.join("backend.pub"))
+        .arg("--replay-report")
+        .arg(&report_path);
+    assert!(
+        !init.output().unwrap().status.success(),
+        "scripted report must not promote"
+    );
+    let mut altered: Value = serde_json::from_slice(&fs::read(&measured).unwrap()).unwrap();
+    altered["candidate_results"][0]["trajectory"]["turns"][0]["agent_reply"] = json!("different");
+    fs::write(&report_path, altered.to_string()).unwrap();
+    let invalid = init.output().unwrap();
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid backend signature"));
+    let original: Value = serde_json::from_slice(&fs::read(&measured).unwrap()).unwrap();
+    let mut missing_time = original.clone();
+    missing_time["candidate_results"][0]["trajectory"]["turns"][0]["latency_ms"] = Value::Null;
+    fs::write(&report_path, missing_time.to_string()).unwrap();
+    assert!(
+        !init.output().unwrap().status.success(),
+        "partial timing cannot promote"
+    );
+    let mut edited = original;
+    edited["shadow_proof"]["kv_hit_rate"] = json!(1.0);
+    fs::write(&report_path, edited.to_string()).unwrap();
+    let init_out = init.output().unwrap();
     assert!(init_out.status.success(), "{}", String::from_utf8_lossy(&init_out.stderr));
     let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
     let gen_sha256 = init_json["gen_sha256"].as_str().unwrap().to_string();
+    let bundle: Value =
+        serde_json::from_slice(&fs::read(state_dir.join("evolution/gen-0001.json")).unwrap())
+            .unwrap();
+    assert_eq!(bundle["shadow_proof"]["kv_hit_rate"], 0.1);
 
     // tier0_auto WITHOUT --bench-receipt MUST FAIL (frozen t3px contract!)
     let bad_auto = Command::new(simworld_bin())
@@ -749,6 +782,8 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
     let fake_bin = root.join("alex");
     fs::write(&fake_bin, b"fake-alex-binary").unwrap();
 
+    let report = backend_fixture(&root);
+    let key = root.join("backend.pub");
     // 1. Legacy gen without business_metrics: allowed normally, rejected under --require-business-ratchet.
     let init_legacy = Command::new(simworld_bin())
         .args([
@@ -762,6 +797,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -816,6 +855,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             bad_bm_path.to_str().unwrap(),
         ])
@@ -876,6 +919,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             dishonest_bm_path.to_str().unwrap(),
         ])
@@ -920,6 +967,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             good_bm_path.to_str().unwrap(),
         ])
@@ -1007,6 +1058,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             stale_bm_path.to_str().unwrap(),
         ])
@@ -1067,6 +1122,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             flipped_bm_path.to_str().unwrap(),
         ])
@@ -1126,6 +1185,10 @@ fn evolution_promote_enforces_business_metrics_non_regression_ratchet() {
             "3463e4f",
             "--alex-bin",
             fake_bin.to_str().unwrap(),
+            "--replay-report",
+            report.to_str().unwrap(),
+            "--backend-key",
+            key.to_str().unwrap(),
             "--business-metrics",
             good_child_bm_path.to_str().unwrap(),
         ])
@@ -1771,4 +1834,149 @@ dependents = "age"
     drop(stdin);
     let _ = child.wait();
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn evidence_replay(args: &[&str]) -> Value {
+    let root = temp_dir("evidence");
+    write_sample_suite(&root.join(".alex/simworld/scenarios"));
+    fs::write(root.join("empty.json"), "{}").unwrap();
+    let out = Command::new(simworld_bin())
+        .current_dir(&root)
+        .args(["replay", "--dir", "."])
+        .args(args)
+        .args(["--out", "report.json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = serde_json::from_slice(&fs::read(root.join("report.json")).unwrap()).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    report
+}
+
+#[test]
+fn evidence_script_fallback_cannot_invent_numbers() {
+    let report = evidence_replay(&["--agent-script", "empty.json"]);
+    let first = &report["candidate_results"][0]["trajectory"]["turns"][0];
+    assert_eq!(first["latency_ms"], Value::Null);
+    assert_eq!(first["kv_hit_rate"], Value::Null);
+    assert_eq!(report["shadow_proof"]["kv_hit_rate"], Value::Null);
+}
+
+#[test]
+fn evidence_command_without_cache_receipt_cannot_claim_hits() {
+    let report = evidence_replay(&["--agent-cmd", "cat >/dev/null && echo '{}'"]);
+    assert_eq!(report["shadow_proof"]["kv_hit_rate"], Value::Null);
+}
+
+// A loopback signing backend with an ephemeral key held only in this process.
+// The child transports the signed response and lies about its own metrics.
+fn backend_fixture(root: &Path) -> PathBuf {
+    use alex_protocol::simworld::campaign::{BackendReceipt, InferenceSource};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    let suite = root.join(".alex/simworld/scenarios");
+    fs::create_dir_all(&suite).unwrap();
+    fs::write(
+        suite.join("cache.json"),
+        json!({
+            "id":"cache", "split":"promotion", "initial_user_message":"hello",
+            "persona":{"id":"buyer","scripted_turns":["second"]},
+            "hard_oracles":[{"id":"timing","kind":"max_latency_ms","max_p95_ms":60000}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let key = Ed25519KeyPair::generate().unwrap();
+    fs::write(root.join("backend.pub"), hex::encode(key.public_key())).unwrap();
+    let backend = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = backend.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for (prompt, hits) in [(10, 10), (90, 0)] {
+            let (mut peer, _) = backend.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&peer).read_line(&mut line).unwrap();
+            let input: Value = serde_json::from_str(&line).unwrap();
+            let turn: TrajectoryTurn = serde_json::from_value(json!({
+                "turn": input["turn"], "observation":input["observation"], "agent_reply":"hi"
+            }))
+            .unwrap();
+            let mut r = BackendReceipt {
+                request_id: input["request_id"].as_str().unwrap().into(),
+                source: InferenceSource::Live,
+                prompt_tokens: Some(prompt),
+                cached_tokens: Some(hits),
+                signature_hex: String::new(),
+            };
+            let msg = r
+                .signing_bytes("cache", input["seed"].as_u64().unwrap(), &turn)
+                .unwrap();
+            r.signature_hex = hex::encode(key.sign(&msg));
+            writeln!(
+                peer,
+                "{}",
+                json!({"agent_reply":"hi","backend_receipt":r,
+                "latency_ms":999999,"kv_hit_rate":1.0})
+            )
+            .unwrap();
+        }
+    });
+    let cmd = format!(
+        r#"python3 -c 'import socket,sys
+with socket.create_connection(("127.0.0.1",{port}),timeout=5) as sock:
+    sock.sendall(sys.stdin.buffer.readline())
+    print(sock.makefile().readline())'"#
+    );
+    let out = Command::new(simworld_bin())
+        .current_dir(root)
+        .args([
+            "replay",
+            "--dir",
+            ".",
+            "--agent-cmd",
+            &cmd,
+            "--backend-key",
+            "backend.pub",
+            "--out",
+            "proof.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    let proof: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(proof["simworld_pass"], true, "{proof}");
+    assert_eq!(proof["rankable"], true);
+    assert_eq!(proof["candidate"]["timed_turns"], 2);
+    assert_eq!(proof["candidate"]["live_usage_turns"], 2);
+    assert_eq!(proof["kv_hit_rate"], 0.1);
+    root.join("proof.json")
+}
+
+#[test]
+fn evidence_untrusted_command_metrics_and_mixed_drivers_do_not_rank() {
+    let report = evidence_replay(&[
+        "--agent-cmd",
+        r#"cat >/dev/null && echo '{"latency_ms":999999,"kv_hit_rate":1}'"#,
+        "--baseline-script",
+        "empty.json",
+    ]);
+    let proof = &report["shadow_proof"];
+    assert_eq!(proof["rankable"], false);
+    assert_eq!(proof["candidate"]["live_usage_turns"], 0);
+    let ms = proof["candidate"]["p95_latency_ms"].as_u64().unwrap();
+    assert!((1..999999).contains(&ms));
+    assert_eq!(proof["baseline"]["timed_turns"], 0);
+    assert_eq!(proof["baseline"]["p95_latency_ms"], Value::Null);
+    assert_eq!(
+        report["candidate_results"][0]["trajectory"]["turns"][0]["kv_hit_rate"],
+        Value::Null
+    );
 }
