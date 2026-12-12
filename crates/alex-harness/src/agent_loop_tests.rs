@@ -2030,6 +2030,24 @@ fn trace_audit_helpers_and_scratch_write_contract() {
     assert_eq!(vst.history[1].prefill_tokens, 600);
     assert_eq!(vst.history[2].prefill_tokens, 0);
 
+    // 4b) TurnSubagentMetrics tracks actual starts & true peak concurrency (sequential 2-step
+    //     workflow -> spawned=2, peak=1; parallel 2-start -> spawned=2, peak=2 even on early drop).
+    let seq_m = Arc::new(TurnSubagentMetrics::default());
+    {
+        let _g1 = seq_m.enter();
+    }
+    {
+        let _g2 = seq_m.enter();
+    }
+    assert_eq!(seq_m.snapshot(), (2, 1));
+    let par_m = Arc::new(TurnSubagentMetrics::default());
+    {
+        let g1 = par_m.enter();
+        let _g2 = par_m.enter();
+        drop(g1);
+    }
+    assert_eq!(par_m.snapshot(), (2, 2));
+
     // 5) Scratch path `.alex-scratch/` write AND edit do not dirty workspace mutation state;
     //    `/tmp/...` escapes fail with actionable hint; symlink escape out of workspace fails,
     //    and symlink from `.alex-scratch/src-link -> ../src` counts as mutating!

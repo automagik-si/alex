@@ -1831,6 +1831,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             && tool_calls
                 .iter()
                 .all(|tc| matches!(tc.name.as_str(), "read" | "grep" | "glob" | "view_image" | "zoom_image" | "task" | "spawn_agent"));
+        let turn_subagents = Arc::new(TurnSubagentMetrics::default());
 
         let effective_batch_parallel = {
             let base = clamp_parallel_for_model(&client.config.model, opts.max_parallel.max(1));
@@ -1926,6 +1927,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let include_caps_c = opts.include_capabilities;
                 let run_id = opts.run_id.clone();
                 let ws = opts.workspace.clone();
+                let sub_metrics_c = Arc::clone(&turn_subagents);
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
                     let t0 = Instant::now();
@@ -1946,6 +1948,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             &run_id,
                             &ws,
                             &tc.arguments,
+                            sub_metrics_c,
                         )
                         .await
                     } else {
@@ -2014,6 +2017,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         &opts.run_id,
                         &opts.workspace,
                         &tc.arguments,
+                        Arc::clone(&turn_subagents),
                     )
                     .await
                 } else {
@@ -2069,10 +2073,8 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
-        let mut spawned_in_turn = 0u64;
         let turn_tool_count = outcomes.len();
         for (tc, out, tool_wall_ms, bench_rows) in outcomes {
-            spawned_in_turn += bench_rows.len() as u64;
             for rec in bench_rows {
                 log.record_task_bench(turn, &rec);
                 task_bench.push(rec);
@@ -2242,11 +2244,12 @@ pub(crate) fn run_loop_on_messages<'a>(
                 TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             }
         }
+        let (spawned_in_turn, peak_in_turn) = turn_subagents.snapshot();
         if spawned_in_turn > 0 {
             orch.subagents_spawned += spawned_in_turn;
-            orch.max_parallel_subagents = orch.max_parallel_subagents.max(spawned_in_turn);
+            orch.max_parallel_subagents = orch.max_parallel_subagents.max(peak_in_turn);
         }
-        if spawned_in_turn >= 2 || turn_tool_count >= 2 {
+        if peak_in_turn >= 2 || turn_tool_count >= 2 {
             orch.parallel_tool_batches += 1;
         }
 
@@ -2701,6 +2704,54 @@ struct SingleWorkerOutput {
     bench_rec: TaskBenchRecord,
 }
 
+#[derive(Default)]
+struct TurnSubagentMetrics {
+    spawned: std::sync::atomic::AtomicU64,
+    active: std::sync::atomic::AtomicU64,
+    peak_active: std::sync::atomic::AtomicU64,
+}
+
+struct ActiveWorkerGuard {
+    metrics: Arc<TurnSubagentMetrics>,
+}
+
+impl Drop for ActiveWorkerGuard {
+    fn drop(&mut self) {
+        self.metrics.active.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl TurnSubagentMetrics {
+    fn enter(self: &Arc<Self>) -> ActiveWorkerGuard {
+        use std::sync::atomic::Ordering;
+        self.spawned.fetch_add(1, Ordering::Relaxed);
+        let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut prev = self.peak_active.load(Ordering::Acquire);
+        while cur > prev {
+            match self.peak_active.compare_exchange_weak(
+                prev,
+                cur,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+        ActiveWorkerGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.spawned.load(Ordering::Acquire),
+            self.peak_active.load(Ordering::Acquire),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_subagent_worker(
     parent_cfg: AlexLlmConfig,
@@ -2719,6 +2770,7 @@ async fn run_single_subagent_worker(
     task: ValidatedWorkerTask,
     model_override: Option<String>,
     thinking_override: Option<ThinkingLevel>,
+    subagent_metrics: Arc<TurnSubagentMetrics>,
 ) -> SingleWorkerOutput {
     let ValidatedWorkerTask {
         id,
@@ -2737,6 +2789,7 @@ async fn run_single_subagent_worker(
 
     let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
     let _global_permit = sem_global.acquire_owned().await.expect("semaphore open");
+    let _active_worker_guard = subagent_metrics.enter();
     view_c.on_subagent_start(&id, &display_role);
     let sub_log = match plog.open_subagent(&id) {
         Ok(l) => l,
@@ -3140,6 +3193,7 @@ async fn execute_workflow_task(
     workspace: &PathBuf,
     workflow_name: &str,
     workflow_args: Value,
+    subagent_metrics: Arc<TurnSubagentMetrics>,
 ) -> (ToolOutcome, Vec<TaskBenchRecord>) {
     let spec = match workflows.resolve(workflow_name) {
         Ok(s) => s.clone(),
@@ -3277,6 +3331,7 @@ async fn execute_workflow_task(
                 let ws = workspace.clone();
                 let wf_name = spec.name.clone();
                 let bench_sink = bench_records.clone();
+                let worker_metrics = Arc::clone(&subagent_metrics);
 
                 agent_handles.push(tokio::spawn(async move {
                     let tt_spec = match task_types_c.resolve(request.task_type.as_deref()) {
@@ -3346,6 +3401,7 @@ async fn execute_workflow_task(
                         worker_task,
                         model_override,
                         thinking_override,
+                        worker_metrics,
                     )
                     .await;
                     bench_sink.lock().await.push(out.bench_rec);
@@ -3467,6 +3523,7 @@ async fn execute_task_tool(
         run_id,
         workspace,
         raw_args,
+        Arc::new(TurnSubagentMetrics::default()),
     )
     .await
 }
@@ -3486,6 +3543,7 @@ async fn execute_task_tool_with_caps(
     run_id: &str,
     workspace: &PathBuf,
     raw_args: &str,
+    subagent_metrics: Arc<TurnSubagentMetrics>,
 ) -> (ToolOutcome, Vec<TaskBenchRecord>) {
     let args: Value = match serde_json::from_str(raw_args) {
         Ok(v) => v,
@@ -3548,6 +3606,7 @@ async fn execute_task_tool_with_caps(
             workspace,
             wf_name,
             wf_args,
+            subagent_metrics,
         )
         .await;
     }
@@ -3635,6 +3694,7 @@ async fn execute_task_tool_with_caps(
             workspace,
             wf_name,
             wf_args,
+            subagent_metrics,
         )
         .await;
     }
@@ -3754,6 +3814,7 @@ async fn execute_task_tool_with_caps(
         let view_c = view.clone();
         let parent_session_id = run_id.to_string();
         let ws = workspace.clone();
+        let worker_metrics = Arc::clone(&subagent_metrics);
         handles.push(tokio::spawn(async move {
             run_single_subagent_worker(
                 parent_cfg,
@@ -3772,6 +3833,7 @@ async fn execute_task_tool_with_caps(
                 task,
                 None,
                 None,
+                worker_metrics,
             )
             .await
         }));
