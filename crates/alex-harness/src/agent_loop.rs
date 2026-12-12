@@ -1819,25 +1819,9 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
 
         // Track orchestration metrics matching Realism Mark v2.0 accounting.
+        // Note: `subagents_spawned` and `max_parallel_subagents` are incremented after tool
+        // execution from actual dispatched workers so rejected `task` calls record zero spawns.
         orch.tool_calls_total += tool_calls.len() as u64;
-        let mut subagents_in_turn = 0u64;
-        for tc in &tool_calls {
-            if is_task_tool(&tc.name) {
-                let n = serde_json::from_str::<Value>(&tc.arguments)
-                    .ok()
-                    .and_then(|v| v.get("tasks").and_then(Value::as_array).map(|a| a.len() as u64))
-                    .unwrap_or(1)
-                    .max(1);
-                subagents_in_turn += n;
-            }
-        }
-        if subagents_in_turn > 0 {
-            orch.subagents_spawned += subagents_in_turn;
-            orch.max_parallel_subagents = orch.max_parallel_subagents.max(subagents_in_turn);
-        }
-        if subagents_in_turn >= 2 || tool_calls.len() >= 2 {
-            orch.parallel_tool_batches += 1;
-        }
 
         // Execute tool calls: parallel for read-only/task batches, sequential if mutating calls coexist.
         // If this turn hit `finish_reason=length`, refuse every mutating call with an ERROR tool result!
@@ -2085,7 +2069,10 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
+        let mut spawned_in_turn = 0u64;
+        let turn_tool_count = outcomes.len();
         for (tc, out, tool_wall_ms, bench_rows) in outcomes {
+            spawned_in_turn += bench_rows.len() as u64;
             for rec in bench_rows {
                 log.record_task_bench(turn, &rec);
                 task_bench.push(rec);
@@ -2254,6 +2241,13 @@ pub(crate) fn run_loop_on_messages<'a>(
             if dataguard.is_some() {
                 TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             }
+        }
+        if spawned_in_turn > 0 {
+            orch.subagents_spawned += spawned_in_turn;
+            orch.max_parallel_subagents = orch.max_parallel_subagents.max(spawned_in_turn);
+        }
+        if spawned_in_turn >= 2 || turn_tool_count >= 2 {
+            orch.parallel_tool_batches += 1;
         }
 
         // Attach all lossless PNG frames inline behind REATTACH_BOUNDARY with turn & freshness metadata,
@@ -2654,33 +2648,14 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
 
 fn looks_like_truncated_json(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() {
+    if t.is_empty() || !(t.starts_with('{') || t.starts_with('[')) {
         return false;
     }
-    if t.starts_with('{') {
-        return matches!(serde_json::from_str::<Value>(t), Err(err) if err.is_eof());
-    }
-    if t.starts_with('[') {
-        // Avoid false positives on bracket-prefixed prose such as `[P1] Fix ...`, `[Summary] ...`,
-        // `[1] Done`, or Markdown links `[docs](...)`. Only treat `[` as a truncated JSON array
-        // when it is literally `[` or starts a JSON element (`{`, `[`, `"`, `-`, digit, `true`,
-        // `false`, `null`) AND `serde_json` hits unexpected EOF.
-        let rest = t[1..].trim_start();
-        let json_elem_prefix = rest.is_empty()
-            || rest.starts_with('{')
-            || rest.starts_with('[')
-            || rest.starts_with('"')
-            || rest.starts_with('-')
-            || rest.starts_with("true")
-            || rest.starts_with("false")
-            || rest.starts_with("null")
-            || rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
-        if !json_elem_prefix {
-            return false;
-        }
-        return matches!(serde_json::from_str::<Value>(t), Err(err) if err.is_eof());
-    }
-    false
+    // Use `serde_json`'s EOF classification directly: catches bare `{`, `[`, partial objects,
+    // and arrays cut mid-literal (`[tru`, `[fals`, `[nu`, `[true,`), while ordinary bracket-
+    // prefixed prose (`[P1] Fix ...`, `[Summary] ...`, `[1] Verified`, `[docs](...)`) fails with
+    // syntax/trailing errors (`is_eof() == false`) and is never misclassified.
+    matches!(serde_json::from_str::<Value>(t), Err(err) if err.is_eof())
 }
 
 fn is_task_tool(name: &str) -> bool {

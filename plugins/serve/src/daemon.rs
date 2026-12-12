@@ -2614,13 +2614,20 @@ impl Daemon {
             }
         }
 
-        let kv_hit_rate = {
+        let (kv_hit_rate, kv_hit_rate_measured) = {
             let s = self.session.lock().await;
-            let inp = s.telemetry.usage.measured_prompt_tokens();
-            if inp == 0 {
-                1.0
+            let measured = s.telemetry.usage.measured_prompt_tokens();
+            if measured > 0 {
+                (
+                    ((s.telemetry.usage.cached_tokens as f64) / (measured as f64)).clamp(0.0, 1.0),
+                    Some(true),
+                )
+            } else if s.telemetry.usage.prompt_tokens > 0 {
+                // Positive prompt usage with zero reported cache counts: do not publish a fake 100%.
+                (0.0, Some(false))
             } else {
-                ((s.telemetry.usage.cached_tokens as f64) / (inp as f64)).clamp(0.0, 1.0)
+                // Fresh/idle daemon before any LLM prompts have been served.
+                (1.0, Some(false))
             }
         };
 
@@ -2633,6 +2640,7 @@ impl Daemon {
             repo_commit,
             binary_sha256: self.binary_sha256.clone(),
             kv_hit_rate,
+            kv_hit_rate_measured,
             system1_p95_ms: 0.0,
             compliance_block_rate: 0.0,
             uptime_s: self.started.elapsed().as_secs(),

@@ -1955,6 +1955,9 @@ fn trace_audit_helpers_and_scratch_write_contract() {
     assert!(looks_like_truncated_json("  {\"path\": \"src/main.rs\""));
     assert!(looks_like_truncated_json("[{\"id\": 1"));
     assert!(looks_like_truncated_json("[true,"));
+    assert!(looks_like_truncated_json("[tru"));
+    assert!(looks_like_truncated_json("[fals"));
+    assert!(looks_like_truncated_json("[nu"));
     assert!(looks_like_truncated_json("[null"));
     assert!(looks_like_truncated_json("["));
     assert!(!looks_like_truncated_json("{\"ok\": true}"));
@@ -2336,6 +2339,8 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         "wrongly-typed tasks + objective must be refused:\n{}",
         reqs[1]
     );
+    assert_eq!(report.orchestration.subagents_spawned, 0);
+    assert_eq!(report.orchestration.max_parallel_subagents, 0);
     assert!(
         report.task_bench.is_empty(),
         "ambiguous task calls must not launch any workers: {:?}",
