@@ -1,0 +1,89 @@
+.bt-voice-stage.owl-stage {
+  overflow-y: auto;
+  justify-content: safe center;
+  font: 400 0.9rem/1.45 var(--interface);
+  color: var(--text-muted);
+}
+.owl-stage .bt-voice-orb {
+  width: 148px;
+  height: 148px;
+}
+.owl-stage p {
+  margin: 3px 0;
+  max-width: 46ch;
+}
+.owl-stage .bt-voice-name {
+  color: var(--text);
+}
+.owl-sprite {
+  display: block;
+  width: 86%;
+  aspect-ratio: 108/107;
+  background: url('/alex-expressions-2x.webp') no-repeat 83.333% 0/700% 100%;
+  position: relative;
+}
+.owl-stage[data-phase='speaking'] .owl-sprite {
+  background: url('/alex-speak-2x.webp') no-repeat var(--owl-frame, 0%) 0/400% 100%;
+}
+.owl-stage[data-phase='paused'] .owl-sprite {
+  background-position-x: 100%;
+}
+.owl-stage[data-phase='thinking'] .owl-sprite {
+  background-position-x: 50%;
+}
+.owl-vote,
+.owl-controls {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.turn .owl-vote {
+  justify-content: flex-start;
+}
+.owl-vote button,
+.owl-vote input {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  padding: 5px 10px;
+  border-radius: 20px;
+  color: var(--text-muted);
+  cursor: pointer;
+  font: 500 0.78rem/1.4 var(--interface);
+}
+.owl-vote input {
+  cursor: text;
+  width: min(100%, 290px);
+}
+.owl-vote button:hover,
+.owl-vote button[aria-pressed='true'],
+.owl-stage .bt-voice-pill[aria-pressed='true'] {
+  color: var(--gold-ink);
+  border-color: var(--gold-line);
+  background: rgb(var(--gold-rgb) / 0.1);
+}
+.owl-heard,
+.owl-reply {
+  max-height: 18vh;
+  overflow: auto;
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.owl-reply {
+  font: 400 1.15rem/1.45 var(--display);
+  color: var(--text);
+}
+.owl-diagnostics {
+  padding: 10px;
+  background: var(--surface);
+  text-align: left;
+  font: 400 0.76rem/1.55 var(--mono);
+  border-radius: 10px;
+}
+.owl-diagnostics p {
+  margin: 5px 0;
+}
+.owl-stage .bt-voice-pill {
+  flex: none;
+}

@@ -679,7 +679,7 @@ async function discoverHostCapabilities(): Promise<Record<string, unknown>> {
     github,
     ssh: sshGrant,
     arca: { installed: arcaAvailable },
-    voice: { engine: 'Fish Audio Drama 3', lanes: ['en', 'ptbr'] },
+    voice: { engine: 'Alex Live', lanes: [] },
     connectedRepos: saved.connectedRepos,
     connectedSources: saved.connectedSources,
     enabledPlugins: saved.enabledPlugins,

@@ -1,0 +1,250 @@
+import { expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { unzipSync, strFromU8 } from 'fflate';
+import { VoiceFeedback } from '../src/components/VoiceFeedback';
+import { AudioSequence, LiveVoice, reading, type ReviewWindow } from '../src/lib/liveVoice';
+import { feedbackFence, speakerGuard } from '../src/lib/voiceEcho';
+import { buildArchive, replySpan } from '../src/lib/voiceExport';
+import { takeSentences } from '../src/lib/speech';
+
+test('capture joins render quanta without sending any microphone audio to the output', () => {
+  const hops: any[] = [];
+  let processor: any;
+  const context = {
+    AudioWorkletProcessor: class {
+      port = { postMessage: (x: any) => hops.push(x) };
+    },
+    registerProcessor: (_: string, ctor: any) => (processor = new ctor()),
+    currentFrame: 0,
+  };
+  runInNewContext(readFileSync(new URL('../public/voice-capture.js', import.meta.url), 'utf8'), context);
+  for (let i = 0; i < 7; i++) {
+    context.currentFrame = i * 128;
+    const output = new Float32Array(128);
+    processor.process([[new Float32Array(128).fill(0.75)], [new Float32Array(128).fill(-0.25)]], [[output]]);
+    expect(output.some(Boolean)).toBe(false);
+  }
+  expect(hops.map((h) => h.end)).toEqual([400, 800]);
+  expect(hops[1].mic[0]).toBe(24576);
+  expect(hops[1].ref[0]).toBe(-8192);
+});
+
+test('sequencing rejects gaps, duplicates, missing and excess playback', () => {
+  const seq = new AudioSequence();
+  expect(() => seq.finish(0)).toThrow();
+  expect(() => seq.accept(1, 10)).toThrow();
+  expect(() => seq.accept(0, 0)).toThrow();
+  seq.accept(0, 2400);
+  expect(() => seq.accept(0, 2400)).toThrow();
+  seq.accept(1, 200);
+  expect(() => seq.finish(2400)).toThrow();
+  seq.finish(2600);
+});
+
+test('a complete sentence is submitted once and code is never read aloud', () => {
+  const text = 'Preço de 3.5. Tudo bem? Aqui';
+  const first = takeSentences(text, 0);
+  expect(first.sentences).toEqual(['Preço de 3.5. ', 'Tudo bem? ']);
+  expect(takeSentences(text + ' vai. ', first.consumed).sentences).toEqual(['Aqui vai. ']);
+  expect(reading('Olá.')).toBe(true);
+  expect(reading('{"id":2}')).toBe(false);
+  expect(reading('https://example.com')).toBe(false);
+});
+
+test('feedback guard rejects playback, permits a correction, and releases after the tail', () => {
+  const f = feedbackFence();
+  f.schedule({ text: 'Tudo certo para continuar?', start: 1, end: 4 });
+  const check = (t: number, text: string) => f.assess(f.onset(t), t + 0.4, text, true);
+  expect(check(2, 'Tudo certo para continuar')).toBe('playback');
+  expect(check(2.2, 'Uhum, não, pera.')).toBe('caller');
+  expect(check(2.7, 'outra transcrição')).toBe('chain');
+  expect(check(5.5, 'Tudo certo para continuar')).toBe('caller');
+  expect(check(2.3, 'Para!')).toBe('caller');
+});
+
+test('echo subtraction preserves the source tap and the untouched mic', () => {
+  const guard = speakerGuard();
+  const mic = Int16Array.from({ length: 400 }, (_, i) => Math.sin(i * i) * 11000);
+  const ref = mic.slice(),
+    routed = mic.slice();
+  expect(guard(routed, ref)?.removed).toBe(true);
+  expect(ref).toEqual(mic);
+  expect(routed.some(Boolean)).toBe(false);
+});
+
+test('local review never opens a socket, bounds the window, wipes on mute and rejects gaps', () => {
+  const failures: string[] = [];
+  const call = new LiveVoice(
+    {
+      ready: (local) => expect(local).toBe(true),
+      failure: (m) => failures.push(m),
+      started() {},
+      playback() {},
+      words() {
+        throw Error('network');
+      },
+      event() {},
+    },
+    true,
+  );
+  const audio = call as any;
+  expect(audio.ws).toBeUndefined();
+  audio.review = true;
+  const mic = new Int16Array(400),
+    ref = mic.slice();
+  for (let i = 1; i <= 1801; i++) {
+    if (i === 1800) call.echo = false;
+    audio.hop({ mic, ref, end: i * 400 });
+  }
+  expect(call.window()?.start).toBe(400);
+  expect(call.window()?.filters).toEqual([
+    { sample: 400, echo: true },
+    { sample: 719600, echo: false },
+  ]);
+  call.mute(true);
+  expect(call.window()).toBeNull();
+  call.mute(false);
+  audio.hop({ mic, ref, end: 400 });
+  audio.hop({ mic, ref, end: 1200 });
+  expect(failures).toHaveLength(1);
+  expect(call.window()).toBeNull();
+});
+
+test('review contains aligned independently verifiable WAVs and scoped ratings with no reuse', async () => {
+  const audio: ReviewWindow = {
+    mode: 'live',
+    session: 's',
+    take: 't',
+    start: 400,
+    end: 404,
+    filters: [{ sample: 400, echo: true }],
+    device: {},
+    cues: [{ turn_id: 'a', cue_id: 1, epoch: 2, from_s: 401, to_s: 403, status: 'partial' }],
+    mic: new Int16Array([0, 3, 2, 1]),
+    routed: new Int16Array([0, -7, 2, 1]),
+    played: new Int16Array([0, 1, -1, 0]),
+  };
+  expect(replySpan(audio, 'b')).toBeNull();
+  expect(replySpan(audio, 'a')).toEqual({ from_s: 401, to_s: 403, partial: true });
+  const files = unzipSync(
+    await buildArchive(audio, {
+      a: { label: 'Cortou', correction: '' },
+      b: { label: 'Erro', correction: 'outside' },
+    }),
+  );
+  const manifest = JSON.parse(strFromU8(files['manifest.jsonl']));
+  expect(manifest.ratings).toHaveLength(1);
+  expect(manifest.ratings[0].epoch).toBe(2);
+  expect(Object.keys(manifest.rights).filter((k) => manifest.rights[k])).toEqual(['local_review']);
+  expect(manifest.tracks).toHaveLength(3);
+  for (const track of manifest.tracks) {
+    const bytes = files[track.file];
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(track.sha256);
+    expect(strFromU8(bytes.slice(0, 4))).toBe('RIFF');
+    const header = new DataView(bytes.buffer, bytes.byteOffset);
+    expect(header.getUint32(24, true)).toBe(24000);
+    expect(header.getUint32(40, true)).toBe(8);
+  }
+  expect(new Int16Array(files['routed.wav'].slice(44).buffer)).toEqual(audio.routed);
+  await expect(buildArchive({ ...audio, routed: new Int16Array() }, {})).rejects.toThrow('Unaligned');
+});
+
+test('feedback is inline and reserves the one-line correction for faults', () => {
+  const render = (label: string) =>
+    renderToStaticMarkup(<VoiceFeedback vote={{ label, correction: '' }} change={() => {}} />);
+  expect(render('Natural')).not.toContain('<input');
+  expect(render('Natural')).toContain('aria-pressed="true"');
+  expect(render('Pronúncia')).toContain('Correção opcional');
+  expect(render('Erro')).not.toContain('<details');
+});
+
+test('an overlapping acknowledgment never eats the following interruption or commits stale ASR', () => {
+  const words: string[] = [];
+  const voice = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback() {},
+      event() {},
+      words: (text) => words.push(text),
+    },
+    true,
+  );
+  const driver = voice as any;
+  driver.fence.schedule({ text: 'Tudo certo para continuar?', start: 1, end: 4 });
+  const incoming = (text: string) =>
+    driver.receive({
+      type: 'input_transcript.added',
+      epoch: 0,
+      s_start: 24000,
+      s_end: 60000,
+      overlap: true,
+      text,
+    });
+  incoming('Tudo certo para continuar');
+  incoming('Uhum.');
+  incoming('Uhum, não, pera.');
+  voice.cancel(true);
+  incoming('Chegou tarde.');
+  expect(words).toEqual(['Uhum, não, pera.']);
+  voice.close();
+});
+
+test('completed synthesis cannot establish playback; stopping drops the queued suffix and late audio', () => {
+  const voice = new LiveVoice(
+    { ready() {}, failure() {}, started() {}, playback() {}, event() {}, words() {} },
+    true,
+  );
+  const driver = voice as any;
+  voice.beginReply('reply');
+  let scheduled = 0,
+    stopped = 0;
+  driver.ctx = {
+    currentTime: 0,
+    state: 'running',
+    close() {},
+    createBuffer: () => ({ duration: 0.1, getChannelData: () => new Float32Array(2400) }),
+    createBufferSource: () => ({
+      connect() {},
+      disconnect() {},
+      start() {
+        scheduled++;
+      },
+      stop() {
+        stopped++;
+      },
+    }),
+  };
+  const chunk = (id: number, text: string) => {
+    driver.active = { text, id, seq: new AudioSequence(), done: false };
+    driver.receive({
+      type: 'output_audio.delta',
+      epoch: 0,
+      turn_id: id,
+      sample_rate: 24000,
+      audio: btoa('aa'),
+      seq: 0,
+    });
+    driver.receive({ type: 'turn.done', epoch: 0, turn_id: id, samples: 1 });
+  };
+  chunk(1, 'Primeira. ');
+  expect(voice.completedPrefix).toBe('');
+  [...driver.sources][0].onended();
+  chunk(2, 'Segunda.');
+  driver.pending.push('Terceira.');
+  voice.cancel();
+  driver.receive({
+    type: 'output_audio.delta',
+    epoch: 0,
+    turn_id: 2,
+    sample_rate: 24000,
+    audio: btoa('aa'),
+    seq: 1,
+  });
+  expect([voice.completedPrefix, stopped, scheduled, driver.pending.length]).toEqual(['Primeira.', 1, 2, 0]);
+  voice.close();
+});

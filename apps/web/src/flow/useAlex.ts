@@ -80,6 +80,8 @@ export interface AlexTurn {
   /** Shimmering line shown until Alex has something to say. */
   wait: string | null;
   prose: string;
+  /** Only complete spoken sentences are safe as context after a voice interruption. */
+  spokenPrefix?: string;
   typing: boolean;
   /** json-render spec for this turn, built by patches. */
   spec: Spec | null;
@@ -760,7 +762,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
 
   const history = (): ChatMessage[] =>
     live.current.turns
-      .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.prose }))
+      .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.spokenPrefix ?? t.prose }))
       .filter((m) => m.content)
       .slice(-HISTORY_LIMIT);
 
@@ -1373,6 +1375,15 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
     }));
   };
 
+  const stopVoice = (id: string | undefined, spokenPrefix: string) => {
+    stop();
+    if (!id) return;
+    // An interrupting transcript can start the next request before React commits.
+    live.current.turns = live.current.turns.map(t =>
+      t.role === 'alex' && t.id === id ? { ...t, spokenPrefix } : t);
+    patch(id, { spokenPrefix });
+  };
+
   const startOver = () => {
     runner.cancel();
     counters.current.reset++;
@@ -1453,5 +1464,5 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);
 
-  return { turns, presence, purpose, wire, shimmer, model, setModel, room, setRoom, actions, choosePurpose, openConnect: openStepTwo, send, stop, startOver };
+  return { turns, presence, purpose, wire, shimmer, model, setModel, room, setRoom, actions, choosePurpose, openConnect: openStepTwo, send, stop, stopVoice, startOver };
 }
