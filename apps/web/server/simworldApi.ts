@@ -1,3 +1,4 @@
+import { arenaRoute } from './socialScorecard.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -1680,6 +1681,12 @@ export class SimWorldApi {
     if (!url.startsWith('/api/')) return false;
 
     const fullUrl = new URL(req.url || url, 'http://localhost');
+
+    if (req.method === 'GET' && (url === '/api/tournaments' || /^\/api\/runs\/[^/]+\/social-scorecard$/.test(url))) {
+      const data = await arenaRoute(req, url, process.env.ALEX_SIMWORLD_ARENA_DIR);
+      sendJson(res, data ? 200 : 404, data ?? { error: 'Campanha indisponível.' });
+      return true;
+    }
 
     // GET /api/graph?agent=&fixture=&graph_id=
     if (req.method === 'GET' && url === '/api/graph') {

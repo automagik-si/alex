@@ -44,3 +44,11 @@ The runner stages the reply before stepping the world. It restores simulated sta
 A failed run exits nonzero without emitting a ranked table. The report stays incomplete. In a complete run, objective score is the fraction of episodes passing every objective and any configured outcome threshold. One failed compliance check disqualifies the thesis across the entire cohort. Vetoes fill replacement slots first. Equal scores share rank. A tie across either cutoff requires review. Baseline differences use the identical pair set.
 
 The table is diagnostic. Unsigned server turns supply no verified cache evidence. Blind votes, transfer accuracy and sealed results remain unavailable. The report cannot authorize promotion or replace a thesis automatically.
+
+## Local Studio
+
+Set `ALEX_SIMWORLD_ARENA_DIR` to a dedicated directory outside the web root with one private subdirectory per campaign. Use only trusted operator reports on this machine. Use a short ASCII run name such as `trial-01` for the directory and pass it to the executor as `--state-dir /path/to/campaigns/trial-01`. Restart the Studio dev server and open `/sim?view=arena`. Leave the environment variable unset on shared and blind-review deployments. This is a local operator switch and provides no multi-user authentication.
+
+The Arena reads the report through the existing Studio bridge. Each invocation records a new progress revision with a byte per completed episode. The UI follows the current revision while a campaign is incomplete. It never computes a rank from progress. Restored episodes count once within the new revision. The read-only projection excludes traces and instructions. It groups repeated pairs by synthetic citizen and compares with the frozen baseline. The dossier opens only when the connected City reports the same verified population hash. Downloading a variant creates a draft only. Validate new references in a fresh campaign.
+
+The matrix shows up to 1,000 citizens per page, with 40 columns on desktop and 20 on narrow screens. Select a thesis to switch the same cohort. Use the arrow keys to move between citizens, Home or End to select a page boundary.
