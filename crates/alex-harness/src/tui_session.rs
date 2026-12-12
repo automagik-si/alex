@@ -33,6 +33,7 @@ use crate::prompt::{PromptProfile, resolve_system_prompt};
 use crate::compaction::compact_messages_tiered_async;
 use crate::gate::GateConfig;
 use crate::live_view::LiveView;
+use crate::roles::RolePolicy;
 use crate::session_log::SessionLog;
 use crate::skills::SkillRegistry;
 use crate::task_types::TaskTypeRegistry;
@@ -55,6 +56,7 @@ pub struct TuiSessionOptions {
     pub max_turns: u64,
     pub max_parallel: usize,
     pub fast: bool,
+    pub role_policy: RolePolicy,
 }
 
 /// Launch the interactive Codex-grade inline Ratatui TUI wired onto the Alex harness.
@@ -364,6 +366,7 @@ pub async fn run_tui_backend(
                     session_id: run_id.clone(),
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
+                    role_policy: Arc::new(opts.role_policy.clone()),
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);
                 let log_c = session_log.clone();
@@ -776,6 +779,7 @@ mod tests {
             max_turns: 8,
             max_parallel: 2,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-test").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -928,6 +932,7 @@ mod tests {
             max_turns: 4,
             max_parallel: 1,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-stream").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1063,6 +1068,7 @@ mod tests {
             max_turns: 8,
             max_parallel: 2,
             fast: false,
+            role_policy: RolePolicy::default(),
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-tool").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
