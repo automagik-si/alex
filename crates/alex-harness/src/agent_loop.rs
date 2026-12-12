@@ -15,7 +15,7 @@ use alex_agentd::alex_llm::{
     estimate_messages_tokens, resolve_worker_model, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
-use alex_agentd::otel_export::{OtelExporter, TurnOtelSpan};
+use alex_agentd::otel_export::{OtelAgentRole, OtelExporter, TurnOtelSpan};
 use alex_protocol::utc_ms;
 use alex_protocol::workflow::{CoreToPlugin, PluginToCore};
 use anyhow::Result;
@@ -341,6 +341,7 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             worker_logical_id: None,
             workspace: cfg.workspace.clone(),
             turn_progress: None,
+            steering_queue: None,
         },
     )
     .await?;
@@ -873,6 +874,9 @@ pub(crate) struct LoopOpts {
     pub workspace: PathBuf,
     /// Optional live turn-progress recorder for interactive cancellation recovery (TUI).
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
+    /// Optional interactive user steering queue populated during automatic mid-turn compaction
+    /// (`codex-rs` #66531) and drained right before the next LLM call.
+    pub steering_queue: Option<Arc<std::sync::Mutex<VecDeque<String>>>>,
 }
 
 #[allow(dead_code)]
@@ -1201,7 +1205,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             if decision.should_compact {
                 let before_msgs = messages.len();
                 let comp_started = Instant::now();
-                opts.view.on_compaction_started(decision.reason_label());
+                opts.view.on_compaction_started(&opts.agent_label, decision.reason_label());
                 let mut stage_opt: Option<&'static str> = None;
 
                 if let Some(handle) = pending_prewarm.take() {
@@ -1268,7 +1272,26 @@ pub(crate) fn run_loop_on_messages<'a>(
                         comp_wall_ms,
                     );
                     TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
+                } else {
+                    opts.view.on_compaction_finished(&opts.agent_label);
                 }
+            }
+        }
+
+        // Drain any user steering messages submitted during automatic compaction BEFORE the
+        // next model call (`codex-rs` #66531) so steering applies immediately without waiting
+        // for `RunComplete`.
+        if let Some(sq) = opts.steering_queue.as_ref() {
+            let drained: Vec<String> = {
+                let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
+                g.drain(..).collect()
+            };
+            if !drained.is_empty() {
+                for steer in drained {
+                    messages.push(ChatMessage::user_text(steer));
+                }
+                *known_input_tokens = estimate_messages_tokens(messages, &tools);
+                TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
             }
         }
 
@@ -1370,7 +1393,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
                         let comp_started = Instant::now();
-                        opts.view.on_compaction_started("HTTP 400 context-overflow recovery");
+                        opts.view.on_compaction_started(&opts.agent_label, "HTTP 400 context-overflow recovery");
                         let stage = compact_messages_tiered_async(
                             client,
                             messages,
@@ -1399,6 +1422,15 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "HTTP 400 context-overflow recovery",
                         );
                         log.record_compaction(turn, "http_400_overflow", stage, before_tokens, after_tokens, before_msgs, messages.len(), comp_wall_ms);
+                        if let Some(sq) = opts.steering_queue.as_ref() {
+                            let drained: Vec<String> = {
+                                let mut g = sq.lock().unwrap_or_else(|e| e.into_inner());
+                                g.drain(..).collect()
+                            };
+                            for steer in drained {
+                                messages.push(ChatMessage::user_text(steer));
+                            }
+                        }
                         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         continue;
                     }
@@ -1627,7 +1659,8 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str().to_string());
             otel.record_turn(TurnOtelSpan {
                 session_id: opts.session_id.clone(),
-                agent: opts.agent_label.clone(),
+                submission_id: opts.tui_run_id.clone(),
+                role: OtelAgentRole::from_role_str(opts.alex_role),
                 turn,
                 model: otel_model,
                 effort: otel_effort,
@@ -1642,8 +1675,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 worker_count: orch.subagents_spawned,
                 router_escalated: result.timing.gateway_headers.x_alex_router_escalated.unwrap_or(false),
                 router_spin_cut: result.timing.gateway_headers.x_alex_router_spin_cut.unwrap_or(false),
-                verifier_status: (!verifier.status.is_empty() && verifier.status != "disabled")
-                    .then(|| verifier.status.clone()),
+                verifier_status: None,
             });
         }
 
@@ -1814,8 +1846,36 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }));
                 } else {
                     let prefill_before = verifier.prefill_tokens;
+                    let verifier_started = Instant::now();
                     let decision = run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await;
                     let round_prefill = verifier.prefill_tokens.saturating_sub(prefill_before);
+                    if otel.is_enabled() {
+                        let v_status = match &decision {
+                            VerifierDecision::Approve { .. } => "approve",
+                            VerifierDecision::Unverified { .. } => "unverified",
+                            VerifierDecision::Reject { .. } => "reject",
+                        };
+                        otel.record_turn(TurnOtelSpan {
+                            session_id: opts.session_id.clone(),
+                            submission_id: opts.tui_run_id.clone(),
+                            role: OtelAgentRole::Verifier,
+                            turn,
+                            model: client.config.model.clone(),
+                            effort: "low".to_string(),
+                            elapsed_ms: verifier_started.elapsed().as_millis() as u64,
+                            ttft_ms: None,
+                            decode_tok_s: 0.0,
+                            prompt_tokens: round_prefill,
+                            completion_tokens: 0,
+                            reasoning_tokens: 0,
+                            cached_tokens: 0,
+                            cached_tokens_reported: false,
+                            worker_count: 0,
+                            router_escalated: false,
+                            router_spin_cut: false,
+                            verifier_status: Some(v_status.to_string()),
+                        });
+                    }
                     match decision {
                         VerifierDecision::Approve { reason } => {
                             verifier.record_round(turn, "approve", round_prefill, &reason);
@@ -3126,6 +3186,7 @@ async fn run_single_subagent_worker(
         worker_logical_id: Some(id.clone()),
         workspace: ws.clone(),
         turn_progress: None,
+        steering_queue: None,
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;

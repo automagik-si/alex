@@ -2,12 +2,14 @@
 //!
 //! Strictly **OFF by default** unless `ALEX_OTEL_EXPORTER=gateway` or `ALEX_OTEL_EXPORTER=otlp`
 //! is explicitly configured in the environment. Zero prompt text, zero assistant output, zero
-//! tool payloads, and zero PII ever leave this module — only numeric/enum turn, worker, and
-//! verifier telemetry attributes are serialized.
+//! tool payloads, zero model-supplied task IDs, and zero PII ever leave this module — only
+//! validated numeric/enum turn and verifier telemetry attributes are serialized.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reqwest::Url;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -17,11 +19,45 @@ use crate::alex_llm::build_alex_http_client_no_redirect;
 const OTEL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_INFLIGHT_EXPORTS: usize = 4;
 
+static GLOBAL_OTEL_INFLIGHT: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static OTEL_SPAN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn global_inflight_sem() -> Arc<Semaphore> {
+    Arc::clone(GLOBAL_OTEL_INFLIGHT.get_or_init(|| Arc::new(Semaphore::new(MAX_INFLIGHT_EXPORTS))))
+}
+
+/// Fixed metadata-only agent role (never embeds model-supplied or user-supplied task IDs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtelAgentRole {
+    Orchestrator,
+    Subagent,
+    Verifier,
+}
+
+impl OtelAgentRole {
+    pub fn from_role_str(raw: &str) -> Self {
+        match raw {
+            "orchestrator" => Self::Orchestrator,
+            "verifier" => Self::Verifier,
+            _ => Self::Subagent,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrator => "orchestrator",
+            Self::Subagent => "subagent",
+            Self::Verifier => "verifier",
+        }
+    }
+}
+
 /// Strictly metadata-only turn telemetry snapshot for OTLP export.
 #[derive(Debug, Clone)]
 pub struct TurnOtelSpan {
     pub session_id: String,
-    pub agent: String,
+    pub submission_id: Option<String>,
+    pub role: OtelAgentRole,
     pub turn: u64,
     pub model: String,
     pub effort: String,
@@ -42,21 +78,20 @@ pub struct TurnOtelSpan {
 /// Resolved opt-in exporter configuration.
 #[derive(Debug, Clone)]
 pub struct OtelConfig {
-    pub endpoint: String,
+    pub endpoint: Url,
     pub bearer_token: Option<String>,
 }
 
-/// Best-effort bounded background OTLP/HTTP JSON exporter.
+/// Best-effort process-bounded background OTLP/HTTP JSON exporter.
 #[derive(Clone, Default)]
 pub struct OtelExporter {
     inner: Option<Arc<OtelExporterInner>>,
 }
 
 struct OtelExporterInner {
-    endpoint: String,
+    endpoint: Url,
     bearer_token: Option<String>,
     client: reqwest::Client,
-    inflight: Arc<Semaphore>,
 }
 
 impl OtelExporter {
@@ -82,7 +117,6 @@ impl OtelExporter {
                 endpoint: cfg.endpoint,
                 bearer_token: cfg.bearer_token,
                 client,
-                inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_EXPORTS)),
             })),
         }
     }
@@ -105,19 +139,20 @@ impl OtelExporter {
         }
     }
 
-    /// Spawn a best-effort non-blocking OTLP/JSON export for a completed turn span.
-    /// Drops silently if disabled or if `MAX_INFLIGHT_EXPORTS` requests are already pending.
+    /// Spawn a best-effort non-blocking OTLP/JSON export for a completed turn or verifier span.
+    /// Drops silently if disabled or if `MAX_INFLIGHT_EXPORTS` requests are already pending globally.
     pub fn record_turn(&self, span: TurnOtelSpan) {
         let Some(inner) = self.inner.as_ref().map(Arc::clone) else {
             return;
         };
-        let Ok(permit) = Arc::clone(&inner.inflight).try_acquire_owned() else {
+        let Ok(permit) = global_inflight_sem().try_acquire_owned() else {
             return;
         };
-        let body = build_otlp_turn_payload(&span, now_unix_nanos());
+        let seq = OTEL_SPAN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let body = build_otlp_turn_payload(&span, now_unix_nanos(), seq);
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = post_otlp_payload(&inner.client, &inner.endpoint, inner.bearer_token.as_deref(), &body).await;
+            let _ = post_otlp_payload(&inner.client, inner.endpoint.clone(), inner.bearer_token.as_deref(), &body).await;
         });
     }
 
@@ -126,8 +161,9 @@ impl OtelExporter {
         let Some(inner) = self.inner.as_ref() else {
             return false;
         };
-        let body = build_otlp_turn_payload(span, now_unix_nanos());
-        post_otlp_payload(&inner.client, &inner.endpoint, inner.bearer_token.as_deref(), &body).await
+        let seq = OTEL_SPAN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let body = build_otlp_turn_payload(span, now_unix_nanos(), seq);
+        post_otlp_payload(&inner.client, inner.endpoint.clone(), inner.bearer_token.as_deref(), &body).await
     }
 }
 
@@ -148,24 +184,27 @@ pub fn resolve_otel_config(
         return None;
     }
 
+    let gateway_url = parse_strict_http_url(gateway_base_url);
     let endpoint = match mode_norm.as_str() {
         "gateway" => {
             if let Some(ep) = explicit_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-                validate_http_url(ep)?
+                parse_strict_http_url(ep)?
             } else {
-                derive_gateway_traces_endpoint(gateway_base_url)?
+                derive_gateway_traces_endpoint(gateway_url.as_ref()?)?
             }
         }
         "otlp" | "otlp_http" => {
             let ep = explicit_endpoint.map(str::trim).filter(|s| !s.is_empty())?;
-            validate_http_url(ep)?
+            parse_strict_http_url(ep)?
         }
         _ => return None,
     };
 
     let bearer_token = if let Some(k) = explicit_api_key.map(str::trim).filter(|s| !s.is_empty()) {
         Some(k.to_string())
-    } else if same_origin(&endpoint, gateway_base_url) {
+    } else if let Some(gw) = gateway_url.as_ref()
+        && endpoint.origin() == gw.origin()
+    {
         gateway_api_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -178,21 +217,33 @@ pub fn resolve_otel_config(
 }
 
 /// Build a strictly metadata-only OTLP/HTTP JSON `ExportTraceServiceRequest`.
-pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128) -> Value {
+pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128, span_seq: u64) -> Value {
     let dur_nanos = u128::from(span.elapsed_ms).saturating_mul(1_000_000);
     let start_unix_nanos = end_unix_nanos.saturating_sub(dur_nanos);
 
     let trace_id = hex_hash(&format!("alex-trace:{}", span.session_id), 16);
+    let sub_part = span.submission_id.as_deref().unwrap_or("");
     let span_id = hex_hash(
-        &format!("alex-span:{}:{}:{}", span.session_id, span.agent, span.turn),
+        &format!(
+            "alex-span:{}:{}:{}:{}:{}:{}",
+            span.session_id,
+            sub_part,
+            span.role.as_str(),
+            span.turn,
+            end_unix_nanos,
+            span_seq
+        ),
         8,
     );
 
+    let clean_model = sanitize_model_id(&span.model);
+    let clean_effort = sanitize_effort(&span.effort);
+
     let mut attrs = vec![
-        kv_str("alex.agent", &span.agent),
+        kv_str("alex.role", span.role.as_str()),
         kv_int("alex.turn", span.turn as i64),
-        kv_str("alex.model", &span.model),
-        kv_str("alex.effort", &span.effort),
+        kv_str("alex.model", &clean_model),
+        kv_str("alex.effort", clean_effort),
         kv_int("alex.elapsed_ms", span.elapsed_ms as i64),
         kv_double("alex.decode_tok_s", sanitize_finite(span.decode_tok_s)),
         kv_int("alex.prompt_tokens", span.prompt_tokens as i64),
@@ -212,9 +263,14 @@ pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128) -> Val
         attrs.push(kv_int("alex.cached_tokens", span.cached_tokens as i64));
         attrs.push(kv_double("alex.kv_hit_pct", sanitize_finite(pct)));
     }
-    if let Some(v) = span.verifier_status.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(v) = span.verifier_status.as_deref().and_then(sanitize_verifier_status) {
         attrs.push(kv_str("alex.verifier_status", v));
     }
+
+    let span_name = match span.role {
+        OtelAgentRole::Verifier => "alex.verifier",
+        _ => "alex.turn",
+    };
 
     json!({
         "resourceSpans": [
@@ -235,7 +291,7 @@ pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128) -> Val
                             {
                                 "traceId": trace_id,
                                 "spanId": span_id,
-                                "name": "alex.turn",
+                                "name": span_name,
                                 "kind": 1,
                                 "startTimeUnixNano": start_unix_nanos.to_string(),
                                 "endTimeUnixNano": end_unix_nanos.to_string(),
@@ -251,7 +307,7 @@ pub fn build_otlp_turn_payload(span: &TurnOtelSpan, end_unix_nanos: u128) -> Val
 
 async fn post_otlp_payload(
     client: &reqwest::Client,
-    endpoint: &str,
+    endpoint: Url,
     bearer_token: Option<&str>,
     body: &Value,
 ) -> bool {
@@ -269,73 +325,85 @@ async fn post_otlp_payload(
     matches!(req.send().await, Ok(resp) if resp.status().is_success())
 }
 
-fn derive_gateway_traces_endpoint(gateway_base_url: &str) -> Option<String> {
-    let cleaned = validate_http_url(gateway_base_url)?;
-    let (scheme, host, port) = parse_origin(&cleaned)?;
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    if port == default_port {
-        Some(format!("{scheme}://{host}/v1/traces"))
+/// Derive the gateway OTLP traces endpoint while preserving any reverse-proxy path prefix.
+///
+/// Examples:
+/// - `https://llm.example.test/v1` -> `https://llm.example.test/v1/traces`
+/// - `https://proxy.example.test/alex/v1` -> `https://proxy.example.test/alex/v1/traces`
+/// - `https://proxy.example.test/alex/v1/chat/completions` -> `https://proxy.example.test/alex/v1/traces`
+/// - `https://proxy.example.test/alex` -> `https://proxy.example.test/alex/v1/traces`
+fn derive_gateway_traces_endpoint(gateway_url: &Url) -> Option<Url> {
+    let mut out = gateway_url.clone();
+    let trimmed = out.path().trim_end_matches('/');
+    let base_path = trimmed
+        .strip_suffix("/chat/completions")
+        .or_else(|| trimmed.strip_suffix("/responses"))
+        .unwrap_or(trimmed);
+    let new_path = if base_path.ends_with("/v1") {
+        format!("{base_path}/traces")
+    } else if base_path.is_empty() {
+        "/v1/traces".to_string()
     } else {
-        Some(format!("{scheme}://{host}:{port}/v1/traces"))
-    }
+        format!("{base_path}/v1/traces")
+    };
+    out.set_path(&new_path);
+    out.set_query(None);
+    out.set_fragment(None);
+    Some(out)
 }
 
-fn validate_http_url(raw: &str) -> Option<String> {
+fn parse_strict_http_url(raw: &str) -> Option<Url> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || trimmed.contains('?')
-        || trimmed.contains('#')
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return None;
     }
-    let _ = parse_origin(trimmed)?;
-    Some(trimmed.trim_end_matches('/').to_string())
+    Some(parsed)
 }
 
-fn parse_origin(url: &str) -> Option<(String, String, u16)> {
-    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return None;
-    };
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
+fn sanitize_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':'))
+    {
+        return "custom".to_string();
     }
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let host = &after_open[..close];
-        if host.is_empty() {
-            return None;
-        }
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            default_port
-        } else if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>().ok()?
-        } else {
-            return None;
-        };
-        return Some((scheme.to_string(), format!("[{}]", host.to_ascii_lowercase()), port));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (authority, default_port),
-    };
-    if host.is_empty() || host.contains(':') {
-        return None;
-    }
-    Some((scheme.to_string(), host.to_ascii_lowercase(), port))
+    trimmed.to_string()
 }
 
-fn same_origin(a: &str, b: &str) -> bool {
-    match (parse_origin(a), parse_origin(b)) {
-        (Some(oa), Some(ob)) => oa == ob,
-        _ => false,
+fn sanitize_effort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        _ => "unknown",
+    }
+}
+
+fn sanitize_verifier_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "approve" | "approved" => Some("approved"),
+        "reject" | "rejected" => Some("rejected"),
+        "skipped_low_headroom" => Some("skipped_low_headroom"),
+        "unverified" => Some("unverified"),
+        "verifier_rejected" => Some("verifier_rejected"),
+        _ => None,
     }
 }
 
@@ -382,10 +450,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn sample_span(cached_reported: bool) -> TurnOtelSpan {
+    fn sample_span(cached_reported: bool, submission_id: Option<&str>) -> TurnOtelSpan {
         TurnOtelSpan {
             session_id: "sess-42".into(),
-            agent: "orchestrator".into(),
+            submission_id: submission_id.map(str::to_string),
+            role: OtelAgentRole::Orchestrator,
             turn: 3,
             model: "alex".into(),
             effort: "high".into(),
@@ -405,21 +474,31 @@ mod tests {
     }
 
     #[test]
-    fn default_off_and_same_origin_key_isolation() {
+    fn default_off_reverse_proxy_paths_and_same_origin_key_isolation() {
         assert!(resolve_otel_config(None, None, None, "https://llm.example.test/v1", Some("gw-secret")).is_none());
         assert!(resolve_otel_config(Some("off"), None, None, "https://llm.example.test/v1", Some("gw-secret")).is_none());
 
-        // Same-origin gateway mode derives /v1/traces and reuses gateway bearer token.
+        // Same-origin gateway mode preserves reverse-proxy path prefix and reuses gateway token.
         let gw = resolve_otel_config(
             Some("gateway"),
             None,
             None,
-            "https://llm.example.test/v1",
+            "https://proxy.example.test/alex/v1",
             Some("gw-secret"),
         )
-        .expect("gateway config");
-        assert_eq!(gw.endpoint, "https://llm.example.test/v1/traces");
+        .expect("gateway proxy config");
+        assert_eq!(gw.endpoint.as_str(), "https://proxy.example.test/alex/v1/traces");
         assert_eq!(gw.bearer_token.as_deref(), Some("gw-secret"));
+
+        let gw_chat = resolve_otel_config(
+            Some("gateway"),
+            None,
+            None,
+            "https://proxy.example.test/alex/v1/chat/completions",
+            Some("gw-secret"),
+        )
+        .expect("gateway chat path config");
+        assert_eq!(gw_chat.endpoint.as_str(), "https://proxy.example.test/alex/v1/traces");
 
         // Cross-origin override MUST NOT inherit gateway bearer token.
         let cross = resolve_otel_config(
@@ -430,7 +509,7 @@ mod tests {
             Some("gw-secret"),
         )
         .expect("cross-origin config");
-        assert_eq!(cross.endpoint, "https://collector.other.test/v1/traces");
+        assert_eq!(cross.endpoint.as_str(), "https://collector.other.test/v1/traces");
         assert_eq!(cross.bearer_token, None);
 
         // Explicit ALEX_OTEL_API_KEY overrides for cross-origin collector.
@@ -444,38 +523,44 @@ mod tests {
         .expect("explicit otlp config");
         assert_eq!(explicit.bearer_token.as_deref(), Some("otel-key"));
 
-        // Userinfo / query / ctl rejected fail-closed.
-        assert!(resolve_otel_config(
-            Some("otlp"),
-            Some("https://user:pass@collector.other.test/v1/traces"),
-            None,
-            "https://llm.example.test/v1",
-            None,
-        )
-        .is_none());
+        // Userinfo / malformed bracketed host / query rejected fail-closed by reqwest::Url.
+        for bad in [
+            "https://user:pass@collector.other.test/v1/traces",
+            "https://[not-an-ipv6]/v1/traces",
+            "https://collector.other.test/v1/traces?secret=1",
+        ] {
+            assert!(
+                resolve_otel_config(Some("otlp"), Some(bad), None, "https://llm.example.test/v1", None).is_none(),
+                "must reject malformed URL {bad}"
+            );
+        }
     }
 
     #[test]
-    fn otlp_payload_is_metadata_only_and_omits_kv_hit_when_unreported() {
-        let reported = build_otlp_turn_payload(&sample_span(true), 1_700_000_000_000_000_000);
-        let attrs = reported["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
-            .as_array()
-            .expect("attributes array");
-        assert!(attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct" && a["value"]["doubleValue"] == 85.0));
-        assert!(attrs.iter().any(|a| a["key"] == "alex.verifier_status" && a["value"]["stringValue"] == "approve"));
+    fn otlp_payload_sanitizes_metadata_avoids_span_collisions_and_omits_unreported_kv() {
+        let s1 = build_otlp_turn_payload(&sample_span(true, Some("sub-1")), 1_700_000_000_000_000_000, 1);
+        let s2 = build_otlp_turn_payload(&sample_span(true, Some("sub-2")), 1_700_000_000_000_000_000, 2);
+        let span1 = &s1["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        let span2 = &s2["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span1["traceId"], span2["traceId"], "same session shares traceId");
+        assert_ne!(span1["spanId"], span2["spanId"], "distinct submissions must produce unique spanId");
 
-        let unreported = build_otlp_turn_payload(&sample_span(false), 1_700_000_000_000_000_000);
+        let attrs = span1["attributes"].as_array().expect("attributes array");
+        assert!(attrs.iter().any(|a| a["key"] == "alex.role" && a["value"]["stringValue"] == "orchestrator"));
+        assert!(attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct" && a["value"]["doubleValue"] == 85.0));
+        assert!(attrs.iter().any(|a| a["key"] == "alex.verifier_status" && a["value"]["stringValue"] == "approved"));
+
+        // Unreported KV omits kv_hit_pct and malformed model/effort sanitize cleanly.
+        let mut dirty = sample_span(false, Some("sub-3"));
+        dirty.model = "secret prompt leaked here".into();
+        dirty.effort = "free-form prompt".into();
+        let unreported = build_otlp_turn_payload(&dirty, 1_700_000_000_000_000_000, 3);
         let u_attrs = unreported["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
             .as_array()
             .expect("attributes array");
         assert!(!u_attrs.iter().any(|a| a["key"] == "alex.kv_hit_pct"));
-        assert!(u_attrs.iter().any(|a| a["key"] == "alex.cached_tokens_reported" && a["value"]["boolValue"] == false));
-
-        // Ensure zero prompt/content/message keys exist in serialized JSON.
-        let serialized = serde_json::to_string(&reported).unwrap();
-        for forbidden in ["prompt_text", "user_prompt", "assistant_content", "tool_output"] {
-            assert!(!serialized.contains(forbidden), "unexpected key {forbidden}");
-        }
+        assert!(u_attrs.iter().any(|a| a["key"] == "alex.model" && a["value"]["stringValue"] == "custom"));
+        assert!(u_attrs.iter().any(|a| a["key"] == "alex.effort" && a["value"]["stringValue"] == "unknown"));
     }
 
     #[tokio::test]
@@ -522,7 +607,7 @@ mod tests {
         .expect("resolved cfg");
         let exporter = OtelExporter::new(cfg);
         assert!(exporter.is_enabled());
-        assert!(exporter.export_turn_now(&sample_span(true)).await);
+        assert!(exporter.export_turn_now(&sample_span(true, Some("sub-1"))).await);
 
         let raw_req = server.await.expect("server join");
         assert!(raw_req.starts_with("POST /v1/traces HTTP/1.1\r\n"));

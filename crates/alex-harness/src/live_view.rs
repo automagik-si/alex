@@ -837,19 +837,31 @@ impl LiveView {
         }
     }
 
-    pub fn on_compaction_started(&self, reason: &str) {
-        self.emit_tui(TuiEvent::CompactionStarted {
-            reason: reason.to_string(),
-        });
+    pub fn on_compaction_started(&self, agent: &str, reason: &str) {
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::CompactionStarted {
+                compaction_id: None,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    pub fn on_compaction_finished(&self, agent: &str) {
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::CompactionFinished { compaction_id: None });
+        }
     }
 
     pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
-        self.emit_tui(TuiEvent::Compaction {
-            stage: stage.to_string(),
-            before_tokens,
-            after_tokens,
-            reason: reason.to_string(),
-        });
+        if agent == "orchestrator" {
+            self.emit_tui(TuiEvent::Compaction {
+                compaction_id: None,
+                stage: stage.to_string(),
+                before_tokens,
+                after_tokens,
+                reason: reason.to_string(),
+            });
+        }
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({

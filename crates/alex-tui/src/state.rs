@@ -64,11 +64,14 @@ impl TuiConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiCommand {
     Submit { text: String, file_mentions: Vec<String> },
+    /// User steering message submitted during automatic mid-turn compaction (`codex-rs` #66531)
+    /// to be injected right after compaction before the next model call.
+    Steer { text: String, file_mentions: Vec<String> },
     Cancel,
     SetModel(String),
     SetFast(bool),
     SetThinking(ThinkingLevel),
-    Compact,
+    Compact { compaction_id: u64 },
     Clear,
     SetTools(bool),
     Diff,
@@ -163,13 +166,19 @@ pub enum TuiEvent {
         spin_loop_cut: bool,
     },
     CompactionStarted {
+        compaction_id: Option<u64>,
         reason: String,
     },
     Compaction {
+        compaction_id: Option<u64>,
         stage: String,
         before_tokens: u64,
         after_tokens: u64,
         reason: String,
+    },
+    /// Signals that compaction ended without reducing tokens (no-op) so `compacting` never wedges.
+    CompactionFinished {
+        compaction_id: Option<u64>,
     },
     DiffOutput {
         summary: String,
@@ -210,7 +219,19 @@ pub struct ActiveTool {
 pub const MAX_WORKER_LANE_RECORDS: usize = 16;
 pub const MAX_WORKER_LANE_LINES: usize = 120;
 pub const MAX_WORKER_LANE_LINE_CHARS: usize = 240;
+pub const MAX_WORKER_LANE_LABEL_CHARS: usize = 64;
 pub const MAX_QUEUED_STEERING: usize = 4;
+
+fn bound_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_WORKER_LANE_LABEL_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(MAX_WORKER_LANE_LABEL_CHARS - 1).collect();
+        s.push('…');
+        s
+    }
+}
 
 /// Bounded per-worker live stream record for `Ctrl+]` / `/lanes` focus inspection.
 #[derive(Debug, Clone)]
@@ -377,6 +398,8 @@ pub struct TuiApp {
     pub worker_lanes: Vec<WorkerLaneRecord>,
     pub focused_lane: Option<String>,
     pub compacting: bool,
+    pub compaction_seq: u64,
+    pub active_compaction_id: Option<u64>,
     pub queued_steering: VecDeque<(String, Vec<String>)>,
     pub telemetry: TelemetryMetrics,
 
@@ -423,6 +446,8 @@ impl TuiApp {
             worker_lanes: Vec::new(),
             focused_lane: None,
             compacting: false,
+            compaction_seq: 0,
+            active_compaction_id: None,
             queued_steering: VecDeque::new(),
             telemetry,
             pending_scrollback: Vec::new(),
@@ -542,22 +567,31 @@ impl TuiApp {
         }
 
         // Global: Ctrl+] cycles focus between Orchestrator and recorded worker lanes without
-        // disturbing the composer draft text or cursor position.
-        if ctrl && key.code == KeyCode::Char(']') {
+        // disturbing the composer draft text or cursor position. Crossterm 0.29 decodes raw
+        // Unix `0x1d` (Ctrl+]) as `Ctrl+5` on legacy terminals and `Ctrl+]` under Kitty protocol.
+        if ctrl && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('5')) {
             self.cycle_focused_lane();
             return;
         }
 
-        // Global: Ctrl+C cancels active turn if busy, closes modal, clears composer, or quits on double-press.
+        // Global: Ctrl+C cancels active turn or compaction, closes modal, clears composer, or quits on double-press.
         if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
             if self.modal.is_some() {
                 self.modal = None;
                 return;
             }
-            if self.busy {
+            if self.busy || self.compacting {
+                let was_only_compacting = !self.busy && self.compacting;
+                self.compacting = false;
+                self.active_compaction_id = None;
+                self.queued_steering.clear();
                 self.outgoing_commands.push(TuiCommand::Cancel);
                 self.active_phase = "Cancelling…".into();
-                self.flash("Cancelling active turn…");
+                self.flash(if was_only_compacting {
+                    "Cancelling compaction…"
+                } else {
+                    "Cancelling active turn…"
+                });
                 return;
             }
             if !self.composer.is_empty() {
@@ -579,7 +613,12 @@ impl TuiApp {
         }
 
         // Ctrl+D on empty idle composer exits cleanly.
-        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) && !self.busy && self.composer.is_empty() {
+        if ctrl
+            && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
+            && !self.busy
+            && !self.compacting
+            && self.composer.is_empty()
+        {
             self.quit = true;
             return;
         }
@@ -590,15 +629,23 @@ impl TuiApp {
             return;
         }
 
-        // Escape: close popup, or cancel active turn if busy.
+        // Escape: close popup, or cancel active turn / manual compaction.
         if key.code == KeyCode::Esc {
             if self.popup.is_some() {
                 self.popup = None;
                 self.popup_selected = 0;
-            } else if self.busy {
+            } else if self.busy || self.compacting {
+                let was_only_compacting = !self.busy && self.compacting;
+                self.compacting = false;
+                self.active_compaction_id = None;
+                self.queued_steering.clear();
                 self.outgoing_commands.push(TuiCommand::Cancel);
                 self.active_phase = "Cancelling…".into();
-                self.flash("Cancelling active turn…");
+                self.flash(if was_only_compacting {
+                    "Cancelling compaction…"
+                } else {
+                    "Cancelling active turn…"
+                });
             }
             return;
         }
@@ -784,8 +831,8 @@ impl TuiApp {
         }
         self.worker_lanes.push(WorkerLaneRecord {
             key: key.to_string(),
-            id: id.to_string(),
-            role: role.to_string(),
+            id: bound_label(id),
+            role: bound_label(role),
             model: None,
             effort: None,
             active: true,
@@ -883,16 +930,32 @@ impl TuiApp {
             return;
         }
 
-        // Mid-compaction steering preservation (`codex-rs` #66531): queue steering messages
-        // submitted while compaction is running so they survive cleanly into the next turn.
+        // Mid-compaction steering preservation (`codex-rs` #66531):
+        // - During automatic mid-turn compaction (`busy == true`), forward steering directly to
+        //   the active run via `TuiCommand::Steer` so `agent_loop` injects it right after
+        //   compaction BEFORE the next model call.
+        // - During manual `/compact` (`busy == false`), queue locally (single owner) and submit
+        //   as soon as the scoped compaction completes.
         if self.compacting {
+            let mentions = extract_file_mentions(trimmed);
+            let preview: String = trimmed.lines().next().unwrap_or("").chars().take(72).collect();
+            if self.busy {
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::styled("  ↳ steering (post-compaction): ", Style::default().fg(Color::Yellow)),
+                    Span::styled(preview, Style::default().fg(muted_gray())),
+                ]));
+                self.outgoing_commands.push(TuiCommand::Steer {
+                    text: trimmed.to_string(),
+                    file_mentions: mentions,
+                });
+                self.flash("Steering queued — will apply right after compaction before the next model call.");
+                return;
+            }
             if self.queued_steering.len() >= MAX_QUEUED_STEERING {
                 self.flash("Steering queue full (4 max) — wait for compaction to finish.");
                 self.composer.set_text(raw);
                 return;
             }
-            let mentions = extract_file_mentions(trimmed);
-            let preview: String = trimmed.lines().next().unwrap_or("").chars().take(72).collect();
             self.queued_steering.push_back((trimmed.to_string(), mentions));
             self.pending_scrollback.push(Line::from(vec![
                 Span::styled("  ↳ queued (compacting): ", Style::default().fg(Color::Yellow)),
@@ -967,18 +1030,23 @@ impl TuiApp {
                 if self.busy || self.compacting {
                     self.flash("Wait for the active turn or compaction to finish before compacting.");
                 } else {
+                    self.compaction_seq = self.compaction_seq.saturating_add(1);
+                    let cid = self.compaction_seq;
                     self.compacting = true;
+                    self.active_compaction_id = Some(cid);
                     self.active_phase = "Compacting…".into();
                     self.turn_started_at = Some(Instant::now());
-                    self.outgoing_commands.push(TuiCommand::Compact);
+                    self.outgoing_commands.push(TuiCommand::Compact { compaction_id: cid });
                 }
             }
             SlashKind::Clear => {
-                if self.busy {
+                if self.busy || self.compacting {
                     self.outgoing_commands.push(TuiCommand::Cancel);
                 }
                 self.busy = false;
                 self.compacting = false;
+                self.compaction_seq = self.compaction_seq.saturating_add(1);
+                self.active_compaction_id = None;
                 self.queued_steering.clear();
                 self.active_run_id = None;
                 self.active_reasoning.clear();
@@ -1019,6 +1087,18 @@ impl TuiApp {
                 let target = arg.trim();
                 if target.is_empty() {
                     let orch_mark = if self.focused_lane.is_none() { "*" } else { " " };
+                    let orch_model = self
+                        .telemetry
+                        .active_router_model
+                        .as_deref()
+                        .unwrap_or(&self.config.model)
+                        .to_string();
+                    let orch_effort = self
+                        .telemetry
+                        .active_router_effort
+                        .as_deref()
+                        .unwrap_or_else(|| self.config.thinking.as_str())
+                        .to_string();
                     self.pending_scrollback.push(Line::from(Span::styled(
                         "  Composite Lanes (Ctrl+] to cycle · /lanes <id|orchestrator>):",
                         Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
@@ -1026,7 +1106,7 @@ impl TuiApp {
                     self.pending_scrollback.push(Line::from(vec![
                         Span::styled(format!("  {orch_mark} ● orchestrator"), Style::default().fg(accent_cyan())),
                         Span::styled(
-                            format!(" · {}@{}", self.config.model, self.config.thinking.as_str()),
+                            format!(" · {orch_model}@{orch_effort}"),
                             Style::default().fg(muted_gray()),
                         ),
                     ]));
@@ -1037,6 +1117,12 @@ impl TuiApp {
                         )));
                     } else {
                         for lane in &self.worker_lanes {
+                            let duplicate_id = self.worker_lanes.iter().filter(|o| o.id == lane.id).count() > 1;
+                            let selector_hint = if duplicate_id && lane.key != lane.id {
+                                format!(" (key={})", lane.key)
+                            } else {
+                                String::new()
+                            };
                             let mark = if self.focused_lane.as_deref() == Some(lane.key.as_str()) { "*" } else { " " };
                             let state_tag = if lane.active {
                                 "active"
@@ -1047,7 +1133,7 @@ impl TuiApp {
                             };
                             self.pending_scrollback.push(Line::from(vec![
                                 Span::styled(
-                                    format!("  {mark} ▸ [{}]", lane.id),
+                                    format!("  {mark} ▸ [{}]{selector_hint}", lane.id),
                                     Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
                                 ),
                                 Span::styled(
@@ -1361,6 +1447,9 @@ impl TuiApp {
                     self.telemetry.last_prompt_tokens = usage.prompt_tokens;
                     self.telemetry.last_cached_tokens = usage.cached_tokens;
                     self.telemetry.last_cached_tokens_reported = usage.cached_tokens_reported;
+                } else {
+                    self.telemetry.last_cached_tokens = 0;
+                    self.telemetry.last_cached_tokens_reported = false;
                 }
                 self.telemetry.total_prompt_tokens = self.telemetry.total_prompt_tokens.saturating_add(usage.prompt_tokens);
                 self.telemetry.total_completion_tokens = self.telemetry.total_completion_tokens.saturating_add(usage.completion_tokens);
@@ -1530,9 +1619,9 @@ impl TuiApp {
                     });
                 }
                 let lane = self.upsert_worker_lane(&lane_key, &id, &role);
-                lane.role = role.clone();
+                lane.role = bound_label(&role);
                 lane.active = true;
-                lane.push_line(format!("started ({role})"));
+                lane.push_line(format!("started ({})", bound_label(&role)));
                 self.pending_scrollback.push(Line::from(vec![
                     Span::styled("    ▸ ", Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("[{id}]"), Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD)),
@@ -1585,11 +1674,11 @@ impl TuiApp {
                     let lane = self.upsert_worker_lane(&lane_key, &id, &role_copy);
                     lane.turn = turn;
                     lane.max_turns = max_turns;
-                    if model.is_some() {
-                        lane.model = model;
+                    if let Some(m) = model {
+                        lane.model = Some(bound_label(&m));
                     }
-                    if effort.is_some() {
-                        lane.effort = effort;
+                    if let Some(e) = effort {
+                        lane.effort = Some(bound_label(&e));
                     }
                     lane.ctx_pct = ctx_pct.min(100);
                 } else if self.busy {
@@ -1613,8 +1702,8 @@ impl TuiApp {
                     let lane = self.upsert_worker_lane(&lane_key, &lane_id, "worker");
                     lane.turn = turn;
                     lane.max_turns = max_turns;
-                    lane.model = model;
-                    lane.effort = effort;
+                    lane.model = model.as_deref().map(bound_label);
+                    lane.effort = effort.as_deref().map(bound_label);
                     lane.ctx_pct = ctx_pct.min(100);
                 }
             }
@@ -1687,7 +1776,12 @@ impl TuiApp {
                 self.telemetry.router_escalated = escalated;
                 self.telemetry.router_spin_cut = spin_loop_cut;
             }
-            TuiEvent::CompactionStarted { reason } => {
+            TuiEvent::CompactionStarted { compaction_id, reason } => {
+                match compaction_id {
+                    Some(cid) if self.active_compaction_id != Some(cid) => return,
+                    None if !self.busy => return,
+                    _ => {}
+                }
                 self.compacting = true;
                 self.active_phase = "Compacting…".into();
                 if self.turn_started_at.is_none() {
@@ -1697,10 +1791,20 @@ impl TuiApp {
                     self.flash(format!("Compacting context ({reason}) — you can queue steering now."));
                 }
             }
-            TuiEvent::Compaction { stage, before_tokens, after_tokens, reason } => {
+            TuiEvent::Compaction { compaction_id, stage, before_tokens, after_tokens, reason } => {
+                if let Some(cid) = compaction_id
+                    && self.active_compaction_id != Some(cid)
+                {
+                    return;
+                }
                 self.compacting = false;
+                if compaction_id.is_some() {
+                    self.active_compaction_id = None;
+                }
                 if !self.busy {
                     self.active_phase = "Idle".into();
+                } else if self.active_phase == "Compacting…" {
+                    self.active_phase = "Working".into();
                 }
                 self.telemetry.last_prompt_tokens = after_tokens;
                 self.pending_scrollback.push(Line::from(vec![
@@ -1710,6 +1814,23 @@ impl TuiApp {
                         Style::default().fg(muted_gray()),
                     ),
                 ]));
+                self.drain_queued_steering_if_ready();
+            }
+            TuiEvent::CompactionFinished { compaction_id } => {
+                if let Some(cid) = compaction_id
+                    && self.active_compaction_id != Some(cid)
+                {
+                    return;
+                }
+                self.compacting = false;
+                if compaction_id.is_some() {
+                    self.active_compaction_id = None;
+                }
+                if !self.busy {
+                    self.active_phase = "Idle".into();
+                } else if self.active_phase == "Compacting…" {
+                    self.active_phase = "Working".into();
+                }
                 self.drain_queued_steering_if_ready();
             }
             TuiEvent::DiffOutput { summary, diff } => {
@@ -1759,6 +1880,7 @@ impl TuiApp {
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
                 self.compacting = false;
+                self.active_compaction_id = None;
                 self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
@@ -1781,6 +1903,7 @@ impl TuiApp {
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
                 self.compacting = false;
+                self.active_compaction_id = None;
                 self.queued_steering.clear();
                 self.active_run_id = None;
                 self.status_flash = None;
@@ -1806,6 +1929,7 @@ impl TuiApp {
                 self.stream.clear();
                 self.busy = false;
                 self.compacting = false;
+                self.active_compaction_id = None;
                 self.queued_steering.clear();
                 self.active_run_id = None;
                 self.status_flash = None;

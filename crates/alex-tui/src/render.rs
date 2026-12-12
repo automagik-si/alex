@@ -35,6 +35,15 @@ fn activity_height(app: &TuiApp) -> u16 {
         return 0;
     }
     let mut rows = 0u16;
+    if let Some(lane) = focused_lane {
+        if app.busy || app.compacting {
+            rows += 1;
+        }
+        let tail_n = lane.visible_tail_lines(6).len().max(1) as u16;
+        rows += 1 + tail_n; // header + live worker lines prioritized so short viewports never clip
+        rows += 1; // breathing gap
+        return rows.min(18);
+    }
     if app.busy {
         let stream_w = app
             .viewport_width
@@ -65,10 +74,6 @@ fn activity_height(app: &TuiApp) -> u16 {
                 rows += 1;
             }
         }
-    }
-    if let Some(lane) = focused_lane {
-        let tail_n = lane.visible_tail_lines(6).len().max(1) as u16;
-        rows += 1 + tail_n; // header + live worker lines
     }
     rows += 1; // clean 1-line breathing gap between activity and composer
     rows.min(18)
@@ -135,9 +140,11 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let w = usize::from(area.width).max(24);
     let stream_w = app.viewport_width.max(24).min(w);
 
-    // 1. Live partial-line stream preview (strictly above the status shimmer, wrapped at the
-    //    committed conversation width so live partial lines match scrollback commits 1:1!).
-    if app.busy {
+    let focused_lane = app.focused_worker_lane();
+
+    // 1. Live partial-line stream preview (suppressed while inspecting a focused worker lane so
+    //    short viewports never clip the focused worker's live transcript).
+    if app.busy && focused_lane.is_none() {
         let tail = app.stream.live_tail_lines(stream_w);
         if !tail.is_empty() {
             let take_from = tail.len().saturating_sub(3);
@@ -177,6 +184,43 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         status_spans.push(Span::styled(hint, Style::default().fg(muted_gray())));
         lines.push(Line::from(status_spans));
+    }
+
+    // When focused on a worker lane (`Ctrl+]` / `/lanes <id>`), render the worker inspector
+    // immediately after the status line so short viewports never clip the focused transcript.
+    if let Some(lane) = focused_lane {
+        let state_tag = if lane.active {
+            "active"
+        } else if lane.ok == Some(true) {
+            "done"
+        } else {
+            "failed"
+        };
+        let hdr = format!(
+            "  ▸ focused [{}] {} · {state_tag} · t{}/{} · ctx {}% (Ctrl+] next)",
+            lane.id, lane.role, lane.turn, lane.max_turns, lane.ctx_pct
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_display_width(&hdr, w),
+            Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+        )));
+        let tail = lane.visible_tail_lines(6);
+        if tail.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "    (no output yet)",
+                Style::default().fg(muted_gray()),
+            )));
+        } else {
+            let line_budget = w.saturating_sub(4).max(16);
+            for l in tail {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", truncate_display_width(l, line_budget)),
+                    Style::default().fg(muted_gray()),
+                )));
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
     }
 
     // 3. Collapsible Qwen4 reasoning_content drawer (Ctrl+T).
@@ -261,40 +305,6 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Span::styled(format!("{max_ctx}%"), Style::default().fg(ctx_color).add_modifier(Modifier::BOLD)),
                 Span::styled(" · Ctrl+O expand", Style::default().fg(muted_gray())),
             ]));
-        }
-    }
-
-    // 4c. Focused Worker Lane live inspector (Ctrl+] / /lanes <id>, preserves composer draft).
-    if let Some(lane) = app.focused_worker_lane() {
-        let state_tag = if lane.active {
-            "active"
-        } else if lane.ok == Some(true) {
-            "done"
-        } else {
-            "failed"
-        };
-        let hdr = format!(
-            "  ▸ focused [{}] {} · {state_tag} · t{}/{} · ctx {}% (Ctrl+] next)",
-            lane.id, lane.role, lane.turn, lane.max_turns, lane.ctx_pct
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_display_width(&hdr, w),
-            Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
-        )));
-        let tail = lane.visible_tail_lines(6);
-        if tail.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "    (no output yet)",
-                Style::default().fg(muted_gray()),
-            )));
-        } else {
-            let line_budget = w.saturating_sub(4).max(16);
-            for l in tail {
-                lines.push(Line::from(Span::styled(
-                    format!("    {}", truncate_display_width(l, line_budget)),
-                    Style::default().fg(muted_gray()),
-                )));
-            }
         }
     }
 

@@ -881,18 +881,41 @@ mod tests {
         assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-shader"));
         assert_eq!(app.composer.text(), "keep this draft intact", "Ctrl+] must preserve composer draft");
         app.status_flash = None;
-        let frame_shader = render_to_string(&app, 100, 20);
-        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector:\n{frame_shader}");
+        // Even on a short 10-row viewport, focused worker transcript must remain visible without clipping!
+        let frame_shader = render_to_string(&app, 100, 10);
+        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector on short viewport:\n{frame_shader}");
         assert!(frame_shader.contains("compiled shader pass cleanly"));
         assert!(frame_shader.contains("[focus:w-shader]"));
 
-        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        // Crossterm 0.29 Unix raw 0x1d (Ctrl+]) arrives as Ctrl+5 — must cycle identically!
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::CONTROL));
         assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-camera"));
         assert_eq!(app.composer.text(), "keep this draft intact");
 
         app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
         assert!(app.focused_lane.is_none());
         assert_eq!(app.composer.text(), "keep this draft intact");
+
+        // Duplicate logical IDs disambiguate via (key=...) in `/lanes`.
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-camera".into(),
+            role: "test-2".into(),
+            instance_id: Some("r1-w-camera-3".into()),
+            run_id: Some("r1".into()),
+        });
+        app.pending_scrollback.clear();
+        app.composer.clear();
+        for ch in "/lanes".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let lanes_dump: String = app
+            .pending_scrollback
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(lanes_dump.contains("(key=r1-w-camera-2)") && lanes_dump.contains("(key=r1-w-camera-3)"), "missing duplicate disambiguator:\n{lanes_dump}");
 
         // Complete run; worker lane history remains inspectable via `/lanes w-camera` until next submit or `/clear`.
         app.handle_tui_event(TuiEvent::SubagentEnd {
@@ -905,14 +928,41 @@ mod tests {
             usage: TokenUsage::default(),
         });
         app.handle_tui_event(TuiEvent::RunComplete { turns: 2, wall_ms: 900 });
-        app.composer.clear();
         for ch in "/lanes w-camera".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-camera"));
 
-        // 3. Grouped 4-section `/status` reports `kv=n/a` when cached tokens were not reported.
+        // 3. Usage-less turn after a measured turn resets KV cache reporting to `kv=n/a`.
+        app.handle_tui_event(TuiEvent::TurnEnd {
+            agent: "orchestrator".into(),
+            turn: 1,
+            elapsed_ms: 100,
+            usage: TokenUsage {
+                prompt_tokens: 1000,
+                cached_tokens: 800,
+                cached_tokens_reported: true,
+                cached_reported_prompt_tokens: Some(1000),
+                completion_tokens: 50,
+                reasoning_tokens: 0,
+            },
+            timing: TurnTiming::default(),
+            tool_count: 0,
+            finish_reason: Some("stop".into()),
+        });
+        assert!(app.telemetry.kv_cache_pct().is_some());
+        app.handle_tui_event(TuiEvent::TurnEnd {
+            agent: "orchestrator".into(),
+            turn: 2,
+            elapsed_ms: 100,
+            usage: TokenUsage::default(),
+            timing: TurnTiming::default(),
+            tool_count: 0,
+            finish_reason: Some("stop".into()),
+        });
+        assert!(app.telemetry.kv_cache_pct().is_none(), "usage-less turn must reset stale KV percentage");
+
         app.pending_scrollback.clear();
         for ch in "/status".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -949,10 +999,44 @@ mod tests {
             .join("\n");
         assert!(diff_dump.contains("/diff") && diff_dump.contains("+new"));
 
-        // 5. Mid-compaction steering preservation (`codex-rs` #66531): submit while compacting -> queued -> auto-sent!
+        // 5a. Manual `/compact` -> Ctrl+D must NOT quit, Esc cancels cleanly, and `/compact` -> `/clear`
+        //     rejects delayed CompactionStarted from the cleared compaction_id.
         app.outgoing_commands.clear();
-        app.handle_tui_event(TuiEvent::CompactionStarted { reason: "manual /compact".into() });
+        for ch in "/compact".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let cid1 = match app.outgoing_commands.last() {
+            Some(TuiCommand::Compact { compaction_id }) => *compaction_id,
+            other => panic!("expected Compact command, got {other:?}"),
+        };
         assert!(app.compacting);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(!app.quit, "Ctrl+D must not quit during manual compaction");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.compacting);
+        assert!(matches!(app.outgoing_commands.last(), Some(TuiCommand::Cancel)));
+        // Delayed CompactionStarted for cancelled cid1 must be ignored!
+        app.handle_tui_event(TuiEvent::CompactionStarted {
+            compaction_id: Some(cid1),
+            reason: "manual /compact".into(),
+        });
+        assert!(!app.compacting, "stale CompactionStarted must not re-wedge compacting");
+
+        // 5b. Manual `/compact` steering queue -> auto-submits when scoped Compaction finishes.
+        app.outgoing_commands.clear();
+        for ch in "/compact".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let cid2 = match app.outgoing_commands.pop() {
+            Some(TuiCommand::Compact { compaction_id }) => compaction_id,
+            other => panic!("expected Compact command, got {other:?}"),
+        };
+        app.handle_tui_event(TuiEvent::CompactionStarted {
+            compaction_id: Some(cid2),
+            reason: "manual /compact".into(),
+        });
         for ch in "steer after compact".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
@@ -960,6 +1044,7 @@ mod tests {
         assert_eq!(app.queued_steering.len(), 1);
         assert!(app.outgoing_commands.is_empty(), "must wait for compaction before submitting steering");
         app.handle_tui_event(TuiEvent::Compaction {
+            compaction_id: Some(cid2),
             stage: "stage2_summary".into(),
             before_tokens: 90_000,
             after_tokens: 22_000,
@@ -972,6 +1057,25 @@ mod tests {
             app.outgoing_commands.as_slice(),
             [TuiCommand::Submit { text, .. }] if text == "steer after compact"
         ));
+
+        // 5c. Automatic mid-turn compaction (busy == true) forwards steering via TuiCommand::Steer
+        //     immediately and CompactionFinished clears compacting even on no-op compaction.
+        app.outgoing_commands.clear();
+        app.handle_tui_event(TuiEvent::CompactionStarted {
+            compaction_id: None,
+            reason: "radix_proactive".into(),
+        });
+        assert!(app.compacting);
+        for ch in "focus on tests next".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.outgoing_commands.as_slice(),
+            [TuiCommand::Steer { text, .. }] if text == "focus on tests next"
+        ));
+        app.handle_tui_event(TuiEvent::CompactionFinished { compaction_id: None });
+        assert!(!app.compacting, "CompactionFinished must clear compacting on no-op compaction");
 
         let _ = fs::remove_dir_all(&dir);
     }
