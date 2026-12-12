@@ -15,6 +15,7 @@ use alex_agentd::alex_llm::{
     estimate_messages_tokens, resolve_worker_model, stub_images_in_messages,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
+use alex_agentd::otel_export::{OtelExporter, TurnOtelSpan};
 use alex_protocol::utc_ms;
 use alex_protocol::workflow::{CoreToPlugin, PluginToCore};
 use anyhow::Result;
@@ -967,6 +968,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut gate = GateState::new(&opts.workspace, opts.gate.clone());
     let mut verifier = VerifierState::new(opts.verifier.clone());
     let mut turn_guard = TurnGuardState::default();
+    let otel = OtelExporter::from_env_for_gateway(&client.config.base_url, client.config.api_key.as_deref());
 
     // Optional RFC 0003 DataGuard + System-1 Lego Pipeline (0 B overhead when .alex/ config absent!).
     let mut dataguard = DataGuardSession::maybe_start(&opts.workspace).await?;
@@ -1199,6 +1201,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             if decision.should_compact {
                 let before_msgs = messages.len();
                 let comp_started = Instant::now();
+                opts.view.on_compaction_started(decision.reason_label());
                 let mut stage_opt: Option<&'static str> = None;
 
                 if let Some(handle) = pending_prewarm.take() {
@@ -1367,6 +1370,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         let before_tokens = ov.input_tokens.unwrap_or(cur_known);
                         let before_msgs = messages.len();
                         let comp_started = Instant::now();
+                        opts.view.on_compaction_started("HTTP 400 context-overflow recovery");
                         let stage = compact_messages_tiered_async(
                             client,
                             messages,
@@ -1594,16 +1598,54 @@ pub(crate) fn run_loop_on_messages<'a>(
             prev_prefix_tokens = Some(next_prefix);
         }
 
+        let turn_elapsed = turn_started.elapsed();
         opts.view.on_turn_end(
             &opts.agent_label,
             turn,
-            turn_started.elapsed(),
+            turn_elapsed,
             &result.usage,
             &result.timing,
             result.tool_calls.len(),
             !result.content.is_empty(),
             result.finish_reason.as_deref(),
         );
+
+        if otel.is_enabled() {
+            let otel_model = result
+                .timing
+                .gateway_headers
+                .x_alex_pool_served
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| client.config.model.clone());
+            let otel_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str().to_string());
+            otel.record_turn(TurnOtelSpan {
+                session_id: opts.session_id.clone(),
+                agent: opts.agent_label.clone(),
+                turn,
+                model: otel_model,
+                effort: otel_effort,
+                elapsed_ms: turn_elapsed.as_millis() as u64,
+                ttft_ms: result.timing.ttft_ms,
+                decode_tok_s: result.timing.decode_tok_s,
+                prompt_tokens: result.usage.prompt_tokens,
+                completion_tokens: result.usage.completion_tokens,
+                reasoning_tokens: result.usage.reasoning_tokens,
+                cached_tokens: result.usage.cached_tokens,
+                cached_tokens_reported: result.usage.cached_tokens_reported,
+                worker_count: orch.subagents_spawned,
+                router_escalated: result.timing.gateway_headers.x_alex_router_escalated.unwrap_or(false),
+                router_spin_cut: result.timing.gateway_headers.x_alex_router_spin_cut.unwrap_or(false),
+                verifier_status: (!verifier.status.is_empty() && verifier.status != "disabled")
+                    .then(|| verifier.status.clone()),
+            });
+        }
 
         turn_latencies.push(TurnLatency {
             turn,

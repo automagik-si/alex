@@ -30,37 +30,48 @@ pub fn desired_viewport_height(app: &TuiApp, term_height: u16) -> u16 {
 }
 
 fn activity_height(app: &TuiApp) -> u16 {
-    if !app.busy {
+    let focused_lane = app.focused_worker_lane();
+    if !app.busy && !app.compacting && focused_lane.is_none() {
         return 0;
     }
     let mut rows = 0u16;
-    let stream_w = app
-        .viewport_width
-        .max(24)
-        .min(app.reflow.observed_terminal_width().max(24));
-    let tail_lines = app.stream.live_tail_lines(stream_w).len();
-    if tail_lines > 0 {
-        rows += (tail_lines.min(3)) as u16;
-        rows += 1; // clean separation between live transcript line and spinner
-    }
-    rows += 1; // shimmer status line ("● Working [t1 · model@effort] (1.2s · esc to interrupt)")
-    let show_reasoning =
-        !app.active_reasoning.is_empty() && (app.reasoning_expanded || app.stream.is_empty());
-    if show_reasoning {
-        rows += if app.reasoning_expanded { 5 } else { 1 };
-    }
-    rows += (app.active_tools.len().min(3)) as u16;
-    if !app.active_subagents.is_empty() {
-        if app.lanes_expanded {
-            let visible = app.active_subagents.len().min(4) as u16;
-            let overflow = u16::from(app.active_subagents.len() > 4);
-            rows += visible + overflow;
-        } else {
-            rows += 1;
+    if app.busy {
+        let stream_w = app
+            .viewport_width
+            .max(24)
+            .min(app.reflow.observed_terminal_width().max(24));
+        let tail_lines = app.stream.live_tail_lines(stream_w).len();
+        if tail_lines > 0 {
+            rows += (tail_lines.min(3)) as u16;
+            rows += 1; // clean separation between live transcript line and spinner
         }
     }
+    if app.busy || app.compacting {
+        rows += 1; // shimmer status line ("● Working / Compacting…")
+    }
+    if app.busy {
+        let show_reasoning =
+            !app.active_reasoning.is_empty() && (app.reasoning_expanded || app.stream.is_empty());
+        if show_reasoning {
+            rows += if app.reasoning_expanded { 5 } else { 1 };
+        }
+        rows += (app.active_tools.len().min(3)) as u16;
+        if !app.active_subagents.is_empty() {
+            if app.lanes_expanded {
+                let visible = app.active_subagents.len().min(4) as u16;
+                let overflow = u16::from(app.active_subagents.len() > 4);
+                rows += visible + overflow;
+            } else {
+                rows += 1;
+            }
+        }
+    }
+    if let Some(lane) = focused_lane {
+        let tail_n = lane.visible_tail_lines(6).len().max(1) as u16;
+        rows += 1 + tail_n; // header + live worker lines
+    }
     rows += 1; // clean 1-line breathing gap between activity and composer
-    rows.min(15)
+    rows.min(18)
 }
 
 fn overlay_height(app: &TuiApp) -> u16 {
@@ -126,35 +137,47 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
     // 1. Live partial-line stream preview (strictly above the status shimmer, wrapped at the
     //    committed conversation width so live partial lines match scrollback commits 1:1!).
-    let tail = app.stream.live_tail_lines(stream_w);
-    if !tail.is_empty() {
-        let take_from = tail.len().saturating_sub(3);
-        lines.extend(tail.into_iter().skip(take_from));
-        lines.push(Line::default());
+    if app.busy {
+        let tail = app.stream.live_tail_lines(stream_w);
+        if !tail.is_empty() {
+            let take_from = tail.len().saturating_sub(3);
+            lines.extend(tail.into_iter().skip(take_from));
+            lines.push(Line::default());
+        }
     }
 
     // 2. Organ-1 Orchestrator shimmer status line:
     //    "● Working · 2 workers active (1.2s · esc to interrupt · Ctrl+O lanes)".
-    let elapsed_s = app.turn_started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-    let mut status_spans = vec![Span::styled(
-        "● ",
-        Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
-    )];
-    status_spans.extend(shimmer_spans(&app.active_phase));
-    if !app.active_subagents.is_empty() {
-        let n = app.active_subagents.len();
-        status_spans.push(Span::styled(
-            format!(" · {n} worker{} active", if n == 1 { "" } else { "s" }),
-            Style::default().fg(accent_violet()),
-        ));
+    if app.busy || app.compacting {
+        let elapsed_s = app.turn_started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let mut status_spans = vec![Span::styled(
+            "● ",
+            Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
+        )];
+        status_spans.extend(shimmer_spans(&app.active_phase));
+        if !app.active_subagents.is_empty() {
+            let n = app.active_subagents.len();
+            status_spans.push(Span::styled(
+                format!(" · {n} worker{} active", if n == 1 { "" } else { "s" }),
+                Style::default().fg(accent_violet()),
+            ));
+        }
+        if !app.queued_steering.is_empty() {
+            status_spans.push(Span::styled(
+                format!(" · {} queued", app.queued_steering.len()),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+        }
+        let hint = if app.compacting {
+            format!(" ({elapsed_s:.1}s · type to queue steering)")
+        } else if !app.active_subagents.is_empty() {
+            format!(" ({elapsed_s:.1}s · esc to interrupt · Ctrl+O lanes · Ctrl+] focus)")
+        } else {
+            format!(" ({elapsed_s:.1}s · esc to interrupt)")
+        };
+        status_spans.push(Span::styled(hint, Style::default().fg(muted_gray())));
+        lines.push(Line::from(status_spans));
     }
-    let hint = if !app.active_subagents.is_empty() {
-        format!(" ({elapsed_s:.1}s · esc to interrupt · Ctrl+O lanes)")
-    } else {
-        format!(" ({elapsed_s:.1}s · esc to interrupt)")
-    };
-    status_spans.push(Span::styled(hint, Style::default().fg(muted_gray())));
-    lines.push(Line::from(status_spans));
 
     // 3. Collapsible Qwen4 reasoning_content drawer (Ctrl+T).
     // Auto-hides the collapsed preview once answer tokens are streaming so the stream stays calm.
@@ -238,6 +261,40 @@ fn render_activity(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Span::styled(format!("{max_ctx}%"), Style::default().fg(ctx_color).add_modifier(Modifier::BOLD)),
                 Span::styled(" · Ctrl+O expand", Style::default().fg(muted_gray())),
             ]));
+        }
+    }
+
+    // 4c. Focused Worker Lane live inspector (Ctrl+] / /lanes <id>, preserves composer draft).
+    if let Some(lane) = app.focused_worker_lane() {
+        let state_tag = if lane.active {
+            "active"
+        } else if lane.ok == Some(true) {
+            "done"
+        } else {
+            "failed"
+        };
+        let hdr = format!(
+            "  ▸ focused [{}] {} · {state_tag} · t{}/{} · ctx {}% (Ctrl+] next)",
+            lane.id, lane.role, lane.turn, lane.max_turns, lane.ctx_pct
+        );
+        lines.push(Line::from(Span::styled(
+            truncate_display_width(&hdr, w),
+            Style::default().fg(accent_violet()).add_modifier(Modifier::BOLD),
+        )));
+        let tail = lane.visible_tail_lines(6);
+        if tail.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "    (no output yet)",
+                Style::default().fg(muted_gray()),
+            )));
+        } else {
+            let line_budget = w.saturating_sub(4).max(16);
+            for l in tail {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", truncate_display_width(l, line_budget)),
+                    Style::default().fg(muted_gray()),
+                )));
+            }
         }
     }
 
@@ -557,10 +614,12 @@ fn render_composer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         vec![Line::from(vec![
             Span::styled(" › ", Style::default().fg(prompt_fg).bg(bg).add_modifier(Modifier::BOLD)),
             Span::styled(
-                if app.busy {
-                    "Streaming… (Esc / Ctrl+C to interrupt)"
+                if app.compacting {
+                    "Compacting… type steering to queue for next turn"
+                } else if app.busy {
+                    "Streaming… (Esc / Ctrl+C to interrupt · Ctrl+] focus lane)"
                 } else {
-                    "Ask Alex anything… (@file, /model, /thinking, /help)"
+                    "Ask Alex anything… (@file, /model, /diff, /lanes, /status)"
                 },
                 Style::default().fg(muted_gray()).bg(bg),
             ),
@@ -657,6 +716,26 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 format!("[{}]", flags.join("/")),
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             ),
+        ]);
+    }
+    if let Some(lane) = app.focused_worker_lane() {
+        segments.push(vec![
+            Span::styled(" · ", muted),
+            Span::styled(
+                format!("[focus:{}]", truncate_display_width(&lane.id, 16)),
+                Style::default().fg(accent_cyan()).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+    }
+    if app.compacting || !app.queued_steering.is_empty() {
+        let label = if !app.queued_steering.is_empty() {
+            format!("[queued:{}]", app.queued_steering.len())
+        } else {
+            "[compacting]".into()
+        };
+        segments.push(vec![
+            Span::styled(" · ", muted),
+            Span::styled(label, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         ]);
     }
     if !app.active_subagents.is_empty() {

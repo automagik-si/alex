@@ -837,6 +837,12 @@ impl LiveView {
         }
     }
 
+    pub fn on_compaction_started(&self, reason: &str) {
+        self.emit_tui(TuiEvent::CompactionStarted {
+            reason: reason.to_string(),
+        });
+    }
+
     pub fn on_compaction(&self, agent: &str, turn: u64, stage: &str, before_tokens: u64, after_tokens: u64, reason: &str) {
         self.emit_tui(TuiEvent::Compaction {
             stage: stage.to_string(),

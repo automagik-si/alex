@@ -9,7 +9,7 @@
 //!   the interrupted user turn, completed tool results, and any streamed partial response
 //!   at a strictly valid OpenAI message boundary (never leaving unpaired `tool_calls`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -128,9 +128,96 @@ pub async fn run_tui_backend(
         rollback_tokens: u64,
         progress: Arc<Mutex<TurnProgress>>,
     }
+    struct InFlightCompaction {
+        handle: JoinHandle<(Vec<ChatMessage>, u64, &'static str, u64, u64)>,
+        rollback_messages: Vec<ChatMessage>,
+        rollback_tokens: u64,
+    }
     let mut active: Option<InFlight> = None;
+    let mut active_compaction: Option<InFlightCompaction> = None;
+    let mut pending_submits: VecDeque<(String, Vec<String>)> = VecDeque::new();
 
     loop {
+        if let Some(mut comp) = active_compaction.take() {
+            tokio::select! {
+                biased;
+                maybe_cmd = cmd_rx.recv() => {
+                    match maybe_cmd {
+                        Some(TuiCommand::Cancel) => {
+                            comp.handle.abort();
+                            let _ = tokio::time::timeout(Duration::from_millis(150), comp.handle).await;
+                            messages = comp.rollback_messages;
+                            known_input_tokens = comp.rollback_tokens;
+                            pending_submits.clear();
+                            let _ = ev_tx.send(TuiEvent::RunCancelled);
+                        }
+                        Some(TuiCommand::Clear) => {
+                            comp.handle.abort();
+                            let _ = tokio::time::timeout(Duration::from_millis(150), comp.handle).await;
+                            messages = vec![ChatMessage::System(build_sys(&opts))];
+                            known_input_tokens = 0;
+                            pending_submits.clear();
+                        }
+                        Some(TuiCommand::Submit { text, file_mentions }) => {
+                            if pending_submits.len() < 4 {
+                                pending_submits.push_back((text, file_mentions));
+                            }
+                            active_compaction = Some(comp);
+                        }
+                        Some(TuiCommand::Diff) => {
+                            spawn_workspace_diff(opts.workspace.clone(), ev_tx.clone());
+                            active_compaction = Some(comp);
+                        }
+                        Some(TuiCommand::SetModel(m)) => {
+                            apply_model(&mut opts.llm, &m);
+                            active_compaction = Some(comp);
+                        }
+                        Some(TuiCommand::SetFast(f)) => {
+                            opts.fast = f;
+                            active_compaction = Some(comp);
+                        }
+                        Some(TuiCommand::SetThinking(lvl)) => {
+                            opts.llm.thinking = lvl;
+                            opts.llm.sampling = SamplingProfile::for_qwen4(lvl);
+                            active_compaction = Some(comp);
+                        }
+                        Some(TuiCommand::SetTools(en)) => {
+                            opts.enable_tools = en;
+                            active_compaction = Some(comp);
+                        }
+                        Some(_) => {
+                            active_compaction = Some(comp);
+                        }
+                        None => {
+                            comp.handle.abort();
+                            let _ = comp.handle.await;
+                            break;
+                        }
+                    }
+                }
+                joined = &mut comp.handle => {
+                    match joined {
+                        Ok((new_msgs, after, stage, before, _)) => {
+                            messages = new_msgs;
+                            known_input_tokens = after;
+                            let _ = ev_tx.send(TuiEvent::Compaction {
+                                stage: stage.to_string(),
+                                before_tokens: before,
+                                after_tokens: after,
+                                reason: "manual /compact".to_string(),
+                            });
+                        }
+                        Err(_) => {
+                            messages = comp.rollback_messages;
+                            known_input_tokens = comp.rollback_tokens;
+                            let _ = ev_tx.send(TuiEvent::RunCancelled);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         if let Some(mut flight) = active.take() {
             tokio::select! {
                 biased;
@@ -149,6 +236,7 @@ pub async fn run_tui_backend(
                             );
                             messages = reconciled;
                             known_input_tokens = tokens;
+                            pending_submits.clear();
                             let _ = ev_tx.send(TuiEvent::RunCancelled);
                         }
                         Some(TuiCommand::Clear) => {
@@ -156,6 +244,11 @@ pub async fn run_tui_backend(
                             let _ = tokio::time::timeout(Duration::from_millis(150), flight.handle).await;
                             messages = vec![ChatMessage::System(build_sys(&opts))];
                             known_input_tokens = 0;
+                            pending_submits.clear();
+                        }
+                        Some(TuiCommand::Diff) => {
+                            spawn_workspace_diff(opts.workspace.clone(), ev_tx.clone());
+                            active = Some(flight);
                         }
                         Some(TuiCommand::SetModel(m)) => {
                             apply_model(&mut opts.llm, &m);
@@ -194,6 +287,7 @@ pub async fn run_tui_backend(
                         Ok((_new_msgs, _new_tokens, Err(err))) => {
                             messages = flight.rollback_messages;
                             known_input_tokens = flight.rollback_tokens;
+                            pending_submits.clear();
                             let _ = ev_tx.send(TuiEvent::RunError(format!("{err:#}")));
                         }
                         Err(join_err) if join_err.is_cancelled() => {
@@ -204,11 +298,13 @@ pub async fn run_tui_backend(
                             );
                             messages = reconciled;
                             known_input_tokens = tokens;
+                            pending_submits.clear();
                             let _ = ev_tx.send(TuiEvent::RunCancelled);
                         }
                         Err(join_err) => {
                             messages = flight.rollback_messages;
                             known_input_tokens = flight.rollback_tokens;
+                            pending_submits.clear();
                             let _ = ev_tx.send(TuiEvent::RunError(format!("agent task failed: {join_err}")));
                         }
                     }
@@ -217,12 +313,20 @@ pub async fn run_tui_backend(
             continue;
         }
 
-        let Some(cmd) = cmd_rx.recv().await else {
-            break;
+        let cmd = if let Some((text, file_mentions)) = pending_submits.pop_front() {
+            TuiCommand::Submit { text, file_mentions }
+        } else {
+            let Some(cmd) = cmd_rx.recv().await else {
+                break;
+            };
+            cmd
         };
 
         match cmd {
             TuiCommand::Cancel => {}
+            TuiCommand::Diff => {
+                spawn_workspace_diff(opts.workspace.clone(), ev_tx.clone());
+            }
             TuiCommand::SetModel(m) => {
                 apply_model(&mut opts.llm, &m);
             }
@@ -242,6 +346,7 @@ pub async fn run_tui_backend(
             TuiCommand::Clear => {
                 messages = vec![ChatMessage::System(build_sys(&opts))];
                 known_input_tokens = 0;
+                pending_submits.clear();
             }
             TuiCommand::Compact => {
                 let tools = if opts.enable_tools {
@@ -249,28 +354,37 @@ pub async fn run_tui_backend(
                 } else {
                     vec![]
                 };
-                let before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
-                let stage = match AlexLlmClient::new(opts.llm.clone()) {
-                    Ok(client) => {
-                        compact_messages_tiered_async(
-                            &client,
-                            &mut messages,
-                            &tools,
-                            opts.llm.context_window,
-                            true,
-                            session_log.path(),
-                        )
-                        .await
-                    }
-                    Err(_) => "stage1_prune_p_t4",
-                };
-                let after = estimate_messages_tokens(&messages, &tools);
-                known_input_tokens = after;
-                let _ = ev_tx.send(TuiEvent::Compaction {
-                    stage: stage.to_string(),
-                    before_tokens: before,
-                    after_tokens: after,
+                let rollback_messages = messages.clone();
+                let rollback_tokens = known_input_tokens;
+                let mut comp_messages = std::mem::take(&mut messages);
+                let before = estimate_messages_tokens(&comp_messages, &tools).max(known_input_tokens);
+                let llm_cfg = opts.llm.clone();
+                let log_path = session_log.path().to_path_buf();
+                let _ = ev_tx.send(TuiEvent::CompactionStarted {
                     reason: "manual /compact".to_string(),
+                });
+                let handle = tokio::spawn(async move {
+                    let stage = match AlexLlmClient::new(llm_cfg.clone()) {
+                        Ok(client) => {
+                            compact_messages_tiered_async(
+                                &client,
+                                &mut comp_messages,
+                                &tools,
+                                llm_cfg.context_window,
+                                true,
+                                &log_path,
+                            )
+                            .await
+                        }
+                        Err(_) => "stage1_prune_p_t4",
+                    };
+                    let after = estimate_messages_tokens(&comp_messages, &tools);
+                    (comp_messages, after, stage, before, after)
+                });
+                active_compaction = Some(InFlightCompaction {
+                    handle,
+                    rollback_messages,
+                    rollback_tokens,
                 });
             }
             TuiCommand::Submit { text, file_mentions } => {
@@ -399,6 +513,95 @@ fn apply_model(llm: &mut AlexLlmConfig, model: &str) {
     if let Some(choice) = canonical_alex_models().into_iter().find(|m| m.id == model) {
         llm.context_window = choice.context_window;
     }
+}
+
+fn spawn_workspace_diff(workspace: PathBuf, ev_tx: mpsc::UnboundedSender<TuiEvent>) {
+    tokio::spawn(async move {
+        let (summary, diff) = collect_workspace_diff(&workspace).await;
+        let _ = ev_tx.send(TuiEvent::DiffOutput { summary, diff });
+    });
+}
+
+/// Collect workspace git diff strictly excluding `.alex-scratch/` with bounded timeout and lines.
+pub async fn collect_workspace_diff(workspace: &Path) -> (String, String) {
+    const MAX_DIFF_LINES: usize = 200;
+    const MAX_DIFF_BYTES: usize = 64 * 1024;
+    const DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn run_git(ws: &Path, args: &[&str]) -> Option<std::process::Output> {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-C").arg(ws).args(args);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.kill_on_drop(true);
+        tokio::time::timeout(DIFF_TIMEOUT, cmd.output()).await.ok()?.ok()
+    }
+
+    let check = run_git(workspace, &["rev-parse", "--is-inside-work-tree"]).await;
+    if !check.is_some_and(|o| o.status.success()) {
+        return ("not a git worktree".into(), String::new());
+    }
+
+    let pathspecs = ["--", ".", ":(exclude).alex-scratch", ":(exclude).alex-scratch/**"];
+    let mut diff_args = vec!["diff", "--no-color", "HEAD"];
+    diff_args.extend_from_slice(&pathspecs);
+    let mut out = run_git(workspace, &diff_args).await;
+    if !out.as_ref().is_some_and(|o| o.status.success()) {
+        // Fallback for unborn HEAD (fresh `git init`).
+        let mut fallback_args = vec!["diff", "--no-color"];
+        fallback_args.extend_from_slice(&pathspecs);
+        out = run_git(workspace, &fallback_args).await;
+    }
+
+    let raw_diff = out
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let slice = &o.stdout[..o.stdout.len().min(MAX_DIFF_BYTES)];
+            String::from_utf8_lossy(slice).into_owned()
+        })
+        .unwrap_or_default();
+
+    let mut status_args = vec!["status", "--short", "--untracked-files=normal"];
+    status_args.extend_from_slice(&pathspecs);
+    let untracked: Vec<String> = run_git(workspace, &status_args)
+        .await
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| l.strip_prefix("?? ").map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if raw_diff.trim().is_empty() {
+        if untracked.is_empty() {
+            return ("clean worktree (excluding .alex-scratch/)".into(), String::new());
+        }
+        let preview: Vec<&str> = untracked.iter().take(6).map(String::as_str).collect();
+        let extra = untracked.len().saturating_sub(preview.len());
+        let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
+        return (
+            format!("no tracked diff; {} untracked: {}{}", untracked.len(), preview.join(", "), suffix),
+            String::new(),
+        );
+    }
+
+    let all_lines: Vec<&str> = raw_diff.lines().collect();
+    let total_lines = all_lines.len();
+    let mut display: String = all_lines.iter().take(MAX_DIFF_LINES).copied().collect::<Vec<_>>().join("\n");
+    if total_lines > MAX_DIFF_LINES {
+        display.push_str(&format!("\n… (truncated after {MAX_DIFF_LINES} of {total_lines} lines)"));
+    }
+    let summary = if untracked.is_empty() {
+        format!("{total_lines} diff lines (excluding .alex-scratch/)")
+    } else {
+        format!(
+            "{total_lines} diff lines · {} untracked (excluding .alex-scratch/)",
+            untracked.len()
+        )
+    };
+    (summary, display)
 }
 
 fn format_interrupted_assistant_content(partial_content: &str) -> String {
@@ -1267,5 +1470,44 @@ mod tests {
         orphan_tool.push(ChatMessage::user_text("next"));
         assert_valid_openai_wire_messages(&to_wire(&orphan_tool));
         assert_eq!(orphan_tool.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn collect_workspace_diff_excludes_alex_scratch_and_reports_tracked_changes() {
+        let dir = std::env::temp_dir().join(format!("alex-diff-test-{}-{}", std::process::id(), utc_ms()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join(".alex-scratch")).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "src/main.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Write ONLY into .alex-scratch/ first -> worktree must report clean!
+        std::fs::write(dir.join(".alex-scratch/tmp.log"), "scratch noise\n").unwrap();
+        let (summary_clean, diff_clean) = collect_workspace_diff(&dir).await;
+        assert!(summary_clean.contains("clean worktree"), "scratch should be excluded: {summary_clean}");
+        assert!(diff_clean.is_empty());
+
+        // Now modify tracked src/main.rs -> diff must show src/main.rs and still exclude .alex-scratch!
+        std::fs::write(dir.join("src/main.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        let (summary, diff) = collect_workspace_diff(&dir).await;
+        assert!(summary.contains("diff lines"), "unexpected summary: {summary}");
+        assert!(diff.contains("src/main.rs") && diff.contains("println!"), "missing tracked diff:\n{diff}");
+        assert!(!diff.contains(".alex-scratch") && !summary.contains("tmp.log"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

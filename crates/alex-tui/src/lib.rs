@@ -828,4 +828,151 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn composite_tui_lane_focus_switching_mid_compaction_steering_diff_and_grouped_status() {
+        let dir = std::env::temp_dir().join(format!("alex-tui-prt2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx = WorkspaceFileIndex::build_sync(dir.clone());
+        let cfg = TuiConfig::with_defaults(
+            dir.clone(),
+            "alex".into(),
+            ThinkingLevel::High,
+            "https://llm.automagik.si/v1".into(),
+        );
+        let mut app = TuiApp::new(cfg, idx);
+        app.set_width(100);
+
+        // 1. Start a run with 2 parallel workers & stream worker output into bounded lane records.
+        app.busy = true;
+        app.handle_tui_event(TuiEvent::RunStart { run_id: "r1".into() });
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-shader".into(),
+            role: "code".into(),
+            instance_id: Some("r1-w-shader-1".into()),
+            run_id: Some("r1".into()),
+        });
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "w-camera".into(),
+            role: "test".into(),
+            instance_id: Some("r1-w-camera-2".into()),
+            run_id: Some("r1".into()),
+        });
+        app.handle_tui_event(TuiEvent::ContentDelta {
+            agent: "task:r1-w-shader-1".into(),
+            turn: 1,
+            delta: "compiled shader pass cleanly\n".into(),
+        });
+        app.handle_tui_event(TuiEvent::ContentDelta {
+            agent: "task:r1-w-camera-2".into(),
+            turn: 1,
+            delta: "camera regression suite ok\n".into(),
+        });
+
+        // 2. Type an unsent composer draft, then cycle Ctrl+] across Orchestrator -> w-shader -> w-camera -> Orchestrator.
+        for ch in "keep this draft intact".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.composer.text(), "keep this draft intact");
+        assert!(app.focused_lane.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-shader"));
+        assert_eq!(app.composer.text(), "keep this draft intact", "Ctrl+] must preserve composer draft");
+        app.status_flash = None;
+        let frame_shader = render_to_string(&app, 100, 20);
+        assert!(frame_shader.contains("focused [w-shader]"), "expected focused inspector:\n{frame_shader}");
+        assert!(frame_shader.contains("compiled shader pass cleanly"));
+        assert!(frame_shader.contains("[focus:w-shader]"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-camera"));
+        assert_eq!(app.composer.text(), "keep this draft intact");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL));
+        assert!(app.focused_lane.is_none());
+        assert_eq!(app.composer.text(), "keep this draft intact");
+
+        // Complete run; worker lane history remains inspectable via `/lanes w-camera` until next submit or `/clear`.
+        app.handle_tui_event(TuiEvent::SubagentEnd {
+            id: "w-shader".into(),
+            instance_id: Some("r1-w-shader-1".into()),
+            run_id: Some("r1".into()),
+            ok: true,
+            turns: 2,
+            elapsed_ms: 800,
+            usage: TokenUsage::default(),
+        });
+        app.handle_tui_event(TuiEvent::RunComplete { turns: 2, wall_ms: 900 });
+        app.composer.clear();
+        for ch in "/lanes w-camera".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focused_worker_lane().map(|l| l.id.as_str()), Some("w-camera"));
+
+        // 3. Grouped 4-section `/status` reports `kv=n/a` when cached tokens were not reported.
+        app.pending_scrollback.clear();
+        for ch in "/status".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let status_dump: String = app
+            .pending_scrollback
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(status_dump.contains("[Model / Router]"), "missing Model/Router section:\n{status_dump}");
+        assert!(status_dump.contains("[Context / KV]") && status_dump.contains("kv=n/a"));
+        assert!(status_dump.contains("[Workers]") && status_dump.contains("focus=w-camera"));
+        assert!(status_dump.contains("[Verifier]"));
+
+        // 4. `/diff` dispatches TuiCommand::Diff and DiffOutput renders cleanly into scrollback.
+        app.outgoing_commands.clear();
+        for ch in "/diff".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.outgoing_commands.last(), Some(TuiCommand::Diff)));
+        app.pending_scrollback.clear();
+        app.handle_tui_event(TuiEvent::DiffOutput {
+            summary: "4 diff lines (excluding .alex-scratch/)".into(),
+            diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
+        });
+        let diff_dump: String = app
+            .pending_scrollback
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(diff_dump.contains("/diff") && diff_dump.contains("+new"));
+
+        // 5. Mid-compaction steering preservation (`codex-rs` #66531): submit while compacting -> queued -> auto-sent!
+        app.outgoing_commands.clear();
+        app.handle_tui_event(TuiEvent::CompactionStarted { reason: "manual /compact".into() });
+        assert!(app.compacting);
+        for ch in "steer after compact".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.queued_steering.len(), 1);
+        assert!(app.outgoing_commands.is_empty(), "must wait for compaction before submitting steering");
+        app.handle_tui_event(TuiEvent::Compaction {
+            stage: "stage2_summary".into(),
+            before_tokens: 90_000,
+            after_tokens: 22_000,
+            reason: "manual /compact".into(),
+        });
+        assert!(!app.compacting);
+        assert!(app.queued_steering.is_empty());
+        assert!(app.busy);
+        assert!(matches!(
+            app.outgoing_commands.as_slice(),
+            [TuiCommand::Submit { text, .. }] if text == "steer after compact"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
