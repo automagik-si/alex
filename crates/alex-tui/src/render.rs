@@ -11,7 +11,8 @@ use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::color::{accent_cyan, accent_violet, hairline_gray, muted_gray, surface_bg};
 use crate::custom_terminal::Frame;
@@ -33,7 +34,11 @@ fn activity_height(app: &TuiApp) -> u16 {
         return 0;
     }
     let mut rows = 0u16;
-    let tail_lines = app.stream.live_tail_lines(app.viewport_width.max(24)).len();
+    let stream_w = app
+        .viewport_width
+        .max(24)
+        .min(app.reflow.observed_terminal_width().max(24));
+    let tail_lines = app.stream.live_tail_lines(stream_w).len();
     if tail_lines > 0 {
         rows += (tail_lines.min(3)) as u16;
         rows += 1; // clean separation between live transcript line and spinner
@@ -270,17 +275,15 @@ fn truncate_display_width(s: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut cols = 0usize;
     let limit = max_cols.saturating_sub(1);
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cols + cw > limit {
+    for g in UnicodeSegmentation::graphemes(s, true) {
+        let gw = UnicodeWidthStr::width(g);
+        if cols + gw > limit {
             break;
         }
-        out.push(ch);
-        cols += cw;
+        out.push_str(g);
+        cols += gw;
     }
-    if max_cols >= 1 {
-        out.push('…');
-    }
+    out.push('…');
     out
 }
 

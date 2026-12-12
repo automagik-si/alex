@@ -101,12 +101,14 @@ pub enum TuiEvent {
     ToolStart {
         agent: String,
         turn: u64,
+        call_id: Option<String>,
         name: String,
         summary: String,
     },
     ToolEnd {
         agent: String,
         turn: u64,
+        call_id: Option<String>,
         name: String,
         elapsed_ms: u64,
         ok: bool,
@@ -177,6 +179,7 @@ pub enum TuiEvent {
 #[derive(Debug, Clone)]
 pub struct ActiveTool {
     pub agent: String,
+    pub call_id: Option<String>,
     pub name: String,
     pub summary: String,
     pub started_at: Instant,
@@ -192,7 +195,7 @@ pub struct ActiveSubagent {
     pub max_turns: u64,
     pub ctx_pct: u8,
     pub active_tool: Option<String>,
-    pub active_tools: Vec<(String, String)>,
+    pub active_tools: Vec<(Option<String>, String, String)>,
     pub handoff_pending: bool,
     pub started_explicitly: bool,
     pub started_at: Instant,
@@ -854,6 +857,8 @@ impl TuiApp {
             Ok(lvl) => {
                 self.config.thinking = lvl;
                 self.telemetry.active_router_effort = None;
+                self.telemetry.router_escalated = false;
+                self.telemetry.router_spin_cut = false;
                 self.outgoing_commands.push(TuiCommand::SetThinking(lvl));
                 self.push_notice(format!("Set Qwen4 reasoning effort to `{}`.", lvl.as_str()));
             }
@@ -983,13 +988,14 @@ impl TuiApp {
                     self.active_phase = "Running tools".into();
                 }
             }
-            TuiEvent::ToolStart { agent, name, summary, .. } => {
+            TuiEvent::ToolStart { agent, call_id, name, summary, .. } => {
                 if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
-                    sub.active_tools.push((name.clone(), summary.clone()));
+                    sub.active_tools.push((call_id, name.clone(), summary.clone()));
                     sub.active_tool = Some(summary.clone());
                 } else {
                     self.active_tools.push(ActiveTool {
                         agent: agent.clone(),
+                        call_id,
                         name: name.clone(),
                         summary: summary.clone(),
                         started_at: Instant::now(),
@@ -999,6 +1005,7 @@ impl TuiApp {
             }
             TuiEvent::ToolEnd {
                 agent,
+                call_id,
                 name,
                 elapsed_ms,
                 ok,
@@ -1009,14 +1016,26 @@ impl TuiApp {
                 ..
             } => {
                 let matched_summary = if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
-                    let removed = if let Some(pos) = sub.active_tools.iter().position(|(n, _)| n == &name) {
-                        sub.active_tools.remove(pos).1
+                    let pos = call_id
+                        .as_deref()
+                        .and_then(|cid| sub.active_tools.iter().position(|(id, _, _)| id.as_deref() == Some(cid)))
+                        .or_else(|| sub.active_tools.iter().position(|(_, n, _)| n == &name));
+                    let removed = if let Some(idx) = pos {
+                        sub.active_tools.remove(idx).2
                     } else {
                         name.clone()
                     };
-                    sub.active_tool = sub.active_tools.last().map(|(_, s)| s.clone());
+                    sub.active_tool = sub.active_tools.last().map(|(_, _, s)| s.clone());
                     removed
-                } else if let Some(pos) = self.active_tools.iter().position(|t| t.name == name && t.agent == agent) {
+                } else if let Some(pos) = call_id
+                    .as_deref()
+                    .and_then(|cid| {
+                        self.active_tools
+                            .iter()
+                            .position(|t| t.agent == agent && t.call_id.as_deref() == Some(cid))
+                    })
+                    .or_else(|| self.active_tools.iter().position(|t| t.name == name && t.agent == agent))
+                {
                     self.active_tools.remove(pos).summary
                 } else {
                     name.clone()
@@ -1092,7 +1111,11 @@ impl TuiApp {
                 active_tool,
                 handoff_pending,
             } => {
-                if let Some(sub) = self.active_subagents.iter_mut().rev().find(|s| s.id == id) {
+                // Ignore stray progress emitted by a cancelled worker after the run has ended.
+                if !self.busy && self.active_subagents.is_empty() {
+                    return;
+                }
+                if let Some(sub) = self.active_subagents.iter_mut().find(|s| s.id == id) {
                     sub.turn = turn;
                     sub.max_turns = max_turns;
                     if model.is_some() {
@@ -1106,7 +1129,7 @@ impl TuiApp {
                         sub.active_tool = active_tool;
                     }
                     sub.handoff_pending = handoff_pending || sub.ctx_pct >= 85;
-                } else {
+                } else if self.busy {
                     self.active_subagents.push(ActiveSubagent {
                         id,
                         role: "worker".into(),
@@ -1313,15 +1336,15 @@ fn find_subagent_mut<'a>(
         return None;
     }
     if let Some(stripped) = agent.strip_prefix("task:") {
-        if let Some(pos) = subagents.iter().rposition(|s| s.id == stripped) {
+        if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
             return subagents.get_mut(pos);
         }
     }
     if let Some(stripped) = agent.strip_prefix("worker:") {
-        if let Some(pos) = subagents.iter().rposition(|s| s.id == stripped) {
+        if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
             return subagents.get_mut(pos);
         }
     }
-    let pos = subagents.iter().rposition(|s| s.id == agent)?;
+    let pos = subagents.iter().position(|s| s.id == agent)?;
     subagents.get_mut(pos)
 }

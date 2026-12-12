@@ -368,10 +368,22 @@ impl LiveView {
     }
 
     pub fn on_tool_start(&self, agent: &str, turn: u64, name: &str, raw_args: &str) {
+        self.on_tool_start_with_id(agent, turn, None, name, raw_args);
+    }
+
+    pub fn on_tool_start_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        raw_args: &str,
+    ) {
         let summary = summarize_tool_args(name, raw_args);
         self.emit_tui(TuiEvent::ToolStart {
             agent: agent.to_string(),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             summary: summary.clone(),
         });
@@ -431,6 +443,23 @@ impl LiveView {
         error_line: Option<&str>,
         diff: Option<String>,
     ) {
+        self.on_tool_end_with_id(agent, turn, None, name, elapsed, ok, output_bytes, png, error_line, diff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_tool_end_with_id(
+        &self,
+        agent: &str,
+        turn: u64,
+        call_id: Option<&str>,
+        name: &str,
+        elapsed: Duration,
+        ok: bool,
+        output_bytes: usize,
+        png: Option<(&str, u32, u32, &str)>,
+        error_line: Option<&str>,
+        diff: Option<String>,
+    ) {
         let png_summary = png.map(|(label, w, h, sha)| {
             let short = &sha[..sha.len().min(12)];
             format!("{label} ({w}×{h}, sha={short})")
@@ -438,6 +467,7 @@ impl LiveView {
         self.emit_tui(TuiEvent::ToolEnd {
             agent: agent.to_string(),
             turn,
+            call_id: call_id.map(str::to_string),
             name: name.to_string(),
             elapsed_ms: elapsed.as_millis() as u64,
             ok,

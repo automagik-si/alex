@@ -1478,12 +1478,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                 || opts
                     .single_window_budget
                     .is_some_and(|(soft, _)| result.usage.prompt_tokens >= soft);
+            let effective_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .as_deref()
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
             opts.view.on_subagent_progress(
                 sub_id,
                 turn,
                 opts.max_turns,
                 Some(&client.config.model),
-                Some(client.config.thinking.as_str()),
+                Some(effective_effort),
                 ctx_pct,
                 None,
                 handoff_pending,
@@ -1496,11 +1502,27 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&client.config.model);
+            let effective_effort = result
+                .timing
+                .gateway_headers
+                .x_alex_effort_applied
+                .as_deref()
+                .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
+            let escalated = result
+                .timing
+                .gateway_headers
+                .x_alex_router_escalated
+                .unwrap_or(false);
+            let spin_cut = result
+                .timing
+                .gateway_headers
+                .x_alex_router_spin_cut
+                .unwrap_or(false);
             opts.view.on_router_meta(
                 Some(served_model),
-                Some(client.config.thinking.as_str()),
-                false,
-                false,
+                Some(effective_effort),
+                escalated,
+                spin_cut,
             );
         }
         if let Some(c) = result.timing.gateway_headers.x_alex_cost_usd {
@@ -1968,7 +1990,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let ws = opts.workspace.clone();
                 let sub_metrics_c = Arc::clone(&turn_subagents);
                 handles.push(tokio::spawn(async move {
-                    view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
+                    view_c.on_tool_start_with_id(&agent_c, turn, Some(&tc.id), &tc.name, &tc.arguments);
                     let t0 = Instant::now();
                     let (out, bench_rows) = if let Some(msg) = denied_msg {
                         (ToolOutcome::err_with_class(msg, "dataguard_denied"), Vec::new())
@@ -2006,7 +2028,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                     }
                     let err_line = (!out.ok).then(|| first_error_line(&out.output));
                     let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                    view_c.on_tool_end(&agent_c, turn, &tc.name, elapsed, out.ok, out.output.len(), png_info, err_line.as_deref());
+                    view_c.on_tool_end_with_id(
+                        &agent_c,
+                        turn,
+                        Some(&tc.id),
+                        &tc.name,
+                        elapsed,
+                        out.ok,
+                        out.output.len(),
+                        png_info,
+                        err_line.as_deref(),
+                        None,
+                    );
                     (tc, out, elapsed.as_millis() as u64, bench_rows)
                 }));
             }
@@ -2020,7 +2053,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             // so `[bash("cp a b"), edit("b")]` and `[edit("b"), bash("test")]` both preserve intent.
             let mut ordered_out: Vec<(ToolCall, ToolOutcome, u64, Vec<TaskBenchRecord>)> = Vec::with_capacity(tool_calls.len());
             for (tc, denied_msg) in tool_calls.into_iter().zip(denied_before_tool) {
-                opts.view.on_tool_start(&opts.agent_label, turn, &tc.name, &tc.arguments);
+                opts.view.on_tool_start_with_id(&opts.agent_label, turn, Some(&tc.id), &tc.name, &tc.arguments);
                 let diff_before = if denied_msg.is_none() && opts.view.has_tui_sink() && matches!(tc.name.as_str(), "edit" | "write") {
                     snapshot_file_for_diff(&opts.workspace, &tc.arguments)
                 } else {
@@ -2087,9 +2120,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                 }
                 let err_line = (!out.ok).then(|| first_error_line(&out.output));
                 let png_info = out.attached_png.as_ref().map(|(l, p)| (l.as_str(), p.width, p.height, p.sha256.as_str()));
-                opts.view.on_tool_end_with_diff(
+                opts.view.on_tool_end_with_id(
                     &opts.agent_label,
                     turn,
+                    Some(&tc.id),
                     &tc.name,
                     elapsed,
                     out.ok,

@@ -329,6 +329,7 @@ mod tests {
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "orchestrator".into(),
             turn: 1,
+            call_id: Some("e1".into()),
             name: "edit".into(),
             elapsed_ms: 14,
             ok: true,
@@ -593,7 +594,9 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.lanes_expanded);
 
-        // CJK + oversized worker IDs/tools must fit on a single row at 60 cols without wrapping.
+        // CJK + combining-emoji (`❤️`) + oversized worker ID/tool in a VISIBLE lane (#1) must fit
+        // cleanly onto a single 60-col row without overflowing or wrapping!
+        let prev_workers = std::mem::take(&mut app.active_subagents);
         app.handle_tui_event(TuiEvent::SubagentStart {
             id: "very-long-worker-identifier-alpha-beta-gamma".into(),
             role: "verification-role".into(),
@@ -605,31 +608,38 @@ mod tests {
             model: Some("qwen4-swift".into()),
             effort: Some("high".into()),
             ctx_pct: 55,
-            active_tool: Some("edit(日本語の非常に長いファイル名テスト.rs)".into()),
+            active_tool: Some("edit(❤️❤️❤️日本語ファイル名テスト.rs)".into()),
             handoff_pending: false,
         });
         app.set_width(60);
         let narrow_h = render::desired_viewport_height(&app, 30);
         let narrow_frame = render_to_string(&app, 60, narrow_h);
         assert_eq!(narrow_frame.lines().count(), usize::from(narrow_h));
+        let lane_rows: Vec<&str> = narrow_frame.lines().filter(|l| l.contains('▸')).collect();
+        assert_eq!(lane_rows.len(), 1, "visible CJK/emoji worker lane must occupy exactly 1 row:\n{narrow_frame}");
+        assert!(lane_rows[0].contains("55%"), "visible CJK/emoji worker lane lost ctx%:\n{}", lane_rows[0]);
+        app.active_subagents = prev_workers;
 
-        // Parallel tools on one worker must not clobber each other or lose summaries on ToolEnd.
+        // Parallel same-named tools (`read`) on one worker match by call_id even when finishing out of order!
         app.pending_scrollback.clear();
         app.handle_tui_event(TuiEvent::ToolStart {
             agent: "task:w-shader".into(),
             turn: 4,
+            call_id: Some("tc-a".into()),
             name: "read".into(),
             summary: "read(src/a.wgsl)".into(),
         });
         app.handle_tui_event(TuiEvent::ToolStart {
             agent: "task:w-shader".into(),
             turn: 4,
-            name: "grep".into(),
-            summary: "grep(specular)".into(),
+            call_id: Some("tc-b".into()),
+            name: "read".into(),
+            summary: "read(src/b.wgsl)".into(),
         });
         app.handle_tui_event(TuiEvent::ToolEnd {
             agent: "task:w-shader".into(),
             turn: 4,
+            call_id: Some("tc-b".into()),
             name: "read".into(),
             elapsed_ms: 10,
             ok: true,
@@ -639,7 +649,7 @@ mod tests {
             error: None,
         });
         let w_shader = app.active_subagents.iter().find(|s| s.id == "w-shader").unwrap();
-        assert_eq!(w_shader.active_tool.as_deref(), Some("grep(specular)"));
+        assert_eq!(w_shader.active_tool.as_deref(), Some("read(src/a.wgsl)"));
         let ended_line: String = app
             .pending_scrollback
             .last()
@@ -648,7 +658,7 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert!(ended_line.contains("read(src/a.wgsl)"), "worker ToolEnd lost summary: {ended_line}");
+        assert!(ended_line.contains("read(src/b.wgsl)"), "out-of-order parallel tool matched wrong call_id: {ended_line}");
 
         // Out-of-order SubagentProgress before SubagentStart must upgrade role in place cleanly.
         app.handle_tui_event(TuiEvent::SubagentProgress {
@@ -670,7 +680,7 @@ mod tests {
         assert_eq!(early_lanes[0].role, "auditor");
         assert_eq!(early_lanes[0].ctx_pct, 25);
 
-        // /model and /thinking immediately clear stale router model/effort overrides.
+        // RunComplete clears transient router flags and ignores stale post-cancel SubagentProgress.
         app.handle_tui_event(TuiEvent::RouterMeta {
             model: Some("routed-heavy".into()),
             effort: Some("xhigh".into()),
@@ -682,24 +692,38 @@ mod tests {
         assert!(app.telemetry.active_router_effort.is_none());
         assert!(!app.telemetry.router_escalated);
         assert!(!app.telemetry.router_spin_cut);
+        app.handle_tui_event(TuiEvent::SubagentProgress {
+            id: "w-stale".into(),
+            turn: 9,
+            max_turns: 10,
+            model: None,
+            effort: None,
+            ctx_pct: 90,
+            active_tool: None,
+            handoff_pending: true,
+        });
+        assert!(app.active_subagents.is_empty(), "idle TUI must ignore late SubagentProgress from cancelled workers");
 
+        // `/thinking` independently clears stale effort AND router escalation/spin-cut flags.
         app.handle_tui_event(TuiEvent::RouterMeta {
             model: Some("routed-heavy".into()),
             effort: Some("xhigh".into()),
             escalated: true,
-            spin_loop_cut: false,
+            spin_loop_cut: true,
         });
-        for ch in "/model alex-eco".chars() {
-            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.telemetry.active_router_model.is_none());
-        assert!(!app.telemetry.router_escalated);
         for ch in "/thinking low".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.telemetry.active_router_effort.is_none());
+        assert!(!app.telemetry.router_escalated);
+        assert!(!app.telemetry.router_spin_cut);
+
+        for ch in "/model alex-eco".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.telemetry.active_router_model.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
