@@ -522,7 +522,22 @@ impl LiveView {
     }
 
     pub fn on_subagent_start(&self, id: &str, role: &str) {
-        self.emit_tui(TuiEvent::SubagentStart { id: id.to_string(), role: role.to_string() });
+        self.on_subagent_start_scoped(id, None, None, role);
+    }
+
+    pub fn on_subagent_start_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        role: &str,
+    ) {
+        self.emit_tui(TuiEvent::SubagentStart {
+            id: id.to_string(),
+            role: role.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
+        });
         match self.mode {
             ViewMode::Quiet => {}
             ViewMode::EventsJsonl => self.emit_json(json!({
@@ -556,8 +571,38 @@ impl LiveView {
         active_tool: Option<&str>,
         handoff_pending: bool,
     ) {
+        self.on_subagent_progress_scoped(
+            id,
+            None,
+            None,
+            turn,
+            max_turns,
+            model,
+            effort,
+            ctx_pct,
+            active_tool,
+            handoff_pending,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_progress_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        turn: u64,
+        max_turns: u64,
+        model: Option<&str>,
+        effort: Option<&str>,
+        ctx_pct: u8,
+        active_tool: Option<&str>,
+        handoff_pending: bool,
+    ) {
         self.emit_tui(TuiEvent::SubagentProgress {
             id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             turn,
             max_turns,
             model: model.map(str::to_string),
@@ -608,8 +653,24 @@ impl LiveView {
     }
 
     pub fn on_subagent_end(&self, id: &str, ok: bool, turns: u64, elapsed: Duration, usage: &TokenUsage) {
+        self.on_subagent_end_scoped(id, None, None, ok, turns, elapsed, usage);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_subagent_end_scoped(
+        &self,
+        id: &str,
+        instance_id: Option<&str>,
+        run_id: Option<&str>,
+        ok: bool,
+        turns: u64,
+        elapsed: Duration,
+        usage: &TokenUsage,
+    ) {
         self.emit_tui(TuiEvent::SubagentEnd {
             id: id.to_string(),
+            instance_id: instance_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             ok,
             turns,
             elapsed_ms: elapsed.as_millis() as u64,

@@ -120,11 +120,15 @@ pub enum TuiEvent {
     SubagentStart {
         id: String,
         role: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
     },
     /// Live per-worker composite telemetry update (model/effort, turn progress, context fill %,
     /// active tool, and >=85% auto-handoff indicator).
     SubagentProgress {
         id: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
         turn: u64,
         max_turns: u64,
         model: Option<String>,
@@ -135,10 +139,17 @@ pub enum TuiEvent {
     },
     SubagentEnd {
         id: String,
+        instance_id: Option<String>,
+        run_id: Option<String>,
         ok: bool,
         turns: u64,
         elapsed_ms: u64,
         usage: TokenUsage,
+    },
+    /// Scopes all worker/turn events of an interactive submission so late events from a
+    /// cancelled run can never bleed into the next run.
+    RunStart {
+        run_id: String,
     },
     /// Router / Mixture-of-Models per-turn metadata (effort tier, escalation, spin-loop cut).
     RouterMeta {
@@ -188,6 +199,8 @@ pub struct ActiveTool {
 #[derive(Debug, Clone)]
 pub struct ActiveSubagent {
     pub id: String,
+    pub instance_id: Option<String>,
+    pub run_id: Option<String>,
     pub role: String,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -264,6 +277,7 @@ pub struct TuiApp {
     pub modal: Option<ModalPicker>,
 
     pub busy: bool,
+    pub active_run_id: Option<String>,
     pub active_turn: u64,
     pub active_phase: String,
     pub turn_started_at: Option<Instant>,
@@ -305,6 +319,7 @@ impl TuiApp {
             popup_selected: 0,
             modal: None,
             busy: false,
+            active_run_id: None,
             active_turn: 0,
             active_phase: "Idle".into(),
             turn_started_at: None,
@@ -731,6 +746,7 @@ impl TuiApp {
                     self.outgoing_commands.push(TuiCommand::Cancel);
                 }
                 self.busy = false;
+                self.active_run_id = None;
                 self.active_reasoning.clear();
                 self.stream.clear();
                 self.active_tools.clear();
@@ -1016,10 +1032,13 @@ impl TuiApp {
                 ..
             } => {
                 let matched_summary = if let Some(sub) = find_subagent_mut(&mut self.active_subagents, &agent) {
-                    let pos = call_id
-                        .as_deref()
-                        .and_then(|cid| sub.active_tools.iter().position(|(id, _, _)| id.as_deref() == Some(cid)))
-                        .or_else(|| sub.active_tools.iter().position(|(_, n, _)| n == &name));
+                    let pos = match call_id.as_deref() {
+                        Some(cid) => sub
+                            .active_tools
+                            .iter()
+                            .position(|(id, _, _)| id.as_deref() == Some(cid)),
+                        None => sub.active_tools.iter().position(|(_, n, _)| n == &name),
+                    };
                     let removed = if let Some(idx) = pos {
                         sub.active_tools.remove(idx).2
                     } else {
@@ -1027,18 +1046,22 @@ impl TuiApp {
                     };
                     sub.active_tool = sub.active_tools.last().map(|(_, _, s)| s.clone());
                     removed
-                } else if let Some(pos) = call_id
-                    .as_deref()
-                    .and_then(|cid| {
-                        self.active_tools
-                            .iter()
-                            .position(|t| t.agent == agent && t.call_id.as_deref() == Some(cid))
-                    })
-                    .or_else(|| self.active_tools.iter().position(|t| t.name == name && t.agent == agent))
-                {
-                    self.active_tools.remove(pos).summary
                 } else {
-                    name.clone()
+                    let pos = match call_id.as_deref() {
+                        Some(cid) => self
+                            .active_tools
+                            .iter()
+                            .position(|t| t.agent == agent && t.call_id.as_deref() == Some(cid)),
+                        None => self
+                            .active_tools
+                            .iter()
+                            .position(|t| t.name == name && t.agent == agent),
+                    };
+                    if let Some(idx) = pos {
+                        self.active_tools.remove(idx).summary
+                    } else {
+                        name.clone()
+                    }
                 };
                 let prefix = if agent == "orchestrator" { "• " } else { "  └ " };
                 let dur = fmt_ms(elapsed_ms);
@@ -1069,19 +1092,30 @@ impl TuiApp {
                     self.pending_scrollback.extend(render_diff_lines(&diff_text, "  "));
                 }
             }
-            TuiEvent::SubagentStart { id, role } => {
-                // If an out-of-order SubagentProgress already created a placeholder lane for `id`,
-                // upgrade its role in place rather than duplicating or leaving role="worker".
-                if let Some(placeholder) = self
-                    .active_subagents
-                    .iter_mut()
-                    .find(|s| s.id == id && !s.started_explicitly)
-                {
-                    placeholder.role = role.clone();
-                    placeholder.started_explicitly = true;
+            TuiEvent::RunStart { run_id } => {
+                self.active_run_id = Some(run_id);
+            }
+            TuiEvent::SubagentStart { id, role, instance_id, run_id } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                // If an out-of-order SubagentProgress already created a placeholder lane for this
+                // worker instance, upgrade its role in place cleanly.
+                let placeholder_pos = self.active_subagents.iter().position(|s| {
+                    !s.started_explicitly
+                        && match instance_id.as_deref() {
+                            Some(iid) => s.instance_id.as_deref() == Some(iid),
+                            None => s.id == id && s.instance_id.is_none(),
+                        }
+                });
+                if let Some(pos) = placeholder_pos {
+                    self.active_subagents[pos].role = role.clone();
+                    self.active_subagents[pos].started_explicitly = true;
                 } else {
                     self.active_subagents.push(ActiveSubagent {
                         id: id.clone(),
+                        instance_id,
+                        run_id,
                         role: role.clone(),
                         model: None,
                         effort: None,
@@ -1103,6 +1137,8 @@ impl TuiApp {
             }
             TuiEvent::SubagentProgress {
                 id,
+                instance_id,
+                run_id,
                 turn,
                 max_turns,
                 model,
@@ -1111,11 +1147,22 @@ impl TuiApp {
                 active_tool,
                 handoff_pending,
             } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
                 // Ignore stray progress emitted by a cancelled worker after the run has ended.
                 if !self.busy && self.active_subagents.is_empty() {
                     return;
                 }
-                if let Some(sub) = self.active_subagents.iter_mut().find(|s| s.id == id) {
+                let matched_pos = match instance_id.as_deref() {
+                    Some(iid) => self
+                        .active_subagents
+                        .iter()
+                        .position(|s| s.instance_id.as_deref() == Some(iid)),
+                    None => self.active_subagents.iter().position(|s| s.id == id),
+                };
+                if let Some(pos) = matched_pos {
+                    let sub = &mut self.active_subagents[pos];
                     sub.turn = turn;
                     sub.max_turns = max_turns;
                     if model.is_some() {
@@ -1132,6 +1179,8 @@ impl TuiApp {
                 } else if self.busy {
                     self.active_subagents.push(ActiveSubagent {
                         id,
+                        instance_id,
+                        run_id,
                         role: "worker".into(),
                         model,
                         effort,
@@ -1146,8 +1195,26 @@ impl TuiApp {
                     });
                 }
             }
-            TuiEvent::SubagentEnd { id, ok, turns, elapsed_ms, usage } => {
-                let prev = self.active_subagents.iter().position(|s| s.id == id).map(|i| self.active_subagents.remove(i));
+            TuiEvent::SubagentEnd {
+                id,
+                instance_id,
+                run_id,
+                ok,
+                turns,
+                elapsed_ms,
+                usage,
+            } => {
+                if !run_id_matches(self.active_run_id.as_deref(), run_id.as_deref()) {
+                    return;
+                }
+                let remove_pos = match instance_id.as_deref() {
+                    Some(iid) => self
+                        .active_subagents
+                        .iter()
+                        .position(|s| s.instance_id.as_deref() == Some(iid)),
+                    None => self.active_subagents.iter().position(|s| s.id == id),
+                };
+                let prev = remove_pos.map(|i| self.active_subagents.remove(i));
                 self.telemetry.workers_completed = self.telemetry.workers_completed.saturating_add(1);
                 let (icon, color) = if ok { ("✓", Color::Green) } else { ("✗", Color::Red) };
                 let role_part = prev
@@ -1229,6 +1296,7 @@ impl TuiApp {
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
@@ -1244,6 +1312,7 @@ impl TuiApp {
                 let tail = self.stream.finalize(width);
                 self.pending_scrollback.extend(tail);
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
@@ -1262,6 +1331,7 @@ impl TuiApp {
             TuiEvent::RunError(err) => {
                 self.stream.clear();
                 self.busy = false;
+                self.active_run_id = None;
                 self.status_flash = None;
                 self.active_phase = "Idle".into();
                 self.active_reasoning.clear();
@@ -1325,9 +1395,17 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
+fn run_id_matches(active_run_id: Option<&str>, event_run_id: Option<&str>) -> bool {
+    match (active_run_id, event_run_id) {
+        (Some(active), Some(ev)) => active == ev,
+        // If no run scope is active yet, reject explicitly scoped stale events from prior runs.
+        (None, Some(_)) => false,
+        (_, None) => true,
+    }
+}
+
 /// Resolve a non-orchestrator `agent` event label to its active worker lane.
-/// Strictly ignores `"orchestrator"` and prefers canonical `task:{id}` matches before
-/// falling back to `worker:{id}` or bare `{id}` so ambiguous IDs never misroute.
+/// Strictly ignores `"orchestrator"` and prefers exact `task:{instance_id}` / `task:{id}` matches.
 fn find_subagent_mut<'a>(
     subagents: &'a mut [ActiveSubagent],
     agent: &str,
@@ -1336,15 +1414,29 @@ fn find_subagent_mut<'a>(
         return None;
     }
     if let Some(stripped) = agent.strip_prefix("task:") {
+        if let Some(pos) = subagents
+            .iter()
+            .position(|s| s.instance_id.as_deref() == Some(stripped))
+        {
+            return subagents.get_mut(pos);
+        }
         if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
             return subagents.get_mut(pos);
         }
     }
     if let Some(stripped) = agent.strip_prefix("worker:") {
+        if let Some(pos) = subagents
+            .iter()
+            .position(|s| s.instance_id.as_deref() == Some(stripped))
+        {
+            return subagents.get_mut(pos);
+        }
         if let Some(pos) = subagents.iter().position(|s| s.id == stripped) {
             return subagents.get_mut(pos);
         }
     }
-    let pos = subagents.iter().position(|s| s.id == agent)?;
+    let pos = subagents
+        .iter()
+        .position(|s| s.instance_id.as_deref() == Some(agent) || s.id == agent)?;
     subagents.get_mut(pos)
 }

@@ -1465,7 +1465,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             economics.speed_applied = Some(sa.clone());
         }
         if opts.alex_role == "subagent"
-            && let Some(sub_id) = opts.agent_label.strip_prefix("task:")
+            && let Some(sub_key) = opts.agent_label.strip_prefix("task:")
         {
             let ctx_pct = if result.usage.prompt_tokens > 0 && effective_ctx_window > 0 {
                 ((result.usage.prompt_tokens as f64 / f64::from(effective_ctx_window)) * 100.0)
@@ -1484,8 +1484,10 @@ pub(crate) fn run_loop_on_messages<'a>(
                 .x_alex_effort_applied
                 .as_deref()
                 .unwrap_or_else(|| thinking_override.unwrap_or(client.config.thinking).as_str());
-            opts.view.on_subagent_progress(
-                sub_id,
+            opts.view.on_subagent_progress_scoped(
+                sub_key,
+                Some(opts.run_id.as_str()),
+                opts.parent_session_id.as_deref(),
                 turn,
                 opts.max_turns,
                 Some(&client.config.model),
@@ -2858,12 +2860,14 @@ async fn run_single_subagent_worker(
     } = task;
     let parent_model = parent_cfg.model.clone();
     let target_worker_model = model_override.unwrap_or_else(|| resolve_worker_model(&parent_model));
-    let rid = format!("{parent_session_id}-{id}-{}", utc_ms() % 100_000);
+    static WORKER_INSTANCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let inst_seq = WORKER_INSTANCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rid = format!("{parent_session_id}-{id}-{}-{inst_seq}", utc_ms() % 100_000);
 
     let _batch_permit = sem_batch.acquire_owned().await.expect("batch semaphore open");
     let _global_permit = sem_global.acquire_owned().await.expect("semaphore open");
     let _active_worker_guard = subagent_metrics.enter();
-    view_c.on_subagent_start(&id, &display_role);
+    view_c.on_subagent_start_scoped(&id, Some(&rid), Some(&parent_session_id), &display_role);
     let sub_log = match plog.open_subagent(&id) {
         Ok(l) => l,
         Err(e) => {
@@ -2997,8 +3001,10 @@ async fn run_single_subagent_worker(
     };
 
     sub_log.record_meta(&rid, &ws, &worker_client.config, false, &display_role);
-    view_c.on_subagent_progress(
+    view_c.on_subagent_progress_scoped(
         &id,
+        Some(&rid),
+        Some(&parent_session_id),
         0,
         max_turns,
         Some(&worker_client.config.model),
@@ -3040,7 +3046,7 @@ async fn run_single_subagent_worker(
         single_window_budget: Some((soft_context_tokens, WORKER_HARD_CONTEXT_WINDOW)),
         task_types: task_types_c.clone(),
         workflows: workflows_c.clone(),
-        agent_label: format!("task:{id}"),
+        agent_label: format!("task:{rid}"),
         view: view_c.clone(),
         sem: Arc::new(Semaphore::new(1)),
         run_id: rid.clone(),
@@ -3112,7 +3118,15 @@ async fn run_single_subagent_worker(
             let truncated_output =
                 res.status == "truncated_output" || looks_like_truncated_json(&res.final_answer);
             let worker_ok = res.status == "completed" && !truncated_output;
-            view_c.on_subagent_end(&id, worker_ok, res.turns, elapsed, &res.usage);
+            view_c.on_subagent_end_scoped(
+                &id,
+                Some(&rid),
+                Some(&parent_session_id),
+                worker_ok,
+                res.turns,
+                elapsed,
+                &res.usage,
+            );
             let reason_line = if worker_ok {
                 String::new()
             } else {
@@ -3203,7 +3217,15 @@ async fn run_single_subagent_worker(
         }
         Err(e) => {
             let wall_ms = started.elapsed().as_millis() as u64;
-            view_c.on_subagent_end(&id, false, 0, started.elapsed(), &TokenUsage::default());
+            view_c.on_subagent_end_scoped(
+                &id,
+                Some(&rid),
+                Some(&parent_session_id),
+                false,
+                0,
+                started.elapsed(),
+                &TokenUsage::default(),
+            );
             let bench_rec = TaskBenchRecord {
                 task_id: id.clone(),
                 task_type: task_type_name.clone(),

@@ -1326,7 +1326,8 @@ impl GatewayHeaders {
             x_alex_h0_sha: get_str("x-alex-h0-sha"),
             x_alex_replica: get_str("x-alex-replica"),
             x_alex_render: get_str("x-alex-render"),
-            x_alex_effort_applied: get_str("x-alex-effort-applied"),
+            x_alex_effort_applied: get_str("x-alex-effort-applied")
+                .or_else(|| get_str("x-alex-effort")),
             x_alex_router_escalated: get_bool("x-alex-router-escalated")
                 .or_else(|| get_bool("x-alex-escalated")),
             x_alex_router_spin_cut: get_bool("x-alex-router-spin-cut")

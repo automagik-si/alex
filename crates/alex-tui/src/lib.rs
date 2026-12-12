@@ -239,8 +239,12 @@ mod tests {
         render::render_viewport(&mut frame, app);
         let mut out = String::new();
         for y in 0..area.height {
-            for x in 0..area.width {
-                out.push_str(buf[(x, y)].symbol());
+            let mut x = 0u16;
+            while x < area.width {
+                let sym = buf[(x, y)].symbol();
+                out.push_str(sym);
+                let w = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                x = x.saturating_add(w);
             }
             out.push('\n');
         }
@@ -450,6 +454,7 @@ mod tests {
         // Start a composite turn with Router metadata, 5 parallel workers (normal, Amber 78%, Red 86% handoff!),
         // and Visual Verifier reject -> approve history.
         app.busy = true;
+        app.handle_tui_event(TuiEvent::RunStart { run_id: "run-1".into() });
         app.handle_tui_event(TuiEvent::RouterMeta {
             model: Some("qwen4-35b-a3b".into()),
             effort: Some("high".into()),
@@ -476,9 +481,13 @@ mod tests {
         app.handle_tui_event(TuiEvent::SubagentStart {
             id: "w-shader".into(),
             role: "code".into(),
+            instance_id: Some("run-1-w-shader-1".into()),
+            run_id: Some("run-1".into()),
         });
         app.handle_tui_event(TuiEvent::SubagentProgress {
             id: "w-shader".into(),
+            instance_id: Some("run-1-w-shader-1".into()),
+            run_id: Some("run-1".into()),
             turn: 3,
             max_turns: 12,
             model: Some("qwen4-swift".into()),
@@ -490,9 +499,13 @@ mod tests {
         app.handle_tui_event(TuiEvent::SubagentStart {
             id: "w-camera".into(),
             role: "code".into(),
+            instance_id: Some("run-1-w-camera-2".into()),
+            run_id: Some("run-1".into()),
         });
         app.handle_tui_event(TuiEvent::SubagentProgress {
             id: "w-camera".into(),
+            instance_id: Some("run-1-w-camera-2".into()),
+            run_id: Some("run-1".into()),
             turn: 6,
             max_turns: 8,
             model: Some("qwen4-swift".into()),
@@ -505,6 +518,8 @@ mod tests {
             app.handle_tui_event(TuiEvent::SubagentStart {
                 id: format!("w-extra-{extra_idx}"),
                 role: "verify".into(),
+                instance_id: Some(format!("run-1-w-extra-{extra_idx}")),
+                run_id: Some("run-1".into()),
             });
         }
 
@@ -594,15 +609,19 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         assert!(app.lanes_expanded);
 
-        // CJK + combining-emoji (`❤️`) + oversized worker ID/tool in a VISIBLE lane (#1) must fit
-        // cleanly onto a single 60-col row without overflowing or wrapping!
+        // CJK + combining-emoji (`❤️`) tool summary in a VISIBLE lane (#1) with real tool budget at
+        // 60 cols must render the complete grapheme + ellipsis on a single row without overflowing!
         let prev_workers = std::mem::take(&mut app.active_subagents);
         app.handle_tui_event(TuiEvent::SubagentStart {
-            id: "very-long-worker-identifier-alpha-beta-gamma".into(),
-            role: "verification-role".into(),
+            id: "w-cjk".into(),
+            role: "fix".into(),
+            instance_id: Some("run-1-w-cjk-9".into()),
+            run_id: Some("run-1".into()),
         });
         app.handle_tui_event(TuiEvent::SubagentProgress {
-            id: "very-long-worker-identifier-alpha-beta-gamma".into(),
+            id: "w-cjk".into(),
+            instance_id: Some("run-1-w-cjk-9".into()),
+            run_id: Some("run-1".into()),
             turn: 2,
             max_turns: 6,
             model: Some("qwen4-swift".into()),
@@ -617,27 +636,43 @@ mod tests {
         assert_eq!(narrow_frame.lines().count(), usize::from(narrow_h));
         let lane_rows: Vec<&str> = narrow_frame.lines().filter(|l| l.contains('▸')).collect();
         assert_eq!(lane_rows.len(), 1, "visible CJK/emoji worker lane must occupy exactly 1 row:\n{narrow_frame}");
-        assert!(lane_rows[0].contains("55%"), "visible CJK/emoji worker lane lost ctx%:\n{}", lane_rows[0]);
+        assert!(lane_rows[0].contains("edit(❤️"), "grapheme-clipped tool must appear on visible row:\n{}", lane_rows[0]);
+        assert!(lane_rows[0].contains('…'), "truncated CJK/emoji tool must include ellipsis:\n{}", lane_rows[0]);
+        assert!(unicode_width::UnicodeWidthStr::width(lane_rows[0].trim_end()) <= 60);
         app.active_subagents = prev_workers;
 
-        // Parallel same-named tools (`read`) on one worker match by call_id even when finishing out of order!
+        // Parallel same-named tools (`read`) match strictly by call_id; unmatched call_id never removes a live tool!
         app.pending_scrollback.clear();
         app.handle_tui_event(TuiEvent::ToolStart {
-            agent: "task:w-shader".into(),
+            agent: "task:run-1-w-shader-1".into(),
             turn: 4,
             call_id: Some("tc-a".into()),
             name: "read".into(),
             summary: "read(src/a.wgsl)".into(),
         });
         app.handle_tui_event(TuiEvent::ToolStart {
-            agent: "task:w-shader".into(),
+            agent: "task:run-1-w-shader-1".into(),
             turn: 4,
             call_id: Some("tc-b".into()),
             name: "read".into(),
             summary: "read(src/b.wgsl)".into(),
         });
+        // Unmatched explicit call_id must NOT remove tc-a or tc-b.
         app.handle_tui_event(TuiEvent::ToolEnd {
-            agent: "task:w-shader".into(),
+            agent: "task:run-1-w-shader-1".into(),
+            turn: 4,
+            call_id: Some("tc-stale".into()),
+            name: "read".into(),
+            elapsed_ms: 5,
+            ok: true,
+            output_bytes: 10,
+            diff: None,
+            png_summary: None,
+            error: None,
+        });
+        assert_eq!(app.active_subagents.iter().find(|s| s.id == "w-shader").unwrap().active_tools.len(), 2);
+        app.handle_tui_event(TuiEvent::ToolEnd {
+            agent: "task:run-1-w-shader-1".into(),
             turn: 4,
             call_id: Some("tc-b".into()),
             name: "read".into(),
@@ -660,9 +695,37 @@ mod tests {
             .collect();
         assert!(ended_line.contains("read(src/b.wgsl)"), "out-of-order parallel tool matched wrong call_id: {ended_line}");
 
+        // Concurrent duplicate-ID workers (`task-1`) distinguish lanes strictly via instance_id!
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "task-1".into(),
+            role: "batch-a".into(),
+            instance_id: Some("run-1-task-1-a".into()),
+            run_id: Some("run-1".into()),
+        });
+        app.handle_tui_event(TuiEvent::SubagentStart {
+            id: "task-1".into(),
+            role: "batch-b".into(),
+            instance_id: Some("run-1-task-1-b".into()),
+            run_id: Some("run-1".into()),
+        });
+        app.handle_tui_event(TuiEvent::SubagentEnd {
+            id: "task-1".into(),
+            instance_id: Some("run-1-task-1-b".into()),
+            run_id: Some("run-1".into()),
+            ok: true,
+            turns: 1,
+            elapsed_ms: 100,
+            usage: TokenUsage::default(),
+        });
+        let remaining_task1: Vec<_> = app.active_subagents.iter().filter(|s| s.id == "task-1").collect();
+        assert_eq!(remaining_task1.len(), 1);
+        assert_eq!(remaining_task1[0].role, "batch-a", "completing instance b must keep instance a alive");
+
         // Out-of-order SubagentProgress before SubagentStart must upgrade role in place cleanly.
         app.handle_tui_event(TuiEvent::SubagentProgress {
             id: "w-early".into(),
+            instance_id: Some("run-1-w-early-1".into()),
+            run_id: Some("run-1".into()),
             turn: 1,
             max_turns: 4,
             model: Some("qwen4-swift".into()),
@@ -674,13 +737,15 @@ mod tests {
         app.handle_tui_event(TuiEvent::SubagentStart {
             id: "w-early".into(),
             role: "auditor".into(),
+            instance_id: Some("run-1-w-early-1".into()),
+            run_id: Some("run-1".into()),
         });
         let early_lanes: Vec<_> = app.active_subagents.iter().filter(|s| s.id == "w-early").collect();
         assert_eq!(early_lanes.len(), 1);
         assert_eq!(early_lanes[0].role, "auditor");
         assert_eq!(early_lanes[0].ctx_pct, 25);
 
-        // RunComplete clears transient router flags and ignores stale post-cancel SubagentProgress.
+        // RunComplete clears transient router flags; late progress from run-1 is rejected even after run-2 starts!
         app.handle_tui_event(TuiEvent::RouterMeta {
             model: Some("routed-heavy".into()),
             effort: Some("xhigh".into()),
@@ -692,8 +757,12 @@ mod tests {
         assert!(app.telemetry.active_router_effort.is_none());
         assert!(!app.telemetry.router_escalated);
         assert!(!app.telemetry.router_spin_cut);
+        app.busy = true;
+        app.handle_tui_event(TuiEvent::RunStart { run_id: "run-2".into() });
         app.handle_tui_event(TuiEvent::SubagentProgress {
             id: "w-stale".into(),
+            instance_id: Some("run-1-w-stale-1".into()),
+            run_id: Some("run-1".into()),
             turn: 9,
             max_turns: 10,
             model: None,
@@ -702,7 +771,8 @@ mod tests {
             active_tool: None,
             handoff_pending: true,
         });
-        assert!(app.active_subagents.is_empty(), "idle TUI must ignore late SubagentProgress from cancelled workers");
+        assert!(app.active_subagents.is_empty(), "run-2 must reject late SubagentProgress scoped to run-1");
+        app.handle_tui_event(TuiEvent::RunComplete { turns: 1, wall_ms: 10 });
 
         // `/thinking` independently clears stale effort AND router escalation/spin-cut flags.
         app.handle_tui_event(TuiEvent::RouterMeta {
