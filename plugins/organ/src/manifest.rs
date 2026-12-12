@@ -403,7 +403,7 @@ impl OrganManifest {
             }
             validate_relative_path_str("provides.expert_slice.release_dir", &es.release_dir)?;
             validate_relative_path_str("provides.expert_slice.anchor_file", &es.anchor_file)?;
-            validate_sha256_prefixed(
+            validate_expert_release_digest(
                 "provides.expert_slice.expected_release_digest",
                 &es.expected_release_digest,
             )?;
@@ -1768,6 +1768,19 @@ fn validate_sha256_prefixed(field: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate `provides.expert_slice.expected_release_digest` matching `alex-expert`'s SHA3-256
+/// `release_digest` representation: either bare 64 lowercase hex chars (producer wire format) or
+/// explicitly prefixed `sha3-256:<64-lowercase-hex>`. Rejects mislabeled `sha256:` digests.
+fn validate_expert_release_digest(field: &str, val: &str) -> Result<()> {
+    let hex = val.strip_prefix("sha3-256:").unwrap_or(val);
+    if !is_hex_len(hex, 64) {
+        bail!(
+            "{field} `{val}` must be a 64-char lowercase SHA3-256 hex digest (optionally prefixed with `sha3-256:`)"
+        );
+    }
+    Ok(())
+}
+
 pub fn is_valid_identifier(id: &str) -> bool {
     let b = id.as_bytes();
     if b.is_empty() || b.len() > 64 || id.contains("..") {
@@ -1975,6 +1988,12 @@ mod tests {
         ] {
             assert!(!is_valid_organ_id(reserved), "reserved ID `{reserved}` must be rejected");
         }
+
+        // Expert release digest matches alex-expert's SHA3-256 format (bare 64-hex or sha3-256:).
+        assert!(validate_expert_release_digest("d", &"a".repeat(64)).is_ok());
+        assert!(validate_expert_release_digest("d", &format!("sha3-256:{}", "b".repeat(64))).is_ok());
+        assert!(validate_expert_release_digest("d", &format!("sha256:{}", "a".repeat(64))).is_err());
+        assert!(validate_expert_release_digest("d", &"A".repeat(64)).is_err());
     }
 
     #[test]

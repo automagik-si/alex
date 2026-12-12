@@ -67,7 +67,7 @@ enabled = false
 adapter = "qwen4_moe.nvfp4.v1"        # "qwen4_moe.nvfp4.v1" | "qwen4_moe.nvfp4.mini.v1"
 release_dir = ".alex/expert/release"
 anchor_file = ".alex/expert/anchor.json"
-expected_release_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+expected_release_digest = "0000000000000000000000000000000000000000000000000000000000000000" # 64-hex SHA3-256 release_digest from alex-expert (or sha3-256:<64-hex>)
 
 [[subscribes]]
 id = "inbound-messages"

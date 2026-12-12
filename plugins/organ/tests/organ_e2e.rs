@@ -122,7 +122,7 @@ fn build_fixture_organ(dir: &Path, with_expert: bool, rollback_expert_on_detach:
                 adapter: "qwen4_moe.nvfp4.v1".into(),
                 release_dir: ".alex/expert/release".into(),
                 anchor_file: ".alex/expert/anchor.json".into(),
-                expected_release_digest: format!("sha256:{}", "a".repeat(64)),
+                expected_release_digest: "a".repeat(64),
             }),
         },
         subscribes: vec![
