@@ -329,10 +329,11 @@ impl LiveView {
                 let dim = self.style("\x1b[2m");
                 let green = self.style("\x1b[32m");
                 let reset = self.style("\x1b[0m");
-                let cache_pct = if usage.prompt_tokens > 0 {
-                    (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0
+                let cache_note = if usage.cached_tokens_reported && usage.prompt_tokens > 0 {
+                    let cache_pct = (usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0;
+                    format!("{green}cache {cache_pct:.0}%{reset}{dim}")
                 } else {
-                    0.0
+                    "cache n/a".to_string()
                 };
                 let mut lat_parts = Vec::new();
                 if let Some(t) = timing.ttft_ms {
@@ -355,7 +356,7 @@ impl LiveView {
                 };
                 let _ = writeln!(
                     err,
-                    "{cyan}[t{turn}]{reset} {dim}{secs:.2}s{lat_note} · in={in_tok} ({green}cache {cache_pct:.0}%{reset}{dim}) · out={out_tok} (reason={reason}){tools_note}{reset}",
+                    "{cyan}[t{turn}]{reset} {dim}{secs:.2}s{lat_note} · in={in_tok} ({cache_note}) · out={out_tok} (reason={reason}){tools_note}{reset}",
                     secs = elapsed.as_secs_f64(),
                     in_tok = fmt_count(usage.prompt_tokens),
                     out_tok = fmt_count(usage.completion_tokens),
@@ -561,13 +562,12 @@ impl LiveView {
         max_rejects: u32,
         reason: &str,
     ) {
-        let passed = decision == "approve" || decision == "skipped_low_headroom";
-        self.emit_tui(TuiEvent::VisualQc {
+        self.emit_tui(TuiEvent::VisualVerifier {
             turn,
-            passed,
-            attempt: rejects as u32,
-            max_attempts: max_rejects,
-            detail: format!("verifier:{decision} — {}", truncate_single_line(reason, 180)),
+            decision: decision.to_string(),
+            rejects,
+            max_rejects,
+            detail: truncate_single_line(reason, 180),
         });
         match self.mode {
             ViewMode::Quiet => {}
@@ -720,7 +720,10 @@ impl LiveView {
                 } else {
                     "n/a".to_string()
                 };
-                let verifier_s = if report.verifier_calls > 0 || report.status == "verifier_rejected" {
+                let verifier_s = if report.verifier_calls > 0
+                    || report.status == "verifier_rejected"
+                    || (report.verifier_status != "not_run" && report.verifier_status != "disabled")
+                {
                     format!(
                         " verifier={}({}/{})",
                         report.verifier_status, report.verifier_rejects, report.verifier_calls
@@ -812,6 +815,7 @@ pub fn summarize_tool_args(name: &str, raw_args: &str) -> String {
             let ids: Vec<String> = v
                 .get("tasks")
                 .and_then(Value::as_array)
+                .filter(|arr| !arr.is_empty())
                 .map(|arr| {
                     arr.iter()
                         .enumerate()

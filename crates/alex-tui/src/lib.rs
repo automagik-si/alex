@@ -344,6 +344,7 @@ mod tests {
                 completion_tokens: 180,
                 reasoning_tokens: 60,
                 cached_tokens_reported: true,
+                cached_reported_prompt_tokens: None,
             },
             timing: TurnTiming {
                 wall_ms: 820,
@@ -377,6 +378,7 @@ mod tests {
                 completion_tokens: 120,
                 reasoning_tokens: 0,
                 cached_tokens_reported: false,
+                cached_reported_prompt_tokens: None,
             },
             timing: TurnTiming::default(),
             tool_count: 0,

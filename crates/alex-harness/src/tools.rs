@@ -223,6 +223,40 @@ impl ToolContext {
         Ok(normalized)
     }
 
+    /// Resolve the real on-disk destination (following any existing ancestor/target symlinks),
+    /// refusing any symlink escape outside the canonical workspace root and returning
+    /// `(canonical_or_verified_path, is_verified_scratch)`.
+    fn verify_real_workspace_target(&self, raw: &str, lexical: &Path) -> Result<(PathBuf, bool)> {
+        let ws_canon = std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        // Walk up to the deepest existing ancestor so we detect symlinked directories before
+        // `create_dir_all` or `rename` can follow them outside the workspace or out of `.alex-scratch`.
+        let mut cursor = lexical;
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !cursor.exists() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            match cursor.parent() {
+                Some(parent) => cursor = parent,
+                None => break,
+            }
+        }
+        let mut real = std::fs::canonicalize(cursor).with_context(|| {
+            format!("canonicalizing ancestor {} for {raw:?}", cursor.display())
+        })?;
+        for seg in tail.into_iter().rev() {
+            real.push(seg);
+        }
+        if !real.starts_with(&ws_canon) {
+            bail!(
+                "path {raw:?} resolves outside workspace {} via symlink — for temporary or diagnostic files, write under workspace-relative `{ALEX_SCRATCH_DIR_NAME}/<filename>` instead",
+                self.workspace.display()
+            );
+        }
+        let is_scratch = is_workspace_scratch_path(&ws_canon, &real);
+        Ok((real, is_scratch))
+    }
+
     async fn tool_unlock_plugin(&self, args: &Value) -> Result<ToolOutcome> {
         let raw_name = str_field(args, &["name", "plugin"]).context("missing string field 'name'")?;
         let name = raw_name.trim().to_ascii_lowercase();
@@ -755,18 +789,19 @@ impl ToolContext {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
         let content = args.get("content").and_then(Value::as_str).context("missing string field 'content'")?;
         let path = self.resolve_inside_workspace(raw_path)?;
+        let _ = self.verify_real_workspace_target(raw_path, &path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let tmp = path.with_file_name(format!(
+        let (verified_real, is_scratch) = self.verify_real_workspace_target(raw_path, &path)?;
+        let tmp = verified_real.with_file_name(format!(
             ".{}.tmp-{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            verified_real.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
             std::process::id()
         ));
         std::fs::write(&tmp, content.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        std::fs::rename(&tmp, &verified_real).with_context(|| format!("renaming into {}", verified_real.display()))?;
         self.record_file_digest(&path, content.as_bytes());
-        let is_scratch = is_workspace_scratch_path(&self.workspace, &path);
         let lines = content.lines().count();
         Ok(ToolOutcome {
             output: format!("Wrote {raw_path} ({} bytes, {lines} lines)", content.len()),
@@ -786,7 +821,8 @@ impl ToolContext {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
         let hunks = parse_edit_hunks(args)?;
         let path = self.resolve_inside_workspace(raw_path)?;
-        let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (verified_real, is_scratch) = self.verify_real_workspace_target(raw_path, &path)?;
+        let src = std::fs::read_to_string(&verified_real).with_context(|| format!("reading {}", verified_real.display()))?;
         self.check_not_stale(&path, src.as_bytes(), raw_path)?;
 
         let mut working = src;
@@ -864,13 +900,13 @@ impl ToolContext {
         }
 
         // Atomic temp-file + rename write so failed hunks or crashes never leave half-edited files.
-        let tmp = path.with_file_name(format!(
+        let tmp = verified_real.with_file_name(format!(
             ".{}.edit-tmp-{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+            verified_real.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
             std::process::id()
         ));
         std::fs::write(&tmp, working.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        std::fs::rename(&tmp, &verified_real).with_context(|| format!("renaming into {}", verified_real.display()))?;
         self.record_file_digest(&path, working.as_bytes());
 
         let reported_kind = if multi { "multi_hunk" } else { last_match_kind };
@@ -890,7 +926,7 @@ impl ToolContext {
         Ok(ToolOutcome {
             output,
             ok: true,
-            mutated_workspace: true,
+            mutated_workspace: !is_scratch,
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),

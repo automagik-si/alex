@@ -432,7 +432,8 @@ fn spawn_unix_pty_session(
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("DEBIAN_FRONTEND", "noninteractive");
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("ALEX_SCRATCH_DIR", cwd.join(crate::tools::ALEX_SCRATCH_DIR_NAME));
 
     #[cfg(target_os = "linux")]
     let parent_pid = unsafe { libc::getpid() };

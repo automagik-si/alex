@@ -1167,15 +1167,37 @@ pub struct TokenUsage {
     /// MUST NOT treat `cached_tokens == 0` as a confirmed 0% KV-cache hit or cache thrash.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cached_tokens_reported: bool,
+    /// Prompt tokens across turns where `cached_tokens_reported` was `true`.
+    /// When `None` (single-turn structs), [`TokenUsage::measured_prompt_tokens`] uses
+    /// `prompt_tokens` iff `cached_tokens_reported` is `true`, otherwise `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_reported_prompt_tokens: Option<u64>,
 }
 
 impl TokenUsage {
+    /// Prompt tokens from turns where the backend actually reported `cached_tokens`.
+    pub fn measured_prompt_tokens(&self) -> u64 {
+        match self.cached_reported_prompt_tokens {
+            Some(n) => n,
+            None => {
+                if self.cached_tokens_reported {
+                    self.prompt_tokens
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     pub fn add(&mut self, other: &TokenUsage) {
+        let self_measured = self.measured_prompt_tokens();
+        let other_measured = other.measured_prompt_tokens();
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
         self.cached_tokens += other.cached_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
         self.cached_tokens_reported |= other.cached_tokens_reported;
+        self.cached_reported_prompt_tokens = Some(self_measured.saturating_add(other_measured));
     }
 
     /// Non-cached input tokens (matching `omp` / `realism-bench` accounting).
@@ -2602,7 +2624,7 @@ mod tests {
         assert_eq!(res.finish_reason.as_deref(), Some("tool_calls"));
         assert_eq!(res.tool_calls.len(), 1);
         assert_eq!(res.tool_calls[0], ToolCall { id: "c1".into(), name: "read".into(), arguments: r#"{"path":"a.rs"}"#.into() });
-        assert_eq!(res.usage, TokenUsage { prompt_tokens: 1000, completion_tokens: 120, cached_tokens: 900, reasoning_tokens: 80, cached_tokens_reported: true });
+        assert_eq!(res.usage, TokenUsage { prompt_tokens: 1000, completion_tokens: 120, cached_tokens: 900, reasoning_tokens: 80, cached_tokens_reported: true, cached_reported_prompt_tokens: None });
 
         // Verify unreported/null prompt_tokens_details does NOT set cached_tokens_reported,
         // while alternative cache_read_input_tokens / top-level cached_tokens DO.

@@ -75,13 +75,13 @@ impl VerifierState {
         }
     }
 
-    pub fn record_round(&mut self, turn: u64, decision: &str, reason: &str) {
+    pub fn record_round(&mut self, turn: u64, decision: &str, prefill_tokens: u64, reason: &str) {
         self.last_reason = Some(reason.to_string());
         self.history.push(VerifierRound {
             turn,
             decision: decision.to_string(),
             rejects: self.rejects,
-            prefill_tokens: self.prefill_tokens,
+            prefill_tokens,
             reason: reason.to_string(),
         });
     }

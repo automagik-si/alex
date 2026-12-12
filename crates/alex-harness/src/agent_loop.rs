@@ -455,10 +455,11 @@ fn compute_context_pct(tokens: u64, context_window: u32) -> f64 {
 }
 
 fn compute_overall_kv_hit_pct(usage: &TokenUsage) -> Option<f64> {
-    if usage.prompt_tokens == 0 || !usage.cached_tokens_reported {
+    let measured = usage.measured_prompt_tokens();
+    if measured == 0 || !usage.cached_tokens_reported {
         return None;
     }
-    Some(((usage.cached_tokens as f64 / usage.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+    Some(((usage.cached_tokens as f64 / measured as f64) * 100.0).clamp(0.0, 100.0))
 }
 
 fn cap_exit_reason_for_status(status: &str) -> Option<String> {
@@ -1105,12 +1106,13 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut last_seen_digest = gate.initial_digest.digest.clone();
     let mut final_answer = String::new();
     let mut final_reasoning: Option<String> = None;
+    let mut last_finish_reason: Option<String> = None;
     let mut status = "completed".to_string();
     let mut turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
     let mut effective_ctx_window = opts
         .single_window_budget
-        .map(|(_, hard)| hard)
+        .map(|(_, hard)| hard.min(client.config.context_window))
         .unwrap_or(client.config.context_window);
     let mut transport_retries: u64 = 0;
     let mut media_degraded = false;
@@ -1443,11 +1445,14 @@ pub(crate) fn run_loop_on_messages<'a>(
         }
         time_breakdown.llm_wall_ms = time_breakdown.llm_wall_ms.saturating_add(result.timing.wall_ms);
         time_breakdown.retry_outage_ms = time_breakdown.retry_outage_ms.saturating_add(result.timing.retry_outage_ms);
-        if opts.single_window_budget.is_none()
-            && let Some(gw_ctx) = result.timing.gateway_headers.x_alex_context_window
+        if let Some(gw_ctx) = result.timing.gateway_headers.x_alex_context_window
             && gw_ctx >= 4_096
         {
-            effective_ctx_window = gw_ctx;
+            if let Some((_, hard)) = opts.single_window_budget {
+                effective_ctx_window = effective_ctx_window.min(hard).min(gw_ctx);
+            } else {
+                effective_ctx_window = gw_ctx;
+            }
         }
         if let Some(kv_p) = result.timing.gateway_headers.x_alex_kv_pressure {
             last_kv_pressure = Some(kv_p);
@@ -1622,6 +1627,7 @@ pub(crate) fn run_loop_on_messages<'a>(
         let tool_calls = result.tool_calls.clone();
         final_answer = result.content.clone();
         final_reasoning = result.reasoning_content.clone();
+        last_finish_reason = result.finish_reason.clone();
 
         // CRITICAL: Always push the full assistant turn including verbatim `reasoning_content`!
         messages.push(result.into_assistant_message());
@@ -1675,7 +1681,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
                     );
                     verifier.status = "skipped_low_headroom".to_string();
-                    verifier.record_round(turn, "skipped_low_headroom", &reason);
+                    verifier.record_round(turn, "skipped_low_headroom", 0, &reason);
                     opts.view.on_visual_verifier(
                         turn,
                         "skipped_low_headroom",
@@ -1691,12 +1697,16 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "remaining_turns": remaining_turns,
                         "min_headroom_turns": MIN_VERIFIER_HEADROOM_TURNS,
                         "reason": reason,
+                        "round_prefill_tokens": 0,
                         "prefill_tokens": verifier.prefill_tokens,
                     }));
                 } else {
-                    match run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await {
+                    let prefill_before = verifier.prefill_tokens;
+                    let decision = run_visual_verifier(client, &mut verifier, &opts.raw_task_prompt, &final_answer).await;
+                    let round_prefill = verifier.prefill_tokens.saturating_sub(prefill_before);
+                    match decision {
                         VerifierDecision::Approve { reason } => {
-                            verifier.record_round(turn, "approve", &reason);
+                            verifier.record_round(turn, "approve", round_prefill, &reason);
                             opts.view.on_visual_verifier(
                                 turn,
                                 "approve",
@@ -1710,11 +1720,12 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "turn": turn,
                                 "decision": "approve",
                                 "reason": reason,
+                                "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
                             }));
                         }
                         VerifierDecision::Unverified { reason } => {
-                            verifier.record_round(turn, "unverified", &reason);
+                            verifier.record_round(turn, "unverified", round_prefill, &reason);
                             opts.view.on_visual_verifier(
                                 turn,
                                 "unverified",
@@ -1728,11 +1739,12 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "turn": turn,
                                 "decision": "unverified",
                                 "reason": reason,
+                                "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
                             }));
                         }
                         VerifierDecision::Reject { reason } => {
-                            verifier.record_round(turn, "reject", &reason);
+                            verifier.record_round(turn, "reject", round_prefill, &reason);
                             opts.view.on_visual_verifier(
                                 turn,
                                 "reject",
@@ -1747,6 +1759,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "decision": "reject",
                                 "rejects": verifier.rejects,
                                 "reason": reason,
+                                "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
                             }));
                             // Allow up to `max_rejects` polish rounds (default: 1 single high-leverage round).
@@ -2329,6 +2342,126 @@ pub(crate) fn run_loop_on_messages<'a>(
         h.abort();
     }
 
+    // Structured zero-tool worker auto-handoff BEFORE DataGuard outbound verification so any
+    // generated handoff text passes through DataGuard policy & unscrubbing. Triggered when a
+    // disposable subagent hits `max_turns_reached` or finishes with a truncated JSON fragment
+    // (NOT on `llm_error` or `worker_window_exhausted`). Always bounded by a wall-clock deadline
+    // and paired with the deterministic `<worker_handoff>` block in `run_single_subagent_worker`.
+    let mut final_is_truncated =
+        looks_like_truncated_json(&final_answer, last_finish_reason.as_deref());
+    let needs_llm_handoff = (status == "max_turns_reached" && turns > 0)
+        || (status == "completed" && final_is_truncated);
+    if let Some((_, hard_window)) = opts.single_window_budget
+        && needs_llm_handoff
+    {
+        const HANDOFF_MAX_TOKENS: u32 = 1_024;
+        const HANDOFF_WALL_TIMEOUT: Duration = Duration::from_secs(30);
+        let handoff_window = effective_ctx_window.min(hard_window);
+        let mut handoff_msgs = messages.clone();
+        let est_before_handoff = estimate_messages_tokens(messages, &[]).max(*known_input_tokens);
+        handoff_msgs.push(ChatMessage::user_text(format_user_turn_with_context(
+            &[format!(
+                "<auto_handoff status=\"{status}\" turns=\"{turns}/{}\" context_tokens=\"{est_before_handoff}/{handoff_window}\">\n\
+                 Your worker budget ended before a normal completion. Tools are now disabled.\n\
+                 </auto_handoff>",
+                opts.max_turns
+            )],
+            "Provide a concise plain-text handoff (NO tool calls, NO raw partial JSON) listing: (1) completed edits/files touched, (2) verification status, and (3) exact remaining work for the orchestrator.",
+        )));
+        let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[]).max(est_before_handoff);
+        if est_handoff_input
+            .saturating_add(HANDOFF_MAX_TOKENS as u64)
+            .saturating_add(CONTEXT_SAFETY_MARGIN)
+            <= (handoff_window as u64)
+        {
+            let handoff_opts = StreamTurnOpts {
+                known_input_tokens: Some(est_handoff_input),
+                context_window_override: Some(handoff_window),
+                overrides: RequestOverrides {
+                    thinking_override: Some(ThinkingLevel::Off),
+                    max_tokens_override: Some(HANDOFF_MAX_TOKENS),
+                    disable_tools: true,
+                    ..RequestOverrides::default()
+                },
+                session_id: Some(opts.session_id.clone()),
+                parent_session_id: opts.parent_session_id.clone(),
+                alex_role: Some(opts.alex_role),
+                alex_speed: Some(if opts.fast { "fast" } else { "standard" }),
+                alex_lane: Some("coding"),
+                alex_turn: Some(turns.saturating_add(1)),
+                alex_turn_kind: Some("worker_handoff"),
+                context_budget_hint: Some(handoff_window as u64),
+                replay_after_deltas: false,
+                max_transient_attempts: 1,
+                ..StreamTurnOpts::default()
+            };
+            if let Ok(Ok(h_turn)) = tokio::time::timeout(
+                HANDOFF_WALL_TIMEOUT,
+                client.stream_turn_with_opts(&handoff_msgs, &[], handoff_opts, |_| {}),
+            )
+            .await
+            {
+                transport_retries = transport_retries.saturating_add(h_turn.timing.transport_retries);
+                time_breakdown.llm_wall_ms =
+                    time_breakdown.llm_wall_ms.saturating_add(h_turn.timing.wall_ms);
+                time_breakdown.retry_outage_ms = time_breakdown
+                    .retry_outage_ms
+                    .saturating_add(h_turn.timing.retry_outage_ms);
+                if let Some(sa) = &h_turn.timing.gateway_headers.x_alex_speed_applied {
+                    economics.speed_applied = Some(sa.clone());
+                }
+                if let Some(c) = h_turn.timing.gateway_headers.x_alex_cost_usd {
+                    *economics.parent_cost_usd.get_or_insert(0.0) += c;
+                }
+                if let Some(w) = h_turn.timing.gateway_headers.x_alex_energy_wh {
+                    *economics.parent_energy_wh.get_or_insert(0.0) += w;
+                }
+                economics.kv_cache_avoided_prefill_tokens = economics
+                    .kv_cache_avoided_prefill_tokens
+                    .saturating_add(h_turn.usage.cached_tokens);
+                peak_context_tokens = peak_context_tokens.max(h_turn.usage.prompt_tokens);
+                total_usage.add(&h_turn.usage);
+                turn_latencies.push(TurnLatency {
+                    turn: turns.saturating_add(1),
+                    wall_ms: h_turn.timing.wall_ms,
+                    http_headers_ms: h_turn.timing.http_headers_ms,
+                    ttft_ms: h_turn.timing.ttft_ms,
+                    first_answer_ms: h_turn.timing.first_answer_ms,
+                    decode_tok_s: h_turn.timing.decode_tok_s,
+                    e2e_tok_s: h_turn.timing.e2e_tok_s,
+                    prompt_tokens: h_turn.usage.prompt_tokens,
+                    cached_tokens: h_turn.usage.cached_tokens,
+                    kv_hit_pct: if h_turn.usage.cached_tokens_reported && h_turn.usage.prompt_tokens > 0 {
+                        Some(
+                            ((h_turn.usage.cached_tokens as f64 / h_turn.usage.prompt_tokens as f64)
+                                * 100.0)
+                                .clamp(0.0, 100.0),
+                        )
+                    } else {
+                        None
+                    },
+                    predicted_kv_hit_pct: None,
+                    compacted_before_turn: false,
+                    completion_tokens: h_turn.usage.completion_tokens,
+                    reasoning_tokens: h_turn.usage.reasoning_tokens,
+                    gateway_headers: h_turn.timing.gateway_headers.clone(),
+                });
+                let h_text = h_turn.content.trim();
+                if !h_text.is_empty()
+                    && !looks_like_truncated_json(h_text, h_turn.finish_reason.as_deref())
+                {
+                    final_answer = h_text.to_string();
+                    final_is_truncated = false;
+                }
+            }
+        }
+    }
+    if opts.single_window_budget.is_some() && status == "completed" && final_is_truncated {
+        // Recovery was skipped, timed out, errored, or remained truncated: never report `ok=true`
+        // for an unrecovered truncated JSON fragment!
+        status = "truncated_output".to_string();
+    }
+
     // Optional RFC 0003 Outbound Post-Flight Wave (deterministic oracles + System-1 rewrite + unscrub).
     if let Some(dg) = dataguard.as_mut() {
         if !final_answer.is_empty() {
@@ -2417,53 +2550,6 @@ pub(crate) fn run_loop_on_messages<'a>(
     recovery_stats.length_resumes = turn_guard.stats.length_resumes;
     recovery_stats.empty_nudges = turn_guard.stats.empty_nudges;
     recovery_stats.verification_reminders = verification_reminders_sent as u64;
-
-    // Structured zero-tool worker auto-handoff when a disposable subagent hits `max_turns_reached`
-    // or ends with a truncated partial JSON fragment like `{` (NOT on `llm_error` or
-    // `worker_window_exhausted`, where another LLM call would fail or overflow). Always paired
-    // with the deterministic harness-computed `<worker_handoff>` block in `run_single_subagent_worker`.
-    let needs_llm_handoff = (status == "max_turns_reached" && turns > 0)
-        || (status == "completed" && looks_like_truncated_json(&final_answer));
-    if let Some((_, hard_window)) = opts.single_window_budget
-        && needs_llm_handoff
-    {
-        let est_now = estimate_messages_tokens(messages, &[]).max(*known_input_tokens);
-        if est_now.saturating_add(CONTEXT_SAFETY_MARGIN) < (hard_window as u64) {
-            let mut handoff_msgs = messages.clone();
-            handoff_msgs.push(ChatMessage::user_text(format_user_turn_with_context(
-                &[format!(
-                    "<auto_handoff status=\"{status}\" turns=\"{turns}/{}\" context_tokens=\"{est_now}/{hard_window}\">\n\
-                     Your worker budget ended before a normal completion. Tools are now disabled.\n\
-                     </auto_handoff>",
-                    opts.max_turns
-                )],
-                "Provide a concise plain-text handoff (NO tool calls, NO raw partial JSON) listing: (1) completed edits/files touched, (2) verification status, and (3) exact remaining work for the orchestrator.",
-            )));
-            let handoff_opts = StreamTurnOpts {
-                overrides: RequestOverrides {
-                    thinking_override: Some(ThinkingLevel::Off),
-                    max_tokens_override: Some(1_024),
-                    disable_tools: true,
-                    ..RequestOverrides::default()
-                },
-                alex_role: Some(opts.alex_role),
-                alex_turn_kind: Some("worker_handoff"),
-                replay_after_deltas: false,
-                max_transient_attempts: 1,
-                ..StreamTurnOpts::default()
-            };
-            if let Ok(h_turn) = client
-                .stream_turn_with_opts(&handoff_msgs, &[], handoff_opts, |_| {})
-                .await
-            {
-                total_usage.add(&h_turn.usage);
-                let h_text = h_turn.content.trim();
-                if !h_text.is_empty() && !looks_like_truncated_json(h_text) {
-                    final_answer = h_text.to_string();
-                }
-            }
-        }
-    }
 
     economics.finalize(&task_bench);
     let visual_qc_passed = (!gate.config.enabled || gate.passed) && status == "completed";
@@ -2555,13 +2641,37 @@ fn snapshot_file_for_diff(workspace: &std::path::Path, raw_args: &str) -> Option
     Some((rel, candidate, before))
 }
 
-fn looks_like_truncated_json(s: &str) -> bool {
+fn looks_like_truncated_json(s: &str, finish_reason: Option<&str>) -> bool {
     let t = s.trim();
     if t.is_empty() {
         return false;
     }
-    if (t.starts_with('{') || t.starts_with('[')) && serde_json::from_str::<Value>(t).is_err() {
-        return true;
+    let is_length_cut = finish_reason == Some("length");
+    if t.starts_with('{') {
+        return match serde_json::from_str::<Value>(t) {
+            Ok(_) => false,
+            Err(err) => err.is_eof() || is_length_cut,
+        };
+    }
+    if t.starts_with('[') {
+        // Avoid false positives on bracket-prefixed prose such as `[P1] Fix ...`, `[Summary] ...`,
+        // `[1] Done`, or Markdown links `[docs](...)`. Only treat `[` as a truncated JSON array
+        // when it is literally `[` or its first inner non-whitespace token starts a JSON element
+        // AND JSON parsing hits unexpected EOF (or the turn was explicitly cut by `length`).
+        let rest = t[1..].trim_start();
+        let json_elem_prefix = rest.is_empty()
+            || rest.starts_with('{')
+            || rest.starts_with('[')
+            || rest.starts_with('"')
+            || rest.starts_with('-')
+            || rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        if !json_elem_prefix {
+            return false;
+        }
+        return match serde_json::from_str::<Value>(t) {
+            Ok(_) => false,
+            Err(err) => err.is_eof() || is_length_cut,
+        };
     }
     false
 }
@@ -2881,7 +2991,9 @@ async fn run_single_subagent_worker(
                 &res.economics,
             );
             // Honest worker status (fixes B1): ONLY `completed` counts as ok:true!
-            let worker_ok = res.status == "completed";
+            let truncated_output =
+                res.status == "truncated_output" || looks_like_truncated_json(&res.final_answer, None);
+            let worker_ok = res.status == "completed" && !truncated_output;
             view_c.on_subagent_end(&id, worker_ok, res.turns, elapsed, &res.usage);
             let reason_line = if worker_ok {
                 String::new()
@@ -2906,12 +3018,12 @@ async fn run_single_subagent_worker(
                     WORKER_HARD_CONTEXT_WINDOW,
                     peak_pct,
                     task_mutated,
-                    looks_like_truncated_json(&res.final_answer),
+                    truncated_output,
                     touched,
                     recent,
                 )
             };
-            let bounded_answer = if looks_like_truncated_json(&res.final_answer) {
+            let bounded_answer = if truncated_output {
                 "[truncated partial JSON omitted; see <worker_handoff> and session log]".to_string()
             } else {
                 truncate_worker_summary_tail(&res.final_answer, MAX_WORKER_SUMMARY_CHARS)
@@ -3398,22 +3510,39 @@ async fn execute_task_tool_with_caps(
         Err(e) => return (ToolOutcome::err(format!("task invalid JSON: {e}")), Vec::new()),
     };
 
-    // Route dynamic workflow invocations (`task({ workflow: "<name>", args: ... })`)
-    // cleanly to the standalone `alex-workflow` plugin over stdio JSON-RPC.
-    let top_workflow = args
-        .get("workflow")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let has_nonempty_tasks = args
-        .get("tasks")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-    if let Some(wf_name) = top_workflow {
-        if has_nonempty_tasks {
+    // Validate dispatch form upfront before choosing `workflow`, `tasks: [...]`, or single-task
+    // shorthand so ambiguous or wrongly-typed fields are never silently discarded.
+    const SHORTHAND_KEYS: &[&str] = &[
+        "objective",
+        "prompt",
+        "id",
+        "files",
+        "task_type",
+        "read_only",
+        "max_turns",
+    ];
+    let has_workflow_field = args.get("workflow").is_some_and(|v| !v.is_null());
+    let has_tasks_field = args.get("tasks").is_some_and(|v| !v.is_null());
+    let has_shorthand_field = SHORTHAND_KEYS
+        .iter()
+        .any(|k| args.get(*k).is_some_and(|v| !v.is_null()));
+
+    if has_workflow_field {
+        let Some(wf_name) = args
+            .get("workflow")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (
+                ToolOutcome::err("task `workflow` must be a non-empty string"),
+                Vec::new(),
+            );
+        };
+        if has_tasks_field || has_shorthand_field {
             return (
                 ToolOutcome::err(
-                    "task cannot combine top-level `workflow` and non-empty `tasks` in one call; invoke either `workflow` or `tasks`",
+                    "task cannot combine `workflow` with `tasks` or single-task worker fields (`objective`, `read_only`, `files`, etc.); invoke either `workflow` or worker tasks",
                 ),
                 Vec::new(),
             );
@@ -3450,25 +3579,25 @@ async fn execute_task_tool_with_caps(
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
     let single_task_storage: [Value; 1];
-    let tasks: &[Value] = if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
-        if has_top_objective && !arr.is_empty() {
+    let tasks: &[Value] = if has_tasks_field {
+        if has_shorthand_field {
             return (
                 ToolOutcome::err(
-                    "task cannot combine top-level `objective`/`prompt` and non-empty `tasks` array in one call",
+                    "task cannot combine `tasks` array with top-level single-task fields (`objective`, `prompt`, `read_only`, `files`, etc.)",
                 ),
                 Vec::new(),
             );
         }
+        let Some(arr) = args.get("tasks").and_then(Value::as_array) else {
+            return (
+                ToolOutcome::err("task `tasks` field must be a non-empty array of task objects"),
+                Vec::new(),
+            );
+        };
         if arr.is_empty() {
-            if has_top_objective {
-                single_task_storage = [args.clone()];
-                &single_task_storage
-            } else {
-                return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
-            }
-        } else {
-            arr.as_slice()
+            return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
         }
+        arr.as_slice()
     } else if has_top_objective {
         single_task_storage = [args.clone()];
         &single_task_storage
@@ -3481,13 +3610,30 @@ async fn execute_task_tool_with_caps(
         );
     };
     // Ergonomic fallback: if a model wraps a single workflow invocation inside `tasks: [{ workflow, args }]`.
-    if tasks.len() == 1
-        && let Some(wf_name) = tasks[0]
+    if tasks.len() == 1 && tasks[0].get("workflow").is_some_and(|v| !v.is_null()) {
+        let Some(wf_name) = tasks[0]
             .get("workflow")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
+        else {
+            return (
+                ToolOutcome::err("task `tasks[0].workflow` must be a non-empty string"),
+                Vec::new(),
+            );
+        };
+        let has_conflicting_worker_fields = SHORTHAND_KEYS
+            .iter()
+            .filter(|&&k| k != "id")
+            .any(|k| tasks[0].get(*k).is_some_and(|v| !v.is_null()));
+        if has_conflicting_worker_fields {
+            return (
+                ToolOutcome::err(
+                    "task workflow wrapper `tasks: [{ workflow, ... }]` cannot combine `workflow` with worker fields (`objective`, `read_only`, `files`, etc.)",
+                ),
+                Vec::new(),
+            );
+        }
         let wf_args = tasks[0]
             .get("args")
             .or_else(|| tasks[0].get("workflow_args"))

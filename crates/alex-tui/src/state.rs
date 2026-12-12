@@ -133,6 +133,13 @@ pub enum TuiEvent {
         max_attempts: u32,
         detail: String,
     },
+    VisualVerifier {
+        turn: u64,
+        decision: String,
+        rejects: u64,
+        max_rejects: u32,
+        detail: String,
+    },
     RunComplete {
         turns: u64,
         wall_ms: u64,
@@ -944,6 +951,20 @@ impl TuiApp {
                     (format!("👁 visual-qc PASSED [t{turn}]"), Color::Green)
                 } else {
                     (format!("👁 visual-qc nudge [{attempt}/{max_attempts}]"), Color::Yellow)
+                };
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(badge, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(": {detail}"), Style::default().fg(muted_gray())),
+                ]));
+            }
+            TuiEvent::VisualVerifier { turn, decision, rejects, max_rejects, detail } => {
+                let (badge, color) = match decision.as_str() {
+                    "approve" => (format!("◈ verifier APPROVED [t{turn}]"), Color::Green),
+                    "reject" => (format!("◈ verifier REJECTED [{rejects}/{max_rejects} · t{turn}]"), Color::Red),
+                    "skipped_low_headroom" => (format!("◈ verifier SKIPPED [t{turn}]"), Color::Yellow),
+                    "unverified" => (format!("◈ verifier UNVERIFIED [t{turn}]"), Color::Yellow),
+                    other => (format!("◈ verifier {other} [t{turn}]"), muted_gray()),
                 };
                 self.pending_scrollback.push(Line::from(vec![
                     Span::raw("  "),

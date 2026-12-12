@@ -742,12 +742,15 @@ fn map_stop_reason(tool_calls: &[ToolCall], finish_reason: Option<&str>) -> &'st
 
 fn anthropic_usage_json(u: &TokenUsage) -> Value {
     let uncached = u.prompt_tokens.saturating_sub(u.cached_tokens);
-    json!({
+    let mut obj = json!({
         "input_tokens": uncached,
         "cache_creation_input_tokens": 0,
-        "cache_read_input_tokens": u.cached_tokens,
         "output_tokens": u.completion_tokens,
-    })
+    });
+    if u.cached_tokens_reported {
+        obj["cache_read_input_tokens"] = json!(u.cached_tokens);
+    }
+    obj
 }
 
 async fn write_sse_event<S: AsyncWrite + Unpin>(
