@@ -117,6 +117,9 @@ fn success(out: std::process::Output) -> Value {
 fn paired_restart_restores_world_and_vetoes_an_objective_winner() {
     let root = unique_tmp_dir("campaign");
     let mut plan = fixture(&root);
+    let home = root.join("isolated");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("SYSTEM.md"), "ambient-before-restart").unwrap();
     let server = root.join("server");
     fs::write(&server, include_str!("wire.py")).unwrap();
     fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
@@ -147,6 +150,8 @@ fn paired_restart_restores_world_and_vetoes_an_objective_winner() {
     assert_eq!(pending["rows"], json!([]));
     plan["theses"].as_array_mut().unwrap().reverse();
     plan["cases"].as_array_mut().unwrap().reverse();
+    // A changed global prompt must affect neither resumed nor newly started episodes.
+    fs::write(home.join("SYSTEM.md"), "ambient-after-restart").unwrap();
     let board = success(invoke(&root, &plan, false));
     assert_eq!(board["rankable"], false);
     assert!(board["kv_hit_rate"].is_null());

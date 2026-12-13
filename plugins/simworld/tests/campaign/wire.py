@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local app-server fixture for restart, projection and isolation tests."""
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -16,7 +17,12 @@ for line in sys.stdin:
     params = request["params"]
     if request["method"] == "thread/start":
         assert version is None and params["ephemeral"]
-        version = params["developerInstructions"].split("version-")[1][0]
+        ambient = (Path(os.environ["ALEX_HOME"]) / "SYSTEM.md").read_text()
+        assert ambient in ("ambient-before-restart", "ambient-after-restart")
+        assert "developerInstructions" not in params and ambient not in line
+        prompt = params["baseInstructions"]
+        version = prompt.split("version-")[1][0]
+        assert prompt.startswith(f"Respond\n\nversion-{version}\n\nAct\n\nOnly simulated tools are available: ")
         print(json.dumps({"id": request["id"], "result": {"thread": {"id": thread}}}), flush=True)
         continue
     assert params["threadId"] == thread
