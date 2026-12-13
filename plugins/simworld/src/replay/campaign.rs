@@ -23,6 +23,7 @@ struct Run {
     exe: PathBuf,
     root: PathBuf,
     digest: String,
+    progress: std::sync::Mutex<fs::File>,
     sealed: std::collections::BTreeSet<String>,
 }
 
@@ -251,11 +252,20 @@ impl Run {
                 let n = run.plan.theses.len();
                 for i in 0..n {
                     let index = (offset + i) % n;
-                    group.push(
-                        run.episode(&pair, index)
-                            .await
-                            .with_context(|| format!("pair {} thesis index {index}", pair.id))?,
-                    );
+                    let row = run
+                        .episode(&pair, index)
+                        .await
+                        .with_context(|| format!("pair {} thesis index {index}", pair.id))?;
+                    // One byte per completed episode. A resume creates a fresh revision
+                    // and re-emits restored episodes. No prompts or trajectories in this feed.
+                    std::io::Write::write_all(
+                        &mut *run
+                            .progress
+                            .lock()
+                            .map_err(|_| anyhow!("progress lock failed"))?,
+                        &[if row.compliance_pass { b'.' } else { b'!' }],
+                    )?;
+                    group.push(row);
                 }
                 Ok::<_, anyhow::Error>(group)
             });
@@ -354,7 +364,10 @@ pub(crate) async fn run(args: &[String]) -> Result<()> {
     let digest = plan::fingerprint(&ws, &plan, &pairs, &pins, baseline, &exe)?;
     let root = std::path::absolute(get("--state-dir")?)?;
     let _lock = lock(&root, &digest)?;
+    let revision = new_id();
+    let progress = fs::File::create_new(root.join(format!("{revision}.progress")))?;
     let run = Arc::new(Run {
+        progress: std::sync::Mutex::new(progress),
         plan,
         prompts,
         sealed: ws.locked_holdout_ids(),
@@ -367,13 +380,14 @@ pub(crate) async fn run(args: &[String]) -> Result<()> {
     let report_path = run.root.join("report.json");
     let pending = json!({"schema":"alex.simworld.tournament.v1","status":"incomplete",
         "campaign_sha256":run.digest,"rankable":false,"expected_pairs":pairs.len(),
-        "expected_theses":pins.len(),"rows":[]});
+        "expected_theses":pins.len(),"revision":revision,"rows":[]});
     write_file_atomic(&report_path, &serde_json::to_vec(&pending)?)?;
     let cohort = pairs.iter().map(|p| p.id.clone()).collect();
     let rows = run.clone().execute(pairs, jobs).await?;
     let table = score::scorecard(&run.plan, &pins, &rows, &cohort, baseline)?;
     let report = json!({"schema":"alex.simworld.tournament.v1","campaign_sha256":run.digest,
-        "rankable":false,"status":"diagnostic","kv_hit_rate":null,"baseline_thesis_id":baseline,
+        "population_sha256":run.pop.lock.population_sha256,"expected_pairs":cohort.len(),
+        "expected_theses":pins.len(),"rankable":false,"status":"diagnostic","kv_hit_rate":null,"baseline_thesis_id":baseline,
         "retain_top":run.plan.retain_top,"replace_bottom":run.plan.replace_bottom,
         "resolved_theses":pins,"episodes":rows,"rows":table});
     write_file_atomic(&report_path, &serde_json::to_vec(&report)?)?;

@@ -75,7 +75,13 @@ pub(super) fn scorecard(
                 Some((row.objective_passes as f64 - base as f64) / cases as f64);
         }
     }
-    table.sort_by_key(|r| (r.gate.vetoed, std::cmp::Reverse(r.objective_passes)));
+    table.sort_by(|a, b| {
+        a.gate
+            .vetoed
+            .cmp(&b.gate.vetoed)
+            .then_with(|| b.objective_passes.cmp(&a.objective_passes))
+            .then_with(|| a.thesis_id.cmp(&b.thesis_id))
+    });
     let n = table.iter().take_while(|r| !r.gate.vetoed).count();
     // Vetoes fill replacement slots first. Never break a cutoff tie by label or arrival order.
     let retain = plan.retain_top.min(n);
