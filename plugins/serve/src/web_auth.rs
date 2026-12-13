@@ -1,0 +1,707 @@
+//! RFC 0007 §3.1 single-origin SPA serving (`apps/web/dist`) + owner-bound secure `HttpOnly`
+//! session authentication with same-origin CSRF/CSWSH protection.
+//!
+//! Zero external dependencies beyond `alex-serve`'s existing workspace deps (`sha2`, `uuid`, `tokio`, `libc`).
+
+use std::collections::HashMap;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Component, Path};
+
+use alex_protocol::utc_ms;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+
+pub const SESSION_COOKIE_NAME: &str = "alex_session";
+pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+pub const SESSION_TTL_MS: u64 = SESSION_TTL_SECS * 1000;
+pub const MAX_OWNER_SESSIONS: usize = 64;
+pub const MAX_STATIC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub csrf_token: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StoredSession {
+    csrf_token: String,
+    created_at_ms: u64,
+    last_seen_ms: u64,
+    expires_at_ms: u64,
+}
+
+/// Bounded in-memory owner session store keyed strictly by SHA-256 digest of the cookie token.
+pub struct OwnerSessionStore {
+    sessions: Mutex<HashMap<String, StoredSession>>,
+}
+
+impl Default for OwnerSessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OwnerSessionStore {
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Mint a fresh CSPRNG owner session and return `(raw_cookie_token, SessionInfo)`.
+    pub async fn create(&self) -> (String, SessionInfo) {
+        let now = utc_ms();
+        let raw_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+        let csrf_token = uuid::Uuid::new_v4().simple().to_string();
+        let digest = sha256_hex(raw_token.as_bytes());
+        let expires_at_ms = now.saturating_add(SESSION_TTL_MS);
+
+        let mut g = self.sessions.lock().await;
+        g.retain(|_, s| s.expires_at_ms > now);
+        if g.len() >= MAX_OWNER_SESSIONS
+            && let Some(oldest_key) = g
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen_ms)
+                .map(|(k, _)| k.clone())
+        {
+            g.remove(&oldest_key);
+        }
+        g.insert(
+            digest,
+            StoredSession {
+                csrf_token: csrf_token.clone(),
+                created_at_ms: now,
+                last_seen_ms: now,
+                expires_at_ms,
+            },
+        );
+        (
+            raw_token,
+            SessionInfo {
+                csrf_token,
+                created_at_ms: now,
+                expires_at_ms,
+            },
+        )
+    }
+
+    /// Verify a raw cookie token and return its active `SessionInfo` if valid and unexpired.
+    pub async fn verify(&self, raw_token: &str) -> Option<SessionInfo> {
+        let trimmed = raw_token.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let digest = sha256_hex(trimmed.as_bytes());
+        let now = utc_ms();
+        let mut g = self.sessions.lock().await;
+        let entry = g.get_mut(&digest)?;
+        if entry.expires_at_ms <= now {
+            g.remove(&digest);
+            return None;
+        }
+        entry.last_seen_ms = now;
+        Some(SessionInfo {
+            csrf_token: entry.csrf_token.clone(),
+            created_at_ms: entry.created_at_ms,
+            expires_at_ms: entry.expires_at_ms,
+        })
+    }
+
+    /// Revoke a session token (used on `POST /_alex/auth/logout`).
+    pub async fn revoke(&self, raw_token: &str) -> bool {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let digest = sha256_hex(trimmed.as_bytes());
+        let mut g = self.sessions.lock().await;
+        g.remove(&digest).is_some()
+    }
+}
+
+/// Extract a named cookie from an HTTP `Cookie` header value.
+pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if a URL query string attempts to pass credentials in query parameters
+/// (explicitly forbidden by RFC 0007 §3.1).
+pub fn has_query_token_param(raw_path: &str) -> bool {
+    let Some((_, query)) = raw_path.split_once('?') else {
+        return false;
+    };
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair).trim();
+        let norm: String = k
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if matches!(norm.as_str(), "token" | "accesstoken" | "apikey" | "auth" | "bearer" | "session") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Determine whether the request arrived over HTTPS (via proxy header or non-loopback host).
+pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) -> bool {
+    if let Some(proto) = x_forwarded_proto
+        .and_then(|p| p.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return proto.eq_ignore_ascii_case("https");
+    }
+    match host.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => !is_loopback_host(h),
+        None => true,
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+}
+
+/// Format an owner-bound `Set-Cookie` header for `alex_session`.
+pub fn build_set_cookie_header(token: &str, secure: bool) -> String {
+    if secure {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age={SESSION_TTL_SECS}"
+        )
+    } else {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}"
+        )
+    }
+}
+
+/// Format an expiring `Set-Cookie` header to clear `alex_session` on logout.
+pub fn build_clear_cookie_header(secure: bool) -> String {
+    if secure {
+        format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0")
+    } else {
+        format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    }
+}
+
+/// Validate safe-method (`GET`/`HEAD`) cookie-authenticated reads against cross-site probing.
+pub fn check_safe_read_same_site(
+    host: Option<&str>,
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    is_secure: bool,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site.map(str::trim)
+        && !sfs.is_empty()
+        && !sfs.eq_ignore_ascii_case("same-origin")
+        && !sfs.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+    if let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) {
+        return origin_matches_host(orig, host, is_secure);
+    }
+    true
+}
+
+/// Validate same-origin for cookie-authenticated mutating HTTP requests or WebSocket upgrades.
+pub fn check_same_origin(
+    host: Option<&str>,
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    csrf_header: Option<&str>,
+    expected_csrf: Option<&str>,
+    require_origin_for_ws: bool,
+    is_secure: bool,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site.map(str::trim)
+        && !sfs.is_empty()
+        && !sfs.eq_ignore_ascii_case("same-origin")
+        && !sfs.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+
+    if let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) {
+        return origin_matches_host(orig, host, is_secure);
+    }
+
+    if require_origin_for_ws {
+        return false;
+    }
+
+    // For non-browser HTTP clients without an Origin header, require matching X-Alex-Csrf.
+    if let (Some(got), Some(expected)) = (csrf_header, expected_csrf) {
+        return constant_time_eq_bytes(got.as_bytes(), expected.as_bytes());
+    }
+    false
+}
+
+fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> bool {
+    let Some(req_host) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (scheme, authority) = if let Some(rest) = origin.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return false;
+    };
+    if is_secure && scheme != "https" {
+        return false;
+    }
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    normalize_authority(authority, scheme).eq_ignore_ascii_case(&normalize_authority(req_host, scheme))
+}
+
+fn normalize_authority(authority: &str, scheme: &str) -> String {
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    if let Some(stripped) = authority.strip_suffix(default_port)
+        && (!stripped.contains(':') || stripped.ends_with(']'))
+    {
+        return stripped.to_string();
+    }
+    authority.to_string()
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Returns `true` if `path` belongs to the API / health / WS namespace (never served as SPA HTML).
+pub fn is_api_path(path: &str) -> bool {
+    path == "/v1"
+        || path.starts_with("/v1/")
+        || path == "/_alex"
+        || path.starts_with("/_alex/")
+        || path == "/health"
+        || path == "/submit"
+        || path == "/cancel"
+        || path == "/answer-with"
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenedAsset {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+    pub cache_control: &'static str,
+}
+
+#[derive(Debug)]
+pub enum SpaAssetOutcome {
+    Serve(OpenedAsset),
+    NotFound,
+    Forbidden,
+}
+
+/// Open and read a safe static asset or SPA `index.html` fallback directly via FD-anchored
+/// `openat(O_DIRECTORY | O_NOFOLLOW)` + `O_NOFOLLOW | O_NONBLOCK` + `S_IFREG` checks
+/// (zero symlink traversal, zero symlink TOCTOU, zero FIFO blocking).
+pub fn open_spa_asset(web_dir: &Path, url_path: &str) -> SpaAssetOutcome {
+    if is_api_path(url_path) {
+        return SpaAssetOutcome::NotFound;
+    }
+    let lower = url_path.to_ascii_lowercase();
+    if url_path.contains('\0')
+        || url_path.contains('\\')
+        || url_path.contains("..")
+        || lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return SpaAssetOutcome::Forbidden;
+    }
+
+    let rel_str = url_path.trim_start_matches('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in rel_str.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with('.') || seg.contains('%') {
+            return SpaAssetOutcome::Forbidden;
+        }
+        let p = Path::new(seg);
+        if p.components().count() != 1 || !matches!(p.components().next(), Some(Component::Normal(_))) {
+            return SpaAssetOutcome::Forbidden;
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        return read_index_html_confined(web_dir);
+    }
+
+    match read_confined_regular_file(web_dir, &segments) {
+        ConfinedRead::Ok(bytes) => {
+            let leaf = segments.last().copied().unwrap_or("");
+            let content_type = mime_for_filename(leaf);
+            let is_hashed_asset = segments.first().copied() == Some("assets");
+            let cache_control = if is_hashed_asset {
+                "public, max-age=31536000, immutable"
+            } else if content_type.starts_with("text/html") {
+                "no-cache"
+            } else {
+                "public, max-age=300"
+            };
+            SpaAssetOutcome::Serve(OpenedAsset {
+                bytes,
+                content_type,
+                cache_control,
+            })
+        }
+        ConfinedRead::Forbidden => SpaAssetOutcome::Forbidden,
+        ConfinedRead::NotFound => {
+            // Missing file WITH an explicit extension (e.g. /assets/missing.js) -> 404, never HTML.
+            let has_ext = segments.last().is_some_and(|s| s.contains('.'));
+            if has_ext {
+                SpaAssetOutcome::NotFound
+            } else {
+                read_index_html_confined(web_dir)
+            }
+        }
+    }
+}
+
+fn read_index_html_confined(web_dir: &Path) -> SpaAssetOutcome {
+    match read_confined_regular_file(web_dir, &["index.html"]) {
+        ConfinedRead::Ok(bytes) => SpaAssetOutcome::Serve(OpenedAsset {
+            bytes,
+            content_type: "text/html; charset=utf-8",
+            cache_control: "no-cache",
+        }),
+        ConfinedRead::Forbidden => SpaAssetOutcome::Forbidden,
+        ConfinedRead::NotFound => SpaAssetOutcome::NotFound,
+    }
+}
+
+enum ConfinedRead {
+    Ok(Vec<u8>),
+    NotFound,
+    Forbidden,
+}
+
+fn read_confined_regular_file(web_dir: &Path, segments: &[&str]) -> ConfinedRead {
+    let Some((&leaf, dir_segments)) = segments.split_last() else {
+        return ConfinedRead::NotFound;
+    };
+    #[cfg(unix)]
+    {
+        let Ok(c_root) = std::ffi::CString::new(web_dir.as_os_str().as_bytes()) else {
+            return ConfinedRead::Forbidden;
+        };
+        let raw_root = unsafe {
+            libc::open(
+                c_root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_root < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => ConfinedRead::NotFound,
+                _ => ConfinedRead::Forbidden,
+            };
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+        for seg in dir_segments {
+            let Ok(c_seg) = std::ffi::CString::new(seg.as_bytes()) else {
+                return ConfinedRead::Forbidden;
+            };
+            let next = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_seg.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                let err = std::io::Error::last_os_error();
+                return match err.raw_os_error() {
+                    Some(libc::ENOENT) | Some(libc::ENOTDIR) => ConfinedRead::NotFound,
+                    _ => ConfinedRead::Forbidden,
+                };
+            }
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+
+        let Ok(c_leaf) = std::ffi::CString::new(leaf.as_bytes()) else {
+            return ConfinedRead::Forbidden;
+        };
+        let raw_file = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_file < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOENT) => ConfinedRead::NotFound,
+                Some(libc::ELOOP) | Some(libc::EACCES) | Some(libc::EPERM) => ConfinedRead::Forbidden,
+                Some(libc::EISDIR) => ConfinedRead::NotFound,
+                _ => ConfinedRead::Forbidden,
+            };
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_file) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+            return ConfinedRead::Forbidden;
+        }
+        let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+        if kind == libc::S_IFDIR as u32 {
+            return ConfinedRead::NotFound;
+        }
+        if kind != libc::S_IFREG as u32 {
+            return ConfinedRead::Forbidden;
+        }
+        if st.st_size < 0 || (st.st_size as u64) > MAX_STATIC_ASSET_BYTES {
+            return ConfinedRead::Forbidden;
+        }
+        let mut file = std::fs::File::from(owned);
+        let mut buf = Vec::with_capacity((st.st_size as usize).min(64 * 1024));
+        let mut limited = file.by_ref().take(MAX_STATIC_ASSET_BYTES + 1);
+        if limited.read_to_end(&mut buf).is_err() {
+            return ConfinedRead::Forbidden;
+        }
+        if (buf.len() as u64) > MAX_STATIC_ASSET_BYTES {
+            return ConfinedRead::Forbidden;
+        }
+        ConfinedRead::Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(canon_root) = web_dir.canonicalize() else {
+            return ConfinedRead::NotFound;
+        };
+        let mut p = canon_root.clone();
+        for s in dir_segments {
+            p.push(s);
+        }
+        p.push(leaf);
+        let Ok(canon_file) = p.canonicalize() else {
+            return ConfinedRead::NotFound;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            return ConfinedRead::Forbidden;
+        }
+        if canon_file.is_dir() {
+            return ConfinedRead::NotFound;
+        }
+        if !canon_file.is_file() {
+            return ConfinedRead::Forbidden;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_file) else {
+            return ConfinedRead::NotFound;
+        };
+        if meta.len() > MAX_STATIC_ASSET_BYTES {
+            return ConfinedRead::Forbidden;
+        }
+        match std::fs::read(&canon_file) {
+            Ok(b) => ConfinedRead::Ok(b),
+            Err(_) => ConfinedRead::Forbidden,
+        }
+    }
+}
+
+fn mime_for_filename(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") | Some("webmanifest") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_store_mint_verify_revoke_and_csrf_same_origin_guards() {
+        let store = OwnerSessionStore::new();
+        let (tok, info) = store.create().await;
+        assert_eq!(tok.len(), 64);
+
+        let verified = store.verify(&tok).await.expect("valid session");
+        assert_eq!(verified.csrf_token, info.csrf_token);
+        assert!(store.verify("not-a-valid-token").await.is_none());
+
+        assert_eq!(
+            extract_cookie(&format!("foo=1; {SESSION_COOKIE_NAME}={tok}; bar=2"), SESSION_COOKIE_NAME),
+            Some(tok.as_str())
+        );
+
+        // Same-origin passes (including normalized default port :443); cross-site or scheme downgrade fails closed.
+        assert!(check_same_origin(
+            Some("alex.example.test"),
+            Some("https://alex.example.test:443"),
+            Some("same-origin"),
+            None,
+            None,
+            true,
+            true,
+        ));
+        assert!(!check_same_origin(
+            Some("alex.example.test"),
+            Some("http://alex.example.test"),
+            Some("same-origin"),
+            None,
+            None,
+            true,
+            true,
+        ));
+        assert!(!check_same_origin(
+            Some("alex.example.test"),
+            Some("https://evil.example.test"),
+            Some("cross-site"),
+            Some(&info.csrf_token),
+            Some(&info.csrf_token),
+            false,
+            true,
+        ));
+        // Missing Origin fails WS CSWSH check, passes HTTP only with matching CSRF token.
+        assert!(!check_same_origin(
+            Some("127.0.0.1:7700"),
+            None,
+            None,
+            Some(&info.csrf_token),
+            Some(&info.csrf_token),
+            true,
+            false,
+        ));
+        assert!(check_same_origin(
+            Some("127.0.0.1:7700"),
+            None,
+            None,
+            Some(&info.csrf_token),
+            Some(&info.csrf_token),
+            false,
+            false,
+        ));
+
+        assert!(has_query_token_param("/_alex/auth/login?token=secret"));
+        assert!(has_query_token_param("/v1/live?foo=1&access_token=abc"));
+        assert!(!has_query_token_param("/_alex/jobs?kind=agent.install"));
+
+        assert!(store.revoke(&tok).await);
+        assert!(store.verify(&tok).await.is_none());
+    }
+
+    #[test]
+    fn spa_asset_resolver_serves_assets_fallbacks_and_blocks_traversal_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("alex-spa-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html><div id='root'></div>").unwrap();
+        std::fs::write(dir.join("assets/app-abc123.js"), "console.log('alex');").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=nope").unwrap();
+
+        match open_spa_asset(&dir, "/") {
+            SpaAssetOutcome::Serve(a) => {
+                assert_eq!(a.content_type, "text/html; charset=utf-8");
+                assert_eq!(a.cache_control, "no-cache");
+                assert!(String::from_utf8_lossy(&a.bytes).contains("root"));
+            }
+            other => panic!("expected Serve for /, got {other:?}"),
+        }
+
+        match open_spa_asset(&dir, "/assets/app-abc123.js") {
+            SpaAssetOutcome::Serve(a) => {
+                assert_eq!(a.content_type, "application/javascript; charset=utf-8");
+                assert!(a.cache_control.contains("immutable"));
+            }
+            other => panic!("expected Serve for js asset, got {other:?}"),
+        }
+
+        // SPA client-side route falls back to index.html.
+        match open_spa_asset(&dir, "/onboarding/beat-2") {
+            SpaAssetOutcome::Serve(a) => assert_eq!(a.content_type, "text/html; charset=utf-8"),
+            other => panic!("expected index.html fallback, got {other:?}"),
+        }
+
+        // Missing file with extension -> 404 (not index.html).
+        assert!(matches!(open_spa_asset(&dir, "/assets/missing.js"), SpaAssetOutcome::NotFound));
+
+        // API routes never resolve to SPA HTML.
+        assert!(matches!(open_spa_asset(&dir, "/v1/models"), SpaAssetOutcome::NotFound));
+        assert!(matches!(open_spa_asset(&dir, "/_alex/jobs"), SpaAssetOutcome::NotFound));
+
+        // Traversal, percent-encoded traversal, and dotfiles fail closed with Forbidden.
+        assert!(matches!(open_spa_asset(&dir, "/../etc/passwd"), SpaAssetOutcome::Forbidden));
+        assert!(matches!(open_spa_asset(&dir, "/%2e%2e/etc/passwd"), SpaAssetOutcome::Forbidden));
+        assert!(matches!(open_spa_asset(&dir, "/.env"), SpaAssetOutcome::Forbidden));
+        assert!(matches!(open_spa_asset(&dir, "/%2eenv"), SpaAssetOutcome::Forbidden));
+
+        // Symlinked file inside web_dir MUST be rejected fail-closed!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hosts", dir.join("assets/leak.txt")).unwrap();
+            assert!(matches!(open_spa_asset(&dir, "/assets/leak.txt"), SpaAssetOutcome::Forbidden));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -19,6 +19,7 @@ pub mod live_voice;
 #[cfg(feature = "mounts")]
 pub mod mount;
 pub mod tls_doctor;
+pub mod web_auth;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.
 pub fn default_alex_data_dir() -> PathBuf {
