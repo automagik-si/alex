@@ -2492,7 +2492,7 @@ async fn mom_routes_orchestrator_worker_and_verifier_to_separate_endpoints_with_
         assert_eq!(v1["model"], "verifier-vlm");
         assert_eq!(v1["reasoning_effort"], "high");
         assert_eq!(v1["chat_template_kwargs"]["reasoning_effort"], "high");
-        assert_eq!(v1["max_tokens"], 4_096);
+        assert_eq!(v1["max_tokens"], 16_384);
         assert!(v1.get("tools").is_none());
         send_sse(
             &mut s,
