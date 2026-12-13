@@ -1,0 +1,274 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import '@xterm/xterm/css/xterm.css';
+import {
+  completeAgentOAuthRelay,
+  type CodingAgentId,
+} from '../lib/identityApi';
+import { CloseIcon } from './icons';
+
+interface TerminalPaneProps {
+  /** Job ID or Alex-owned terminal ID for `WSS /_alex/jobs/terminal/:id`. */
+  targetId: string;
+  title: string;
+  authMode?: boolean;
+  agentId?: CodingAgentId;
+  csrfToken?: string;
+  onClose: () => void;
+}
+
+type ConnState = 'connecting' | 'attached' | 'closed' | 'error';
+
+export function TerminalPane({
+  targetId,
+  title,
+  authMode = false,
+  agentId,
+  csrfToken,
+  onClose,
+}: TerminalPaneProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const observeRef = useRef<boolean>(true);
+
+  const [connState, setConnState] = useState<ConnState>('connecting');
+  const [observe, setObserve] = useState<boolean>(true);
+  const [isAuthMode, setIsAuthMode] = useState<boolean>(authMode);
+  const [statusNote, setStatusNote] = useState<string>('Attaching in read-only observe mode…');
+  const [relayId, setRelayId] = useState<string>('');
+  const [redirectUrl, setRedirectUrl] = useState<string>('');
+  const [relayNote, setRelayNote] = useState<string>('');
+  const [relayBusy, setRelayBusy] = useState<boolean>(false);
+
+  observeRef.current = observe;
+
+  useEffect(() => {
+    const container = hostRef.current;
+    if (!container) return;
+
+    const term = new Terminal({
+      cursorBlink: true,
+      fontFamily: '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontSize: 12.5,
+      lineHeight: 1.32,
+      scrollback: authMode ? 0 : 1500,
+      theme: {
+        background: '#0d0b0a',
+        foreground: '#ebe6da',
+        cursor: '#d9b45a',
+        selectionBackground: 'rgba(217, 180, 90, 0.28)',
+      },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(container);
+    try {
+      fit.fit();
+    } catch {
+      /* container may be animating */
+    }
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/_alex/jobs/terminal/${encodeURIComponent(targetId)}`;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    wsRef.current = ws;
+
+    const decoder = new TextDecoder();
+
+    ws.onopen = () => {
+      setStatusNote('Connected · awaiting terminal frame…');
+    };
+
+    ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        const text = decoder.decode(new Uint8Array(event.data), { stream: true });
+        if (text) term.write(text);
+        return;
+      }
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data) as {
+            type?: string;
+            observe?: boolean;
+            auth_mode?: boolean;
+            message?: string;
+            reason?: string;
+          };
+          if (msg.type === 'attached') {
+            const obs = msg.observe !== false;
+            setObserve(obs);
+            if (typeof msg.auth_mode === 'boolean') setIsAuthMode(msg.auth_mode);
+            setConnState('attached');
+            setStatusNote(obs ? 'Observing live (read-only)' : 'Interactive control active');
+          } else if (msg.type === 'closed') {
+            setConnState('closed');
+            setStatusNote(`Stream closed (${msg.reason ?? 'ended'})`);
+          } else if (msg.type === 'error') {
+            setStatusNote(msg.message ?? 'Terminal runtime notice');
+          }
+        } catch {
+          /* ignore non-JSON text */
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      setConnState('error');
+      setStatusNote('Terminal stream disconnected');
+    };
+
+    ws.onclose = () => {
+      setConnState((prev) => (prev === 'error' ? 'error' : 'closed'));
+    };
+
+    const dataSub = term.onData((data) => {
+      if (observeRef.current) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'input', data }));
+      }
+    });
+
+    const onResize = () => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      if (!observeRef.current && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      }
+    };
+    const ro = new ResizeObserver(onResize);
+    ro.observe(container);
+
+    return () => {
+      ro.disconnect();
+      dataSub.dispose();
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'detach' }));
+        } catch {
+          /* closing */
+        }
+      }
+      ws.close();
+      wsRef.current = null;
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+  }, [targetId, authMode]);
+
+  const toggleControl = useCallback(() => {
+    const ws = wsRef.current;
+    const term = termRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (observe) {
+      ws.send(
+        JSON.stringify({
+          type: 'take_over',
+          cols: term?.cols ?? 120,
+          rows: term?.rows ?? 36,
+        }),
+      );
+      term?.focus();
+    } else {
+      ws.send(JSON.stringify({ type: 'release' }));
+    }
+  }, [observe]);
+
+  const submitOAuthRelay = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!agentId || !relayId.trim() || !redirectUrl.trim()) return;
+    setRelayBusy(true);
+    setRelayNote('');
+    const res = await completeAgentOAuthRelay(
+      agentId,
+      { relay_id: relayId.trim(), redirect_url: redirectUrl.trim() },
+      csrfToken,
+    );
+    setRelayBusy(false);
+    setRedirectUrl('');
+    if (res.ok) {
+      setRelayNote(`Callback relayed cleanly (HTTP ${res.data?.upstream_status ?? 200}).`);
+    } else {
+      setRelayNote(res.error ?? 'Relay rejected.');
+    }
+  };
+
+  return (
+    <section className="rfc7-terminal-pane" aria-label={`Live terminal ${title}`}>
+      <header className="rfc7-terminal-head">
+        <div className="rfc7-terminal-title">
+          <span className="rfc7-dot" data-state={connState} aria-hidden="true" />
+          <strong>{title}</strong>
+          <span className="rfc7-badge" data-mode={observe ? 'observe' : 'control'}>
+            {observe ? 'Observe · Read-Only' : 'Interactive Control'}
+          </span>
+        </div>
+        <div className="rfc7-terminal-actions">
+          <button
+            type="button"
+            className="rfc7-btn-ghost"
+            disabled={connState !== 'attached'}
+            onClick={toggleControl}
+          >
+            {observe ? 'Take over' : 'Release to observe'}
+          </button>
+          <button
+            type="button"
+            className="rfc7-icon-btn"
+            aria-label="Detach terminal inspector (keeps task running)"
+            title="Detach (task keeps running)"
+            onClick={onClose}
+          >
+            <CloseIcon size={15} />
+          </button>
+        </div>
+      </header>
+
+      <div className="rfc7-terminal-meta">
+        <span>{statusNote}</span>
+        <span>Closing detaches cleanly · background task keeps running</span>
+      </div>
+
+      <div ref={hostRef} className="rfc7-xterm-host" />
+
+      {isAuthMode && agentId && (
+        <form className="rfc7-oauth-relay" onSubmit={submitOAuthRelay}>
+          <div className="rfc7-oauth-label">
+            Loopback OAuth callback relay (single-use · never logged or persisted)
+          </div>
+          <div className="rfc7-oauth-row">
+            <input
+              type="text"
+              value={relayId}
+              onChange={(e) => setRelayId(e.target.value)}
+              placeholder="Relay ID (oauth-...)"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <input
+              type="password"
+              value={redirectUrl}
+              onChange={(e) => setRedirectUrl(e.target.value)}
+              placeholder="Paste final http://127.0.0.1:.../callback?code=... URL"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button type="submit" className="rfc7-btn-gold" disabled={relayBusy || !relayId.trim() || !redirectUrl.trim()}>
+              {relayBusy ? 'Relaying…' : 'Relay once'}
+            </button>
+          </div>
+          {relayNote && <p className="rfc7-oauth-note">{relayNote}</p>}
+        </form>
+      )}
+    </section>
+  );
+}

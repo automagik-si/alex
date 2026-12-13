@@ -394,6 +394,7 @@ export function VoiceStage(props: VoiceStageProps) {
           <CloseIcon size={14} /> Voltar ao chat
         </button>
       </div>
+      <div className="bt-voice-credit">Voz openbmb/VoxCPM2 (Apache-2.0)</div>
     </div>
   );
 }

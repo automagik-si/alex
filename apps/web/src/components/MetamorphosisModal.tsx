@@ -1,0 +1,739 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  CURATED_PALETTES,
+  CURATED_PETS,
+  DEFAULT_VOICE_CONFIG,
+  GUIDED_VOICE_PROMPTS,
+  contrastRatio,
+  createAlexJob,
+  revertIdentitySnapshot,
+  updateIdentitySnapshot,
+  type IdentityManifest,
+  type IdentitySnapshot,
+  type VoiceConfig,
+} from '../lib/identityApi';
+import { CloseIcon, MicIcon } from './icons';
+
+interface MetamorphosisModalProps {
+  open: boolean;
+  snapshot: IdentitySnapshot;
+  csrfToken?: string;
+  onPreviewIdentity: (next: IdentityManifest) => void;
+  onCommitted: (snap: IdentitySnapshot) => void;
+  onJobQueued: () => void;
+  onClose: () => void;
+}
+
+interface RecordedTake {
+  promptIndex: number;
+  durationSec: number;
+  snrDb: number;
+  clipPct: number;
+  passed: boolean;
+}
+
+const MIN_SNR_DB = 25;
+const MAX_CLIP_PCT = 0.1;
+
+export function MetamorphosisModal({
+  open,
+  snapshot,
+  csrfToken,
+  onPreviewIdentity,
+  onCommitted,
+  onJobQueued,
+  onClose,
+}: MetamorphosisModalProps) {
+  const [beat, setBeat] = useState<1 | 2 | 3>(1);
+  const [draft, setDraft] = useState<IdentityManifest>(snapshot.identity);
+  const [soul, setSoul] = useState<string>(snapshot.soul);
+  const [voice, setVoice] = useState<VoiceConfig>(snapshot.voice);
+  const [selectedPetPreset, setSelectedPetPreset] = useState<string>('owl-gold');
+  const [customPetBrief, setCustomPetBrief] = useState<string>('');
+  const [voiceMode, setVoiceMode] = useState<'default' | 'studio'>('default');
+  const [consentChecked, setConsentChecked] = useState<boolean>(Boolean(snapshot.voice.consent_ref));
+  const [consentRef, setConsentRef] = useState<string>(
+    snapshot.voice.consent_ref ?? `consent-${new Date().toISOString().slice(0, 10)}`,
+  );
+
+  // Beat 3 guided 50-70 prompt recorder with 5s room-silence calibration + SNR/clipping gates
+  const [promptIdx, setPromptIdx] = useState<number>(0);
+  const [noiseFloorDbfs, setNoiseFloorDbfs] = useState<number | null>(null);
+  const [calibrating, setCalibrating] = useState<boolean>(false);
+  const [recording, setRecording] = useState<boolean>(false);
+  const [takes, setTakes] = useState<Record<number, RecordedTake>>({});
+  const [saving, setSaving] = useState<boolean>(false);
+  const [statusMsg, setStatusMsg] = useState<string>('');
+  const [errorMsg, setErrorMsg] = useState<string>('');
+
+  const mediaRef = useRef<{
+    stream: MediaStream;
+    ctx: AudioContext;
+    processor: ScriptProcessorNode;
+    samples: number[];
+    clipped: number;
+    startedAt: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(snapshot.identity);
+    setSoul(snapshot.soul);
+    setVoice(snapshot.voice);
+    setErrorMsg('');
+    setStatusMsg('');
+  }, [open, snapshot]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  const stopAudioCapture = useCallback(() => {
+    const cap = mediaRef.current;
+    if (!cap) return;
+    cap.processor.disconnect();
+    cap.stream.getTracks().forEach((t) => t.stop());
+    void cap.ctx.close();
+    mediaRef.current = null;
+  }, []);
+
+  useEffect(() => () => stopAudioCapture(), [stopAudioCapture]);
+
+  const nightTextRatio = contrastRatio(draft.night.fg, draft.night.bg);
+  const nightAccentRatio = contrastRatio(draft.night.accent, draft.night.bg);
+  const dayTextRatio = contrastRatio(draft.day.fg, draft.day.bg);
+  const dayAccentRatio = contrastRatio(draft.day.accent, draft.day.bg);
+
+  const wcagValid =
+    (nightTextRatio ?? 0) >= 4.5 &&
+    (nightAccentRatio ?? 0) >= 3.0 &&
+    (dayTextRatio ?? 0) >= 4.5 &&
+    (dayAccentRatio ?? 0) >= 3.0;
+
+  const updateDraft = (next: IdentityManifest) => {
+    setDraft(next);
+    onPreviewIdentity(next);
+  };
+
+  const commitIdentity = async (message: string, nextVoice?: VoiceConfig) => {
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    const res = await updateIdentitySnapshot(
+      {
+        identity: draft,
+        soul,
+        voice: nextVoice ?? voice,
+        commit_message: message,
+      },
+      csrfToken,
+    );
+    setSaving(false);
+    if (res.ok && res.data) {
+      onCommitted(res.data);
+      setStatusMsg(
+        `Committed to /alex/repo (${res.data.head_sha?.slice(0, 8) ?? 'HEAD'} · commit #${res.data.commit_count}).`,
+      );
+    } else {
+      setErrorMsg(res.error ?? 'Failed to commit identity update.');
+    }
+  };
+
+  const handleRevert = async () => {
+    setSaving(true);
+    setErrorMsg('');
+    const res = await revertIdentitySnapshot(csrfToken);
+    setSaving(false);
+    if (res.ok && res.data) {
+      onCommitted(res.data);
+      onPreviewIdentity(res.data.identity);
+      setStatusMsg(`Reverted cleanly to ${res.data.identity.name} (${res.data.head_sha?.slice(0, 8)}).`);
+    } else {
+      setErrorMsg(res.error ?? 'Revert unavailable.');
+    }
+  };
+
+  const handleBakePet = async () => {
+    setSaving(true);
+    setErrorMsg('');
+    const preset = CURATED_PETS.find((p) => p.id === selectedPetPreset);
+    const isCustom = customPetBrief.trim().length > 0;
+    const res = await createAlexJob(
+      {
+        kind: 'pet.studio',
+        title: isCustom ? 'Custom Pet Studio bake' : `Bake ${preset?.name ?? 'Alex Owl'}`,
+        stage: isCustom ? 'Concepting custom pet' : 'Composing spritesheet',
+        metadata: isCustom
+          ? { mode: 'custom', brief_chars: customPetBrief.trim().length }
+          : { mode: 'preset', character: preset?.character ?? 'owl', ink: preset?.ink ?? 'gold' },
+      },
+      csrfToken,
+    );
+    setSaving(false);
+    if (res.ok) {
+      setStatusMsg('Pet Studio job queued in Jobs drawer (zero-blocking).');
+      onJobQueued();
+    } else {
+      setErrorMsg(res.error ?? 'Could not queue Pet Studio job.');
+    }
+  };
+
+  const runRoomSilenceCalibration = async () => {
+    setErrorMsg('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMsg('Microphone capture requires HTTPS or localhost.');
+      return;
+    }
+    setCalibrating(true);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      let sumSq = 0;
+      let count = 0;
+      proc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        for (let i = 0; i < ch.length; i += 1) {
+          sumSq += ch[i] * ch[i];
+          count += 1;
+        }
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      await new Promise((resolve) => window.setTimeout(resolve, 5000));
+      proc.disconnect();
+      stream.getTracks().forEach((t) => t.stop());
+      await ctx.close();
+      const rms = count > 0 ? Math.sqrt(sumSq / count) : 1e-4;
+      const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
+      setNoiseFloorDbfs(Number(dbfs.toFixed(1)));
+      setStatusMsg(`Room silence calibrated: ${dbfs.toFixed(1)} dBFS.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Microphone calibration failed.');
+    } finally {
+      setCalibrating(false);
+    }
+  };
+
+  const toggleRecordTake = async () => {
+    setErrorMsg('');
+    if (recording) {
+      const cap = mediaRef.current;
+      setRecording(false);
+      if (!cap) return;
+      const durationSec = Math.max(0.2, (performance.now() - cap.startedAt) / 1000);
+      const total = cap.samples.length || 1;
+      let sumSq = 0;
+      for (let i = 0; i < cap.samples.length; i += 1) sumSq += cap.samples[i] * cap.samples[i];
+      const rms = Math.sqrt(sumSq / total);
+      const speechDbfs = 20 * Math.log10(Math.max(rms, 1e-6));
+      const floor = noiseFloorDbfs ?? -55;
+      const snrDb = Number((speechDbfs - floor).toFixed(1));
+      const clipPct = Number(((cap.clipped / total) * 100).toFixed(3));
+      const passed = snrDb >= MIN_SNR_DB && clipPct < MAX_CLIP_PCT;
+      stopAudioCapture();
+      setTakes((prev) => ({
+        ...prev,
+        [promptIdx]: { promptIndex: promptIdx, durationSec, snrDb, clipPct, passed },
+      }));
+      if (passed && promptIdx + 1 < GUIDED_VOICE_PROMPTS.length) {
+        setPromptIdx((i) => i + 1);
+      }
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setErrorMsg('Microphone capture requires HTTPS or localhost.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      const buf: number[] = [];
+      let clipped = 0;
+      proc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        for (let i = 0; i < ch.length; i += 1) {
+          const s = ch[i];
+          if (Math.abs(s) >= 0.99) clipped += 1;
+          buf.push(s);
+        }
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      mediaRef.current = {
+        stream,
+        ctx,
+        processor: proc,
+        samples: buf,
+        clipped,
+        startedAt: performance.now(),
+      };
+      setRecording(true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not open microphone.');
+    }
+  };
+
+  const passedTakesCount = Object.values(takes).filter((t) => t.passed).length;
+
+  const handleQueueVoiceTraining = async () => {
+    if (!consentChecked || !consentRef.trim()) {
+      setErrorMsg('Explicit voice-owner consent reference is required before training.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    const res = await createAlexJob(
+      {
+        kind: 'voice.train',
+        title: `Train openbmb/VoxCPM2 LoRA (${passedTakesCount} takes)`,
+        stage: 'Preparing 16kHz -> 48kHz dataset',
+        metadata: {
+          provider: 'openbmb/VoxCPM2',
+          base_model_sha: DEFAULT_VOICE_CONFIG.base_model_sha,
+          consent_ref: consentRef.trim(),
+          takes_passed: passedTakesCount,
+          sample_rate_hz: 48000,
+        },
+      },
+      csrfToken,
+    );
+    setSaving(false);
+    if (res.ok) {
+      setStatusMsg('VoxCPM2 LoRA training job queued (mandatory GPU teardown on completion).');
+      onJobQueued();
+    } else {
+      setErrorMsg(res.error ?? 'Could not queue voice training job.');
+    }
+  };
+
+  if (!open) return null;
+
+  return createPortal(
+    <div className="rfc7-modal-backdrop" role="dialog" aria-modal="true" aria-label="Shape your Alex">
+      <div className="rfc7-modal">
+        <header className="rfc7-modal-head">
+          <div>
+            <p className="rfc7-eyebrow">Git-Versioned Identity · alex.identity.v1</p>
+            <h2>Shape your Alex</h2>
+          </div>
+          <div className="rfc7-beat-pills" role="tablist" aria-label="Onboarding beats">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={beat === 1}
+              className={beat === 1 ? 'rfc7-tab is-active' : 'rfc7-tab'}
+              onClick={() => setBeat(1)}
+            >
+              1 · Name &amp; Palette
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={beat === 2}
+              className={beat === 2 ? 'rfc7-tab is-active' : 'rfc7-tab'}
+              onClick={() => setBeat(2)}
+            >
+              2 · Living Pet
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={beat === 3}
+              className={beat === 3 ? 'rfc7-tab is-active' : 'rfc7-tab'}
+              onClick={() => setBeat(3)}
+            >
+              3 · Voice (VoxCPM2)
+            </button>
+          </div>
+          <button type="button" className="rfc7-icon-btn" aria-label="Close" onClick={onClose}>
+            <CloseIcon size={16} />
+          </button>
+        </header>
+
+        {statusMsg && <div className="rfc7-notice">{statusMsg}</div>}
+        {errorMsg && <div className="rfc7-error">{errorMsg}</div>}
+
+        <div className="rfc7-modal-body">
+          {beat === 1 && (
+            <div className="rfc7-beat-grid">
+              <div className="rfc7-form-col">
+                <label>
+                  <span>Name</span>
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={draft.name}
+                    onChange={(e) => updateDraft({ ...draft, name: e.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>Tagline</span>
+                  <input
+                    type="text"
+                    maxLength={160}
+                    value={draft.tagline}
+                    onChange={(e) => updateDraft({ ...draft, tagline: e.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>Creator handle</span>
+                  <input
+                    type="text"
+                    maxLength={64}
+                    value={draft.creator.handle}
+                    onChange={(e) =>
+                      updateDraft({ ...draft, creator: { handle: e.target.value } })
+                    }
+                  />
+                </label>
+                <label>
+                  <span>SOUL.md (portable persona &amp; principles)</span>
+                  <textarea
+                    rows={6}
+                    value={soul}
+                    onChange={(e) => setSoul(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div className="rfc7-palette-col">
+                <span className="rfc7-label-sm">Curated WCAG 2.2 AA Palettes</span>
+                <div className="rfc7-swatch-grid">
+                  {CURATED_PALETTES.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="rfc7-swatch"
+                      onClick={() =>
+                        updateDraft({
+                          ...draft,
+                          night: p.night,
+                          day: p.day,
+                          orb: p.orb,
+                          tui: p.tui,
+                        })
+                      }
+                    >
+                      <span className="rfc7-swatch-dots" aria-hidden="true">
+                        <i style={{ background: p.night.bg }} />
+                        <i style={{ background: p.night.accent }} />
+                        <i style={{ background: p.day.bg }} />
+                      </span>
+                      <span>{p.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="rfc7-contrast-card">
+                  <div>
+                    <strong>Night AA Check</strong>
+                    <span>
+                      Text {nightTextRatio?.toFixed(1) ?? '—'}:1 · Accent{' '}
+                      {nightAccentRatio?.toFixed(1) ?? '—'}:1
+                    </span>
+                  </div>
+                  <div>
+                    <strong>Day AA Check</strong>
+                    <span>
+                      Text {dayTextRatio?.toFixed(1) ?? '—'}:1 · Accent{' '}
+                      {dayAccentRatio?.toFixed(1) ?? '—'}:1
+                    </span>
+                  </div>
+                  <span className="rfc7-badge" data-mode={wcagValid ? 'control' : 'observe'}>
+                    {wcagValid ? 'WCAG 2.2 AA PASS' : 'Needs >=4.5 / >=3.0'}
+                  </span>
+                </div>
+
+                <div className="rfc7-color-inputs">
+                  <label>
+                    <span>Night BG</span>
+                    <input
+                      type="color"
+                      value={draft.night.bg}
+                      onChange={(e) =>
+                        updateDraft({ ...draft, night: { ...draft.night, bg: e.target.value } })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Night FG</span>
+                    <input
+                      type="color"
+                      value={draft.night.fg}
+                      onChange={(e) =>
+                        updateDraft({ ...draft, night: { ...draft.night, fg: e.target.value } })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Night Accent</span>
+                    <input
+                      type="color"
+                      value={draft.night.accent}
+                      onChange={(e) =>
+                        updateDraft({
+                          ...draft,
+                          night: { ...draft.night, accent: e.target.value },
+                          tui: e.target.value,
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>Orb Primary</span>
+                    <input
+                      type="color"
+                      value={draft.orb[0]}
+                      onChange={(e) =>
+                        updateDraft({ ...draft, orb: [e.target.value, draft.orb[1]] })
+                      }
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {beat === 2 && (
+            <div className="rfc7-pet-beat">
+              <p className="rfc7-muted-note">
+                Keep the default Alex Owl, choose an <code>automagik-pets</code> preset, or launch
+                a non-blocking Custom Pet Studio job backed by Alexandria image generation.
+              </p>
+              <div className="rfc7-pet-grid">
+                {CURATED_PETS.map((pet) => (
+                  <button
+                    key={pet.id}
+                    type="button"
+                    className={
+                      selectedPetPreset === pet.id && !customPetBrief.trim()
+                        ? 'rfc7-pet-card is-selected'
+                        : 'rfc7-pet-card'
+                    }
+                    onClick={() => {
+                      setSelectedPetPreset(pet.id);
+                      setCustomPetBrief('');
+                    }}
+                  >
+                    <span className="rfc7-pet-glyph" aria-hidden="true">
+                      {pet.glyph}
+                    </span>
+                    <strong>{pet.name}</strong>
+                    <span>{pet.note}</span>
+                  </button>
+                ))}
+              </div>
+              <label className="rfc7-custom-pet">
+                <span>Or describe a custom living pet (launches headless Pet Studio job)</span>
+                <textarea
+                  rows={3}
+                  value={customPetBrief}
+                  onChange={(e) => setCustomPetBrief(e.target.value)}
+                  placeholder="e.g. A small brass observatory owl wearing warm ivory spectacles…"
+                />
+              </label>
+              <div className="rfc7-row-actions">
+                <button
+                  type="button"
+                  className="rfc7-btn-gold"
+                  disabled={saving}
+                  onClick={handleBakePet}
+                >
+                  {customPetBrief.trim() ? 'Generate Custom Pet (Job)' : 'Apply Selected Pet'}
+                </button>
+                <button type="button" className="rfc7-btn-ghost" onClick={() => setBeat(3)}>
+                  Skip to Voice →
+                </button>
+              </div>
+            </div>
+          )}
+
+          {beat === 3 && (
+            <div className="rfc7-voice-beat">
+              <div className="rfc7-voice-modes">
+                <button
+                  type="button"
+                  className={voiceMode === 'default' ? 'rfc7-pet-card is-selected' : 'rfc7-pet-card'}
+                  onClick={() => setVoiceMode('default')}
+                >
+                  <strong>Default Alex Voice</strong>
+                  <span>openbmb/VoxCPM2 (Apache-2.0) · 48 kHz · instant</span>
+                </button>
+                <button
+                  type="button"
+                  className={voiceMode === 'studio' ? 'rfc7-pet-card is-selected' : 'rfc7-pet-card'}
+                  onClick={() => setVoiceMode('studio')}
+                >
+                  <strong>Guided Studio Recorder (50–70 prompts)</strong>
+                  <span>Custom VoxCPM2 LoRA · 16 kHz → 48 kHz · revocable consent</span>
+                </button>
+              </div>
+
+              {voiceMode === 'default' ? (
+                <div className="rfc7-studio-card">
+                  <p>
+                    Base model: <code>{DEFAULT_VOICE_CONFIG.provider}</code> @{' '}
+                    <code>{DEFAULT_VOICE_CONFIG.base_model_sha.slice(0, 12)}</code> (48 kHz).
+                  </p>
+                  <button
+                    type="button"
+                    className="rfc7-btn-gold"
+                    disabled={saving}
+                    onClick={() =>
+                      commitIdentity('chore(identity): use default openbmb/VoxCPM2 voice', DEFAULT_VOICE_CONFIG)
+                    }
+                  >
+                    Save Default Voice to /alex/repo
+                  </button>
+                </div>
+              ) : (
+                <div className="rfc7-studio-card">
+                  <div className="rfc7-consent-row">
+                    <label className="rfc7-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={consentChecked}
+                        onChange={(e) => setConsentChecked(e.target.checked)}
+                      />
+                      <span>
+                        I am the recorded speaker (or hold explicit revocable consent). Raw audio
+                        stays strictly in <code>/alex/runtime/voice-raw/</code> and never enters Git.
+                      </span>
+                    </label>
+                    <input
+                      type="text"
+                      value={consentRef}
+                      onChange={(e) => setConsentRef(e.target.value)}
+                      placeholder="Opaque consent_ref"
+                    />
+                  </div>
+
+                  <div className="rfc7-calibration-row">
+                    <button
+                      type="button"
+                      className="rfc7-btn-ghost"
+                      disabled={calibrating || recording}
+                      onClick={runRoomSilenceCalibration}
+                    >
+                      {calibrating ? 'Measuring 5s room silence…' : '1. Calibrate 5s Room Silence'}
+                    </button>
+                    <span>
+                      Noise floor:{' '}
+                      <strong>{noiseFloorDbfs !== null ? `${noiseFloorDbfs} dBFS` : 'Not calibrated'}</strong>{' '}
+                      · Gate: SNR ≥ {MIN_SNR_DB} dB, clipping &lt; {MAX_CLIP_PCT}%
+                    </span>
+                  </div>
+
+                  <div className="rfc7-prompt-box">
+                    <div className="rfc7-prompt-meta">
+                      <span>
+                        Prompt {promptIdx + 1} / {GUIDED_VOICE_PROMPTS.length}
+                      </span>
+                      <span>
+                        Passed takes: <strong>{passedTakesCount}</strong> (target 50–70)
+                      </span>
+                    </div>
+                    <blockquote>{GUIDED_VOICE_PROMPTS[promptIdx]}</blockquote>
+                    {takes[promptIdx] && (
+                      <p className="rfc7-take-metrics">
+                        Take: {takes[promptIdx].durationSec.toFixed(1)}s · SNR{' '}
+                        {takes[promptIdx].snrDb} dB · Clipping {takes[promptIdx].clipPct}% ·{' '}
+                        <strong>{takes[promptIdx].passed ? 'PASS' : 'Retake suggested'}</strong>
+                      </p>
+                    )}
+                    <div className="rfc7-row-actions">
+                      <button
+                        type="button"
+                        className={recording ? 'rfc7-btn-danger' : 'rfc7-btn-gold'}
+                        disabled={calibrating}
+                        onClick={toggleRecordTake}
+                      >
+                        <MicIcon size={14} /> {recording ? 'Stop & Score Take' : '2. Record Take'}
+                      </button>
+                      <button
+                        type="button"
+                        className="rfc7-btn-ghost"
+                        disabled={promptIdx === 0 || recording}
+                        onClick={() => setPromptIdx((i) => Math.max(0, i - 1))}
+                      >
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        className="rfc7-btn-ghost"
+                        disabled={promptIdx + 1 >= GUIDED_VOICE_PROMPTS.length || recording}
+                        onClick={() =>
+                          setPromptIdx((i) => Math.min(GUIDED_VOICE_PROMPTS.length - 1, i + 1))
+                        }
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rfc7-row-actions">
+                    <button
+                      type="button"
+                      className="rfc7-btn-gold"
+                      disabled={saving || !consentChecked || passedTakesCount < 1}
+                      onClick={handleQueueVoiceTraining}
+                    >
+                      Launch VoxCPM2 LoRA Training Job ({passedTakesCount} take
+                      {passedTakesCount === 1 ? '' : 's'})
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <footer className="rfc7-modal-foot">
+          <div className="rfc7-commit-meta">
+            <span>
+              HEAD: <code>{snapshot.head_sha?.slice(0, 8) ?? 'uncommitted'}</code> ·{' '}
+              {snapshot.commit_count} commit{snapshot.commit_count === 1 ? '' : 's'}
+            </span>
+            {snapshot.commit_count > 1 && (
+              <button
+                type="button"
+                className="rfc7-btn-ghost"
+                disabled={saving}
+                onClick={handleRevert}
+              >
+                Revert last change
+              </button>
+            )}
+          </div>
+          <div className="rfc7-row-actions">
+            {beat === 1 && (
+              <button
+                type="button"
+                className="rfc7-btn-gold"
+                disabled={saving || !wcagValid}
+                onClick={() => commitIdentity(`feat(identity): shape ${draft.name}`)}
+              >
+                {saving ? 'Committing…' : 'Commit Identity'}
+              </button>
+            )}
+            <button type="button" className="rfc7-btn-ghost" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}

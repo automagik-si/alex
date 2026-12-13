@@ -20,6 +20,17 @@ const TAU = Math.PI * 2;
 const rand = (n: number): number => { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453123; return v - Math.floor(v); };
 const clamp = (v: number, lo = 0, hi = 1): number => Math.max(lo, Math.min(hi, v));
 
+function hexToRgbTuple(hex?: string): RGB | null {
+  if (!hex) return null;
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ] as const;
+}
+
 /**
  * The braided torus from `yours` (living-map.tsx), unchanged: thirteen turns of
  * a ring whose radius and depth braid three times, tilted slowly by `motion`.
@@ -65,6 +76,8 @@ interface AlexOrbProps {
   level: RefObject<number>;
   /** Bump to send two hairline rings out of the presence (a verified step). */
   pulse?: number;
+  /** Optional custom orb pair `[primaryHex, secondaryHex]` from active `alex.identity.v1`. */
+  customOrb?: [string, string];
 }
 
 /**
@@ -73,13 +86,14 @@ interface AlexOrbProps {
  * matches `anchor` and glides between them, so the presence that greets you is
  * the same one that docks into the header and takes the voice stage.
  */
-export function AlexOrb({ state, anchor, level, pulse = 0 }: AlexOrbProps) {
+export function AlexOrb({ state, anchor, level, pulse = 0, customOrb }: AlexOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const silkRef = useRef<SVGSVGElement>(null);
-  const live = useRef({ state, anchor, level, pulse: 0 });
+  const live = useRef({ state, anchor, level, pulse: 0, customOrb });
   live.current.state = state;
   live.current.anchor = anchor;
   live.current.level = level;
+  live.current.customOrb = customOrb;
 
   useEffect(() => { if (pulse > 0) live.current.pulse = 1; }, [pulse]);
 
@@ -167,7 +181,17 @@ export function AlexOrb({ state, anchor, level, pulse = 0 }: AlexOrbProps) {
         signature = next;
       }
 
-      const palette = PALETTES[theme];
+      const basePalette = PALETTES[theme];
+      const orbA = hexToRgbTuple(p.customOrb?.[0]);
+      const orbB = hexToRgbTuple(p.customOrb?.[1]);
+      const palette: Palette =
+        orbA && orbB
+          ? {
+              ...basePalette,
+              points: [basePalette.points[0], orbA, orbB],
+              breath: theme === 'night' ? orbB : orbA,
+            }
+          : basePalette;
       const R = cur.s / 2;
       const breath = Math.sin(clock * 0.55);
       const voice = listen * lvl;
