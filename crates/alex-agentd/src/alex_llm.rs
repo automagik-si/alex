@@ -725,6 +725,88 @@ fn mark_protected_slots(slots: &[MediaSlot], keep_newest_full_frames: usize) -> 
     protected
 }
 
+/// Compute which slots in `slots` would be stubbed by `prune_oldest_media_for_budget`, returning
+/// `(protected, stubbed_flags, bytes_before, bytes_after)`. Shared between live pruning and
+/// deduplication simulation so both use the exact same two-pass eviction rule.
+fn compute_pruned_slot_flags(
+    slots: &[MediaSlot],
+    max_media_bytes: usize,
+    keep_newest_full_frames: usize,
+) -> (Vec<bool>, Vec<bool>, usize, usize) {
+    let bytes_before: usize = slots.iter().map(|s| s.bytes).fold(0usize, usize::saturating_add);
+    let protected = mark_protected_slots(slots, keep_newest_full_frames);
+    let mut stubbed_flags = vec![false; slots.len()];
+    if max_media_bytes == 0 || bytes_before <= max_media_bytes || slots.is_empty() {
+        return (protected, stubbed_flags, bytes_before, bytes_before);
+    }
+
+    let mut cur_bytes = bytes_before;
+    // Pass 1: drop oldest non-protected media (zoom crops & older full frames) until within budget.
+    for (idx, slot) in slots.iter().enumerate() {
+        if cur_bytes <= max_media_bytes {
+            break;
+        }
+        if protected[idx] {
+            continue;
+        }
+        stubbed_flags[idx] = true;
+        cur_bytes = cur_bytes.saturating_sub(slot.bytes);
+    }
+
+    // Pass 2: if protected newest media alone still exceed `max_media_bytes`, drop oldest protected
+    // items too — including the final item if it alone exceeds the cap — so `bytes_after <= max_media_bytes`
+    // is strictly enforced whenever a positive budget is configured.
+    if cur_bytes > max_media_bytes {
+        for (idx, slot) in slots.iter().enumerate() {
+            if cur_bytes <= max_media_bytes {
+                break;
+            }
+            if protected[idx] && !stubbed_flags[idx] {
+                stubbed_flags[idx] = true;
+                cur_bytes = cur_bytes.saturating_sub(slot.bytes);
+            }
+        }
+    }
+
+    (protected, stubbed_flags, bytes_before, cur_bytes)
+}
+
+/// Simulate `prune_oldest_media_for_budget` over `existing_messages` plus a candidate tail of
+/// `(sha256, data_url_bytes, is_full_frame_png)` attachments and return the exact set of
+/// full-frame PNG SHA-256s that are BOTH protected in the newest `keep_newest_full_frames`
+/// distinct full-frame window AND survive byte-budget eviction under `max_media_bytes`.
+pub fn simulate_surviving_full_frame_png_shas(
+    existing_messages: &[ChatMessage],
+    candidate_tail: &[(Option<&str>, usize, bool)],
+    max_media_bytes: usize,
+    keep_newest_full_frames: usize,
+) -> std::collections::HashSet<String> {
+    let mut slots = collect_media_slots(existing_messages);
+    slots.reserve(candidate_tail.len());
+    for (tail_idx, &(sha, bytes, is_full_frame_png)) in candidate_tail.iter().enumerate() {
+        slots.push(MediaSlot {
+            msg_idx: existing_messages.len(),
+            part_idx: tail_idx,
+            bytes,
+            is_full_frame_png,
+            sha256: sha.map(str::to_string),
+        });
+    }
+    let (protected, stubbed, _, _) =
+        compute_pruned_slot_flags(&slots, max_media_bytes, keep_newest_full_frames);
+    let mut surviving = std::collections::HashSet::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.is_full_frame_png
+            && protected[idx]
+            && !stubbed[idx]
+            && let Some(sha) = &slot.sha256
+        {
+            surviving.insert(sha.clone());
+        }
+    }
+    surviving
+}
+
 /// Proactively prune oldest inline media when total media payload exceeds `max_media_bytes`,
 /// preserving up to `keep_newest_full_frames` distinct newest full-frame PNGs (zero mutation when under cap).
 pub fn prune_oldest_media_for_budget(
@@ -734,30 +816,22 @@ pub fn prune_oldest_media_for_budget(
     reason: &str,
 ) -> PrunedMediaReport {
     let slots = collect_media_slots(messages);
-    let bytes_before: usize = slots.iter().map(|s| s.bytes).fold(0usize, usize::saturating_add);
-    if max_media_bytes == 0 || bytes_before <= max_media_bytes || slots.is_empty() {
+    let (_, stubbed_flags, bytes_before, bytes_after) =
+        compute_pruned_slot_flags(&slots, max_media_bytes, keep_newest_full_frames);
+    if !stubbed_flags.iter().any(|&f| f) {
         return PrunedMediaReport {
             stubbed_count: 0,
             kept_images: slots.len(),
             dropped_sha256s: Vec::new(),
             bytes_before,
-            bytes_after: bytes_before,
+            bytes_after,
         };
     }
 
-    let protected = mark_protected_slots(&slots, keep_newest_full_frames);
-
-    let mut cur_bytes = bytes_before;
-    let mut stubbed_flags = vec![false; slots.len()];
     let mut dropped_sha256s = Vec::new();
     let mut stubbed_count = 0usize;
-
-    // Pass 1: drop oldest non-protected media (zoom crops & older full frames) until within budget.
     for (idx, slot) in slots.iter().enumerate() {
-        if cur_bytes <= max_media_bytes {
-            break;
-        }
-        if protected[idx] {
+        if !stubbed_flags[idx] {
             continue;
         }
         if let ChatMessage::User { parts } = &mut messages[slot.msg_idx]
@@ -766,34 +840,7 @@ pub fn prune_oldest_media_for_budget(
             if let Some(sha) = sha_opt {
                 dropped_sha256s.push(sha);
             }
-            stubbed_flags[idx] = true;
             stubbed_count += 1;
-            cur_bytes = cur_bytes.saturating_sub(slot.bytes);
-        }
-    }
-
-    // Pass 2: if protected newest media alone still exceed `max_media_bytes`, drop oldest protected
-    // items too — including the final item if it alone exceeds the cap — so `bytes_after <= max_media_bytes`
-    // is strictly enforced whenever a positive budget is configured.
-    if cur_bytes > max_media_bytes {
-        let protected_indices: Vec<usize> = (0..slots.len())
-            .filter(|&i| protected[i] && !stubbed_flags[i])
-            .collect();
-        for idx in protected_indices {
-            if cur_bytes <= max_media_bytes {
-                break;
-            }
-            let slot = &slots[idx];
-            if let ChatMessage::User { parts } = &mut messages[slot.msg_idx]
-                && let Some(sha_opt) = stub_single_media_part(&mut parts[slot.part_idx], reason)
-            {
-                if let Some(sha) = sha_opt {
-                    dropped_sha256s.push(sha);
-                }
-                stubbed_flags[idx] = true;
-                stubbed_count += 1;
-                cur_bytes = cur_bytes.saturating_sub(slot.bytes);
-            }
         }
     }
 
@@ -802,7 +849,7 @@ pub fn prune_oldest_media_for_budget(
         kept_images: slots.len().saturating_sub(stubbed_count),
         dropped_sha256s,
         bytes_before,
-        bytes_after: cur_bytes,
+        bytes_after,
     }
 }
 

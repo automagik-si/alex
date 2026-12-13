@@ -1912,13 +1912,16 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
     };
 
     // Turn 2 attaches png_a (new) + duplicate png_a in same batch -> only 1 image part!
+    let mut msgs = Vec::new();
     let msg1 = build_pending_png_message(
         vec![("frame_1".into(), png_a.clone()), ("frame_1_again".into(), png_a.clone())],
         2,
         "yes",
+        &msgs,
+        DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
-    match msg1 {
+    match &msg1 {
         ChatMessage::User { parts } => {
             let img_count = parts.iter().filter(|p| p.is_multimodal()).count();
             assert_eq!(img_count, 1, "same-turn duplicate PNG sha256 must be deduplicated");
@@ -1934,12 +1937,15 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
         }
         _ => panic!("expected user message"),
     }
+    msgs.push(msg1);
 
     // Turn 5 re-views png_a (already live -> deduped!) and views new png_b (attached!)
     let msg2 = build_pending_png_message(
         vec![("recheck_a".into(), png_a), ("frame_2".into(), png_b)],
         5,
         "yes",
+        &msgs,
+        DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
     match msg2 {
@@ -3248,24 +3254,63 @@ async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff()
 
 #[test]
 fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
-    let mk_png = |sha: &str, byte: u8| StoredPng {
+    let mk_png = |sha: &str, byte: u8, raw_len: usize| StoredPng {
         sha256: sha.to_string(),
         width: 512,
         height: 512,
-        bytes: 1_000,
+        bytes: raw_len as u64,
         path: None,
-        raw_png: vec![byte; 750], // ~1000 base64 chars
+        raw_png: vec![byte; raw_len],
     };
-    let a = mk_png("000000000000000000000000000000000000000000000000000000000000000a", 1);
-    let b = mk_png("111111111111111111111111111111111111111111111111111111111111111b", 2);
-    let c = mk_png("222222222222222222222222222222222222222222222222222222222222222c", 3);
-    let d = mk_png("333333333333333333333333333333333333333333333333333333333333333d", 4);
-    let e = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5);
+    // 750 raw bytes -> exactly 1,022 data-URL bytes ("data:image/png;base64," (22) + 1000 b64).
+    let a = mk_png("000000000000000000000000000000000000000000000000000000000000000a", 1, 750);
+    let b = mk_png("111111111111111111111111111111111111111111111111111111111111111b", 2, 750);
+    let c = mk_png("222222222222222222222222222222222222222222222222222222222222222c", 3, 750);
+    let d = mk_png("333333333333333333333333333333333333333333333333333333333333333d", 4, 750);
+    let e = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5, 750);
+    let e_big = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5, 1_500);
+    assert_eq!(png_data_url_bytes(&a), a.to_data_url().len());
+    assert_eq!(png_data_url_bytes(&e_big), e_big.to_data_url().len());
+    assert_eq!(png_data_url_bytes(&a), 1_022);
+    assert_eq!(png_data_url_bytes(&e_big), 2_022);
+
+    let assert_zero_orphan_backrefs = |msgs: &[ChatMessage]| {
+        let mut live_shas: HashSet<&str> = HashSet::new();
+        for m in msgs {
+            if let ChatMessage::User { parts } = m {
+                for p in parts {
+                    if let ContentPart::ImagePng { sha256, .. } = p {
+                        live_shas.insert(sha256.as_str());
+                    }
+                }
+            }
+        }
+        for m in msgs {
+            if let ChatMessage::User { parts } = m {
+                for p in parts {
+                    if let ContentPart::Text(t) = p
+                        && t.contains("duplicate image payload omitted.")
+                    {
+                        let sha12 = t
+                            .split("sha256=")
+                            .nth(1)
+                            .and_then(|s| s.split(')').next())
+                            .expect("back-ref must contain sha256=<12>");
+                        assert!(
+                            live_shas.iter().any(|s| s.starts_with(sha12)),
+                            "orphan back-reference for sha256={sha12} with surviving={live_shas:?}"
+                        );
+                    }
+                }
+            }
+        }
+    };
 
     // Case 1: Turn 1 attaches [A, B, C, D] (A has lexicographically smallest SHA, oldest slot!).
     // Turn 2 attaches [E, A]: A would be evicted if deduplicated, so A MUST be re-attached at tail!
     let mut live1 = LivePngHistory::default();
-    let mut msgs1 = vec![build_pending_png_message(
+    let mut msgs1 = Vec::new();
+    let m1 = build_pending_png_message(
         vec![
             ("a.png".into(), a.clone()),
             ("b.png".into(), b.clone()),
@@ -3274,12 +3319,17 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         ],
         1,
         "yes",
+        &msgs1,
+        4_500,
         &mut live1,
-    )];
+    );
+    msgs1.push(m1);
     let msg2 = build_pending_png_message(
         vec![("e.png".into(), e.clone()), ("a_again.png".into(), a.clone())],
         2,
         "yes",
+        &msgs1,
+        4_500,
         &mut live1,
     );
     let img_shas_msg2: Vec<&str> = match &msg2 {
@@ -3298,48 +3348,47 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         "A must be re-attached at tail instead of emitting an orphan back-ref"
     );
     msgs1.push(msg2);
-    // Prune to budget fitting 4 PNGs -> keeps {C, D, E, A(new)} and drops A(old) + B.
     let rep1 = prune_oldest_media_for_budget(&mut msgs1, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
     assert_eq!(rep1.kept_images, 4);
     live1.reconcile(&msgs1);
-    assert_eq!(
-        live1.order,
-        vec![c.sha256.clone(), d.sha256.clone(), e.sha256.clone(), a.sha256.clone()]
-    );
+    assert_zero_orphan_backrefs(&msgs1);
 
-    // Case 2: Turn 1 attaches [A, B, C, D], Turn 2 attaches [E, A, B] -> E, A, B ALL re-attached!
-    let mut live2 = LivePngHistory::default();
-    let _ = build_pending_png_message(
+    // Case 2: Single-batch [A, B, C, D, E, A, B] with 4-frame window — BOTH trailing A and B
+    // must be attached verbatim so pruning to {D, E, A, B} leaves zero orphan back-refs!
+    let mut live_batch = LivePngHistory::default();
+    let mut msgs_batch = Vec::new();
+    let msg_ab = build_pending_png_message(
         vec![
-            ("a.png".into(), a.clone()),
-            ("b.png".into(), b.clone()),
-            ("c.png".into(), c.clone()),
-            ("d.png".into(), d.clone()),
+            ("a0.png".into(), a.clone()),
+            ("b1.png".into(), b.clone()),
+            ("c2.png".into(), c.clone()),
+            ("d3.png".into(), d.clone()),
+            ("e4.png".into(), e.clone()),
+            ("a5.png".into(), a.clone()),
+            ("b6.png".into(), b.clone()),
         ],
         1,
         "yes",
-        &mut live2,
+        &msgs_batch,
+        4_500,
+        &mut live_batch,
     );
-    let msg_eab = build_pending_png_message(
-        vec![
-            ("e.png".into(), e.clone()),
-            ("a2.png".into(), a.clone()),
-            ("b2.png".into(), b.clone()),
-        ],
-        2,
-        "yes",
-        &mut live2,
-    );
-    let img_count_eab = match &msg_eab {
+    let img_count_ab = match &msg_ab {
         ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
         _ => 0,
     };
-    assert_eq!(img_count_eab, 3, "E, A, and B must all be attached so B is never an orphan back-ref");
+    assert_eq!(img_count_ab, 7, "both trailing A and B must emit verbatim to avoid orphaning B");
+    msgs_batch.push(msg_ab);
+    let rep_ab = prune_oldest_media_for_budget(&mut msgs_batch, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep_ab.kept_images, 4);
+    assert_zero_orphan_backrefs(&msgs_batch);
 
-    // Case 3: Turn 1 attaches [A, B, C, D], text-only Turn 2, Turn 3 re-views [D] ->
-    // D IS deduplicated (zero duplicate payload, A stays protected and un-evicted!).
-    let mut live3 = LivePngHistory::default();
-    let mut msgs3 = vec![build_pending_png_message(
+    // Case 3: Byte-budget eviction of a protected frame:
+    // [A, B, C, D] at 1,022 B each + text turn + [E(2,022 B), B(1,022 B)] under a 4,500 B cap.
+    // Pass-2 byte pruning evicts BOTH A and B; B MUST re-attach verbatim (zero orphan back-ref!).
+    let mut live_cap = LivePngHistory::default();
+    let mut msgs_cap = Vec::new();
+    let cap_m1 = build_pending_png_message(
         vec![
             ("a.png".into(), a.clone()),
             ("b.png".into(), b.clone()),
@@ -3348,9 +3397,66 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         ],
         1,
         "yes",
+        &msgs_cap,
+        4_500,
+        &mut live_cap,
+    );
+    msgs_cap.push(cap_m1);
+    msgs_cap.push(ChatMessage::user_text("intermediate text turn"));
+    let cap_m3 = build_pending_png_message(
+        vec![("e_big.png".into(), e_big.clone()), ("b_recheck.png".into(), b.clone())],
+        3,
+        "yes",
+        &msgs_cap,
+        4_500,
+        &mut live_cap,
+    );
+    let cap_img_shas: Vec<&str> = match &cap_m3 {
+        ChatMessage::User { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ImagePng { sha256, .. } => Some(sha256.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => panic!("expected user msg"),
+    };
+    assert_eq!(
+        cap_img_shas,
+        vec![e_big.sha256.as_str(), b.sha256.as_str()],
+        "B must re-attach verbatim when E_big pushes B out of the 4,500-byte cap"
+    );
+    msgs_cap.push(cap_m3);
+    let rep_cap = prune_oldest_media_for_budget(&mut msgs_cap, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert!(rep_cap.bytes_after <= 4_500);
+    assert_zero_orphan_backrefs(&msgs_cap);
+
+    // Case 4: Turn 1 attaches [A, B, C, D], text-only Turn 2, Turn 3 re-views [D] ->
+    // D IS deduplicated (zero duplicate payload, A stays protected and un-evicted!).
+    let mut live3 = LivePngHistory::default();
+    let mut msgs3 = Vec::new();
+    let m3_1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs3,
+        4_500,
         &mut live3,
-    )];
-    let msg_d = build_pending_png_message(vec![("d_recheck.png".into(), d.clone())], 3, "yes", &mut live3);
+    );
+    msgs3.push(m3_1);
+    let msg_d = build_pending_png_message(
+        vec![("d_recheck.png".into(), d.clone())],
+        3,
+        "yes",
+        &msgs3,
+        4_500,
+        &mut live3,
+    );
     let img_count_d = match &msg_d {
         ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
         _ => 0,
@@ -3360,6 +3466,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
     let rep3 = prune_oldest_media_for_budget(&mut msgs3, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
     assert_eq!(rep3.stubbed_count, 0, "A must NOT be evicted when D is deduplicated");
     assert_eq!(rep3.kept_images, 4);
+    assert_zero_orphan_backrefs(&msgs3);
 }
 
 #[tokio::test]
