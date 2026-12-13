@@ -2410,25 +2410,45 @@ where
                     }
                 },
                 [_, "oauth-relay", "register"] => {
+                    if !daemon.coding_agents.has_active_auth_session(agent_id).await {
+                        let _ = write_http_json(
+                            &mut stream,
+                            409,
+                            &json!({ "error": "no active sign-in session for this agent" }),
+                        )
+                        .await;
+                        return;
+                    }
                     match serde_json::from_slice::<RegisterOAuthRelayRequest>(&req.body) {
-                        Ok(reg_req) => match daemon.coding_agents.oauth_relay().register(agent_id, reg_req).await {
-                            Ok((relay_id, expires_at_ms)) => {
-                                let _ = write_http_json(
-                                    &mut stream,
-                                    201,
-                                    &json!({ "relay_id": relay_id, "expires_at_ms": expires_at_ms }),
-                                )
-                                .await;
+                        Ok(reg_req) => {
+                            let mut forbidden_ports = vec![daemon.observer_addr.port()];
+                            if let Some(la) = daemon.listen_addr {
+                                forbidden_ports.push(la.port());
                             }
-                            Err(e) => {
-                                let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                            match daemon
+                                .coding_agents
+                                .oauth_relay()
+                                .register(agent_id, reg_req, &forbidden_ports)
+                                .await
+                            {
+                                Ok((relay_id, expires_at_ms)) => {
+                                    let _ = write_http_json(
+                                        &mut stream,
+                                        201,
+                                        &json!({ "relay_id": relay_id, "expires_at_ms": expires_at_ms }),
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                                }
                             }
-                        },
-                        Err(e) => {
+                        }
+                        Err(_) => {
                             let _ = write_http_json(
                                 &mut stream,
                                 400,
-                                &json!({ "error": format!("invalid oauth relay registration: {e}") }),
+                                &json!({ "error": "invalid oauth relay registration" }),
                             )
                             .await;
                         }
@@ -2449,11 +2469,11 @@ where
                                 let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                             }
                         },
-                        Err(e) => {
+                        Err(_) => {
                             let _ = write_http_json(
                                 &mut stream,
                                 400,
-                                &json!({ "error": format!("invalid oauth relay payload: {e}") }),
+                                &json!({ "error": "invalid oauth relay payload" }),
                             )
                             .await;
                         }
@@ -2501,14 +2521,27 @@ where
         }
         ("POST", "/_alex/jobs") => {
             match serde_json::from_slice::<CreateJobRequest>(&req.body) {
-                Ok(create_req) => match daemon.jobs.create(create_req).await {
-                    Ok((job, _cancel_rx)) => {
-                        let _ = write_http_json(&mut stream, 201, &json!({ "job": job })).await;
+                Ok(create_req) => {
+                    if let Some(ref tid) = create_req.terminal_id
+                        && daemon.coding_agents.is_auth_terminal(tid.trim()).await
+                    {
+                        let _ = write_http_json(
+                            &mut stream,
+                            409,
+                            &json!({ "error": "cannot attach a custom job to an active sign-in terminal" }),
+                        )
+                        .await;
+                        return;
                     }
-                    Err(e) => {
-                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    match daemon.jobs.create(create_req).await {
+                        Ok((job, _cancel_rx)) => {
+                            let _ = write_http_json(&mut stream, 201, &json!({ "job": job })).await;
+                        }
+                        Err(e) => {
+                            let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid job payload: {e}") })).await;
                 }
@@ -5111,10 +5144,10 @@ mod tests {
         assert!(arr.iter().any(|a| a["id"] == "codex"));
         assert!(arr.iter().any(|a| a["id"] == "agy"));
 
-        // 2. Single-use validated loopback OAuth relay HTTP E2E (SSRF rejected, valid loopback 200, replay 404).
+        // 2. OAuth relay registration MUST fail (409) when no active sign-in session exists!
         let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cb_port = cb_listener.local_addr().unwrap().port();
-        let (cr, br) = tcp_http_raw(
+        let (c_no_login, _) = tcp_http_raw(
             addr,
             "POST",
             "/_alex/agents/agy/oauth-relay/register",
@@ -5122,60 +5155,7 @@ mod tests {
             Some(json!({ "port": cb_port, "path": "/cb", "state": "st-42" })),
         )
         .await;
-        assert_eq!(cr, 201, "oauth-relay register failed: {br}");
-        let relay_id = serde_json::from_str::<Value>(&br).unwrap()["relay_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-        let (c_ssrf, _) = tcp_http_raw(
-            addr,
-            "POST",
-            "/_alex/agents/agy/oauth-relay/complete",
-            &h.token,
-            Some(json!({
-                "relay_id": relay_id,
-                "redirect_url": format!("http://169.254.169.254:{cb_port}/cb?state=st-42")
-            })),
-        )
-        .await;
-        assert_eq!(c_ssrf, 400);
-
-        let cb_srv = tokio::spawn(async move {
-            let (mut s, _) = cb_listener.accept().await.unwrap();
-            let mut b = [0u8; 1024];
-            let _ = s.read(&mut b).await.unwrap();
-            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .await
-                .unwrap();
-        });
-        let (c_rel, b_rel) = tcp_http_raw(
-            addr,
-            "POST",
-            "/_alex/agents/agy/oauth-relay/complete",
-            &h.token,
-            Some(json!({
-                "relay_id": relay_id,
-                "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
-            })),
-        )
-        .await;
-        assert_eq!(c_rel, 200, "valid oauth relay failed: {b_rel}");
-        assert!(!b_rel.contains("secret"), "relay response must never echo OAuth code");
-        cb_srv.await.unwrap();
-
-        let (c_replay, _) = tcp_http_raw(
-            addr,
-            "POST",
-            "/_alex/agents/agy/oauth-relay/complete",
-            &h.token,
-            Some(json!({
-                "relay_id": relay_id,
-                "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
-            })),
-        )
-        .await;
-        assert_eq!(c_replay, 404, "single-use OAuth relay must reject replay");
+        assert_eq!(c_no_login, 409, "oauth-relay register must require an active sign-in session");
 
         // 3. WSS /_alex/jobs/terminal/:id enforces auth (401) and routes BEFORE Codex WS (404 on unknown id).
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
@@ -5205,39 +5185,161 @@ mod tests {
         .await;
         assert_eq!(c_ws_404, 404, "terminal WS must route BEFORE generic Codex WS");
 
-        // 4. Live end-to-end WebSocket <-> isolated herdr-core PTY bridge (when `hc` is installed).
+        // 4. Live end-to-end login + OAuth relay + delegation + WebSocket <-> isolated herdr-core PTY bridge!
         let layout = AlexVolumeLayout::new(tmp.join("alex"));
-        let hc = HcRuntime::new(layout);
+        let hc = HcRuntime::new(layout.clone());
         if hc.resolve_bin_no_download().await.is_some() {
-            let tid = hc
-                .spawn_terminal(
-                    &["/bin/sh".into(), "-c".into(), "echo ALEX_WS_BANNER && cat".into()],
-                    &tmp,
-                    &std::collections::HashMap::new(),
-                    &std::collections::HashMap::new(),
-                    false,
-                )
-                .await
-                .expect("spawn terminal");
+            // Install tiny fake `agy` and `codex` CLIs inside `<alex>/runtime/tools/` for offline E2E.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let fake_agy = layout.tools_dir.join("agy");
+                std::fs::write(&fake_agy, "#!/bin/sh\necho LOGIN_READY && cat\n").unwrap();
+                std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let fake_codex = layout.tools_dir.join("codex");
+                std::fs::write(&fake_codex, "#!/bin/sh\necho ALEX_WS_BANNER && cat\n").unwrap();
+                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
 
-            // Create a job pointing at `tid` via POST /_alex/jobs so WSS /_alex/jobs/terminal/<job_id> resolves it.
-            let (cj, bj) = tcp_http_raw(
+            // Start a real auth_mode=true login session for `agy` -> unlocks OAuth relay for `agy`!
+            let (c_login, b_login) = tcp_http_raw(addr, "POST", "/_alex/agents/agy/login", &h.token, None).await;
+            assert_eq!(c_login, 201, "POST /_alex/agents/agy/login failed: {b_login}");
+            let login_json: Value = serde_json::from_str(&b_login).unwrap();
+            let login_job_id = login_json["job"]["id"].as_str().unwrap().to_string();
+            let login_tid = login_json["job"]["terminal_id"].as_str().unwrap().to_string();
+
+            // Custom job trying to attach to the active sign-in terminal MUST be refused (409)!
+            let (c_spoof, _) = tcp_http_raw(
                 addr,
                 "POST",
                 "/_alex/jobs",
                 &h.token,
                 Some(json!({
                     "kind": "code.delegate",
-                    "title": "Watch live shell",
-                    "terminal_id": tid
+                    "title": "spoof auth",
+                    "terminal_id": login_tid,
+                    "metadata": { "auth_mode": false }
                 })),
             )
             .await;
-            assert_eq!(cj, 201, "create job failed: {bj}");
-            let job_id = serde_json::from_str::<Value>(&bj).unwrap()["job"]["id"]
+            assert_eq!(c_spoof, 409, "POST /_alex/jobs must refuse active sign-in terminal_id");
+
+            // Registering Alex's own daemon port MUST fail (400).
+            let (c_self_port, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/register",
+                &h.token,
+                Some(json!({ "port": addr.port(), "path": "/cb", "state": "st-42" })),
+            )
+            .await;
+            assert_eq!(c_self_port, 400);
+
+            // Malformed payload MUST NOT echo submitted secret text in error response!
+            let (c_bad_json, b_bad_json) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({ "wrong": "TOP_SECRET_OAUTH_CODE_999" })),
+            )
+            .await;
+            assert_eq!(c_bad_json, 400);
+            assert!(
+                !b_bad_json.contains("TOP_SECRET_OAUTH_CODE_999"),
+                "error must never echo submitted OAuth payload"
+            );
+
+            // Valid registration + SSRF rejection + loopback relay + single-use replay rejection!
+            let (cr, br) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/register",
+                &h.token,
+                Some(json!({ "port": cb_port, "path": "/cb", "state": "st-42" })),
+            )
+            .await;
+            assert_eq!(cr, 201, "oauth-relay register failed: {br}");
+            let relay_id = serde_json::from_str::<Value>(&br).unwrap()["relay_id"]
                 .as_str()
                 .unwrap()
                 .to_string();
+
+            let (c_ssrf, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://169.254.169.254:{cb_port}/cb?state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_ssrf, 400);
+
+            let cb_srv = tokio::spawn(async move {
+                let (mut s, _) = cb_listener.accept().await.unwrap();
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await
+                    .unwrap();
+            });
+            let (c_rel, b_rel) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_rel, 200, "valid oauth relay failed: {b_rel}");
+            assert!(!b_rel.contains("secret"), "relay response must never echo OAuth code");
+            cb_srv.await.unwrap();
+
+            let (c_replay, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_replay, 404, "single-use OAuth relay must reject replay");
+
+            // Cancel login job so its PTY cleans up cleanly.
+            let _ = tcp_http_raw(
+                addr,
+                "POST",
+                &format!("/_alex/jobs/{login_job_id}/cancel"),
+                &h.token,
+                None,
+            )
+            .await;
+
+            // Delegate a real task to `codex` -> owns its terminal in `managed_terminals`!
+            let (cd, bd) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/codex/delegate",
+                &h.token,
+                Some(json!({
+                    "prompt": "inspect workspace",
+                    "title": "Watch live delegation"
+                })),
+            )
+            .await;
+            assert_eq!(cd, 201, "POST /_alex/agents/codex/delegate failed: {bd}");
+            let del_json: Value = serde_json::from_str(&bd).unwrap();
+            let job_id = del_json["job"]["id"].as_str().unwrap().to_string();
+            let tid = del_json["job"]["terminal_id"].as_str().unwrap().to_string();
 
             let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
                 format!("ws://{addr}/_alex/jobs/terminal/{job_id}"),

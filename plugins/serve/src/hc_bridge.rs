@@ -11,8 +11,12 @@
 //!   - `kind = 4`: FOCUS
 //!
 //! Security & lifecycle invariants:
-//! - Installer verifies exact SHA-256 digest of the `.tar.gz` before `tar` ever touches it.
-//! - Isolated socket under `<alex_dir>/runtime/daemon/hc.sock` (never touches host user `hc`).
+//! - Installer verifies exact SHA-256 digest of the `.tar.gz` before `tar` ever touches it,
+//!   anchors staging & installation to a confined `tools_dir` FD (`openat`/`renameat`), and
+//!   persists `.herdr-core.sha256` LAST so cached binaries are digest-verified BEFORE execution.
+//! - Isolated socket under `<alex_dir>/runtime/daemon/hc.sock` (never touches host user `hc`),
+//!   launched with `.env_clear()` + minimal clean env so daemon secrets never leak into PTYs.
+//! - Cancel-safe framed reader task (`mpsc::channel`) so `tokio::select!` never drops partial frames.
 //! - WebSocket inspector defaults to `observe: true` (read-only watch); explicit `take_over`
 //!   enables input/resize; closing the inspector detaches cleanly while the terminal keeps running.
 //! - Sign-in terminals (`auth_mode = true`) attach with `history: 0` so OAuth codes never replay
@@ -20,9 +24,11 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -34,21 +40,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex;
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use crate::identity_repo::{AlexVolumeLayout, ensure_confined_dir, ensure_dir_nofollow};
+#[cfg(unix)]
+use crate::identity_repo::ensure_confined_dir_fd;
 
 pub const HC_PINNED_VERSION: &str = "0.1.23";
 pub const HC_DEFAULT_RELEASES_URL: &str = "https://releases.herdr.dev";
 pub const MAX_HC_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_HC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_EARLY_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_EARLY_FRAMES_PER_CHANNEL: usize = 256;
+pub const MAX_WS_TERMINAL_MESSAGE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_INSPECTOR_HISTORY_LINES: u32 = 1000;
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 36;
+const HC_DIGEST_MARKER: &str = ".herdr-core.sha256";
 
 pub const FRAME_KIND_DATA: u8 = 0;
 pub const FRAME_KIND_CREDIT: u8 = 1;
@@ -130,6 +143,20 @@ pub fn decode_hc_header(hdr: &[u8; 9]) -> Result<(u32, u8, usize)> {
     Ok((ch as u32, kind, len as usize))
 }
 
+/// Verify that `hc --version` output begins with exact `hc <HC_PINNED_VERSION>` followed by
+/// whitespace, end-of-line, or `-` (prerelease/test tag).
+pub fn version_output_matches_pinned(stdout: &str) -> bool {
+    let first = stdout.lines().next().unwrap_or("").trim();
+    let expected = format!("hc {HC_PINNED_VERSION}");
+    let Some(rest) = first.strip_prefix(&expected) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with('-')
+        || rest.starts_with('+')
+        || rest.starts_with(' ')
+}
+
 /// Digest-verified installer for `herdr-core` (`hc`) into `<alex_dir>/runtime/tools/`.
 #[derive(Debug, Clone)]
 pub struct HcInstaller {
@@ -151,17 +178,16 @@ impl Default for HcInstaller {
 }
 
 impl HcInstaller {
-    /// Ensure a working `herdr-core` (`hc`) binary is installed under `<alex_dir>/runtime/tools/`.
-    /// Reuses an existing valid binary in `runtime/tools/` (never re-downloads unnecessarily).
+    /// Ensure a digest-verified `herdr-core` (`hc`) binary is installed under `<alex_dir>/runtime/tools/`.
+    /// Reuses an existing installed binary ONLY if `.herdr-core.sha256`, `herdr-core`, and `hc` all
+    /// exist as non-symlink regular files matching the expected SHA-256 BEFORE executing `--version`.
     pub async fn ensure_installed(&self, layout: &AlexVolumeLayout) -> Result<PathBuf> {
         ensure_dir_nofollow(&layout.root, None)?;
         ensure_confined_dir(&layout.root, &["runtime"], None)?;
+        #[cfg(unix)]
+        let tools_fd = ensure_confined_dir_fd(&layout.root, &["runtime", "tools"], None)?;
+        #[cfg(not(unix))]
         ensure_confined_dir(&layout.root, &["runtime", "tools"], None)?;
-
-        let core_path = layout.tools_dir.join("herdr-core");
-        if verify_existing_hc_binary(&core_path).await {
-            return Ok(core_path);
-        }
 
         let target = host_hc_target().context("unsupported host OS/arch for herdr-core")?;
         let artifact = pinned_artifact_for_target(target)
@@ -171,9 +197,29 @@ impl HcInstaller {
             .as_deref()
             .unwrap_or(artifact.sha256);
 
+        let core_path = layout.tools_dir.join("herdr-core");
+        #[cfg(unix)]
+        if verify_installed_hc_at_fd(tools_fd.as_raw_fd(), Some(expected_sha))
+            && smoke_check_hc_version(&core_path).await
+        {
+            return Ok(core_path);
+        }
+        #[cfg(not(unix))]
+        if verify_installed_hc_in_dir(&layout.tools_dir, Some(expected_sha))
+            && smoke_check_hc_version(&core_path).await
+        {
+            return Ok(core_path);
+        }
+
         let url = build_verified_release_url(&self.releases_base_url, artifact.rel_path)?;
-        self.download_verify_and_install(&url, expected_sha, &layout.tools_dir)
-            .await
+        #[cfg(unix)]
+        return self
+            .download_verify_and_install_at_fd(&url, expected_sha, &layout.tools_dir, tools_fd.as_raw_fd())
+            .await;
+        #[cfg(not(unix))]
+        return self
+            .download_verify_and_install(&url, expected_sha, &layout.tools_dir)
+            .await;
     }
 
     pub async fn download_verify_and_install(
@@ -182,41 +228,68 @@ impl HcInstaller {
         expected_sha256: &str,
         tools_dir: &Path,
     ) -> Result<PathBuf> {
-        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!("invalid expected sha256 digest for herdr-core");
+        ensure_dir_nofollow(tools_dir, None)?;
+        #[cfg(unix)]
+        {
+            let dir_fd = open_dir_nofollow_fd(tools_dir)?;
+            self.download_verify_and_install_at_fd(url, expected_sha256, tools_dir, dir_fd.as_raw_fd())
+                .await
         }
-        alex_agentd::alex_llm::install_pq_provider();
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .build()
-            .context("building reqwest client for herdr-core download")?;
-        let mut resp = client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("downloading herdr-core from {url}"))?;
-        if !resp.status().is_success() {
-            bail!("herdr-core download returned HTTP {}", resp.status());
+        #[cfg(not(unix))]
+        {
+            let tarball = download_and_verify_tarball(url, expected_sha256).await?;
+            install_verified_tarball_bytes_portable(&tarball, expected_sha256, tools_dir).await
         }
-
-        let mut tarball = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading herdr-core archive chunk")? {
-            if tarball.len().saturating_add(chunk.len()) > MAX_HC_DOWNLOAD_BYTES {
-                bail!("herdr-core archive exceeds {MAX_HC_DOWNLOAD_BYTES} byte limit");
-            }
-            tarball.extend_from_slice(&chunk);
-        }
-
-        let actual_sha = sha256_hex(&tarball);
-        if !constant_time_eq_str(&actual_sha, &expected_sha256.to_ascii_lowercase()) {
-            bail!(
-                "herdr-core SHA-256 mismatch (expected {expected_sha256}, got {actual_sha}); refusing unpack"
-            );
-        }
-
-        install_verified_tarball_bytes(&tarball, tools_dir).await
     }
+
+    #[cfg(unix)]
+    async fn download_verify_and_install_at_fd(
+        &self,
+        url: &str,
+        expected_sha256: &str,
+        tools_dir: &Path,
+        tools_fd: RawFd,
+    ) -> Result<PathBuf> {
+        let tarball = download_and_verify_tarball(url, expected_sha256).await?;
+        install_verified_tarball_bytes_unix(&tarball, &expected_sha256.to_ascii_lowercase(), tools_dir, tools_fd)
+            .await
+    }
+}
+
+async fn download_and_verify_tarball(url: &str, expected_sha256: &str) -> Result<Vec<u8>> {
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid expected sha256 digest for herdr-core");
+    }
+    alex_agentd::alex_llm::install_pq_provider();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("building reqwest client for herdr-core download")?;
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("downloading herdr-core from {url}"))?;
+    if !resp.status().is_success() {
+        bail!("herdr-core download returned HTTP {}", resp.status());
+    }
+
+    let mut tarball = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("reading herdr-core archive chunk")? {
+        if tarball.len().saturating_add(chunk.len()) > MAX_HC_DOWNLOAD_BYTES {
+            bail!("herdr-core archive exceeds {MAX_HC_DOWNLOAD_BYTES} byte limit");
+        }
+        tarball.extend_from_slice(&chunk);
+    }
+
+    let actual_sha = sha256_hex(&tarball);
+    if !constant_time_eq_str(&actual_sha, &expected_sha256.to_ascii_lowercase()) {
+        bail!(
+            "herdr-core SHA-256 mismatch (expected {expected_sha256}, got {actual_sha}); refusing unpack"
+        );
+    }
+    Ok(tarball)
 }
 
 fn build_verified_release_url(base: &str, rel_path: &str) -> Result<String> {
@@ -238,21 +311,234 @@ fn build_verified_release_url(base: &str, rel_path: &str) -> Result<String> {
     Ok(format!("{trimmed}/{rel_path}"))
 }
 
-async fn verify_existing_hc_binary(path: &Path) -> bool {
+fn minimal_hc_env(socket: Option<&Path>, state_dir: Option<&Path>, config_dir: Option<&Path>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert(
+        "PATH".into(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
+    );
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        env.insert("HOME".into(), home);
+    }
+    if let Ok(user) = std::env::var("USER")
+        && !user.is_empty()
+    {
+        env.insert("USER".into(), user);
+    }
+    if let Ok(logname) = std::env::var("LOGNAME")
+        && !logname.is_empty()
+    {
+        env.insert("LOGNAME".into(), logname);
+    }
+    env.insert("LANG".into(), "C.UTF-8".into());
+    env.insert("TERM".into(), "xterm-256color".into());
+    if let Some(s) = socket {
+        env.insert("HC_SOCKET".into(), s.display().to_string());
+    }
+    if let Some(st) = state_dir {
+        env.insert("XDG_STATE_HOME".into(), st.display().to_string());
+    }
+    if let Some(cfg) = config_dir {
+        env.insert("XDG_CONFIG_HOME".into(), cfg.display().to_string());
+    }
+    env
+}
+
+async fn smoke_check_hc_version(path: &Path) -> bool {
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(path)
+            .arg("--version")
+            .env_clear()
+            .envs(minimal_hc_env(None, None, None))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    matches!(out, Ok(Ok(o)) if o.status.success() && version_output_matches_pinned(&String::from_utf8_lossy(&o.stdout)))
+}
+
+async fn verify_external_hc_binary(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
     }
-    let out = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).starts_with("hc "))
+    smoke_check_hc_version(path).await
+}
+
+fn parse_digest_marker(raw: &str) -> Option<(String, String)> {
+    let line = raw.trim();
+    let (archive_sha, bin_sha) = line.split_once(':')?;
+    if archive_sha.len() != 64
+        || bin_sha.len() != 64
+        || !archive_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || !bin_sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((archive_sha.to_ascii_lowercase(), bin_sha.to_ascii_lowercase()))
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow_fd(path: &Path) -> Result<OwnedFd> {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .context("directory path contains NUL")?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        bail!(
+            "opening directory {} failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn read_regular_file_at_fd(dir_fd: RawFd, name: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    let c = std::ffi::CString::new(name).context("filename contains NUL")?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        bail!("openat({name}) failed: {}", std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        bail!("fstat({name}) failed: {}", std::io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        bail!("{name} is not a regular file");
+    }
+    if st.st_size < 0 || (st.st_size as usize) > max_bytes {
+        bail!("{name} exceeds {max_bytes} byte limit");
+    }
+    let mut buf = Vec::with_capacity(st.st_size as usize);
+    let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        bail!("{name} grew beyond {max_bytes} byte limit");
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn write_new_file_at_fd(dir_fd: RawFd, name: &str, bytes: &[u8], mode: libc::mode_t) -> Result<()> {
+    let c = std::ffi::CString::new(name).context("filename contains NUL")?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        bail!("openat({name}) create failed: {}", std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+        bail!("fchmod({name}) failed: {}", std::io::Error::last_os_error());
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn reject_if_symlink_at_fd(dir_fd: RawFd, name: &str) -> Result<()> {
+    let c = std::ffi::CString::new(name).context("filename contains NUL")?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir_fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        bail!("refusing to overwrite symlink `{name}`");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn rename_at_fd(from_fd: RawFd, from_name: &str, to_fd: RawFd, to_name: &str) -> Result<()> {
+    let c_from = std::ffi::CString::new(from_name).context("from name contains NUL")?;
+    let c_to = std::ffi::CString::new(to_name).context("to name contains NUL")?;
+    if unsafe { libc::renameat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr()) } != 0 {
+        bail!(
+            "renameat({from_name} -> {to_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// Verify cached `herdr-core` + `hc` inside `tools_dir_fd` strictly by SHA-256 digest BEFORE
+/// any process execution occurs. Fails closed if `.herdr-core.sha256` is missing, either binary
+/// is missing or a symlink, or either binary's SHA-256 differs from the recorded digest.
+#[cfg(unix)]
+pub(crate) fn verify_installed_hc_at_fd(tools_fd: RawFd, expected_archive_sha: Option<&str>) -> bool {
+    let Ok(marker_bytes) = read_regular_file_at_fd(tools_fd, HC_DIGEST_MARKER, 512) else {
+        return false;
+    };
+    let Ok(marker_str) = std::str::from_utf8(&marker_bytes) else {
+        return false;
+    };
+    let Some((archive_sha, bin_sha)) = parse_digest_marker(marker_str) else {
+        return false;
+    };
+    if let Some(exp) = expected_archive_sha
+        && !constant_time_eq_str(&archive_sha, &exp.to_ascii_lowercase())
+    {
+        return false;
+    }
+    let Ok(core_bytes) = read_regular_file_at_fd(tools_fd, "herdr-core", MAX_HC_DOWNLOAD_BYTES) else {
+        return false;
+    };
+    if !constant_time_eq_str(&sha256_hex(&core_bytes), &bin_sha) {
+        return false;
+    }
+    let Ok(hc_bytes) = read_regular_file_at_fd(tools_fd, "hc", MAX_HC_DOWNLOAD_BYTES) else {
+        return false;
+    };
+    constant_time_eq_str(&sha256_hex(&hc_bytes), &bin_sha)
+}
+
+#[cfg(not(unix))]
+fn verify_installed_hc_in_dir(tools_dir: &Path, expected_archive_sha: Option<&str>) -> bool {
+    let Ok(marker) = fs::read_to_string(tools_dir.join(HC_DIGEST_MARKER)) else {
+        return false;
+    };
+    let Some((archive_sha, bin_sha)) = parse_digest_marker(&marker) else {
+        return false;
+    };
+    if let Some(exp) = expected_archive_sha
+        && !constant_time_eq_str(&archive_sha, &exp.to_ascii_lowercase())
+    {
+        return false;
+    }
+    let Ok(core_bytes) = fs::read(tools_dir.join("herdr-core")) else {
+        return false;
+    };
+    if !constant_time_eq_str(&sha256_hex(&core_bytes), &bin_sha) {
+        return false;
+    }
+    let Ok(hc_bytes) = fs::read(tools_dir.join("hc")) else {
+        return false;
+    };
+    constant_time_eq_str(&sha256_hex(&hc_bytes), &bin_sha)
 }
 
 struct TempDirGuard(PathBuf);
@@ -263,31 +549,51 @@ impl Drop for TempDirGuard {
     }
 }
 
-async fn install_verified_tarball_bytes(tarball: &[u8], tools_dir: &Path) -> Result<PathBuf> {
-    ensure_dir_nofollow(tools_dir, None)?;
-    let stage_dir = tools_dir.join(format!(".hc-stage-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&stage_dir).with_context(|| format!("creating hc staging dir {}", stage_dir.display()))?;
-    #[cfg(unix)]
-    fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700))?;
-    let _guard = TempDirGuard(stage_dir.clone());
+#[cfg(unix)]
+async fn install_verified_tarball_bytes_unix(
+    tarball: &[u8],
+    archive_sha: &str,
+    tools_dir: &Path,
+    tools_fd: RawFd,
+) -> Result<PathBuf> {
+    let stage_name = format!(".hc-stage-{}", uuid::Uuid::new_v4());
+    let c_stage = std::ffi::CString::new(stage_name.as_str()).context("stage name NUL")?;
+    if unsafe { libc::mkdirat(tools_fd, c_stage.as_ptr(), 0o700) } != 0 {
+        bail!(
+            "mkdirat({stage_name}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let stage_path = tools_dir.join(&stage_name);
+    let _guard = TempDirGuard(stage_path.clone());
 
-    let archive_path = stage_dir.join("herdr-core.tar.gz");
-    {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&archive_path)?;
-        f.write_all(tarball)?;
-        f.sync_all()?;
+    let stage_fd = unsafe {
+        let fd = libc::openat(
+            tools_fd,
+            c_stage.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            bail!("openat({stage_name}) failed: {}", std::io::Error::last_os_error());
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    if unsafe { libc::fchmod(stage_fd.as_raw_fd(), 0o700) } != 0 {
+        bail!("fchmod staging dir failed: {}", std::io::Error::last_os_error());
     }
 
-    // Extract ONLY `herdr-core` with ownership/permission stripping so malicious archive modes cannot survive.
+    write_new_file_at_fd(stage_fd.as_raw_fd(), "herdr-core.tar.gz", tarball, 0o600)?;
+
+    // Extract ONLY `herdr-core` with ownership/permission stripping so archive modes cannot survive.
+    let archive_path = stage_path.join("herdr-core.tar.gz");
     let tar_out = Command::new("tar")
         .args(["-xzf"])
         .arg(&archive_path)
         .args(["-C"])
-        .arg(&stage_dir)
+        .arg(&stage_path)
         .args(["--no-same-owner", "--no-same-permissions", "herdr-core"])
+        .env_clear()
+        .envs(minimal_hc_env(None, None, None))
         .stdin(Stdio::null())
         .output()
         .await
@@ -299,46 +605,85 @@ async fn install_verified_tarball_bytes(tarball: &[u8], tools_dir: &Path) -> Res
         );
     }
 
-    let extracted = stage_dir.join("herdr-core");
-    let meta = fs::symlink_metadata(&extracted).context("inspecting extracted herdr-core")?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        bail!("extracted herdr-core is not a regular file");
-    }
-    #[cfg(unix)]
-    fs::set_permissions(&extracted, fs::Permissions::from_mode(0o755))?;
+    // Open extracted binary via stage_fd with O_NOFOLLOW, verify S_IFREG, compute its SHA-256,
+    // and write clean FD-anchored copies for both `herdr-core.bin` and `hc.bin`.
+    let bin_bytes = read_regular_file_at_fd(stage_fd.as_raw_fd(), "herdr-core", MAX_HC_DOWNLOAD_BYTES)
+        .context("reading extracted herdr-core via stage_fd")?;
+    let bin_sha = sha256_hex(&bin_bytes);
 
-    // Smoke-check extracted binary before moving it into place.
-    let ver = Command::new(&extracted)
-        .arg("--version")
+    write_new_file_at_fd(stage_fd.as_raw_fd(), "herdr-core.bin", &bin_bytes, 0o755)?;
+    write_new_file_at_fd(stage_fd.as_raw_fd(), "hc.bin", &bin_bytes, 0o755)?;
+    let marker_content = format!("{archive_sha}:{bin_sha}\n");
+    write_new_file_at_fd(stage_fd.as_raw_fd(), HC_DIGEST_MARKER, marker_content.as_bytes(), 0o600)?;
+
+    // Smoke-check staged binary matches pinned version before installing into `tools_dir`.
+    let staged_core = stage_path.join("herdr-core.bin");
+    if !smoke_check_hc_version(&staged_core).await {
+        bail!("extracted herdr-core failed pinned version check (`hc {HC_PINNED_VERSION}`)");
+    }
+
+    reject_if_symlink_at_fd(tools_fd, "herdr-core")?;
+    reject_if_symlink_at_fd(tools_fd, "hc")?;
+    reject_if_symlink_at_fd(tools_fd, HC_DIGEST_MARKER)?;
+
+    // Install both binaries first and the digest marker LAST so a partial install never passes
+    // digest verification on retry.
+    rename_at_fd(stage_fd.as_raw_fd(), "herdr-core.bin", tools_fd, "herdr-core")?;
+    rename_at_fd(stage_fd.as_raw_fd(), "hc.bin", tools_fd, "hc")?;
+    rename_at_fd(stage_fd.as_raw_fd(), HC_DIGEST_MARKER, tools_fd, HC_DIGEST_MARKER)?;
+    unsafe {
+        let _ = libc::fsync(tools_fd);
+    }
+
+    Ok(tools_dir.join("herdr-core"))
+}
+
+#[cfg(not(unix))]
+async fn install_verified_tarball_bytes_portable(
+    tarball: &[u8],
+    archive_sha: &str,
+    tools_dir: &Path,
+) -> Result<PathBuf> {
+    let stage_dir = tools_dir.join(format!(".hc-stage-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&stage_dir)?;
+    let _guard = TempDirGuard(stage_dir.clone());
+    let archive_path = stage_dir.join("herdr-core.tar.gz");
+    fs::write(&archive_path, tarball)?;
+    let tar_out = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .args(["-C"])
+        .arg(&stage_dir)
+        .args(["--no-same-owner", "--no-same-permissions", "herdr-core"])
         .stdin(Stdio::null())
         .output()
-        .await
-        .context("running extracted herdr-core --version")?;
-    if !ver.status.success() || !String::from_utf8_lossy(&ver.stdout).starts_with("hc ") {
-        bail!(
-            "extracted herdr-core failed version smoke check: {}",
-            String::from_utf8_lossy(&ver.stderr).trim()
-        );
+        .await?;
+    if !tar_out.status.success() {
+        bail!("tar extraction failed");
     }
-
-    let final_core = tools_dir.join("herdr-core");
-    let final_hc = tools_dir.join("hc");
-    if final_core.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to overwrite symlink at {}", final_core.display());
+    let extracted = stage_dir.join("herdr-core");
+    let bin_bytes = fs::read(&extracted)?;
+    let bin_sha = sha256_hex(&bin_bytes);
+    if !smoke_check_hc_version(&extracted).await {
+        bail!("extracted herdr-core failed pinned version check");
     }
-    if final_hc.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to overwrite symlink at {}", final_hc.display());
-    }
-
-    // Stage an atomic sibling copy for `hc` so both `herdr-core` and `hc` resolve cleanly on PATH.
     let hc_tmp = stage_dir.join("hc.bin");
-    fs::copy(&extracted, &hc_tmp).context("copying herdr-core -> hc")?;
-    #[cfg(unix)]
-    fs::set_permissions(&hc_tmp, fs::Permissions::from_mode(0o755))?;
-
-    fs::rename(&extracted, &final_core).context("installing herdr-core atomically")?;
-    fs::rename(&hc_tmp, &final_hc).context("installing hc atomically")?;
+    fs::write(&hc_tmp, &bin_bytes)?;
+    let marker_tmp = stage_dir.join(HC_DIGEST_MARKER);
+    fs::write(&marker_tmp, format!("{archive_sha}:{bin_sha}\n"))?;
+    let final_core = tools_dir.join("herdr-core");
+    fs::rename(&extracted, &final_core)?;
+    fs::rename(&hc_tmp, tools_dir.join("hc"))?;
+    fs::rename(&marker_tmp, tools_dir.join(HC_DIGEST_MARKER))?;
     Ok(final_core)
+}
+
+/// Terminal exit status returned by `HcFramedClient::terminal_status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalExitStatus {
+    Running,
+    Finished { exit_code: Option<i32> },
+    Missing,
 }
 
 /// Isolated `herdr-core` runtime scoped strictly to one `/alex` volume (`runtime/daemon/hc.sock`).
@@ -370,28 +715,39 @@ impl HcRuntime {
         self.layout.daemon_dir.join("hc-config")
     }
 
-    /// Resolve a usable `herdr-core` binary: prefers `<alex_dir>/runtime/tools/herdr-core`,
-    /// falling back to `HERDR_HC` / system `hc` if already present before triggering download.
+    /// Resolve a usable `herdr-core` binary: prefers digest-verified `<alex_dir>/runtime/tools/herdr-core`,
+    /// falling back to `HERDR_HC` / system `hc` (matching pinned version) before triggering download.
     pub async fn resolve_bin_no_download(&self) -> Option<PathBuf> {
-        let local = self.layout.tools_dir.join("herdr-core");
-        if verify_existing_hc_binary(&local).await {
-            return Some(local);
+        let expected_sha = self.installer.override_sha256.as_deref().or_else(|| {
+            host_hc_target()
+                .and_then(pinned_artifact_for_target)
+                .map(|a| a.sha256)
+        });
+        let core_path = self.layout.tools_dir.join("herdr-core");
+        #[cfg(unix)]
+        if let Ok(tools_fd) = ensure_confined_dir_fd(&self.layout.root, &["runtime", "tools"], None)
+            && verify_installed_hc_at_fd(tools_fd.as_raw_fd(), expected_sha)
+            && smoke_check_hc_version(&core_path).await
+        {
+            return Some(core_path);
         }
-        let local_hc = self.layout.tools_dir.join("hc");
-        if verify_existing_hc_binary(&local_hc).await {
-            return Some(local_hc);
+        #[cfg(not(unix))]
+        if verify_installed_hc_in_dir(&self.layout.tools_dir, expected_sha)
+            && smoke_check_hc_version(&core_path).await
+        {
+            return Some(core_path);
         }
+
         if let Ok(env_bin) = std::env::var("HERDR_HC") {
             let p = PathBuf::from(env_bin.trim());
-            if verify_existing_hc_binary(&p).await {
+            if verify_external_hc_binary(&p).await {
                 return Some(p);
             }
         }
-        // Check PATH for preinstalled `hc` (e.g. host dev or container with preinstalled hc).
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join("hc");
-                if verify_existing_hc_binary(&candidate).await {
+                if verify_external_hc_binary(&candidate).await {
                     return Some(candidate);
                 }
             }
@@ -407,9 +763,12 @@ impl HcRuntime {
     }
 
     fn apply_isolated_env(&self, cmd: &mut Command) {
-        cmd.env("HC_SOCKET", self.socket_path())
-            .env("XDG_STATE_HOME", self.state_dir())
-            .env("XDG_CONFIG_HOME", self.config_dir());
+        let env = minimal_hc_env(
+            Some(&self.socket_path()),
+            Some(&self.state_dir()),
+            Some(&self.config_dir()),
+        );
+        cmd.env_clear().envs(env);
     }
 
     /// Ensure this volume's isolated `herdr-core` server is running on `<alex_dir>/runtime/daemon/hc.sock`.
@@ -489,8 +848,9 @@ impl HcRuntime {
             "keep": keep,
             "no_notify": true,
         });
-        let result = client.call("terminal.run", params).await?;
+        let result = client.call("terminal.run", params).await;
         client.close().await;
+        let result = result?;
         let addr = result
             .get("address")
             .and_then(Value::as_str)
@@ -505,15 +865,29 @@ impl HcRuntime {
         client.close().await;
         res.map(|_| ())
     }
+
+    pub async fn remove_terminal(&self, terminal_id: &str) -> Result<()> {
+        let mut client = self.connect_framed().await?;
+        let res = client.call("terminal.rm", json!({ "terminal": terminal_id })).await;
+        client.close().await;
+        res.map(|_| ())
+    }
 }
 
-/// Live framed `hc connect` client speaking generation 1 binary framing over stdin/stdout.
+type FrameMsg = std::result::Result<(u32, u8, Vec<u8>), String>;
+
+/// Live cancel-safe framed `hc connect` client speaking generation 1 binary framing over stdin/stdout.
+///
+/// A dedicated reader task owns `ChildStdout` and delivers complete decoded frames over a bounded
+/// `mpsc::Receiver`, making `read_frame()` 100% cancel-safe inside `tokio::select!`.
 pub struct HcFramedClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    frame_rx: mpsc::Receiver<FrameMsg>,
+    reader_task: JoinHandle<()>,
     next_id: u64,
     early_frames: HashMap<u32, Vec<(u8, Vec<u8>)>>,
+    early_bytes: usize,
 }
 
 impl HcFramedClient {
@@ -525,9 +899,8 @@ impl HcFramedClient {
     ) -> Result<Self> {
         let mut child = Command::new(bin)
             .arg("connect")
-            .env("HC_SOCKET", socket_path)
-            .env("XDG_STATE_HOME", state_dir)
-            .env("XDG_CONFIG_HOME", config_dir)
+            .env_clear()
+            .envs(minimal_hc_env(Some(socket_path), Some(state_dir), Some(config_dir)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -569,12 +942,43 @@ impl HcFramedClient {
             bail!("herdr-core does not speak framed protocol generation 1");
         }
 
+        // Dedicated cancel-safe reader task: owns `stdout` and sends complete frames over `tx`.
+        let (frame_tx, frame_rx) = mpsc::channel::<FrameMsg>(128);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let mut hdr = [0u8; 9];
+                if let Err(e) = stdout.read_exact(&mut hdr).await {
+                    let _ = frame_tx.send(Err(format!("reading hc frame header: {e}"))).await;
+                    break;
+                }
+                let (ch, kind, len) = match decode_hc_header(&hdr) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = frame_tx.send(Err(format!("{e:#}"))).await;
+                        break;
+                    }
+                };
+                let mut payload = vec![0u8; len];
+                if len > 0
+                    && let Err(e) = stdout.read_exact(&mut payload).await
+                {
+                    let _ = frame_tx.send(Err(format!("reading hc frame payload: {e}"))).await;
+                    break;
+                }
+                if frame_tx.send(Ok((ch, kind, payload))).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         Ok(Self {
             child,
             stdin,
-            stdout,
+            frame_rx,
+            reader_task,
             next_id: 1,
             early_frames: HashMap::new(),
+            early_bytes: 0,
         })
     }
 
@@ -585,19 +989,17 @@ impl HcFramedClient {
         Ok(())
     }
 
+    /// Cancel-safe frame read: awaits the next complete frame from the dedicated reader task.
     pub async fn read_frame(&mut self) -> Result<(u32, u8, Vec<u8>)> {
-        let mut hdr = [0u8; 9];
-        self.stdout.read_exact(&mut hdr).await.context("reading hc frame header")?;
-        let (ch, kind, len) = decode_hc_header(&hdr)?;
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.stdout.read_exact(&mut payload).await.context("reading hc frame payload")?;
+        match self.frame_rx.recv().await {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("herdr-core frame stream closed"),
         }
-        Ok((ch, kind, payload))
     }
 
     /// Issue a JSON-RPC call over channel 0 and buffer any early attach frames that arrive
-    /// concurrently before the channel 0 reply.
+    /// concurrently before the channel 0 reply (byte-bounded; never drops CLOSE frames).
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
@@ -626,15 +1028,58 @@ impl HcFramedClient {
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("herdr-core refused call");
-                        bail!("herdr-core `{method}` error: {m}");
+                        let err_kind = err
+                            .pointer("/data/kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if err_kind.is_empty() {
+                            bail!("herdr-core `{method}` error: {m}");
+                        }
+                        bail!("herdr-core `{method}` error ({err_kind}): {m}");
                     }
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
             } else if ch > 0 {
-                // Buffer early frames that raced the attach response (bounded to 64 frames/channel).
+                // Never silently drop CLOSE frames; fail closed if byte/frame budget overflows.
+                let next_bytes = self.early_bytes.saturating_add(payload.len());
                 let entry = self.early_frames.entry(ch).or_default();
-                if entry.len() < 64 {
+                if kind == FRAME_KIND_CLOSE {
+                    self.early_bytes = next_bytes;
                     entry.push((kind, payload));
+                } else if entry.len() >= MAX_EARLY_FRAMES_PER_CHANNEL || next_bytes > MAX_EARLY_FRAME_BYTES {
+                    bail!("herdr-core early frame buffer exceeded limit while awaiting `{method}`");
+                } else {
+                    self.early_bytes = next_bytes;
+                    entry.push((kind, payload));
+                }
+            }
+        }
+    }
+
+    pub async fn terminal_status(&mut self, terminal_id: &str) -> Result<TerminalExitStatus> {
+        match self.call("terminal.get", json!({ "terminal": terminal_id })).await {
+            Ok(info) => {
+                let finished = info.get("finished_ms").is_some_and(|v| !v.is_null())
+                    || info
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s != "live");
+                if finished {
+                    let exit_code = info
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok());
+                    Ok(TerminalExitStatus::Finished { exit_code })
+                } else {
+                    Ok(TerminalExitStatus::Running)
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("not_found") {
+                    Ok(TerminalExitStatus::Missing)
+                } else {
+                    Err(e)
                 }
             }
         }
@@ -667,6 +1112,8 @@ impl HcFramedClient {
             .and_then(|v| u32::try_from(v).ok())
             .context("terminal.attach response missing channel")?;
         let early = self.early_frames.remove(&ch).unwrap_or_default();
+        let drained_bytes: usize = early.iter().map(|(_, p)| p.len()).sum();
+        self.early_bytes = self.early_bytes.saturating_sub(drained_bytes);
         Ok((ch, early))
     }
 
@@ -695,6 +1142,7 @@ impl HcFramedClient {
 
     pub async fn close(mut self) {
         let _ = self.stdin.shutdown().await;
+        self.reader_task.abort();
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
     }
@@ -753,7 +1201,10 @@ pub async fn serve_job_terminal_websocket<S>(
         return;
     }
     let _ = stream.flush().await;
-    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_TERMINAL_MESSAGE_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_TERMINAL_MESSAGE_BYTES);
+    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
 
     let mut client = match runtime.connect_framed().await {
         Ok(c) => c,
@@ -817,7 +1268,8 @@ pub async fn serve_job_terminal_websocket<S>(
         }
     }
 
-    loop {
+    let mut attached = true;
+    'ws_loop: loop {
         tokio::select! {
             hc_res = client.read_frame() => {
                 match hc_res {
@@ -826,7 +1278,7 @@ pub async fn serve_job_terminal_websocket<S>(
                             continue;
                         }
                         if !forward_hc_frame_to_ws(&mut ws, &mut client, channel, kind, payload).await {
-                            break;
+                            break 'ws_loop;
                         }
                     }
                     Err(_) => {
@@ -837,7 +1289,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                     .into(),
                             ))
                             .await;
-                        break;
+                        break 'ws_loop;
                     }
                 }
             }
@@ -864,9 +1316,11 @@ pub async fn serve_job_terminal_websocket<S>(
                                 }
                                 if observe {
                                     let _ = client.detach(channel).await;
+                                    attached = false;
                                     match client.attach(&terminal_id, cols, rows, 0, false).await {
                                         Ok((new_ch, new_early)) => {
                                             channel = new_ch;
+                                            attached = true;
                                             observe = false;
                                             let msg = serde_json::to_string(&WsAttachedEvent {
                                                 kind: "attached",
@@ -878,11 +1332,11 @@ pub async fn serve_job_terminal_websocket<S>(
                                             })
                                             .unwrap_or_default();
                                             if ws.send(Message::Text(msg.into())).await.is_err() {
-                                                break;
+                                                break 'ws_loop;
                                             }
                                             for (k, p) in new_early {
                                                 if !forward_hc_frame_to_ws(&mut ws, &mut client, channel, k, p).await {
-                                                    break;
+                                                    break 'ws_loop;
                                                 }
                                             }
                                         }
@@ -894,6 +1348,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                                         .into(),
                                                 ))
                                                 .await;
+                                            break 'ws_loop;
                                         }
                                     }
                                 }
@@ -901,9 +1356,11 @@ pub async fn serve_job_terminal_websocket<S>(
                             WsClientControl::Release => {
                                 if !observe {
                                     let _ = client.detach(channel).await;
+                                    attached = false;
                                     match client.attach(&terminal_id, cols, rows, 0, true).await {
                                         Ok((new_ch, new_early)) => {
                                             channel = new_ch;
+                                            attached = true;
                                             observe = true;
                                             let msg = serde_json::to_string(&WsAttachedEvent {
                                                 kind: "attached",
@@ -915,11 +1372,11 @@ pub async fn serve_job_terminal_websocket<S>(
                                             })
                                             .unwrap_or_default();
                                             if ws.send(Message::Text(msg.into())).await.is_err() {
-                                                break;
+                                                break 'ws_loop;
                                             }
                                             for (k, p) in new_early {
                                                 if !forward_hc_frame_to_ws(&mut ws, &mut client, channel, k, p).await {
-                                                    break;
+                                                    break 'ws_loop;
                                                 }
                                             }
                                         }
@@ -931,6 +1388,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                                         .into(),
                                                 ))
                                                 .await;
+                                            break 'ws_loop;
                                         }
                                     }
                                 }
@@ -945,7 +1403,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                         ))
                                         .await;
                                 } else if client.send_input(channel, data.as_bytes()).await.is_err() {
-                                    break;
+                                    break 'ws_loop;
                                 }
                             }
                             WsClientControl::Resize { cols: c, rows: r } => {
@@ -961,12 +1419,12 @@ pub async fn serve_job_terminal_websocket<S>(
                                     cols = c.clamp(10, 500);
                                     rows = r.clamp(4, 200);
                                     if client.send_resize(channel, cols, rows).await.is_err() {
-                                        break;
+                                        break 'ws_loop;
                                     }
                                 }
                             }
                             WsClientControl::Detach => {
-                                break;
+                                break 'ws_loop;
                             }
                         }
                     }
@@ -980,23 +1438,25 @@ pub async fn serve_job_terminal_websocket<S>(
                                 ))
                                 .await;
                         } else if client.send_input(channel, &bin).await.is_err() {
-                            break;
+                            break 'ws_loop;
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {
                         if ws.send(Message::Pong(p)).await.is_err() {
-                            break;
+                            break 'ws_loop;
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break 'ws_loop,
                     Some(Ok(Message::Frame(_))) => {}
                 }
             }
         }
     }
 
-    let _ = client.detach(channel).await;
+    if attached {
+        let _ = client.detach(channel).await;
+    }
     client.close().await;
     let _ = ws.close(None).await;
 }
@@ -1069,6 +1529,8 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tokio::net::TcpListener;
 
     #[test]
@@ -1080,7 +1542,6 @@ mod tests {
         assert_eq!((ch, kind, len), (7, FRAME_KIND_DATA, 5));
         assert_eq!(&encoded[9..], b"hello");
 
-        // Negative channel and oversized length fail closed.
         let mut bad_ch = [0u8; 9];
         bad_ch[0..4].copy_from_slice(&(-1i32).to_le_bytes());
         assert!(decode_hc_header(&bad_ch).is_err());
@@ -1088,17 +1549,21 @@ mod tests {
         let mut bad_len = [0u8; 9];
         bad_len[5..9].copy_from_slice(&((MAX_HC_FRAME_BYTES as i32) + 1).to_le_bytes());
         assert!(decode_hc_header(&bad_len).is_err());
+
+        assert!(version_output_matches_pinned("hc 0.1.23"));
+        assert!(version_output_matches_pinned("hc 0.1.23-test"));
+        assert!(!version_output_matches_pinned("hc 0.1.22"));
+        assert!(!version_output_matches_pinned("hc 0.1.230"));
     }
 
     #[tokio::test]
-    async fn hc_installer_verifies_sha256_before_unpacking() {
+    async fn hc_installer_verifies_sha256_before_unpacking_and_rejects_tampered_cache() {
         let tmp = std::env::temp_dir().join(format!("alex-hc-inst-{}", uuid::Uuid::new_v4()));
         let src_dir = tmp.join("src");
         let tools_dir = tmp.join("tools");
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&tools_dir).unwrap();
 
-        // Create a tiny fake `herdr-core` executable script and tar.gz it.
         let fake_bin = src_dir.join("herdr-core");
         fs::write(&fake_bin, "#!/bin/sh\necho 'hc 0.1.23-test'\n").unwrap();
         #[cfg(unix)]
@@ -1117,7 +1582,6 @@ mod tests {
         let good_sha = sha256_hex(&tgz_bytes);
         let bad_sha = "0".repeat(64);
 
-        // Serve tarball over loopback HTTP for offline deterministic verification.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let served = Arc::new(tgz_bytes);
@@ -1144,7 +1608,7 @@ mod tests {
         };
         let url = format!("http://{addr}/hc.tar.gz");
 
-        // Mismatched SHA-256 MUST fail closed before unpacking anything!
+        // Mismatched SHA-256 MUST fail closed before unpacking anything.
         assert!(
             installer
                 .download_verify_and_install(&url, &bad_sha, &tools_dir)
@@ -1153,14 +1617,35 @@ mod tests {
         );
         assert!(!tools_dir.join("herdr-core").exists());
 
-        // Exact SHA-256 succeeds and installs both `herdr-core` and `hc`!
+        // Exact SHA-256 succeeds and installs herdr-core + hc + digest marker atomically.
         let installed = installer
             .download_verify_and_install(&url, &good_sha, &tools_dir)
             .await
             .expect("verified install");
         assert!(installed.is_file());
         assert!(tools_dir.join("hc").is_file());
-        assert!(verify_existing_hc_binary(&installed).await);
+        assert!(tools_dir.join(HC_DIGEST_MARKER).is_file());
+
+        #[cfg(unix)]
+        {
+            let fd = open_dir_nofollow_fd(&tools_dir).unwrap();
+            assert!(verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+
+            // Tamper with cached binary: MUST fail digest check BEFORE executing anything!
+            let canary = tmp.join("pwned");
+            fs::write(
+                &installed,
+                format!("#!/bin/sh\ntouch {}\necho 'hc 0.1.23'\n", canary.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+            assert!(!canary.exists(), "tampered cached binary must NEVER be executed");
+
+            // Partial install (missing `hc`) MUST fail verification.
+            fs::remove_file(tools_dir.join("hc")).unwrap();
+            assert!(!verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+        }
 
         let _ = srv.await;
         let _ = fs::remove_dir_all(&tmp);
@@ -1173,7 +1658,6 @@ mod tests {
         layout.ensure_dirs().unwrap();
         let rt = HcRuntime::new(layout);
 
-        // Skip gracefully if `hc` is not preinstalled in this offline CI environment.
         if rt.resolve_bin_no_download().await.is_none() {
             let _ = fs::remove_dir_all(&tmp);
             return;
@@ -1210,7 +1694,7 @@ mod tests {
         assert!(saw_banner, "expected observed terminal output");
         client.detach(ch1).await.expect("detach observe");
 
-        // Reattach with observe=false (Take Over), send input, verify echo, detach, and verify terminal stays live!
+        // Reattach with observe=false (Take Over), send input, verify echo, detach, verify live!
         let (ch2, _) = client.attach(&tid, 100, 30, 0, false).await.expect("takeover attach");
         client.send_input(ch2, b"TAKEOVER_ECHO_77\n").await.expect("send input");
         let mut saw_echo = false;
@@ -1227,8 +1711,10 @@ mod tests {
         assert!(saw_echo, "expected takeover input echo");
         client.detach(ch2).await.expect("detach takeover");
 
-        let info = client.call("terminal.get", json!({ "terminal": tid })).await.expect("terminal.get");
-        assert_eq!(info.get("state").and_then(Value::as_str), Some("live"));
+        assert_eq!(
+            client.terminal_status(&tid).await.expect("status"),
+            TerminalExitStatus::Running
+        );
         client.close().await;
 
         let _ = rt.kill_terminal(&tid).await;
