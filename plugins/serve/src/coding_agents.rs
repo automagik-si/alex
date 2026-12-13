@@ -664,7 +664,8 @@ impl CodingAgentManager {
     }
 
     /// Complete a registered loopback OAuth relay ONLY while its bound sign-in terminal is still
-    /// active in `managed_terminals`.
+    /// registered AND confirmed live (`TerminalExitStatus::Running`) by `herdr-core`. Fails closed
+    /// on exit or runtime uncertainty.
     pub async fn complete_oauth_relay(
         &self,
         agent: CodingAgentId,
@@ -675,15 +676,30 @@ impl CodingAgentManager {
                 "OAuth relay slot not found, expired, or already used".into(),
             ));
         };
-        let still_active = {
+        let still_registered = {
             let g = self.managed_terminals.lock().await;
             g.get(&bound_tid)
                 .is_some_and(|m| m.auth_mode && m.agent == Some(agent))
         };
-        if !still_active {
+        if !still_registered {
             self.oauth_relay.invalidate_for_login(&bound_tid).await;
             return Err(AgentError::Conflict(
                 "bound sign-in session is no longer active; start a new sign-in".into(),
+            ));
+        }
+        // Probe live herdr-core terminal state before forwarding the OAuth callback code.
+        let is_live = match self.hc.connect_if_running().await {
+            Ok(Some(mut client)) => {
+                let st = client.terminal_status(&bound_tid).await;
+                client.close().await;
+                matches!(st, Ok(TerminalExitStatus::Running))
+            }
+            _ => false,
+        };
+        if !is_live {
+            self.oauth_relay.invalidate_for_login(&bound_tid).await;
+            return Err(AgentError::Conflict(
+                "bound sign-in terminal has exited or is unreachable; start a new sign-in".into(),
             ));
         }
         self.oauth_relay.complete(agent, req).await
@@ -691,12 +707,14 @@ impl CodingAgentManager {
 
     /// On daemon startup, find any live terminals on the isolated `herdr-core` server labeled with
     /// `alex_job_id` whose job is no longer active (e.g. reconciled to `Interrupted` on boot) and
-    /// terminate + remove them so restart never leaves orphaned live PTYs behind terminal jobs.
-    pub async fn reconcile_orphaned_terminals_on_boot(&self) -> usize {
+    /// terminate + remove them. Only counts confirmed cleanups and spawns a bounded background
+    /// retry task for any orphaned terminals whose kill/remove failed on the first pass.
+    pub async fn reconcile_orphaned_terminals_on_boot(self: &Arc<Self>) -> usize {
         let Ok(terminals) = self.hc.list_terminals_if_running().await else {
             return 0;
         };
         let mut cleaned = 0usize;
+        let mut retry_ids = Vec::new();
         for term in terminals {
             let Some(tid) = term.get("address").and_then(Value::as_str) else {
                 continue;
@@ -716,12 +734,26 @@ impl CodingAgentManager {
                 .await
                 .is_none_or(|j| j.status.is_terminal());
             if job_terminal {
-                if is_live {
-                    let _ = self.hc.kill_terminal(tid).await;
+                let killed_ok = if is_live {
+                    self.hc.kill_terminal(tid).await.is_ok()
+                } else {
+                    true
+                };
+                let removed_ok = self.hc.remove_terminal(tid).await.is_ok();
+                if killed_ok && removed_ok {
+                    cleaned += 1;
+                } else {
+                    retry_ids.push(tid.to_string());
                 }
-                let _ = self.hc.remove_terminal(tid).await;
-                cleaned += 1;
             }
+        }
+        if !retry_ids.is_empty() {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                for tid in retry_ids {
+                    confirm_cancel_and_cleanup(&mgr, &tid).await;
+                }
+            });
         }
         cleaned
     }
@@ -884,7 +916,9 @@ impl CodingAgentManager {
                     #[cfg(unix)]
                     unsafe {
                         npm_cmd.pre_exec(|| {
-                            libc::setsid();
+                            if libc::setsid() < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
                             Ok(())
                         });
                     }
@@ -1125,8 +1159,7 @@ impl CodingAgentManager {
         {
             Ok(j) => j,
             Err(e) => {
-                let _ = self.hc.kill_terminal(&terminal_id).await;
-                self.unregister_terminal(&terminal_id).await;
+                rollback_spawned_terminal(Arc::clone(self), terminal_id).await;
                 return Err(e.into());
             }
         };
@@ -1264,8 +1297,7 @@ impl CodingAgentManager {
         {
             Ok(j) => j,
             Err(e) => {
-                let _ = self.hc.kill_terminal(&terminal_id).await;
-                self.unregister_terminal(&terminal_id).await;
+                rollback_spawned_terminal(Arc::clone(self), terminal_id).await;
                 return Err(e.into());
             }
         };
@@ -1353,7 +1385,8 @@ fn bound_diagnostic(raw: &str, max_chars: usize) -> String {
 
 /// Confirm terminal exit (retrying kill on cancellation) before releasing `managed_terminals`
 /// ownership and invalidating any pending OAuth relays bound to this terminal.
-async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str) {
+/// Returns `true` iff exit was confirmed and ownership released.
+async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str) -> bool {
     mgr.oauth_relay.invalidate_for_login(terminal_id).await;
     for attempt in 0..5u32 {
         let _ = mgr.hc.kill_terminal(terminal_id).await;
@@ -1363,14 +1396,30 @@ async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str)
             if matches!(st, Ok(TerminalExitStatus::Finished { .. } | TerminalExitStatus::Missing)) {
                 mgr.unregister_terminal(terminal_id).await;
                 let _ = mgr.hc.remove_terminal(terminal_id).await;
-                return;
+                return true;
             }
         }
         if attempt < 4 {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    // Keep ownership if exit could not be confirmed so inspector/reconciler retains visibility.
+    false
+}
+
+/// Confirmed startup rollback when `jobs.update` fails after spawning a PTY (e.g. concurrent
+/// cancellation won the race). Retains ownership and schedules bounded background retries if
+/// immediate exit confirmation does not succeed.
+async fn rollback_spawned_terminal(mgr: Arc<CodingAgentManager>, terminal_id: String) {
+    if !confirm_cancel_and_cleanup(&mgr, &terminal_id).await {
+        tokio::spawn(async move {
+            for _ in 0..10u32 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if confirm_cancel_and_cleanup(&mgr, &terminal_id).await {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Monitor a live `herdr-core` terminal independently of WebSocket inspector connections so both
