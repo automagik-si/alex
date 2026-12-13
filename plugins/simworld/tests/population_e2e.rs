@@ -576,3 +576,7 @@ population_dir = "{}"
     let _ = rpc_child.wait().await;
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[path = "campaign/mod.rs"]
+mod campaign;

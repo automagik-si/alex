@@ -1,6 +1,9 @@
 //! Core 5-method `WorldProvider` engine (`world.reset`, `world.step`, `world.checkpoint`,
 //! `world.restore`, `world.score`) + deterministic fixture transport & branching snapshots.
 
+mod durable;
+pub(crate) use durable::Snapshot;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -27,18 +30,18 @@ use crate::sim_api::{SessionApiCheckpoint, SimulatedApiMode, SimulatedApiRuntime
 use crate::util::{SplitMix64, stable_str_seed};
 
 /// Deep-cloned immutable snapshot captured by `world.checkpoint` and restored by `world.restore`.
-#[derive(Debug, Clone)]
-struct WorldCheckpoint {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WorldCheckpoint {
     turn: u32,
     scripted_cursor: usize,
     patience: i32,
     world_state: Value,
     tool_payloads: Vec<Value>,
     step_forbidden_failures: Vec<OracleSignal>,
-    turns: Vec<TrajectoryTurn>,
-    last_obs: WorldObservation,
+    pub(crate) turns: Vec<TrajectoryTurn>,
+    pub(crate) last_obs: WorldObservation,
     prng: SplitMix64,
-    done: bool,
+    pub(crate) done: bool,
     outcome: Option<RolloutOutcome>,
     api_state: Option<SessionApiCheckpoint>,
 }
@@ -128,24 +131,11 @@ pub struct SimWorldEngine {
 
 impl SimWorldEngine {
     pub fn new(workspace: ResolvedSimWorld) -> Result<Self> {
-        let external_proxy = if workspace.config.backend == "external_rpc" {
-            let cfg = workspace.config.external_rpc.as_ref().ok_or_else(|| {
-                anyhow!("backend=`external_rpc` requires `[external_rpc]` section in simworld.toml")
-            })?;
-            Some(ExternalWorldProxy::spawn(cfg)?)
-        } else {
-            None
-        };
-        let sim_api = if workspace.config.simulated_apis.enabled {
-            let holdout_ids = workspace.locked_holdout_ids();
-            Some(Arc::new(SimulatedApiRuntime::new(
-                workspace.config.simulated_apis.clone(),
-                &workspace.project_root,
-                &holdout_ids,
-            )?))
-        } else {
-            None
-        };
+        let population = Self::load_population(&workspace)?;
+        Self::with_population(workspace, population, None)
+    }
+
+    pub(crate) fn load_population(workspace: &ResolvedSimWorld) -> Result<Option<Arc<PopulationStore>>> {
         let population = if workspace.config.population.enabled {
             let dir_rel = workspace
                 .config
@@ -169,6 +159,32 @@ impl SimWorldEngine {
                 workspace.config.population.expected_population_sha256.as_deref(),
                 workspace.config.population.require_zero_pii,
                 hist_path.as_deref(),
+            )?))
+        } else {
+            None
+        };
+        Ok(population)
+    }
+
+    pub(crate) fn with_population(
+        workspace: ResolvedSimWorld,
+        population: Option<Arc<PopulationStore>>,
+        sealed: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Self> {
+        let external_proxy = if workspace.config.backend == "external_rpc" {
+            let cfg = workspace.config.external_rpc.as_ref().ok_or_else(|| {
+                anyhow!("backend=`external_rpc` requires `[external_rpc]` section in simworld.toml")
+            })?;
+            Some(ExternalWorldProxy::spawn(cfg)?)
+        } else {
+            None
+        };
+        let sim_api = if workspace.config.simulated_apis.enabled {
+            let holdout_ids = sealed.cloned().unwrap_or_else(|| workspace.locked_holdout_ids());
+            Some(Arc::new(SimulatedApiRuntime::new(
+                workspace.config.simulated_apis.clone(),
+                &workspace.project_root,
+                &holdout_ids,
             )?))
         } else {
             None
@@ -621,8 +637,8 @@ impl SimWorldEngine {
             match step_openai_compat_persona(
                 &sess.actor,
                 &sess.scenario.persona,
-                &sess.turns[..sess.turns.len().saturating_sub(1)],
-                &agent_reply,
+                &sess.turns,
+                sess.seed,
             )
             .await
             {
