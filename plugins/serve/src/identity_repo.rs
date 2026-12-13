@@ -744,16 +744,20 @@ impl IdentityRepo {
         changes: &[(&str, Option<Vec<u8>>)],
         message: &str,
     ) -> Result<bool, IdentityError> {
-        // Snapshot exact prior default-index entries and worktree contents for ONLY the target
-        // managed paths so rollback restores any pre-existing owner staged/unstaged edits faithfully.
-        let mut prior_index_entries: HashMap<&str, Option<(String, String)>> = HashMap::new();
+        // Snapshot exact prior default-index entries (all stages) and worktree contents for ONLY
+        // the target managed paths. Refuse upfront if any target path has an unresolved merge conflict.
+        let mut prior_index_entries: HashMap<&str, Vec<(String, String, String)>> = HashMap::new();
         let mut prior_worktree_bytes: HashMap<&str, Option<Vec<u8>>> = HashMap::new();
         for (rel_path, _) in changes {
-            prior_index_entries.insert(
-                *rel_path,
-                self.read_default_index_entry_sync(rel_path)
-                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?,
-            );
+            let entries = self
+                .read_default_index_entries_sync(rel_path)
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+            if entries.iter().any(|(_, _, stage)| stage != "0") {
+                return Err(IdentityError::Conflict(format!(
+                    "managed path `{rel_path}` has unresolved Git merge conflicts in the index"
+                )));
+            }
+            prior_index_entries.insert(*rel_path, entries);
             prior_worktree_bytes.insert(
                 *rel_path,
                 read_existing_regular_optional(&self.layout.repo_dir, rel_path)
@@ -893,9 +897,11 @@ impl IdentityRepo {
         .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
         if !ur_out.status.success() {
             let stderr = String::from_utf8_lossy(&ur_out.stderr).trim().to_string();
-            // Locale-independent CAS detection: compare live HEAD against expected_old_head.
-            let observed_head = self.head_sha_sync();
-            if observed_head.as_deref() != expected_old_head {
+            // Locale-independent CAS detection: return 409 ONLY if HEAD was read reliably and
+            // differs from expected_old_head; unreadable HEAD / I/O errors return 500.
+            if let Ok(observed_head) = self.head_sha_checked_sync()
+                && observed_head.as_deref() != expected_old_head
+            {
                 return Err(IdentityError::Conflict(format!(
                     "git update-ref CAS conflict (concurrent repository modification): {stderr}"
                 )));
@@ -963,7 +969,7 @@ impl IdentityRepo {
         &self,
         expected_old_head: Option<&str>,
         new_commit: &str,
-        prior_index_entries: &HashMap<&str, Option<(String, String)>>,
+        prior_index_entries: &HashMap<&str, Vec<(String, String, String)>>,
         prior_worktree_bytes: &HashMap<&str, Option<Vec<u8>>>,
         updated_index_paths: &[&str],
         committed_worktree_paths: &[&str],
@@ -983,20 +989,18 @@ impl IdentityRepo {
             }
         }
         for rel_path in updated_index_paths {
-            match prior_index_entries.get(rel_path).and_then(|v| v.as_ref()) {
-                Some((mode, oid)) => {
-                    let cacheinfo = format!("{mode},{oid},{rel_path}");
-                    let _ = run_git(
-                        &self.layout.repo_dir,
-                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
-                    );
+            let entries = prior_index_entries.get(rel_path).map(Vec::as_slice).unwrap_or(&[]);
+            if entries.is_empty() {
+                let _ = run_git(
+                    &self.layout.repo_dir,
+                    &["update-index", "--force-remove", "--", rel_path],
+                );
+            } else {
+                let mut info = String::new();
+                for (mode, oid, stage) in entries {
+                    info.push_str(&format!("{mode} {oid} {stage}\t{rel_path}\n"));
                 }
-                None => {
-                    let _ = run_git(
-                        &self.layout.repo_dir,
-                        &["update-index", "--force-remove", "--", rel_path],
-                    );
-                }
+                let _ = self.apply_index_info_sync(&info);
             }
         }
         for rel_path in committed_worktree_paths {
@@ -1013,7 +1017,34 @@ impl IdentityRepo {
         }
     }
 
-    fn read_default_index_entry_sync(&self, rel_path: &str) -> Result<Option<(String, String)>> {
+    fn apply_index_info_sync(&self, index_info: &str) -> Result<()> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.layout.repo_dir)
+            .args(["update-index", "--index-info"])
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawning git update-index --index-info")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(index_info.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!(
+                "git update-index --index-info failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn read_default_index_entries_sync(&self, rel_path: &str) -> Result<Vec<(String, String, String)>> {
         let out = run_git(&self.layout.repo_dir, &["ls-files", "-s", "--", rel_path])?;
         if !out.status.success() {
             bail!(
@@ -1022,17 +1053,43 @@ impl IdentityRepo {
             );
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) else {
-            return Ok(None);
-        };
-        let meta = first_line.split('\t').next().unwrap_or("");
-        let mut parts = meta.split_whitespace();
-        let mode = parts.next().unwrap_or("").to_string();
-        let oid = parts.next().unwrap_or("").to_string();
-        if mode.is_empty() || oid.is_empty() {
-            return Ok(None);
+        let mut entries = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let meta = line.split('\t').next().unwrap_or("");
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next().unwrap_or("").to_string();
+            let oid = parts.next().unwrap_or("").to_string();
+            let stage = parts.next().unwrap_or("").to_string();
+            if !mode.is_empty() && !oid.is_empty() && !stage.is_empty() {
+                entries.push((mode, oid, stage));
+            }
         }
-        Ok(Some((mode, oid)))
+        Ok(entries)
+    }
+
+    fn head_sha_checked_sync(&self) -> Result<Option<String>> {
+        let out = run_git(&self.layout.repo_dir, &["rev-parse", "--verify", "HEAD"])?;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Ok(Some(s));
+            }
+        }
+        // Distinguish a valid unborn branch from a broken/unreadable Git repository.
+        let sym = run_git(&self.layout.repo_dir, &["symbolic-ref", "-q", "HEAD"])?;
+        if sym.status.success() {
+            let ref_name = String::from_utf8_lossy(&sym.stdout).trim().to_string();
+            if !ref_name.is_empty() {
+                let show = run_git(&self.layout.repo_dir, &["show-ref", "--verify", "--quiet", &ref_name])?;
+                if show.status.code() == Some(1) {
+                    return Ok(None);
+                }
+            }
+        }
+        bail!(
+            "unable to determine HEAD state: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
     }
 
     fn is_application_managed_commit_sync(&self, rev: &str) -> Result<bool> {

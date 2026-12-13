@@ -222,7 +222,7 @@ struct JobStoreInner {
     #[cfg(unix)]
     jsonl_dir_fd: OwnedFd,
     jsonl_name: String,
-    needs_tail_repair: bool,
+    dirty_truncate_len: Option<u64>,
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
@@ -356,7 +356,7 @@ impl JobStore {
             .filter(|id| jobs.get(*id).is_some_and(|j| !j.status.is_terminal()))
             .cloned()
             .collect();
-        let mut needs_tail_repair = false;
+        let mut dirty_truncate_len: Option<u64> = None;
         for id in ids_to_reconcile {
             if let Some(job) = jobs.get_mut(&id) {
                 job.status = JobStatus::Failed;
@@ -368,7 +368,7 @@ impl JobStore {
                     jsonl_dir_fd.as_raw_fd(),
                     &jsonl_dir,
                     &jsonl_name,
-                    &mut needs_tail_repair,
+                    &mut dirty_truncate_len,
                     &JobLogRecord {
                         ts_utc_ms: now,
                         event: "job.failed".to_string(),
@@ -387,7 +387,7 @@ impl JobStore {
                 #[cfg(unix)]
                 jsonl_dir_fd,
                 jsonl_name,
-                needs_tail_repair,
+                dirty_truncate_len,
                 jobs,
                 order,
                 cancel_hooks: HashMap::new(),
@@ -482,7 +482,7 @@ impl JobStore {
             inner.jsonl_dir_fd.as_raw_fd(),
             &inner.jsonl_dir,
             &inner.jsonl_name,
-            &mut inner.needs_tail_repair,
+            &mut inner.dirty_truncate_len,
             &JobLogRecord {
                 ts_utc_ms: now,
                 event: "job.created".to_string(),
@@ -604,7 +604,7 @@ impl JobStore {
             inner.jsonl_dir_fd.as_raw_fd(),
             &inner.jsonl_dir,
             &inner.jsonl_name,
-            &mut inner.needs_tail_repair,
+            &mut inner.dirty_truncate_len,
             &JobLogRecord {
                 ts_utc_ms: now,
                 event: ev_name.to_string(),
@@ -657,24 +657,11 @@ fn list_from_inner(g: &JobStoreInner, kind: Option<JobKind>, status: Option<JobS
         .collect()
 }
 
-fn repair_torn_tail_in_place(f: &mut std::fs::File) -> Result<()> {
-    f.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
-    let last_nl = bytes.iter().rposition(|&b| b == b'\n').map(|idx| idx + 1).unwrap_or(0);
-    if last_nl < bytes.len() {
-        f.set_len(last_nl as u64)?;
-        f.sync_data()?;
-    }
-    f.seek(SeekFrom::End(0))?;
-    Ok(())
-}
-
 fn append_jsonl_record(
     #[cfg(unix)] dir_fd: std::os::unix::io::RawFd,
     dir: &Path,
     name: &str,
-    needs_tail_repair: &mut bool,
+    dirty_truncate_len: &mut Option<u64>,
     rec: &JobLogRecord,
 ) -> Result<()> {
     let mut line = serde_json::to_string(rec)?;
@@ -686,19 +673,22 @@ fn append_jsonl_record(
     let mut f = open_regular_file_confined(dir, name, true, true, true, Some(0o600))
         .with_context(|| format!("opening jobs jsonl `{name}` in {}", dir.display()))?;
 
-    if *needs_tail_repair {
-        repair_torn_tail_in_place(&mut f)
-            .with_context(|| format!("repairing torn tail in jobs jsonl `{name}` before append"))?;
-        *needs_tail_repair = false;
+    // If a prior failed write/sync could not truncate back to its pre-append boundary,
+    // truncate to that exact retained byte offset and sync before appending any new record.
+    if let Some(target_len) = *dirty_truncate_len {
+        f.set_len(target_len)
+            .and_then(|()| f.sync_data())
+            .with_context(|| format!("truncating unacknowledged tail to {target_len} in `{name}`"))?;
+        *dirty_truncate_len = None;
     }
 
-    // Capture current file length so any short/interrupted write truncates cleanly back
-    // to a valid line boundary; if truncation/sync itself fails, flag needs_tail_repair
-    // so the next append repairs the boundary before writing any new record.
     let start_len = f.seek(SeekFrom::End(0))?;
     if let Err(write_err) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
         if let Err(repair_err) = f.set_len(start_len).and_then(|()| f.sync_data()) {
-            *needs_tail_repair = true;
+            *dirty_truncate_len = Some(match *dirty_truncate_len {
+                Some(prev) => prev.min(start_len),
+                None => start_len,
+            });
             return Err(write_err).context(format!(
                 "appending record to jobs jsonl `{name}` failed (tail rollback also failed: {repair_err})"
             ));
