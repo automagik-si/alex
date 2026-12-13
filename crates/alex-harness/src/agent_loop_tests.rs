@@ -163,6 +163,8 @@ async fn visual_qc_gate_blocks_premature_done_and_replays_full_think_and_inline_
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -273,6 +275,8 @@ async fn parallel_spawn_agent_fans_out_workers_and_writes_subagent_logs() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -400,6 +404,8 @@ async fn recovers_from_hard_http_400_context_overflow_via_compaction_and_dynamic
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -490,6 +496,8 @@ async fn mixed_turn_executes_tools_in_emitted_order() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -560,6 +568,8 @@ async fn exhausted_spiral_cap_exits_spiral_exhausted_never_empty_completed() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -657,6 +667,8 @@ async fn gate_rejects_substring_bypass_and_bash_sed_edits_without_real_pass() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -880,6 +892,8 @@ async fn media_bad_request_retries_once_with_stubbed_png_and_sets_media_degraded
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -974,6 +988,8 @@ async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_on
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1043,6 +1059,8 @@ async fn truncated_length_turn_refuses_mutating_write_with_error_tool_result() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1179,6 +1197,8 @@ async fn visual_verifier_rejects_defect_then_approves_fresh_png_with_thinking_lo
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1248,6 +1268,8 @@ async fn visual_verifier_skips_when_remaining_turns_below_headroom() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1342,6 +1364,8 @@ async fn images_remain_append_only_below_compaction_threshold_without_mid_run_fo
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1429,6 +1453,8 @@ async fn verify_after_edit_reminds_once_without_blocking_when_bash_skipped_after
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1500,6 +1526,8 @@ async fn repeated_identical_tool_failures_inject_non_blocking_stuck_hint_without
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1628,6 +1656,8 @@ async fn task_tool_discovers_plugin_enforces_read_only_falls_back_from_swarm_and
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1724,6 +1754,8 @@ async fn disposable_eco_worker_stays_on_eco_and_exits_without_compaction_on_over
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -1825,6 +1857,8 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2201,6 +2235,8 @@ async fn task_tool_accepts_single_object_shorthand_and_emits_structured_worker_h
             delivery_attempt: 1,
             view_mode: ViewMode::Quiet,
             role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
         }),
     )
     .await
@@ -2359,6 +2395,8 @@ async fn task_tool_rejects_ambiguous_workflow_and_shorthand_combinations() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2594,6 +2632,8 @@ async fn mom_routes_orchestrator_worker_and_verifier_to_separate_endpoints_with_
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2696,6 +2736,8 @@ async fn mom_identical_digest_replay_after_reject_halts_as_verifier_rejected() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: crate::roles::RolePolicy::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2827,6 +2869,8 @@ async fn mom_rejects_unapproved_worker_override_and_disables_silent_parent_fallb
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2915,6 +2959,8 @@ async fn mom_strict_verifier_gate_terminates_as_unverified_on_low_headroom() {
         delivery_attempt: 1,
         view_mode: ViewMode::Quiet,
         role_policy: policy,
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     })
     .await
     .unwrap();
@@ -2923,5 +2969,264 @@ async fn mom_strict_verifier_gate_terminates_as_unverified_on_low_headroom() {
     assert_eq!(report.status, "unverified");
     assert_eq!(report.verifier_status, "unverified");
     assert!(!report.visual_qc_passed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_task_files_field_accepts_stringified_json_array_and_rejects_malformed() {
+    // Standard JSON array of paths
+    let v_arr = json!(["src/water.js", " src/sky.js "]);
+    assert_eq!(
+        parse_task_files_field("w1", Some(&v_arr)).unwrap(),
+        vec!["src/water.js".to_string(), "src/sky.js".to_string()]
+    );
+
+    // Stringified JSON array (real Qwen4 single-object task failure mode from trace audit!)
+    let v_str = json!(r#"["src/tumbler.js", "src/ice.js"]"#);
+    assert_eq!(
+        parse_task_files_field("w1", Some(&v_str)).unwrap(),
+        vec!["src/tumbler.js".to_string(), "src/ice.js".to_string()]
+    );
+
+    // None / Null / empty string -> empty ownership cleanly
+    assert!(parse_task_files_field("w1", None).unwrap().is_empty());
+    assert!(parse_task_files_field("w1", Some(&Value::Null)).unwrap().is_empty());
+    assert!(parse_task_files_field("w1", Some(&json!("  "))).unwrap().is_empty());
+
+    // Malformed stringified array, plain non-array string, non-string element -> explicit Err (NEVER silent empty!)
+    assert!(parse_task_files_field("w1", Some(&json!(r#"["src/a.js"#))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!("src/a.js"))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!([123]))).is_err());
+    assert!(parse_task_files_field("w1", Some(&json!({"a": 1}))).is_err());
+}
+
+#[tokio::test]
+async fn media_400_recovery_preserves_newest_three_full_frame_pngs_instead_of_nuking_all() {
+    let dir = std::env::temp_dir().join(format!("alex-media-keep3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Create 5 distinct valid tiny PNG files on disk so each has a unique sha256.
+    for idx in 1..=5u8 {
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let px: Vec<u8> = (0u8..64).map(|i| i.wrapping_add(idx.wrapping_mul(37))).collect();
+            w.write_image_data(&px).unwrap();
+        }
+        std::fs::write(ws.join(format!("f{idx}.png")), buf).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Turn 1: view all 5 PNGs in one batch.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                "{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f1.png\\\"}\"}},",
+                "{\"index\":1,\"id\":\"v2\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f2.png\\\"}\"}},",
+                "{\"index\":2,\"id\":\"v3\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f3.png\\\"}\"}},",
+                "{\"index\":3,\"id\":\"v4\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f4.png\\\"}\"}},",
+                "{\"index\":4,\"id\":\"v5\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"f5.png\\\"}\"}}",
+                "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // Turn 2 attempt 1: receives 5 PNGs -> simulate vLLM Rust frontend HTTP 400 body-limit error!
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let b2 = read_body(&mut s2).await;
+        let b2_str = serde_json::to_string(&b2).unwrap();
+        assert_eq!(b2_str.matches("data:image/png;base64,").count(), 5);
+        let err_body = r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Bad Request","code":400}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+            err_body.len()
+        );
+        s2.write_all(resp.as_bytes()).await.unwrap();
+
+        // Turn 2 retry: MUST still contain the newest 3 full-frame PNGs (NOT 0!).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let b3 = read_body(&mut s3).await;
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert_eq!(
+            b3_str.matches("data:image/png;base64,").count(),
+            3,
+            "selective MediaBadRequest recovery must preserve 3 newest full-frame PNGs"
+        );
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Inspected newest 3 frames cleanly.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":180,\"completion_tokens\":12}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "media-keep3".into(),
+        prompt: "Inspect frames.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: false,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert!(report.media_degraded);
+    let jsonl = std::fs::read_to_string(&report.session_log).unwrap();
+    assert!(jsonl.contains("\"type\":\"media_degraded\""));
+    assert!(jsonl.contains("\"stubbed_images\":2"));
+    assert!(jsonl.contains("\"kept_images\":3"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-exhausted-handoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Parent delegates single task with stringified `files` array!
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Write helper\\\",\\\"files\\\":\\\"[\\\\\\\"helper.js\\\\\\\"]\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1: verifies owned file `helper.js` arrived in prompt (NOT empty!) and
+        //    writes `helper.js` while server reports prompt_tokens=64500 (past hard_cutoff 63488!).
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let b2 = read_body(&mut s2).await;
+        let b2_str = serde_json::to_string(&b2).unwrap();
+        assert!(
+            b2_str.contains("helper.js"),
+            "stringified `files` array must be parsed into worker ownership prompt: {b2_str}"
+        );
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"w_call\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"helper.js\\\",\\\"content\\\":\\\"export const ok = 1;\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64500,\"completion_tokens\":25}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker hits `worker_window_exhausted` on turn 2 pre-check -> MUST emit bounded
+        //    zero-tool `worker_handoff` request (with trimmed history fitting budget)!
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (hdr3, b3) = read_request_headers_and_body(&mut s3).await;
+        assert!(
+            hdr3.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff header, got: {hdr3}"
+        );
+        assert!(b3.get("tools").is_none(), "handoff must disable tools");
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote helper.js; remaining: wire import.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":14}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 4. Parent receives BOTH `<worker_handoff status=\"worker_window_exhausted\"` AND recovered summary!
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let b4 = read_body(&mut s4).await;
+        let tool_msg = b4["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let parsed_tool: Value = serde_json::from_str(tool_msg).unwrap();
+        let summary = parsed_tool["workers"][0]["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("<worker_handoff status=\"worker_window_exhausted\""),
+            "expected worker_handoff block in summary: {summary}"
+        );
+        assert!(
+            summary.contains("Wrote helper.js; remaining: wire import."),
+            "expected recovered handoff summary: {summary}"
+        );
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Finished parent with recovered handoff.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":10}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-exhausted-handoff".into(),
+        prompt: "Delegate helper.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench.len(), 1);
+    assert_eq!(report.task_bench[0].exit_reason, "worker_window_exhausted");
+    assert!(report.task_bench[0].mutated_workspace);
     let _ = std::fs::remove_dir_all(&dir);
 }

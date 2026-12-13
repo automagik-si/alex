@@ -9,9 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
-    AlexLlmClient, AlexLlmConfig, CONTEXT_SAFETY_MARGIN, ChatMessage, ContentPart, DEFAULT_OUTAGE_BUDGET_SECS,
-    GatewayHeaders, LlmError, RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall,
-    ToolDef, clamp_max_tokens, compute_tok_s, estimate_messages_tokens, stub_images_in_messages,
+    AlexLlmClient, AlexLlmConfig, CONTEXT_SAFETY_MARGIN, ChatMessage, ContentPart,
+    DEFAULT_MAX_MEDIA_REQUEST_BYTES, DEFAULT_OUTAGE_BUDGET_SECS, GatewayHeaders, LlmError,
+    RequestOverrides, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, ToolCall, ToolDef,
+    WORKER_HARD_CONTEXT_WINDOW, clamp_max_tokens, compute_tok_s, estimate_messages_tokens,
+    prune_oldest_media_for_budget, stub_images_in_messages, stub_oldest_images_keeping_newest,
     validate_fast_mode_for_model,
 };
 use alex_agentd::media::{Store as MediaStore, StoredPng};
@@ -27,7 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use crate::compaction::{
     PrewarmedCompaction, RadixCompactOpts, RadixCompactionInput, apply_prewarmed_compaction,
     build_prewarmed_compaction, compact_messages_radix_async, compact_messages_tiered_async,
-    decide_radix_compaction,
+    decide_radix_compaction_with_cap,
 };
 use crate::dataguard_bridge::DataGuardSession;
 use crate::gate::{GateConfig, GateState, GateVerdict, compute_workspace_digest};
@@ -64,8 +66,10 @@ pub const DEFAULT_MAX_TURNS: u64 = 300;
 /// Hard safety ceiling when `--max-turns 0` (flexible progress-bounded mode) is requested.
 pub const FLEXIBLE_MAX_TURNS_CEILING: u64 = 1_000;
 pub const DEFAULT_SUBAGENT_MAX_TURNS: u64 = 40;
-/// Silicon-derived optimal default concurrency `X` on standard `alex` / `alex-eco` pools.
-pub const DEFAULT_MAX_PARALLEL: usize = 4;
+/// Silicon-derived optimal default concurrency `X` on standard / local pools (restores v0.2.0 6-slot parallelism).
+pub const DEFAULT_MAX_PARALLEL: usize = 6;
+/// Number of newest full-frame PNGs protected when proactive media byte-budget pruning triggers.
+const MEDIA_BUDGET_KEEP_NEWEST_PNGS: usize = 4;
 const MAX_WORKER_SUMMARY_CHARS: usize = 8_000;
 const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 
@@ -97,6 +101,12 @@ pub struct RunConfig {
     /// Optional multi-role routing policy (`--roles-file` / `--worker-*` / `--verifier-*`).
     /// `RolePolicy::default()` preserves unchanged single-endpoint legacy behavior.
     pub role_policy: RolePolicy,
+    /// Optional explicit proactive compaction token ceiling (`--compact-at-tokens`), e.g.
+    /// `110_000` on 262K windows so average per-turn prompt size stays bounded.
+    pub compact_at_tokens: Option<u64>,
+    /// Optional proactive inline media request-body byte budget (`--max-media-bytes`).
+    /// `None` uses [`DEFAULT_MAX_MEDIA_REQUEST_BYTES`] (10 MiB).
+    pub max_media_request_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +354,8 @@ pub async fn run_agent(cfg: RunConfig) -> Result<RunReport> {
             workspace: cfg.workspace.clone(),
             turn_progress: None,
             role_policy: Arc::new(cfg.role_policy.clone()),
+            compact_at_tokens: cfg.compact_at_tokens,
+            max_media_request_bytes: cfg.max_media_request_bytes,
         },
     )
     .await?;
@@ -873,6 +885,10 @@ pub(crate) struct LoopOpts {
     pub turn_progress: Option<Arc<std::sync::Mutex<TurnProgress>>>,
     /// Resolved multi-role routing policy shared by parent, workers, and verifier.
     pub role_policy: Arc<RolePolicy>,
+    /// Optional explicit proactive compaction ceiling (`--compact-at-tokens`).
+    pub compact_at_tokens: Option<u64>,
+    /// Optional proactive inline media request-body byte budget (`None` -> 10 MiB default).
+    pub max_media_request_bytes: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -1122,6 +1138,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut final_reasoning: Option<String> = None;
     let mut status = "completed".to_string();
     let mut turns = 0u64;
+    let mut completed_llm_turns = 0u64;
     let mut turn_latencies: Vec<TurnLatency> = Vec::new();
     let mut effective_ctx_window = opts
         .single_window_budget
@@ -1194,13 +1211,16 @@ pub(crate) fn run_loop_on_messages<'a>(
             // - Cold/evicted (<30% hit) or high KV pressure (>=0.70): compact early at 60%.
             // - Standard baseline: 78%.
             // - When a background pre-warm finished, splice in `0 ms` wall time!
-            let decision = decide_radix_compaction(&RadixCompactionInput {
-                est_tokens: est_before,
-                context_window: effective_ctx_window,
-                message_count: messages.len(),
-                last_kv_hit_pct,
-                last_kv_pressure,
-            });
+            let decision = decide_radix_compaction_with_cap(
+                &RadixCompactionInput {
+                    est_tokens: est_before,
+                    context_window: effective_ctx_window,
+                    message_count: messages.len(),
+                    last_kv_hit_pct,
+                    last_kv_pressure,
+                },
+                opts.compact_at_tokens,
+            );
             should_prewarm_this_turn = decision.should_prewarm;
             prewarm_prefer_warm_fork = decision.prefer_warm_fork;
 
@@ -1277,6 +1297,39 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
         }
 
+        // Proactive inline media request-body byte budget: prune ONLY oldest media/zoom crops while
+        // preserving the newest full-frame PNGs BEFORE dispatch so accumulated lossless screenshots
+        // never blow HTTP reverse-proxy / vLLM Rust frontend body limits. Zero mutation below cap.
+        let media_budget_bytes = opts
+            .max_media_request_bytes
+            .unwrap_or(DEFAULT_MAX_MEDIA_REQUEST_BYTES);
+        let media_budget_report = prune_oldest_media_for_budget(
+            messages,
+            media_budget_bytes,
+            MEDIA_BUDGET_KEEP_NEWEST_PNGS,
+            "request media byte budget",
+        );
+        if media_budget_report.stubbed_count > 0 {
+            for sha in &media_budget_report.dropped_sha256s {
+                live_png_turns.remove(sha);
+            }
+            *known_input_tokens = estimate_messages_tokens(messages, &tools);
+            compacted_before_turn = true;
+            prev_prefix_tokens = None;
+            log.write_record(&json!({
+                "type": "media_budget_pruned",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "stubbed_images": media_budget_report.stubbed_count,
+                "kept_images": media_budget_report.kept_images,
+                "dropped_sha256s": media_budget_report.dropped_sha256s,
+                "bytes_before": media_budget_report.bytes_before,
+                "bytes_after": media_budget_report.bytes_after,
+                "budget_bytes": media_budget_bytes,
+            }));
+            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
+        }
+
         let turn_started = Instant::now();
         opts.view.on_turn_start(&opts.agent_label, turn);
         let thinking_override = turn_guard.take_next_thinking_override();
@@ -1284,7 +1337,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             .take_next_max_tokens_override()
             .map(|cap| cap.min(client.config.max_tokens));
         let mut emergency_attempts = 0usize;
-        let mut tried_media_degrade = false;
+        let mut media_degrade_step: usize = 0;
         let mut cur_prefix_fp: Option<PrefixFingerprint>;
         let turn_result = loop {
             TurnProgress::clear_partial_content(&opts.turn_progress);
@@ -1406,21 +1459,43 @@ pub(crate) fn run_loop_on_messages<'a>(
                         TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                         continue;
                     }
-                    if let Some(LlmError::MediaBadRequest { .. }) = err.downcast_ref::<LlmError>()
-                        && !tried_media_degrade
-                    {
-                        let stubbed = stub_images_in_messages(messages);
-                        if stubbed > 0 {
-                            tried_media_degrade = true;
+                    if let Some(LlmError::MediaBadRequest { .. }) = err.downcast_ref::<LlmError>() {
+                        // Progressive selective degradation: preserve the newest 3 full-frame PNGs
+                        // first, then 1, and only stub all images as a final fallback (never wiping
+                        // all visual evidence on the first HTTP 400 body-limit error!).
+                        const KEEP_LADDER: [usize; 3] = [3, 1, 0];
+                        let mut applied_report = None;
+                        while media_degrade_step < KEEP_LADDER.len() {
+                            let keep = KEEP_LADDER[media_degrade_step];
+                            media_degrade_step += 1;
+                            let rep = stub_oldest_images_keeping_newest(messages, keep);
+                            if rep.stubbed_count > 0 {
+                                applied_report = Some(rep);
+                                break;
+                            }
+                        }
+                        if let Some(rep) = applied_report {
                             media_degraded = true;
                             compacted_before_turn = true;
                             prev_prefix_tokens = None;
-                            live_png_turns.clear();
+                            if rep.kept_images == 0 {
+                                live_png_turns.clear();
+                            } else {
+                                for sha in &rep.dropped_sha256s {
+                                    live_png_turns.remove(sha);
+                                }
+                            }
+                            *known_input_tokens = estimate_messages_tokens(messages, &tools);
                             log.write_record(&json!({
                                 "type": "media_degraded",
                                 "ts_utc_ms": utc_ms(),
                                 "turn": turn,
-                                "stubbed_images": stubbed,
+                                "attempt": media_degrade_step,
+                                "stubbed_images": rep.stubbed_count,
+                                "kept_images": rep.kept_images,
+                                "dropped_sha256s": rep.dropped_sha256s,
+                                "bytes_before": rep.bytes_before,
+                                "bytes_after": rep.bytes_after,
                                 "detail": err.to_string(),
                             }));
                             TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
@@ -1433,7 +1508,10 @@ pub(crate) fn run_loop_on_messages<'a>(
         };
 
         let result = match turn_result {
-            Ok(r) => r,
+            Ok(r) => {
+                completed_llm_turns += 1;
+                r
+            }
             Err(err) => {
                 if opts.single_window_budget.is_some()
                     && matches!(err.downcast_ref::<LlmError>(), Some(LlmError::ContextOverflow(_)))
@@ -2691,11 +2769,12 @@ pub(crate) fn run_loop_on_messages<'a>(
 
     // Structured zero-tool worker auto-handoff BEFORE DataGuard outbound verification so any
     // generated handoff text passes through DataGuard policy & unscrubbing. Triggered when a
-    // disposable subagent hits `max_turns_reached` or finishes with a truncated JSON fragment
-    // (NOT on `llm_error` or `worker_window_exhausted`). Always bounded by a wall-clock deadline
-    // and paired with the deterministic `<worker_handoff>` block in `run_single_subagent_worker`.
+    // disposable subagent hits `max_turns_reached`, `worker_window_exhausted`, or finishes with a
+    // truncated JSON fragment (NOT on `llm_error`). Always bounded by a wall-clock deadline and
+    // paired with the deterministic `<worker_handoff>` block in `run_single_subagent_worker`.
     let mut final_is_truncated = looks_like_truncated_json(&final_answer);
-    let needs_llm_handoff = (status == "max_turns_reached" && turns > 0)
+    let needs_llm_handoff = (status == "max_turns_reached" && completed_llm_turns > 0)
+        || (status == "worker_window_exhausted" && completed_llm_turns > 0)
         || (status == "completed" && final_is_truncated);
     if let Some((_, hard_window)) = opts.single_window_budget
         && needs_llm_handoff
@@ -2716,14 +2795,20 @@ pub(crate) fn run_loop_on_messages<'a>(
         let handoff_msg_delta = estimate_messages_tokens(std::slice::from_ref(&handoff_user_msg), &[]);
         let mut handoff_msgs = messages.clone();
         handoff_msgs.push(handoff_user_msg);
-        let est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
-            .max(est_before_handoff.saturating_add(handoff_msg_delta));
         let handoff_max_tokens = HANDOFF_MAX_TOKENS.min(client.config.max_tokens);
-        if est_handoff_input
-            .saturating_add(handoff_max_tokens as u64)
-            .saturating_add(CONTEXT_SAFETY_MARGIN)
-            <= (handoff_window as u64)
-        {
+        let max_handoff_input = (handoff_window as u64)
+            .saturating_sub(handoff_max_tokens as u64)
+            .saturating_sub(CONTEXT_SAFETY_MARGIN);
+        let mut est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
+            .max(est_before_handoff.saturating_add(handoff_msg_delta));
+        if est_handoff_input > max_handoff_input && status == "worker_window_exhausted" {
+            // Trim ONLY the throwaway `handoff_msgs` clone (never mutating worker history) so an
+            // exhausted worker still produces a concise bounded plain-text handoff instead of
+            // dropping its in-memory context completely.
+            trim_handoff_messages_to_fit(&mut handoff_msgs, max_handoff_input);
+            est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[]);
+        }
+        if est_handoff_input <= max_handoff_input && max_handoff_input > 0 {
             let handoff_opts = StreamTurnOpts {
                 known_input_tokens: Some(est_handoff_input),
                 context_window_override: Some(handoff_window),
@@ -3047,6 +3132,109 @@ fn strip_harness_context_prefixes(scrubbed: &str) -> String {
     rest.to_string()
 }
 
+fn trim_handoff_messages_to_fit(handoff_msgs: &mut Vec<ChatMessage>, max_input_tokens: u64) {
+    if estimate_messages_tokens(handoff_msgs, &[]) <= max_input_tokens {
+        return;
+    }
+    // 1. Strip inline media attachments and compact oversized tool outputs in the throwaway clone.
+    let _ = stub_images_in_messages(handoff_msgs);
+    for msg in handoff_msgs.iter_mut() {
+        if let ChatMessage::Tool { content, .. } = msg
+            && content.len() > 600
+        {
+            let cut = content.floor_char_boundary(480);
+            *content = format!(
+                "{}… [trimmed {} bytes for bounded worker handoff]",
+                &content[..cut],
+                content.len() - cut
+            );
+        }
+    }
+    if estimate_messages_tokens(handoff_msgs, &[]) <= max_input_tokens {
+        return;
+    }
+    // 2. Drop oldest middle turns after initial (system, user) prefix on safe turn boundaries while
+    // preserving the final `<auto_handoff>` prompt and as much recent context as fits.
+    let prefix_len = handoff_msgs.len().min(2);
+    if handoff_msgs.len() <= prefix_len + 1 {
+        return;
+    }
+    let last_idx = handoff_msgs.len() - 1;
+    let mut keep_start = prefix_len + 1;
+    while keep_start < last_idx {
+        // Never start tail on an orphaned `ChatMessage::Tool` result.
+        while keep_start < last_idx && matches!(handoff_msgs[keep_start], ChatMessage::Tool { .. }) {
+            keep_start += 1;
+        }
+        let mut candidate = Vec::with_capacity(prefix_len + 1 + (handoff_msgs.len() - keep_start));
+        candidate.extend_from_slice(&handoff_msgs[..prefix_len]);
+        candidate.push(ChatMessage::user_text(format!(
+            "[{} earlier worker messages trimmed to fit bounded handoff budget]",
+            keep_start.saturating_sub(prefix_len)
+        )));
+        candidate.extend_from_slice(&handoff_msgs[keep_start..]);
+        if estimate_messages_tokens(&candidate, &[]) <= max_input_tokens {
+            *handoff_msgs = candidate;
+            return;
+        }
+        keep_start += 1;
+    }
+    // Final minimal fallback: prefix + trimming notice + `<auto_handoff>` prompt.
+    let tail_prompt = handoff_msgs[last_idx].clone();
+    let dropped = last_idx.saturating_sub(prefix_len);
+    handoff_msgs.truncate(prefix_len);
+    handoff_msgs.push(ChatMessage::user_text(format!(
+        "[{dropped} earlier worker messages trimmed to fit bounded handoff budget]"
+    )));
+    handoff_msgs.push(tail_prompt);
+}
+
+fn parse_task_files_field(id: &str, raw: Option<&Value>) -> std::result::Result<Vec<String>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!(
+                        "task {id:?} `files[{i}]` must be a string path, got {item}"
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::String(raw_str)) => {
+            let trimmed = raw_str.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            if trimmed.starts_with('[') {
+                match serde_json::from_str::<Vec<String>>(trimmed) {
+                    Ok(parsed) => Ok(parsed
+                        .into_iter()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()),
+                    Err(e) => Err(format!(
+                        "task {id:?} `files` contains malformed JSON array string ({e}); pass a JSON array of file path strings"
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "task {id:?} `files` must be a JSON array of file path strings (or valid JSON array string), got {raw_str:?}"
+                ))
+            }
+        }
+        Some(other) => Err(format!(
+            "task {id:?} `files` must be a JSON array of file path strings, got {other}"
+        )),
+    }
+}
+
 fn looks_like_truncated_json(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() || !(t.starts_with('{') || t.starts_with('[')) {
@@ -3365,7 +3553,12 @@ async fn run_single_subagent_worker(
         alex_role: "subagent",
         parent_session_id: Some(parent_session_id.clone()),
         single_window_budget: Some((
-            soft_context_tokens.min(worker_client.config.context_window as u64),
+            if worker_client.config.context_window > WORKER_HARD_CONTEXT_WINDOW {
+                soft_context_tokens.max((worker_client.config.context_window as u64 * 75) / 100)
+            } else {
+                soft_context_tokens
+            }
+            .min(worker_client.config.context_window as u64),
             worker_client.config.context_window,
         )),
         task_types: task_types_c.clone(),
@@ -3378,6 +3571,8 @@ async fn run_single_subagent_worker(
         workspace: ws.clone(),
         turn_progress: None,
         role_policy: Arc::clone(&role_policy),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
@@ -4113,6 +4308,7 @@ async fn execute_task_tool_with_caps(
         .or_else(|| args.get("prompt"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
+    let parsed_tasks_storage: Vec<Value>;
     let single_task_storage: [Value; 1];
     let tasks: &[Value] = if has_tasks_field {
         if has_shorthand_field {
@@ -4123,16 +4319,60 @@ async fn execute_task_tool_with_caps(
                 Vec::new(),
             );
         }
-        let Some(arr) = args.get("tasks").and_then(Value::as_array) else {
-            return (
-                ToolOutcome::err("task `tasks` field must be a non-empty array of task objects"),
-                Vec::new(),
-            );
-        };
-        if arr.is_empty() {
-            return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
+        match args.get("tasks") {
+            Some(Value::Array(arr)) => {
+                if arr.is_empty() {
+                    return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
+                }
+                if !arr.iter().all(Value::is_object) {
+                    return (
+                        ToolOutcome::err("task `tasks` array elements must all be JSON objects"),
+                        Vec::new(),
+                    );
+                }
+                arr.as_slice()
+            }
+            Some(Value::String(raw_tasks)) => {
+                let trimmed = raw_tasks.trim();
+                if !trimmed.starts_with('[') {
+                    return (
+                        ToolOutcome::err(
+                            "task `tasks` field must be a non-empty JSON array of task objects (got non-array string)",
+                        ),
+                        Vec::new(),
+                    );
+                }
+                match serde_json::from_str::<Vec<Value>>(trimmed) {
+                    Ok(arr) if !arr.is_empty() && arr.iter().all(Value::is_object) => {
+                        parsed_tasks_storage = arr;
+                        parsed_tasks_storage.as_slice()
+                    }
+                    Ok(arr) if arr.is_empty() => {
+                        return (ToolOutcome::err("task `tasks` array must not be empty"), Vec::new());
+                    }
+                    Ok(_) => {
+                        return (
+                            ToolOutcome::err("task `tasks` array elements must all be JSON objects"),
+                            Vec::new(),
+                        );
+                    }
+                    Err(e) => {
+                        return (
+                            ToolOutcome::err(format!(
+                                "task `tasks` contains malformed JSON array string ({e}); pass a valid JSON array of task objects"
+                            )),
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+            _ => {
+                return (
+                    ToolOutcome::err("task `tasks` field must be a non-empty array of task objects"),
+                    Vec::new(),
+                );
+            }
         }
-        arr.as_slice()
     } else if has_top_objective {
         single_task_storage = [args.clone()];
         &single_task_storage
@@ -4253,18 +4493,10 @@ async fn execute_task_tool_with_caps(
                 );
             }
         };
-        let owned_files: Vec<String> = item
-            .get("files")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let owned_files = match parse_task_files_field(&id, item.get("files")) {
+            Ok(files) => files,
+            Err(err) => return (ToolOutcome::err(err), Vec::new()),
+        };
         let read_only = item
             .get("read_only")
             .and_then(|v| {

@@ -391,6 +391,8 @@ pub async fn run_tui_backend(
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
                     role_policy: Arc::new(opts.role_policy.clone()),
+                    compact_at_tokens: None,
+                    max_media_request_bytes: None,
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);
                 let log_c = session_log.clone();

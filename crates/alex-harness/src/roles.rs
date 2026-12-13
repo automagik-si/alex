@@ -59,6 +59,10 @@ pub struct RoleAssignment {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 /// Approved worker tuple rule in `--roles-file` (`allowed_worker_tuples`).
@@ -104,6 +108,8 @@ pub struct RoleCliOverrides {
     pub worker_model: Option<String>,
     pub worker_effort: Option<ThinkingLevel>,
     pub worker_base_url: Option<String>,
+    pub worker_max_tokens: Option<u32>,
+    pub worker_context_window: Option<u32>,
     pub verifier_model: Option<String>,
     pub verifier_effort: Option<ThinkingLevel>,
     pub verifier_base_url: Option<String>,
@@ -123,6 +129,8 @@ impl Default for RoleCliOverrides {
             worker_model: None,
             worker_effort: None,
             worker_base_url: None,
+            worker_max_tokens: None,
+            worker_context_window: None,
             verifier_model: None,
             verifier_effort: None,
             verifier_base_url: None,
@@ -407,6 +415,18 @@ fn resolve_route_fields(
         if let Some(ev) = a.api_key_env.as_deref() {
             api_key_env = Some(validate_env_var_name(ev)?);
         }
+        if let Some(mt) = a.max_tokens {
+            if !(1_024..=131_072).contains(&mt) {
+                bail!("role `{role_name}` max_tokens must be in 1024..=131072 (got {mt})");
+            }
+            max_tokens = Some(mt);
+        }
+        if let Some(cw) = a.context_window {
+            if !(8_192..=262_144).contains(&cw) {
+                bail!("role `{role_name}` context_window must be in 8192..=262144 (got {cw})");
+            }
+            context_window = Some(cw);
+        }
     }
     Ok((
         route_name,
@@ -493,8 +513,14 @@ impl RolePolicy {
         let has_worker_target = rf.worker.is_some()
             || cli.worker_model.is_some()
             || cli.worker_effort.is_some()
-            || cli.worker_base_url.is_some();
-        let worker_explicit = has_worker_target || !rf.allowed_worker_tuples.is_empty();
+            || cli.worker_base_url.is_some()
+            || cli.worker_max_tokens.is_some()
+            || cli.worker_context_window.is_some();
+        let worker_explicit = rf.worker.is_some()
+            || cli.worker_model.is_some()
+            || cli.worker_effort.is_some()
+            || cli.worker_base_url.is_some()
+            || !rf.allowed_worker_tuples.is_empty();
         let worker = if has_worker_target {
             let (mut w_route, mut w_base, mut w_key_env, mut w_mt, mut w_cw, mut w_vis) = resolve_route_fields(
                 "worker",
@@ -513,6 +539,18 @@ impl RolePolicy {
                 w_cw = None;
                 w_vis = None;
                 w_base = new_url;
+            }
+            if let Some(mt) = cli.worker_max_tokens {
+                if !(1_024..=131_072).contains(&mt) {
+                    bail!("--worker-max-tokens must be in 1024..=131072 (got {mt})");
+                }
+                w_mt = Some(mt);
+            }
+            if let Some(cw) = cli.worker_context_window {
+                if !(8_192..=262_144).contains(&cw) {
+                    bail!("--worker-context-window must be in 8192..=262144 (got {cw})");
+                }
+                w_cw = Some(cw);
             }
             let w_model = if let Some(m) = cli
                 .worker_model
@@ -872,10 +910,31 @@ impl RolePolicy {
         } else if origin_changed {
             wcfg.api_key = None;
         }
-        let target_cw = target.context_window.unwrap_or(WORKER_HARD_CONTEXT_WINDOW);
-        wcfg.context_window = target_cw.min(WORKER_HARD_CONTEXT_WINDOW);
-        let target_mt = target.max_tokens.unwrap_or(parent_cfg.max_tokens);
-        wcfg.max_tokens = target_mt.min(WORKER_DEFAULT_MAX_TOKENS);
+        if let Some(explicit_mt) = target.max_tokens {
+            let bounded_mt = explicit_mt.clamp(1_024, 131_072);
+            wcfg.max_tokens = bounded_mt;
+            let default_cw = if bounded_mt > WORKER_DEFAULT_MAX_TOKENS {
+                // Ensure expanded worker output budgets (e.g. 32K/49K) retain ample prompt headroom
+                // up to the parent context window instead of choking inside the legacy 65K cap.
+                WORKER_HARD_CONTEXT_WINDOW
+                    .saturating_add(bounded_mt)
+                    .min(parent_cfg.context_window.max(WORKER_HARD_CONTEXT_WINDOW))
+            } else {
+                WORKER_HARD_CONTEXT_WINDOW
+            };
+            wcfg.context_window = target
+                .context_window
+                .unwrap_or(default_cw)
+                .clamp(bounded_mt.saturating_add(4_096).min(262_144), 262_144);
+        } else {
+            let target_cw = target.context_window.unwrap_or(WORKER_HARD_CONTEXT_WINDOW);
+            wcfg.context_window = if target.context_window.is_some() {
+                target_cw.clamp(8_192, 262_144)
+            } else {
+                target_cw.min(WORKER_HARD_CONTEXT_WINDOW)
+            };
+            wcfg.max_tokens = parent_cfg.max_tokens.min(WORKER_DEFAULT_MAX_TOKENS);
+        }
         AlexLlmClient::new(wcfg)
     }
 
@@ -1178,5 +1237,57 @@ mod tests {
         let err = RolesFile::load_from_path(&oversized).unwrap_err().to_string();
         let _ = std::fs::remove_file(&oversized);
         assert!(err.contains("exceeds maximum allowed size"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn worker_max_tokens_override_expands_output_and_headroom_without_breaking_legacy_default() {
+        let mut parent_cfg =
+            AlexLlmConfig::new("http://127.0.0.1:8400/v1", "Qwen/Qwen4-35B-A3B-FP8", ThinkingLevel::XHigh);
+        parent_cfg.context_window = 262_144;
+        parent_cfg.max_tokens = 49_152;
+
+        // 1. Default policy (no worker_max_tokens): keeps legacy 16,384 output / 65,536 window.
+        let pol_default = RolePolicy::default();
+        let wt_default = pol_default.resolve_worker_for_task(&parent_cfg, None, None).unwrap();
+        let wc_default = pol_default.build_worker_client(&parent_cfg, &wt_default).unwrap();
+        assert_eq!(wc_default.config.max_tokens, WORKER_DEFAULT_MAX_TOKENS);
+        assert_eq!(wc_default.config.context_window, WORKER_HARD_CONTEXT_WINDOW);
+
+        // 2. Explicit --worker-max-tokens 32768 honors 32K and auto-expands worker window to 98,304
+        //    on a 262K parent, without marking worker_explicit (model/endpoint not pinned).
+        let pol_32k = RolePolicy::resolve(
+            None,
+            &RoleCliOverrides {
+                orchestrator_model: "Qwen/Qwen4-35B-A3B-FP8".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                orchestrator_effort: ThinkingLevel::XHigh,
+                worker_max_tokens: Some(32_768),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!pol_32k.worker_explicit, "worker_max_tokens alone must not force worker_explicit");
+        let wt_32k = pol_32k.resolve_worker_for_task(&parent_cfg, None, None).unwrap();
+        let wc_32k = pol_32k.build_worker_client(&parent_cfg, &wt_32k).unwrap();
+        assert_eq!(wc_32k.config.max_tokens, 32_768);
+        assert_eq!(wc_32k.config.context_window, WORKER_HARD_CONTEXT_WINDOW + 32_768);
+
+        // 3. Explicit --worker-max-tokens 49152 + --worker-context-window 131072 honors both.
+        let pol_49k = RolePolicy::resolve(
+            None,
+            &RoleCliOverrides {
+                orchestrator_model: "Qwen/Qwen4-35B-A3B-FP8".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                orchestrator_effort: ThinkingLevel::XHigh,
+                worker_max_tokens: Some(49_152),
+                worker_context_window: Some(131_072),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        let wt_49k = pol_49k.resolve_worker_for_task(&parent_cfg, None, None).unwrap();
+        let wc_49k = pol_49k.build_worker_client(&parent_cfg, &wt_49k).unwrap();
+        assert_eq!(wc_49k.config.max_tokens, 49_152);
+        assert_eq!(wc_49k.config.context_window, 131_072);
     }
 }

@@ -158,6 +158,8 @@ fn render_help(topics: &[&str]) -> String {
               --worker-model <ID>         explicit disposable `task` worker model\n  \
               --worker-effort <L>         worker reasoning effort (off|low|medium|high|xhigh)\n  \
               --worker-base-url <URL>     dedicated worker OpenAI-compatible base URL\n  \
+              --worker-max-tokens <N>     worker max completion tokens per turn (1024..=131072; default 16384)\n  \
+              --worker-context-window <N> worker context window override (8192..=262144)\n  \
               --verifier-model <ID>       independent Visual Verifier model\n  \
               --verifier-effort <L>       independent Visual Verifier effort level\n  \
               --verifier-base-url <URL>   dedicated verifier OpenAI-compatible base URL\n\n\
@@ -170,8 +172,10 @@ fn render_help(topics: &[&str]) -> String {
              OPTIONS:\n  \
                --max-tokens <N>            max completion tokens per turn (default: {DEFAULT_MAX_TOKENS})\n  \
                --context-window <N>        context window for dynamic clamping & compaction (default: 131072)\n  \
+               --compact-at-tokens <N>     optional proactive compaction ceiling (e.g. 110000 on 262K windows)\n  \
+               --max-media-bytes <N>       proactive inline media request-body byte cap (default: 10485760 = 10 MiB)\n  \
                --max-turns <N>             max agent turns (default: {DEFAULT_MAX_TURNS}; 0 = flexible up to 1000)\n  \
-               --max-parallel <N>          max concurrent disposable `task` workers (4 on alex / 6 on --fast / 2 on alex-free)\n  \
+               --max-parallel <N>          max concurrent disposable `task` workers (6 on alex/local / 4 on alex-eco / 2 on alex-free)\n  \
                --attempt <N>               delivery attempt counter for telemetry (default: 1)"
         ),
         ["run", "output"] | ["output"] => "\
@@ -187,7 +191,7 @@ fn render_help(topics: &[&str]) -> String {
             alex run visual — Visual QC & completion verification gates\n\n\
             OPTIONS:\n  \
               --visual-qc                 enforce fresh lossless PNG inspection + completion check + Visual Verifier\n  \
-              --no-visual-verifier        disable the fresh-context Visual Verifier side query\n  \
+              --no-visual-verifier, --no-verifier  disable the fresh-context Visual Verifier side query\n  \
               --no-verify-reminder        skip post-edit verification reminder\n  \
               --check-cmd <CMD>           explicit completion check command run before finishing\n  \
               --yolo, --headless          autonomous headless parity aliases (accepted silently)"
@@ -327,6 +331,8 @@ struct HeadlessArgs {
     max_tokens_explicit: bool,
     context_window: Option<u32>,
     context_window_explicit: bool,
+    compact_at_tokens: Option<u64>,
+    max_media_request_bytes: Option<usize>,
     max_turns: u64,
     max_parallel: usize,
     fast: bool,
@@ -370,6 +376,20 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     let env_context_window = std::env::var("ALEX_CONTEXT_WINDOW")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
+    let env_compact_at_tokens = std::env::var("ALEX_COMPACT_AT_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
+    let env_max_media_bytes = std::env::var("ALEX_MAX_MEDIA_BYTES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let env_worker_max_tokens = std::env::var("ALEX_WORKER_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let env_worker_context_window = std::env::var("ALEX_WORKER_CONTEXT_WINDOW")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
 
     let env_show_thinking = std::env::var("ALEX_SHOW_THINKING")
         .ok()
@@ -385,6 +405,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
     let mut worker_model: Option<String> = None;
     let mut worker_effort: Option<ThinkingLevel> = None;
     let mut worker_base_url: Option<String> = None;
+    let mut worker_max_tokens: Option<u32> = env_worker_max_tokens;
+    let mut worker_context_window: Option<u32> = env_worker_context_window;
     let mut verifier_model: Option<String> = None;
     let mut verifier_effort: Option<ThinkingLevel> = None;
     let mut verifier_base_url: Option<String> = None;
@@ -399,6 +421,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         max_tokens_explicit: false,
         context_window: env_context_window,
         context_window_explicit: false,
+        compact_at_tokens: env_compact_at_tokens,
+        max_media_request_bytes: env_max_media_bytes,
         max_turns: DEFAULT_MAX_TURNS,
         max_parallel: DEFAULT_MAX_PARALLEL,
         fast: env_fast,
@@ -457,6 +481,12 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--worker-model" => worker_model = Some(next(&mut i, arg)?),
             "--worker-effort" => worker_effort = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
             "--worker-base-url" => worker_base_url = Some(next(&mut i, arg)?),
+            "--worker-max-tokens" => {
+                worker_max_tokens = Some(next(&mut i, arg)?.parse().context("--worker-max-tokens must be u32")?);
+            }
+            "--worker-context-window" => {
+                worker_context_window = Some(next(&mut i, arg)?.parse().context("--worker-context-window must be u32")?);
+            }
             "--verifier-model" => verifier_model = Some(next(&mut i, arg)?),
             "--verifier-effort" => verifier_effort = Some(ThinkingLevel::parse(&next(&mut i, arg)?)?),
             "--verifier-base-url" => verifier_base_url = Some(next(&mut i, arg)?),
@@ -467,6 +497,18 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--context-window" => {
                 out.context_window = Some(next(&mut i, arg)?.parse().context("--context-window must be u32")?);
                 out.context_window_explicit = true;
+            }
+            "--compact-at-tokens" => {
+                let n: u64 = next(&mut i, arg)?.parse().context("--compact-at-tokens must be u64")?;
+                if n == 0 {
+                    out.compact_at_tokens = None;
+                } else {
+                    out.compact_at_tokens = Some(n);
+                }
+            }
+            "--max-media-bytes" => {
+                let n: usize = next(&mut i, arg)?.parse().context("--max-media-bytes must be usize")?;
+                out.max_media_request_bytes = Some(n);
             }
             "--max-turns" => out.max_turns = next(&mut i, arg)?.parse().context("--max-turns must be u64")?,
             "--max-parallel" => {
@@ -483,7 +525,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
             "--sessions-dir" => out.sessions_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--output-json" => out.output_json = Some(PathBuf::from(next(&mut i, arg)?)),
             "--visual-qc" => out.visual_qc = true,
-            "--no-visual-verifier" => out.no_visual_verifier = true,
+            "--no-visual-verifier" | "--no-verifier" => out.no_visual_verifier = true,
             "--no-verify-reminder" => out.no_verify_reminder = true,
             "--check-cmd" => out.check_cmd = Some(next(&mut i, arg)?),
             "--no-tools" => {
@@ -504,6 +546,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         || worker_model.is_some()
         || worker_effort.is_some()
         || worker_base_url.is_some()
+        || worker_max_tokens.is_some()
+        || worker_context_window.is_some()
         || verifier_model.is_some()
         || verifier_effort.is_some()
         || verifier_base_url.is_some();
@@ -526,6 +570,8 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
                 worker_model,
                 worker_effort,
                 worker_base_url,
+                worker_max_tokens,
+                worker_context_window,
                 verifier_model,
                 verifier_effort,
                 verifier_base_url,
@@ -1047,6 +1093,8 @@ async fn run_headless(raw: &[String]) -> Result<()> {
         delivery_attempt: parsed.delivery_attempt,
         view_mode,
         role_policy: parsed.role_policy,
+        compact_at_tokens: parsed.compact_at_tokens,
+        max_media_request_bytes: parsed.max_media_request_bytes,
     })
     .await?;
 
@@ -1174,8 +1222,11 @@ mod cli_tests {
         assert_eq!(def.model, "alex");
         assert!(!def.fast);
         assert_eq!(def.max_turns, DEFAULT_MAX_TURNS);
-        assert_eq!(def.max_parallel, 4);
+        assert_eq!(def.max_parallel, 6);
         assert_eq!(def.delivery_attempt, 1);
+
+        let eco_args: Vec<String> = ["--model", "alex-eco"].into_iter().map(String::from).collect();
+        assert_eq!(parse_headless_args(&eco_args).unwrap().max_parallel, 4);
 
         let fast_args: Vec<String> = ["--model", "alex", "--fast", "--max-turns", "0", "--attempt", "2"]
             .into_iter()
@@ -1297,7 +1348,35 @@ mod cli_tests {
         let help = render_help(&["run", "roles"]);
         assert!(help.contains("--roles-file"));
         assert!(help.contains("--worker-model"));
+        assert!(help.contains("--worker-max-tokens"));
         assert!(help.contains("--verifier-effort"));
+
+        let realism_args: Vec<String> = [
+            "--model",
+            "Qwen/Qwen4-35B-A3B-FP8",
+            "--worker-max-tokens",
+            "32768",
+            "--worker-context-window",
+            "131072",
+            "--compact-at-tokens",
+            "110000",
+            "--max-media-bytes",
+            "8388608",
+            "--no-verifier",
+            "-p",
+            "render",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let rp = parse_headless_args(&realism_args).unwrap();
+        assert_eq!(rp.max_parallel, 6);
+        assert_eq!(rp.compact_at_tokens, Some(110_000));
+        assert_eq!(rp.max_media_request_bytes, Some(8_388_608));
+        assert!(rp.no_visual_verifier);
+        let rw = rp.role_policy.worker.as_ref().unwrap();
+        assert_eq!(rw.max_tokens, Some(32_768));
+        assert_eq!(rw.context_window, Some(131_072));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

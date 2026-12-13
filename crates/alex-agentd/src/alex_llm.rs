@@ -170,14 +170,17 @@ pub fn resolve_worker_model(parent_model: &str) -> String {
 }
 
 /// Silicon-derived optimal concurrent `task` worker count `X` per tier and speed mode.
+/// - `alex-free`: 2 (spare-capacity pool)
+/// - `alex-eco`: 4 (efficiency pool)
+/// - standard / local / `--fast`: 6 (restores v0.2.0 6-slot parallelism)
 pub fn default_max_parallel_for_model(model: &str, fast: bool) -> usize {
     let m = model.trim().to_ascii_lowercase();
     if m == "alex-free" || m.ends_with("/alex-free") {
         2
-    } else if fast {
-        6
-    } else {
+    } else if !fast && (m == "alex-eco" || m.ends_with("/alex-eco")) {
         4
+    } else {
+        6
     }
 }
 
@@ -582,47 +585,273 @@ pub fn detect_required_capabilities(messages: &[ChatMessage]) -> &'static str {
     }
 }
 
-/// Replace all inline media parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
-pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
-    let mut replaced = 0usize;
-    for m in messages.iter_mut() {
+/// Default proactive inline media request-body byte budget (~10 MiB raw base64/URL payload)
+/// so accumulated lossless PNGs never blow HTTP reverse-proxy / vLLM Rust frontend body limits.
+pub const DEFAULT_MAX_MEDIA_REQUEST_BYTES: usize = 10 * 1024 * 1024;
+
+/// Summary of selective media pruning (proactive byte-budget or HTTP 400 `MediaBadRequest` recovery).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrunedMediaReport {
+    pub stubbed_count: usize,
+    pub kept_images: usize,
+    pub dropped_sha256s: Vec<String>,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+}
+
+fn inline_media_part_bytes(part: &ContentPart) -> Option<usize> {
+    match part {
+        ContentPart::ImagePng { data_url, .. } => Some(data_url.len()),
+        ContentPart::ImageUrl { url, .. } => Some(url.len()),
+        ContentPart::InputAudio { data_base64, .. } => Some(data_base64.len()),
+        ContentPart::MediaFile { url_or_data, .. } => Some(url_or_data.len()),
+        ContentPart::Text(_) => None,
+    }
+}
+
+/// Total inline media payload bytes across `messages` (base64 / data-URI lengths).
+pub fn estimate_inline_media_bytes(messages: &[ChatMessage]) -> usize {
+    let mut total = 0usize;
+    for m in messages {
         if let ChatMessage::User { parts } = m {
-            for p in parts.iter_mut() {
-                match p {
-                    ContentPart::ImagePng { sha256, width, height, .. } => {
-                        let short = &sha256[..sha256.len().min(12)];
-                        *p = ContentPart::Text(format!(
-                            "[image omitted due to HTTP 400 media rejection: {width}x{height} sha256={short}]"
-                        ));
-                        replaced += 1;
-                    }
-                    ContentPart::ImageUrl { url, .. } => {
-                        let kind = if url.starts_with("data:") { "inline-image" } else { "remote-image" };
-                        *p = ContentPart::Text(format!(
-                            "[{kind} omitted due to HTTP 400 media rejection]"
-                        ));
-                        replaced += 1;
-                    }
-                    ContentPart::InputAudio { format, data_base64 } => {
-                        let bytes = data_base64.len() * 3 / 4;
-                        *p = ContentPart::Text(format!(
-                            "[audio omitted due to HTTP 400 media rejection: format={format}, ~{bytes} bytes]"
-                        ));
-                        replaced += 1;
-                    }
-                    ContentPart::MediaFile { mime_type, filename, .. } => {
-                        let label = filename.as_deref().unwrap_or("attachment");
-                        *p = ContentPart::Text(format!(
-                            "[media omitted due to HTTP 400 media rejection: {label} ({mime_type})]"
-                        ));
-                        replaced += 1;
-                    }
-                    ContentPart::Text(_) => {}
+            for p in parts {
+                if let Some(b) = inline_media_part_bytes(p) {
+                    total = total.saturating_add(b);
                 }
             }
         }
     }
-    replaced
+    total
+}
+
+fn stub_single_media_part(p: &mut ContentPart, reason: &str) -> Option<Option<String>> {
+    match p {
+        ContentPart::ImagePng { sha256, width, height, .. } => {
+            let full_sha = sha256.clone();
+            let short = &full_sha[..full_sha.len().min(12)];
+            let w = *width;
+            let h = *height;
+            *p = ContentPart::Text(format!(
+                "[earlier PNG omitted ({reason}): {w}x{h} sha256={short}; re-open with view_image if needed]"
+            ));
+            Some(Some(full_sha))
+        }
+        ContentPart::ImageUrl { url, .. } => {
+            let kind = if url.starts_with("data:") { "inline-image" } else { "remote-image" };
+            *p = ContentPart::Text(format!("[{kind} omitted ({reason})]"));
+            Some(None)
+        }
+        ContentPart::InputAudio { format, data_base64 } => {
+            let bytes = data_base64.len() * 3 / 4;
+            let fmt = format.clone();
+            *p = ContentPart::Text(format!(
+                "[audio omitted ({reason}): format={fmt}, ~{bytes} bytes]"
+            ));
+            Some(None)
+        }
+        ContentPart::MediaFile { mime_type, filename, .. } => {
+            let label = filename.as_deref().unwrap_or("attachment").to_string();
+            let mime = mime_type.clone();
+            *p = ContentPart::Text(format!("[media omitted ({reason}): {label} ({mime})]"));
+            Some(None)
+        }
+        ContentPart::Text(_) => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MediaSlot {
+    msg_idx: usize,
+    part_idx: usize,
+    bytes: usize,
+    is_full_frame_png: bool,
+}
+
+fn collect_media_slots(messages: &[ChatMessage]) -> Vec<MediaSlot> {
+    let mut slots = Vec::new();
+    for (msg_idx, m) in messages.iter().enumerate() {
+        if let ChatMessage::User { parts } = m {
+            for (part_idx, p) in parts.iter().enumerate() {
+                let Some(bytes) = inline_media_part_bytes(p) else {
+                    continue;
+                };
+                let is_zoom_label = part_idx > 0
+                    && matches!(&parts[part_idx - 1], ContentPart::Text(t) if t.contains("#zoom("));
+                let is_full_frame_png =
+                    matches!(p, ContentPart::ImagePng { .. }) && !is_zoom_label;
+                slots.push(MediaSlot {
+                    msg_idx,
+                    part_idx,
+                    bytes,
+                    is_full_frame_png,
+                });
+            }
+        }
+    }
+    slots
+}
+
+/// Proactively prune oldest inline media when total media payload exceeds `max_media_bytes`,
+/// preserving up to `keep_newest_full_frames` newest full-frame PNGs (zero mutation when under cap).
+pub fn prune_oldest_media_for_budget(
+    messages: &mut [ChatMessage],
+    max_media_bytes: usize,
+    keep_newest_full_frames: usize,
+    reason: &str,
+) -> PrunedMediaReport {
+    let slots = collect_media_slots(messages);
+    let bytes_before: usize = slots.iter().map(|s| s.bytes).fold(0usize, usize::saturating_add);
+    if max_media_bytes == 0 || bytes_before <= max_media_bytes || slots.is_empty() {
+        return PrunedMediaReport {
+            stubbed_count: 0,
+            kept_images: slots.len(),
+            dropped_sha256s: Vec::new(),
+            bytes_before,
+            bytes_after: bytes_before,
+        };
+    }
+
+    // Protect up to the newest `keep_newest_full_frames` full-frame PNGs first.
+    let mut protected = vec![false; slots.len()];
+    let mut protected_count = 0usize;
+    for (idx, slot) in slots.iter().enumerate().rev() {
+        if protected_count >= keep_newest_full_frames {
+            break;
+        }
+        if slot.is_full_frame_png {
+            protected[idx] = true;
+            protected_count += 1;
+        }
+    }
+    // If there are no full-frame PNGs at all (e.g. only zoom crops), protect the newest media items.
+    if protected_count == 0 && keep_newest_full_frames > 0 {
+        for idx in (0..slots.len()).rev().take(keep_newest_full_frames) {
+            protected[idx] = true;
+        }
+    }
+
+    let mut cur_bytes = bytes_before;
+    let mut stubbed_flags = vec![false; slots.len()];
+    let mut dropped_sha256s = Vec::new();
+    let mut stubbed_count = 0usize;
+
+    // Pass 1: drop oldest non-protected media (zoom crops & older full frames) until within budget.
+    for (idx, slot) in slots.iter().enumerate() {
+        if cur_bytes <= max_media_bytes {
+            break;
+        }
+        if protected[idx] {
+            continue;
+        }
+        if let ChatMessage::User { parts } = &mut messages[slot.msg_idx]
+            && let Some(sha_opt) = stub_single_media_part(&mut parts[slot.part_idx], reason)
+        {
+            if let Some(sha) = sha_opt {
+                dropped_sha256s.push(sha);
+            }
+            stubbed_flags[idx] = true;
+            stubbed_count += 1;
+            cur_bytes = cur_bytes.saturating_sub(slot.bytes);
+        }
+    }
+
+    // Pass 2: if protected newest PNGs alone exceed budget, drop oldest protected ones while
+    // retaining at least 1 newest PNG when possible.
+    if cur_bytes > max_media_bytes {
+        let protected_indices: Vec<usize> = (0..slots.len())
+            .filter(|&i| protected[i] && !stubbed_flags[i])
+            .collect();
+        let drop_limit = protected_indices.len().saturating_sub(1);
+        for idx in protected_indices.into_iter().take(drop_limit) {
+            if cur_bytes <= max_media_bytes {
+                break;
+            }
+            let slot = &slots[idx];
+            if let ChatMessage::User { parts } = &mut messages[slot.msg_idx]
+                && let Some(sha_opt) = stub_single_media_part(&mut parts[slot.part_idx], reason)
+            {
+                if let Some(sha) = sha_opt {
+                    dropped_sha256s.push(sha);
+                }
+                stubbed_flags[idx] = true;
+                stubbed_count += 1;
+                cur_bytes = cur_bytes.saturating_sub(slot.bytes);
+            }
+        }
+    }
+
+    PrunedMediaReport {
+        stubbed_count,
+        kept_images: slots.len().saturating_sub(stubbed_count),
+        dropped_sha256s,
+        bytes_before,
+        bytes_after: cur_bytes,
+    }
+}
+
+/// Selective HTTP 400 `MediaBadRequest` recovery: stub older media while preserving up to
+/// `keep_newest_full_frames` newest full-frame PNGs (passing `0` stubs all media parts).
+pub fn stub_oldest_images_keeping_newest(
+    messages: &mut [ChatMessage],
+    keep_newest_full_frames: usize,
+) -> PrunedMediaReport {
+    let slots = collect_media_slots(messages);
+    let bytes_before: usize = slots.iter().map(|s| s.bytes).fold(0usize, usize::saturating_add);
+    if slots.is_empty() {
+        return PrunedMediaReport::default();
+    }
+
+    let mut protected = vec![false; slots.len()];
+    let mut kept_target = 0usize;
+    if keep_newest_full_frames > 0 {
+        for (idx, slot) in slots.iter().enumerate().rev() {
+            if kept_target >= keep_newest_full_frames {
+                break;
+            }
+            if slot.is_full_frame_png {
+                protected[idx] = true;
+                kept_target += 1;
+            }
+        }
+        // Fallback: if fewer than target full-frame PNGs exist, protect newest remaining media.
+        if kept_target == 0 {
+            for idx in (0..slots.len()).rev().take(keep_newest_full_frames) {
+                protected[idx] = true;
+            }
+        }
+    }
+
+    let mut cur_bytes = bytes_before;
+    let mut dropped_sha256s = Vec::new();
+    let mut stubbed_count = 0usize;
+    for (idx, slot) in slots.iter().enumerate() {
+        if protected[idx] {
+            continue;
+        }
+        if let ChatMessage::User { parts } = &mut messages[slot.msg_idx]
+            && let Some(sha_opt) =
+                stub_single_media_part(&mut parts[slot.part_idx], "HTTP 400 media rejection")
+        {
+            if let Some(sha) = sha_opt {
+                dropped_sha256s.push(sha);
+            }
+            stubbed_count += 1;
+            cur_bytes = cur_bytes.saturating_sub(slot.bytes);
+        }
+    }
+
+    PrunedMediaReport {
+        stubbed_count,
+        kept_images: slots.len().saturating_sub(stubbed_count),
+        dropped_sha256s,
+        bytes_before,
+        bytes_after: cur_bytes,
+    }
+}
+
+/// Replace all inline media parts in `messages` with text stubs (P-V4 non-overflow HTTP 400 fallback).
+pub fn stub_images_in_messages(messages: &mut [ChatMessage]) -> usize {
+    stub_oldest_images_keeping_newest(messages, 0).stubbed_count
 }
 
 /// Estimate Qwen4VL vision tokens for an inline lossless PNG (`patch_size=16`, `merge_size=2` -> 32x32px stride).
@@ -3103,7 +3332,7 @@ mod tests {
         assert_eq!(resolve_worker_model("alex-bench-nvfp4"), "alex-bench-nvfp4");
 
         // Silicon-derived optimal concurrency X
-        assert_eq!(default_max_parallel_for_model("alex", false), 4);
+        assert_eq!(default_max_parallel_for_model("alex", false), 6);
         assert_eq!(default_max_parallel_for_model("alex", true), 6);
         assert_eq!(default_max_parallel_for_model("alex-eco", false), 4);
         assert_eq!(default_max_parallel_for_model("alex-free", false), 2);
@@ -3497,5 +3726,68 @@ mod tests {
         );
         let expected: String = (0..TOTAL_DELTAS).map(|i| format!("d{i};")).collect();
         assert_eq!(received, expected, "deltas must arrive in exact FIFO order");
+    }
+
+    #[test]
+    fn proactive_media_budget_and_selective_400_preserve_newest_full_frames() {
+        let mk_png_msg = |label: &str, sha: &str, payload_len: usize| ChatMessage::User {
+            parts: vec![
+                ContentPart::Text(format!("Lossless native PNG checkpoint `{label}`:")),
+                ContentPart::ImagePng {
+                    data_url: format!("data:image/png;base64,{}", "A".repeat(payload_len)),
+                    sha256: sha.to_string(),
+                    width: 640,
+                    height: 360,
+                },
+            ],
+        };
+
+        // 5 full frames + 1 zoom crop = 6 media attachments (~6 KB each).
+        let mut msgs = vec![
+            ChatMessage::System("sys".into()),
+            mk_png_msg("cp_1.png", "sha0001_aaaaaaaaaaaa", 1_000),
+            mk_png_msg("cp_2.png", "sha0002_bbbbbbbbbbbb", 1_000),
+            mk_png_msg("cp_2.png#zoom(0,0,64,64)", "sha000z_zzzzzzzzzzzz", 1_000),
+            mk_png_msg("cp_3.png", "sha0003_cccccccccccc", 1_000),
+            mk_png_msg("cp_4.png", "sha0004_dddddddddddd", 1_000),
+            mk_png_msg("cp_5.png", "sha0005_eeeeeeeeeeee", 1_000),
+        ];
+
+        // Below cap: strictly zero mutation.
+        let noop = prune_oldest_media_for_budget(&mut msgs, 100_000, 4, "budget");
+        assert_eq!(noop.stubbed_count, 0);
+        assert_eq!(noop.kept_images, 6);
+
+        // Above cap (~4.5 KB): drops oldest full frame (cp_1) + zoom crop (cp_2#zoom) while
+        // preserving newest 4 full frames (cp_2, cp_3, cp_4, cp_5).
+        let pruned = prune_oldest_media_for_budget(&mut msgs, 4_500, 4, "budget");
+        assert_eq!(pruned.stubbed_count, 2);
+        assert_eq!(pruned.kept_images, 4);
+        assert_eq!(
+            pruned.dropped_sha256s,
+            vec!["sha0001_aaaaaaaaaaaa".to_string(), "sha000z_zzzzzzzzzzzz".to_string()]
+        );
+        assert!(pruned.bytes_after <= 4_500);
+
+        // Progressive 400 recovery: keep newest 3 -> drops cp_2, keeps cp_3/4/5.
+        let r1 = stub_oldest_images_keeping_newest(&mut msgs, 3);
+        assert_eq!(r1.stubbed_count, 1);
+        assert_eq!(r1.kept_images, 3);
+        assert_eq!(r1.dropped_sha256s, vec!["sha0002_bbbbbbbbbbbb".to_string()]);
+
+        // Next 400 step: keep newest 1 -> drops cp_3 and cp_4, keeps cp_5.
+        let r2 = stub_oldest_images_keeping_newest(&mut msgs, 1);
+        assert_eq!(r2.stubbed_count, 2);
+        assert_eq!(r2.kept_images, 1);
+        assert_eq!(
+            r2.dropped_sha256s,
+            vec!["sha0003_cccccccccccc".to_string(), "sha0004_dddddddddddd".to_string()]
+        );
+
+        // Final 400 fallback: keep 0 -> drops cp_5.
+        let r3 = stub_oldest_images_keeping_newest(&mut msgs, 0);
+        assert_eq!(r3.stubbed_count, 1);
+        assert_eq!(r3.kept_images, 0);
+        assert!(!messages_have_images(&msgs));
     }
 }
