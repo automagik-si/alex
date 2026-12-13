@@ -13,6 +13,8 @@ pub mod codex_rpc;
 pub mod daemon;
 pub mod expression;
 pub mod fractal_cx;
+pub mod identity_repo;
+pub mod jobs;
 pub mod live_voice;
 #[cfg(feature = "mounts")]
 pub mod mount;
