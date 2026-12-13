@@ -205,10 +205,11 @@ export function App() {
       setAuthState('required');
       return;
     }
-    setAuthState('ready');
-    if (idRes.ok && idRes.data) {
-      setIdentitySnap(idRes.data);
+    if (!idRes.ok || !idRes.data) {
+      return;
     }
+    setIdentitySnap(idRes.data);
+
     const jRes = await fetchJobsList();
     if (jRes.status === 401) {
       setAuthState('required');
@@ -218,6 +219,9 @@ export function App() {
       setJobs(jRes.data.jobs);
       setReconciledOnBoot(jRes.data.reconciled_on_boot);
     }
+    // Transition to 'ready' ONLY after initial snapshot + jobs fetch settle so a late HTTP jobs
+    // response can never overwrite a newer SSE snapshot or event.
+    setAuthState('ready');
   }, []);
 
   useEffect(() => {

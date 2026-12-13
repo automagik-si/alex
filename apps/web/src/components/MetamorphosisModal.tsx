@@ -169,15 +169,24 @@ export function MetamorphosisModal({
     onPreviewIdentity(next);
   };
 
-  const commitIdentity = async (message: string, nextVoice?: VoiceConfig) => {
+  const commitIdentity = async (
+    message: string,
+    opts?: { nextVoice?: VoiceConfig; useCommittedIdentity?: boolean },
+  ) => {
+    const identityPayload = opts?.useCommittedIdentity ? snapshot.identity : draft;
+    const soulPayload = opts?.useCommittedIdentity ? snapshot.soul : soul;
+    if (!opts?.useCommittedIdentity && !wcagValid) {
+      setErrorMsg('Palette must pass WCAG 2.2 AA contrast before committing.');
+      return;
+    }
     setSaving(true);
     setErrorMsg('');
     setStatusMsg('');
     const res = await updateIdentitySnapshot(
       {
-        identity: draft,
-        soul,
-        voice: nextVoice ?? voice,
+        identity: identityPayload,
+        soul: soulPayload,
+        voice: opts?.nextVoice ?? voice,
         commit_message: message,
       },
       csrfToken,
@@ -251,44 +260,59 @@ export function MetamorphosisModal({
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const ctx = new AudioContext();
-      const src = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(2048, 1, 1);
-      const cap = {
-        stream,
-        ctx,
-        processor: proc,
-        samples: [] as number[],
-        clipped: 0,
-        sampleRate: ctx.sampleRate,
-        startedAt: performance.now(),
-      };
-      let sumSq = 0;
-      let count = 0;
-      proc.onaudioprocess = (ev) => {
-        if (myGen !== captureGenRef.current) return;
-        const ch = ev.inputBuffer.getChannelData(0);
-        for (let i = 0; i < ch.length; i += 1) {
-          sumSq += ch[i] * ch[i];
-          count += 1;
-        }
-      };
-      src.connect(proc);
-      proc.connect(ctx.destination);
-      mediaRef.current = cap;
+      let ctx: AudioContext | null = null;
+      let proc: ScriptProcessorNode | null = null;
+      try {
+        ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        proc = ctx.createScriptProcessor(2048, 1, 1);
+        const cap = {
+          stream,
+          ctx,
+          processor: proc,
+          samples: [] as number[],
+          clipped: 0,
+          sampleRate: ctx.sampleRate,
+          startedAt: performance.now(),
+        };
+        let sumSq = 0;
+        let count = 0;
+        proc.onaudioprocess = (ev) => {
+          if (myGen !== captureGenRef.current) return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          for (let i = 0; i < ch.length; i += 1) {
+            sumSq += ch[i] * ch[i];
+            count += 1;
+          }
+        };
+        src.connect(proc);
+        proc.connect(ctx.destination);
+        mediaRef.current = cap;
 
-      await new Promise<void>((resolve) => {
-        calibrationTimerRef.current = window.setTimeout(() => {
-          calibrationTimerRef.current = null;
-          resolve();
-        }, 5000);
-      });
-      if (myGen !== captureGenRef.current) return;
-      stopAudioCapture();
-      const rms = count > 0 ? Math.sqrt(sumSq / count) : 1e-4;
-      const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
-      setNoiseFloorDbfs(Number(dbfs.toFixed(1)));
-      setStatusMsg(`Room silence calibrated: ${dbfs.toFixed(1)} dBFS.`);
+        await new Promise<void>((resolve) => {
+          calibrationTimerRef.current = window.setTimeout(() => {
+            calibrationTimerRef.current = null;
+            resolve();
+          }, 5000);
+        });
+        if (myGen !== captureGenRef.current) return;
+        stopAudioCapture();
+        if (count === 0) {
+          setErrorMsg(
+            'No audio samples were captured during the 5s calibration; verify microphone input and retry.',
+          );
+          return;
+        }
+        const rms = Math.sqrt(sumSq / count);
+        const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
+        setNoiseFloorDbfs(Number(dbfs.toFixed(1)));
+        setStatusMsg(`Room silence calibrated: ${dbfs.toFixed(1)} dBFS.`);
+      } catch (innerErr) {
+        proc?.disconnect();
+        stream.getTracks().forEach((t) => t.stop());
+        if (ctx) void ctx.close();
+        throw innerErr;
+      }
     } catch (err) {
       if (myGen === captureGenRef.current) {
         stopAudioCapture();
@@ -310,15 +334,20 @@ export function MetamorphosisModal({
         setErrorMsg('Calibrate 5s room silence first before scoring takes.');
         return;
       }
-      const durationSec = Math.max(0.2, (performance.now() - cap.startedAt) / 1000);
       const samplesSnapshot = cap.samples.slice();
       const sampleRate = cap.sampleRate;
       const clippedCount = cap.clipped;
       stopAudioCapture();
 
-      const total = samplesSnapshot.length || 1;
+      if (samplesSnapshot.length === 0) {
+        setErrorMsg('No audio samples were captured for this take; retry recording.');
+        return;
+      }
+      // Compute duration strictly from the preserved WAV sample count so manifest & WAV match 1:1.
+      const durationSec = samplesSnapshot.length / Math.max(8000, sampleRate);
+      const total = samplesSnapshot.length;
       let sumSq = 0;
-      for (let i = 0; i < samplesSnapshot.length; i += 1) {
+      for (let i = 0; i < total; i += 1) {
         sumSq += samplesSnapshot[i] * samplesSnapshot[i];
       }
       const rms = Math.sqrt(sumSq / total);
@@ -370,33 +399,42 @@ export function MetamorphosisModal({
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const ctx = new AudioContext();
-      const src = ctx.createMediaStreamSource(stream);
-      const proc = ctx.createScriptProcessor(2048, 1, 1);
-      const maxSamples = Math.round(ctx.sampleRate * MAX_TAKE_DURATION_SECS);
-      const cap = {
-        stream,
-        ctx,
-        processor: proc,
-        samples: [] as number[],
-        clipped: 0,
-        sampleRate: ctx.sampleRate,
-        startedAt: performance.now(),
-      };
-      proc.onaudioprocess = (ev) => {
-        if (myGen !== captureGenRef.current) return;
-        const ch = ev.inputBuffer.getChannelData(0);
-        for (let i = 0; i < ch.length; i += 1) {
-          if (cap.samples.length >= maxSamples) break;
-          const s = ch[i];
-          if (Math.abs(s) >= 0.99) cap.clipped += 1;
-          cap.samples.push(s);
-        }
-      };
-      src.connect(proc);
-      proc.connect(ctx.destination);
-      mediaRef.current = cap;
-      setRecording(true);
+      let ctx: AudioContext | null = null;
+      let proc: ScriptProcessorNode | null = null;
+      try {
+        ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        proc = ctx.createScriptProcessor(2048, 1, 1);
+        const maxSamples = Math.round(ctx.sampleRate * MAX_TAKE_DURATION_SECS);
+        const cap = {
+          stream,
+          ctx,
+          processor: proc,
+          samples: [] as number[],
+          clipped: 0,
+          sampleRate: ctx.sampleRate,
+          startedAt: performance.now(),
+        };
+        proc.onaudioprocess = (ev) => {
+          if (myGen !== captureGenRef.current) return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          for (let i = 0; i < ch.length; i += 1) {
+            if (cap.samples.length >= maxSamples) break;
+            const s = ch[i];
+            if (Math.abs(s) >= 0.99) cap.clipped += 1;
+            cap.samples.push(s);
+          }
+        };
+        src.connect(proc);
+        proc.connect(ctx.destination);
+        mediaRef.current = cap;
+        setRecording(true);
+      } catch (innerErr) {
+        proc?.disconnect();
+        stream.getTracks().forEach((t) => t.stop());
+        if (ctx) void ctx.close();
+        throw innerErr;
+      }
     } catch (err) {
       if (myGen === captureGenRef.current) {
         stopAudioCapture();
@@ -454,6 +492,7 @@ export function MetamorphosisModal({
     setSaving(true);
     setErrorMsg('');
     const totalWavBytes = passedTakes.reduce((acc, t) => acc + t.wavBlob.size, 0);
+    const captureSampleRatesHz = Array.from(new Set(passedTakes.map((t) => Math.round(t.sampleRate))));
     const res = await createAlexJob(
       {
         kind: 'voice.train',
@@ -466,7 +505,8 @@ export function MetamorphosisModal({
           noise_floor_dbfs: noiseFloorDbfs,
           takes_passed: passedTakesCount,
           total_wav_bytes: totalWavBytes,
-          sample_rate_hz: 48000,
+          capture_sample_rates_hz: captureSampleRatesHz,
+          target_sample_rate_hz: 48000,
         },
       },
       csrfToken,
@@ -756,7 +796,10 @@ export function MetamorphosisModal({
                     className="rfc7-btn-gold"
                     disabled={saving}
                     onClick={() =>
-                      commitIdentity('chore(identity): use default openbmb/VoxCPM2 voice', DEFAULT_VOICE_CONFIG)
+                      commitIdentity('chore(identity): use default openbmb/VoxCPM2 voice', {
+                        nextVoice: DEFAULT_VOICE_CONFIG,
+                        useCommittedIdentity: true,
+                      })
                     }
                   >
                     Save Default Voice to /alex/repo

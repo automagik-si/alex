@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
   cancelAlexJob,
@@ -56,6 +56,8 @@ export function JobsDrawer({
     authMode: boolean;
     agentId?: CodingAgentId;
   } | null>(null);
+  const openRef = useRef<boolean>(open);
+  openRef.current = open;
 
   const loadAgents = useCallback(async () => {
     const res = await fetchCodingAgents();
@@ -128,12 +130,14 @@ export function JobsDrawer({
     const res = await startCodingAgentLogin(agent, csrfToken);
     setBusyAction(null);
     if (res.ok && res.data) {
-      setWatching({
-        targetId: res.data.job.id,
-        title: `Sign in · ${agent}`,
-        authMode: true,
-        agentId: agent,
-      });
+      if (openRef.current) {
+        setWatching({
+          targetId: res.data.job.id,
+          title: `Sign in · ${agent}`,
+          authMode: true,
+          agentId: agent,
+        });
+      }
       onRefreshJobs();
     } else {
       setNotice(res.error ?? 'Login terminal failed');
@@ -174,12 +178,14 @@ export function JobsDrawer({
     setBusyAction(null);
     if (res.ok && res.data) {
       setPrompt('');
-      setWatching({
-        targetId: res.data.job.id,
-        title: res.data.job.title,
-        authMode: false,
-        agentId: selectedAgent,
-      });
+      if (openRef.current) {
+        setWatching({
+          targetId: res.data.job.id,
+          title: res.data.job.title,
+          authMode: false,
+          agentId: selectedAgent,
+        });
+      }
       setTab('jobs');
       onRefreshJobs();
     } else {

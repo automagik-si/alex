@@ -89,7 +89,7 @@
   padding: 8px 14px;
   border: 1px solid var(--gold);
   background: var(--gold);
-  color: var(--accent-ink);
+  color: var(--rfc7-btn-ink, var(--accent-ink));
 }
 
 .rfc7-btn-gold:hover:not(:disabled) {

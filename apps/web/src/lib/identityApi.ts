@@ -391,7 +391,7 @@ export function applyIdentityToDocument(identity: IdentityManifest, theme: 'nigh
   root.style.setProperty('--text', seed.fg);
   root.style.setProperty('--gold', seed.accent);
   root.style.setProperty('--gold-ink', seed.accent);
-  root.style.setProperty('--accent-ink', bestButtonInk(seed.accent));
+  root.style.setProperty('--rfc7-btn-ink', bestButtonInk(seed.accent));
   root.style.setProperty('--orb-gold', identity.orb[0]);
   root.style.setProperty('--orb-rose', identity.orb[1]);
 
