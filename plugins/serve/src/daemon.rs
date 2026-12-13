@@ -1538,6 +1538,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         hc_runtime,
         Arc::clone(&jobs),
     ));
+    let _reconciled_orphans = coding_agents.reconcile_orphaned_terminals_on_boot().await;
     let fractal_cx = match &cfg.fractal_cx {
         Some(fcx_cfg) => {
             let mut resolved = fcx_cfg.clone();
@@ -1839,11 +1840,10 @@ where
         };
         if let Some(ws_tok) = required_ws_token {
             let expected = format!("Bearer {ws_tok}");
-            let expected_daemon = format!("Bearer {}", daemon.token);
-            let bearer_ok = req.authorization.as_deref().is_some_and(|a| {
-                constant_time_eq(a.as_bytes(), expected.as_bytes())
-                    || constant_time_eq(a.as_bytes(), expected_daemon.as_bytes())
-            });
+            let bearer_ok = req
+                .authorization
+                .as_deref()
+                .is_some_and(|a| constant_time_eq(a.as_bytes(), expected.as_bytes()));
             if !bearer_ok {
                 let session = match cookie_token {
                     Some(raw) => daemon.sessions.verify(raw).await,
@@ -2410,15 +2410,6 @@ where
                     }
                 },
                 [_, "oauth-relay", "register"] => {
-                    if !daemon.coding_agents.has_active_auth_session(agent_id).await {
-                        let _ = write_http_json(
-                            &mut stream,
-                            409,
-                            &json!({ "error": "no active sign-in session for this agent" }),
-                        )
-                        .await;
-                        return;
-                    }
                     match serde_json::from_slice::<RegisterOAuthRelayRequest>(&req.body) {
                         Ok(reg_req) => {
                             let mut forbidden_ports = vec![daemon.observer_addr.port()];
@@ -2427,8 +2418,7 @@ where
                             }
                             match daemon
                                 .coding_agents
-                                .oauth_relay()
-                                .register(agent_id, reg_req, &forbidden_ports)
+                                .register_oauth_relay(agent_id, reg_req, &forbidden_ports)
                                 .await
                             {
                                 Ok((relay_id, expires_at_ms)) => {
@@ -2456,7 +2446,7 @@ where
                 }
                 [_, "oauth-relay", "complete"] => {
                     match serde_json::from_slice::<CompleteOAuthRelayRequest>(&req.body) {
-                        Ok(comp_req) => match daemon.coding_agents.oauth_relay().complete(agent_id, comp_req).await {
+                        Ok(comp_req) => match daemon.coding_agents.complete_oauth_relay(agent_id, comp_req).await {
                             Ok(upstream_status) => {
                                 let _ = write_http_json(
                                     &mut stream,

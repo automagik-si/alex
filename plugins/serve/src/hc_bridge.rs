@@ -74,29 +74,35 @@ pub struct PinnedHcArtifact {
     pub target: &'static str,
     pub rel_path: &'static str,
     pub sha256: &'static str,
+    pub binary_sha256: &'static str,
 }
 
-/// Pinned `herdr-core` `0.1.23` release artifacts & SHA-256 digests (`releases.herdr.dev`).
+/// Pinned `herdr-core` `0.1.23` release artifacts & independently pinned archive + executable
+/// SHA-256 digests (`releases.herdr.dev`).
 pub const PINNED_HC_ARTIFACTS: &[PinnedHcArtifact] = &[
     PinnedHcArtifact {
         target: "linux-x86_64",
         rel_path: "core/0.1.23/herdr-core-linux-x86_64.tar.gz",
         sha256: "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d",
+        binary_sha256: "10efdba04b80f46be9c13a68fc28f9293084456f778f60c49f1ed0e4e6eedbee",
     },
     PinnedHcArtifact {
         target: "linux-aarch64",
         rel_path: "core/0.1.23/herdr-core-linux-aarch64.tar.gz",
         sha256: "7ea2d4a3ed1d5b8b93331f72666aabf6e219dc73c1791a84ab4ff4a6ef93483d",
+        binary_sha256: "87417ce9148f3d6fe9e9da0db11e8f43281d5b4e7ec499cb23a940b16d203054",
     },
     PinnedHcArtifact {
         target: "macos-aarch64",
         rel_path: "core/0.1.23/herdr-core-macos-aarch64.tar.gz",
         sha256: "42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09",
+        binary_sha256: "afd6f11c0ba7cc84ed69b5dd4eced3d997d72e8db2ed527b8bacc1fa5064f66d",
     },
     PinnedHcArtifact {
         target: "macos-x86_64",
         rel_path: "core/0.1.23/herdr-core-macos-x86_64.tar.gz",
         sha256: "e0fb56a1ed6209bfff082ad78344e2b5847fbe3122db55df355d5bbb4c2a8e33",
+        binary_sha256: "0827660faee1324331b96013bdf6f9aed57b5e802fd9d344ab5933c9230c0f2a",
     },
 ];
 
@@ -162,6 +168,7 @@ pub fn version_output_matches_pinned(stdout: &str) -> bool {
 pub struct HcInstaller {
     pub releases_base_url: String,
     pub override_sha256: Option<String>,
+    pub override_binary_sha256: Option<String>,
 }
 
 impl Default for HcInstaller {
@@ -173,15 +180,50 @@ impl Default for HcInstaller {
         Self {
             releases_base_url,
             override_sha256: None,
+            override_binary_sha256: None,
         }
+    }
+}
+
+/// Verified handle to an executable `herdr-core` binary. On Linux, carries the exact `O_NOFOLLOW`
+/// verified `OwnedFd` so execution invokes `/proc/self/fd/<fd>` without a pathname reopen race.
+#[derive(Debug)]
+pub struct VerifiedHcBinary {
+    pub path: PathBuf,
+    #[cfg(unix)]
+    verified_fd: Option<OwnedFd>,
+}
+
+impl VerifiedHcBinary {
+    /// Construct a `tokio::process::Command` that executes this exact verified binary handle.
+    /// On Linux, executes `/proc/self/fd/<fd>` (clearing `FD_CLOEXEC` strictly inside the forked
+    /// child's `pre_exec` so the parent keeps `O_CLOEXEC` with zero FD leaks and zero pathname
+    /// reopen races).
+    pub fn command(&self) -> Command {
+        #[cfg(target_os = "linux")]
+        if let Some(ref fd) = self.verified_fd {
+            let raw = fd.as_raw_fd();
+            let mut cmd = Command::new(format!("/proc/self/fd/{raw}"));
+            unsafe {
+                cmd.pre_exec(move || {
+                    let flags = libc::fcntl(raw, libc::F_GETFD);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                    Ok(())
+                });
+            }
+            return cmd;
+        }
+        Command::new(&self.path)
     }
 }
 
 impl HcInstaller {
     /// Ensure a digest-verified `herdr-core` (`hc`) binary is installed under `<alex_dir>/runtime/tools/`.
-    /// Reuses an existing installed binary ONLY if `.herdr-core.sha256`, `herdr-core`, and `hc` all
-    /// exist as non-symlink regular files matching the expected SHA-256 BEFORE executing `--version`.
-    pub async fn ensure_installed(&self, layout: &AlexVolumeLayout) -> Result<PathBuf> {
+    /// Reuses an existing installed binary ONLY if BOTH `herdr-core` and `hc` match the independently
+    /// pinned executable SHA-256 (never trusting a writable cache marker alone) BEFORE execution.
+    pub async fn ensure_installed(&self, layout: &AlexVolumeLayout) -> Result<VerifiedHcBinary> {
         ensure_dir_nofollow(&layout.root, None)?;
         ensure_confined_dir(&layout.root, &["runtime"], None)?;
         #[cfg(unix)]
@@ -196,29 +238,45 @@ impl HcInstaller {
             .override_sha256
             .as_deref()
             .unwrap_or(artifact.sha256);
+        let expected_bin_sha = self
+            .override_binary_sha256
+            .as_deref()
+            .unwrap_or(artifact.binary_sha256);
 
         let core_path = layout.tools_dir.join("herdr-core");
         #[cfg(unix)]
-        if verify_installed_hc_at_fd(tools_fd.as_raw_fd(), Some(expected_sha))
-            && smoke_check_hc_version(&core_path).await
+        if let Some(verified_fd) =
+            open_verified_installed_hc_at_fd(tools_fd.as_raw_fd(), Some(expected_sha), expected_bin_sha)
         {
-            return Ok(core_path);
+            let handle = VerifiedHcBinary {
+                path: core_path.clone(),
+                verified_fd: Some(verified_fd),
+            };
+            if smoke_check_hc_version_handle(&handle).await {
+                return Ok(handle);
+            }
         }
         #[cfg(not(unix))]
-        if verify_installed_hc_in_dir(&layout.tools_dir, Some(expected_sha))
+        if verify_installed_hc_in_dir(&layout.tools_dir, Some(expected_sha), expected_bin_sha)
             && smoke_check_hc_version(&core_path).await
         {
-            return Ok(core_path);
+            return Ok(VerifiedHcBinary { path: core_path });
         }
 
         let url = build_verified_release_url(&self.releases_base_url, artifact.rel_path)?;
         #[cfg(unix)]
         return self
-            .download_verify_and_install_at_fd(&url, expected_sha, &layout.tools_dir, tools_fd.as_raw_fd())
+            .download_verify_and_install_at_fd(
+                &url,
+                expected_sha,
+                Some(expected_bin_sha),
+                &layout.tools_dir,
+                tools_fd.as_raw_fd(),
+            )
             .await;
         #[cfg(not(unix))]
         return self
-            .download_verify_and_install(&url, expected_sha, &layout.tools_dir)
+            .download_verify_and_install_with_bin_sha(&url, expected_sha, Some(expected_bin_sha), &layout.tools_dir)
             .await;
     }
 
@@ -228,17 +286,48 @@ impl HcInstaller {
         expected_sha256: &str,
         tools_dir: &Path,
     ) -> Result<PathBuf> {
+        let verified = self
+            .download_verify_and_install_with_bin_sha(
+                url,
+                expected_sha256,
+                self.override_binary_sha256.as_deref(),
+                tools_dir,
+            )
+            .await?;
+        Ok(verified.path)
+    }
+
+    pub async fn download_verify_and_install_with_bin_sha(
+        &self,
+        url: &str,
+        expected_sha256: &str,
+        expected_bin_sha256: Option<&str>,
+        tools_dir: &Path,
+    ) -> Result<VerifiedHcBinary> {
         ensure_dir_nofollow(tools_dir, None)?;
         #[cfg(unix)]
         {
             let dir_fd = open_dir_nofollow_fd(tools_dir)?;
-            self.download_verify_and_install_at_fd(url, expected_sha256, tools_dir, dir_fd.as_raw_fd())
-                .await
+            self.download_verify_and_install_at_fd(
+                url,
+                expected_sha256,
+                expected_bin_sha256,
+                tools_dir,
+                dir_fd.as_raw_fd(),
+            )
+            .await
         }
         #[cfg(not(unix))]
         {
             let tarball = download_and_verify_tarball(url, expected_sha256).await?;
-            install_verified_tarball_bytes_portable(&tarball, expected_sha256, tools_dir).await
+            let path = install_verified_tarball_bytes_portable(
+                &tarball,
+                expected_sha256,
+                expected_bin_sha256,
+                tools_dir,
+            )
+            .await?;
+            Ok(VerifiedHcBinary { path })
         }
     }
 
@@ -247,12 +336,19 @@ impl HcInstaller {
         &self,
         url: &str,
         expected_sha256: &str,
+        expected_bin_sha256: Option<&str>,
         tools_dir: &Path,
         tools_fd: RawFd,
-    ) -> Result<PathBuf> {
+    ) -> Result<VerifiedHcBinary> {
         let tarball = download_and_verify_tarball(url, expected_sha256).await?;
-        install_verified_tarball_bytes_unix(&tarball, &expected_sha256.to_ascii_lowercase(), tools_dir, tools_fd)
-            .await
+        install_verified_tarball_bytes_unix(
+            &tarball,
+            &expected_sha256.to_ascii_lowercase(),
+            expected_bin_sha256,
+            tools_dir,
+            tools_fd,
+        )
+        .await
     }
 }
 
@@ -346,20 +442,29 @@ fn minimal_hc_env(socket: Option<&Path>, state_dir: Option<&Path>, config_dir: O
     env
 }
 
-async fn smoke_check_hc_version(path: &Path) -> bool {
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        Command::new(path)
-            .arg("--version")
-            .env_clear()
-            .envs(minimal_hc_env(None, None, None))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await;
+async fn smoke_check_hc_version_cmd(mut cmd: Command) -> bool {
+    let Ok(child) = cmd
+        .arg("--version")
+        .env_clear()
+        .envs(minimal_hc_env(None, None, None))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return false;
+    };
+    let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output()).await;
     matches!(out, Ok(Ok(o)) if o.status.success() && version_output_matches_pinned(&String::from_utf8_lossy(&o.stdout)))
+}
+
+async fn smoke_check_hc_version_handle(bin: &VerifiedHcBinary) -> bool {
+    smoke_check_hc_version_cmd(bin.command()).await
+}
+
+async fn smoke_check_hc_version(path: &Path) -> bool {
+    smoke_check_hc_version_cmd(Command::new(path)).await
 }
 
 async fn verify_external_hc_binary(path: &Path) -> bool {
@@ -370,6 +475,16 @@ async fn verify_external_hc_binary(path: &Path) -> bool {
         return false;
     }
     smoke_check_hc_version(path).await
+}
+
+fn path_is_within_dir(candidate: &Path, dir: &Path) -> bool {
+    if candidate.starts_with(dir) {
+        return true;
+    }
+    if let (Ok(c_cand), Ok(c_dir)) = (fs::canonicalize(candidate), fs::canonicalize(dir)) {
+        return c_cand.starts_with(&c_dir);
+    }
+    false
 }
 
 fn parse_digest_marker(raw: &str) -> Option<(String, String)> {
@@ -406,7 +521,7 @@ fn open_dir_nofollow_fd(path: &Path) -> Result<OwnedFd> {
 }
 
 #[cfg(unix)]
-fn read_regular_file_at_fd(dir_fd: RawFd, name: &str, max_bytes: usize) -> Result<Vec<u8>> {
+fn open_regular_file_and_read_at_fd(dir_fd: RawFd, name: &str, max_bytes: usize) -> Result<(OwnedFd, Vec<u8>)> {
     let c = std::ffi::CString::new(name).context("filename contains NUL")?;
     let fd = unsafe {
         libc::openat(
@@ -435,7 +550,12 @@ fn read_regular_file_at_fd(dir_fd: RawFd, name: &str, max_bytes: usize) -> Resul
     if buf.len() > max_bytes {
         bail!("{name} grew beyond {max_bytes} byte limit");
     }
-    Ok(buf)
+    Ok((OwnedFd::from(file), buf))
+}
+
+#[cfg(unix)]
+fn read_regular_file_at_fd(dir_fd: RawFd, name: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    open_regular_file_and_read_at_fd(dir_fd, name, max_bytes).map(|(_, buf)| buf)
 }
 
 #[cfg(unix)]
@@ -485,45 +605,55 @@ fn rename_at_fd(from_fd: RawFd, from_name: &str, to_fd: RawFd, to_name: &str) ->
     Ok(())
 }
 
-/// Verify cached `herdr-core` + `hc` inside `tools_dir_fd` strictly by SHA-256 digest BEFORE
-/// any process execution occurs. Fails closed if `.herdr-core.sha256` is missing, either binary
-/// is missing or a symlink, or either binary's SHA-256 differs from the recorded digest.
+/// Verify cached `herdr-core` + `hc` inside `tools_dir_fd` strictly against the independently
+/// pinned executable SHA-256 (`expected_bin_sha`) BEFORE any process execution occurs, returning
+/// the exact verified `OwnedFd` for `herdr-core` so callers never reopen by pathname.
 #[cfg(unix)]
-pub(crate) fn verify_installed_hc_at_fd(tools_fd: RawFd, expected_archive_sha: Option<&str>) -> bool {
-    let Ok(marker_bytes) = read_regular_file_at_fd(tools_fd, HC_DIGEST_MARKER, 512) else {
-        return false;
-    };
-    let Ok(marker_str) = std::str::from_utf8(&marker_bytes) else {
-        return false;
-    };
-    let Some((archive_sha, bin_sha)) = parse_digest_marker(marker_str) else {
-        return false;
-    };
+pub(crate) fn open_verified_installed_hc_at_fd(
+    tools_fd: RawFd,
+    expected_archive_sha: Option<&str>,
+    expected_bin_sha: &str,
+) -> Option<OwnedFd> {
+    let marker_bytes = read_regular_file_at_fd(tools_fd, HC_DIGEST_MARKER, 512).ok()?;
+    let marker_str = std::str::from_utf8(&marker_bytes).ok()?;
+    let (archive_sha, marker_bin_sha) = parse_digest_marker(marker_str)?;
+    let pinned_bin = expected_bin_sha.to_ascii_lowercase();
+    if !constant_time_eq_str(&marker_bin_sha, &pinned_bin) {
+        return None;
+    }
     if let Some(exp) = expected_archive_sha
         && !constant_time_eq_str(&archive_sha, &exp.to_ascii_lowercase())
     {
-        return false;
+        return None;
     }
-    let Ok(core_bytes) = read_regular_file_at_fd(tools_fd, "herdr-core", MAX_HC_DOWNLOAD_BYTES) else {
-        return false;
-    };
-    if !constant_time_eq_str(&sha256_hex(&core_bytes), &bin_sha) {
-        return false;
+    let (core_fd, core_bytes) =
+        open_regular_file_and_read_at_fd(tools_fd, "herdr-core", MAX_HC_DOWNLOAD_BYTES).ok()?;
+    if !constant_time_eq_str(&sha256_hex(&core_bytes), &pinned_bin) {
+        return None;
     }
-    let Ok(hc_bytes) = read_regular_file_at_fd(tools_fd, "hc", MAX_HC_DOWNLOAD_BYTES) else {
-        return false;
-    };
-    constant_time_eq_str(&sha256_hex(&hc_bytes), &bin_sha)
+    let hc_bytes = read_regular_file_at_fd(tools_fd, "hc", MAX_HC_DOWNLOAD_BYTES).ok()?;
+    if !constant_time_eq_str(&sha256_hex(&hc_bytes), &pinned_bin) {
+        return None;
+    }
+    Some(core_fd)
 }
 
 #[cfg(not(unix))]
-fn verify_installed_hc_in_dir(tools_dir: &Path, expected_archive_sha: Option<&str>) -> bool {
+fn verify_installed_hc_in_dir(
+    tools_dir: &Path,
+    expected_archive_sha: Option<&str>,
+    expected_bin_sha: &str,
+) -> bool {
     let Ok(marker) = fs::read_to_string(tools_dir.join(HC_DIGEST_MARKER)) else {
         return false;
     };
-    let Some((archive_sha, bin_sha)) = parse_digest_marker(&marker) else {
+    let Some((archive_sha, marker_bin_sha)) = parse_digest_marker(&marker) else {
         return false;
     };
+    let pinned_bin = expected_bin_sha.to_ascii_lowercase();
+    if !constant_time_eq_str(&marker_bin_sha, &pinned_bin) {
+        return false;
+    }
     if let Some(exp) = expected_archive_sha
         && !constant_time_eq_str(&archive_sha, &exp.to_ascii_lowercase())
     {
@@ -532,13 +662,69 @@ fn verify_installed_hc_in_dir(tools_dir: &Path, expected_archive_sha: Option<&st
     let Ok(core_bytes) = fs::read(tools_dir.join("herdr-core")) else {
         return false;
     };
-    if !constant_time_eq_str(&sha256_hex(&core_bytes), &bin_sha) {
+    if !constant_time_eq_str(&sha256_hex(&core_bytes), &pinned_bin) {
         return false;
     }
     let Ok(hc_bytes) = fs::read(tools_dir.join("hc")) else {
         return false;
     };
-    constant_time_eq_str(&sha256_hex(&hc_bytes), &bin_sha)
+    constant_time_eq_str(&sha256_hex(&hc_bytes), &pinned_bin)
+}
+
+/// Stream verified `.tar.gz` bytes directly into `tar -xzOf - herdr-core` (zero archive temp file,
+/// zero pathname reopen) and read the extracted executable bytes in memory with a strict size cap.
+async fn extract_binary_from_verified_tarball(tarball: &[u8]) -> Result<Vec<u8>> {
+    let mut child = Command::new("tar")
+        .args(["-xzOf", "-", "herdr-core"])
+        .env_clear()
+        .envs(minimal_hc_env(None, None, None))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawning tar to extract verified herdr-core stream")?;
+
+    let mut stdin = child.stdin.take().context("missing tar stdin")?;
+    let stdout = child.stdout.take().context("missing tar stdout")?;
+    let mut stderr = child.stderr.take().context("missing tar stderr")?;
+
+    let tarball_owned = tarball.to_vec();
+    let write_task = tokio::spawn(async move {
+        let _ = stdin.write_all(&tarball_owned).await;
+        let _ = stdin.shutdown().await;
+    });
+
+    let mut limited_out = stdout.take((MAX_HC_DOWNLOAD_BYTES as u64).saturating_add(1));
+    let mut bin_bytes = Vec::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(60),
+        limited_out.read_to_end(&mut bin_bytes),
+    )
+    .await
+    .context("tar extraction of herdr-core timed out")?;
+    read_res.context("reading extracted herdr-core stream")?;
+    if bin_bytes.len() > MAX_HC_DOWNLOAD_BYTES {
+        let _ = child.start_kill();
+        bail!("extracted herdr-core exceeds {MAX_HC_DOWNLOAD_BYTES} byte limit");
+    }
+
+    let mut err_buf = Vec::new();
+    let _ = (&mut stderr).take(4096).read_to_end(&mut err_buf).await;
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .context("waiting for tar exit timed out")??;
+    let _ = write_task.await;
+    if !status.success() {
+        bail!(
+            "tar extraction of herdr-core failed: {}",
+            String::from_utf8_lossy(&err_buf).trim()
+        );
+    }
+    if bin_bytes.is_empty() {
+        bail!("extracted herdr-core binary is empty");
+    }
+    Ok(bin_bytes)
 }
 
 struct TempDirGuard(PathBuf);
@@ -553,9 +739,20 @@ impl Drop for TempDirGuard {
 async fn install_verified_tarball_bytes_unix(
     tarball: &[u8],
     archive_sha: &str,
+    expected_bin_sha: Option<&str>,
     tools_dir: &Path,
     tools_fd: RawFd,
-) -> Result<PathBuf> {
+) -> Result<VerifiedHcBinary> {
+    let bin_bytes = extract_binary_from_verified_tarball(tarball).await?;
+    let bin_sha = sha256_hex(&bin_bytes);
+    if let Some(exp_bin) = expected_bin_sha
+        && !constant_time_eq_str(&bin_sha, &exp_bin.to_ascii_lowercase())
+    {
+        bail!(
+            "extracted herdr-core executable SHA-256 mismatch (expected {exp_bin}, got {bin_sha}); refusing install"
+        );
+    }
+
     let stage_name = format!(".hc-stage-{}", uuid::Uuid::new_v4());
     let c_stage = std::ffi::CString::new(stage_name.as_str()).context("stage name NUL")?;
     if unsafe { libc::mkdirat(tools_fd, c_stage.as_ptr(), 0o700) } != 0 {
@@ -582,43 +779,23 @@ async fn install_verified_tarball_bytes_unix(
         bail!("fchmod staging dir failed: {}", std::io::Error::last_os_error());
     }
 
-    write_new_file_at_fd(stage_fd.as_raw_fd(), "herdr-core.tar.gz", tarball, 0o600)?;
-
-    // Extract ONLY `herdr-core` with ownership/permission stripping so archive modes cannot survive.
-    let archive_path = stage_path.join("herdr-core.tar.gz");
-    let tar_out = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&archive_path)
-        .args(["-C"])
-        .arg(&stage_path)
-        .args(["--no-same-owner", "--no-same-permissions", "herdr-core"])
-        .env_clear()
-        .envs(minimal_hc_env(None, None, None))
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .context("running tar to unpack verified herdr-core archive")?;
-    if !tar_out.status.success() {
-        bail!(
-            "tar extraction of herdr-core failed: {}",
-            String::from_utf8_lossy(&tar_out.stderr).trim()
-        );
-    }
-
-    // Open extracted binary via stage_fd with O_NOFOLLOW, verify S_IFREG, compute its SHA-256,
-    // and write clean FD-anchored copies for both `herdr-core.bin` and `hc.bin`.
-    let bin_bytes = read_regular_file_at_fd(stage_fd.as_raw_fd(), "herdr-core", MAX_HC_DOWNLOAD_BYTES)
-        .context("reading extracted herdr-core via stage_fd")?;
-    let bin_sha = sha256_hex(&bin_bytes);
-
     write_new_file_at_fd(stage_fd.as_raw_fd(), "herdr-core.bin", &bin_bytes, 0o755)?;
     write_new_file_at_fd(stage_fd.as_raw_fd(), "hc.bin", &bin_bytes, 0o755)?;
     let marker_content = format!("{archive_sha}:{bin_sha}\n");
     write_new_file_at_fd(stage_fd.as_raw_fd(), HC_DIGEST_MARKER, marker_content.as_bytes(), 0o600)?;
 
-    // Smoke-check staged binary matches pinned version before installing into `tools_dir`.
-    let staged_core = stage_path.join("herdr-core.bin");
-    if !smoke_check_hc_version(&staged_core).await {
+    // Open the exact staged executable FD via `stage_fd` and smoke-check it via FD handle
+    // (no pathname reopen) before moving into `tools_dir`.
+    let (staged_fd, staged_readback) =
+        open_regular_file_and_read_at_fd(stage_fd.as_raw_fd(), "herdr-core.bin", MAX_HC_DOWNLOAD_BYTES)?;
+    if !constant_time_eq_str(&sha256_hex(&staged_readback), &bin_sha) {
+        bail!("staged herdr-core failed read-back SHA-256 check");
+    }
+    let staged_handle = VerifiedHcBinary {
+        path: stage_path.join("herdr-core.bin"),
+        verified_fd: Some(staged_fd),
+    };
+    if !smoke_check_hc_version_handle(&staged_handle).await {
         bail!("extracted herdr-core failed pinned version check (`hc {HC_PINNED_VERSION}`)");
     }
 
@@ -635,35 +812,31 @@ async fn install_verified_tarball_bytes_unix(
         let _ = libc::fsync(tools_fd);
     }
 
-    Ok(tools_dir.join("herdr-core"))
+    Ok(VerifiedHcBinary {
+        path: tools_dir.join("herdr-core"),
+        verified_fd: staged_handle.verified_fd,
+    })
 }
 
 #[cfg(not(unix))]
 async fn install_verified_tarball_bytes_portable(
     tarball: &[u8],
     archive_sha: &str,
+    expected_bin_sha: Option<&str>,
     tools_dir: &Path,
 ) -> Result<PathBuf> {
+    let bin_bytes = extract_binary_from_verified_tarball(tarball).await?;
+    let bin_sha = sha256_hex(&bin_bytes);
+    if let Some(exp_bin) = expected_bin_sha
+        && !constant_time_eq_str(&bin_sha, &exp_bin.to_ascii_lowercase())
+    {
+        bail!("extracted herdr-core executable SHA-256 mismatch");
+    }
     let stage_dir = tools_dir.join(format!(".hc-stage-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&stage_dir)?;
     let _guard = TempDirGuard(stage_dir.clone());
-    let archive_path = stage_dir.join("herdr-core.tar.gz");
-    fs::write(&archive_path, tarball)?;
-    let tar_out = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&archive_path)
-        .args(["-C"])
-        .arg(&stage_dir)
-        .args(["--no-same-owner", "--no-same-permissions", "herdr-core"])
-        .stdin(Stdio::null())
-        .output()
-        .await?;
-    if !tar_out.status.success() {
-        bail!("tar extraction failed");
-    }
-    let extracted = stage_dir.join("herdr-core");
-    let bin_bytes = fs::read(&extracted)?;
-    let bin_sha = sha256_hex(&bin_bytes);
+    let extracted = stage_dir.join("herdr-core.bin");
+    fs::write(&extracted, &bin_bytes)?;
     if !smoke_check_hc_version(&extracted).await {
         bail!("extracted herdr-core failed pinned version check");
     }
@@ -715,47 +888,75 @@ impl HcRuntime {
         self.layout.daemon_dir.join("hc-config")
     }
 
-    /// Resolve a usable `herdr-core` binary: prefers digest-verified `<alex_dir>/runtime/tools/herdr-core`,
-    /// falling back to `HERDR_HC` / system `hc` (matching pinned version) before triggering download.
-    pub async fn resolve_bin_no_download(&self) -> Option<PathBuf> {
-        let expected_sha = self.installer.override_sha256.as_deref().or_else(|| {
-            host_hc_target()
-                .and_then(pinned_artifact_for_target)
-                .map(|a| a.sha256)
-        });
-        let core_path = self.layout.tools_dir.join("herdr-core");
-        #[cfg(unix)]
-        if let Ok(tools_fd) = ensure_confined_dir_fd(&self.layout.root, &["runtime", "tools"], None)
-            && verify_installed_hc_at_fd(tools_fd.as_raw_fd(), expected_sha)
-            && smoke_check_hc_version(&core_path).await
-        {
-            return Some(core_path);
-        }
-        #[cfg(not(unix))]
-        if verify_installed_hc_in_dir(&self.layout.tools_dir, expected_sha)
-            && smoke_check_hc_version(&core_path).await
-        {
-            return Some(core_path);
+    /// Resolve a usable `herdr-core` binary: prefers digest-verified `<alex_dir>/runtime/tools/herdr-core`
+    /// (verified against the independently pinned executable SHA-256), falling back to `HERDR_HC` or
+    /// system `PATH` ONLY outside `<alex_dir>/runtime/tools` so a rejected/tampered cache binary is
+    /// never executed via PATH fallback.
+    pub async fn resolve_bin_no_download(&self) -> Option<VerifiedHcBinary> {
+        let artifact = host_hc_target().and_then(pinned_artifact_for_target);
+        let expected_sha = self
+            .installer
+            .override_sha256
+            .as_deref()
+            .or_else(|| artifact.map(|a| a.sha256));
+        let expected_bin_sha = self
+            .installer
+            .override_binary_sha256
+            .as_deref()
+            .or_else(|| artifact.map(|a| a.binary_sha256));
+
+        if let Some(exp_bin) = expected_bin_sha {
+            let core_path = self.layout.tools_dir.join("herdr-core");
+            #[cfg(unix)]
+            if let Ok(tools_fd) = ensure_confined_dir_fd(&self.layout.root, &["runtime", "tools"], None)
+                && let Some(verified_fd) =
+                    open_verified_installed_hc_at_fd(tools_fd.as_raw_fd(), expected_sha, exp_bin)
+            {
+                let handle = VerifiedHcBinary {
+                    path: core_path.clone(),
+                    verified_fd: Some(verified_fd),
+                };
+                if smoke_check_hc_version_handle(&handle).await {
+                    return Some(handle);
+                }
+            }
+            #[cfg(not(unix))]
+            if verify_installed_hc_in_dir(&self.layout.tools_dir, expected_sha, exp_bin)
+                && smoke_check_hc_version(&core_path).await
+            {
+                return Some(VerifiedHcBinary { path: core_path });
+            }
         }
 
         if let Ok(env_bin) = std::env::var("HERDR_HC") {
             let p = PathBuf::from(env_bin.trim());
-            if verify_external_hc_binary(&p).await {
-                return Some(p);
+            if !path_is_within_dir(&p, &self.layout.tools_dir) && verify_external_hc_binary(&p).await {
+                return Some(VerifiedHcBinary {
+                    path: p,
+                    #[cfg(unix)]
+                    verified_fd: None,
+                });
             }
         }
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join("hc");
+                if path_is_within_dir(&candidate, &self.layout.tools_dir) {
+                    continue;
+                }
                 if verify_external_hc_binary(&candidate).await {
-                    return Some(candidate);
+                    return Some(VerifiedHcBinary {
+                        path: candidate,
+                        #[cfg(unix)]
+                        verified_fd: None,
+                    });
                 }
             }
         }
         None
     }
 
-    pub async fn ensure_binary(&self) -> Result<PathBuf> {
+    pub async fn ensure_binary(&self) -> Result<VerifiedHcBinary> {
         if let Some(bin) = self.resolve_bin_no_download().await {
             return Ok(bin);
         }
@@ -772,14 +973,14 @@ impl HcRuntime {
     }
 
     /// Ensure this volume's isolated `herdr-core` server is running on `<alex_dir>/runtime/daemon/hc.sock`.
-    pub async fn ensure_server_running(&self) -> Result<PathBuf> {
+    pub async fn ensure_server_running(&self) -> Result<VerifiedHcBinary> {
         let _guard = self.server_lock.lock().await;
         let bin = self.ensure_binary().await?;
         ensure_confined_dir(&self.layout.root, &["runtime", "daemon"], Some(0o700))?;
         ensure_confined_dir(&self.layout.root, &["runtime", "daemon", "hc-state"], Some(0o700))?;
         ensure_confined_dir(&self.layout.root, &["runtime", "daemon", "hc-config"], Some(0o700))?;
 
-        let mut status_cmd = Command::new(&bin);
+        let mut status_cmd = bin.command();
         status_cmd
             .args(["server", "status", "--json"])
             .stdin(Stdio::null())
@@ -792,7 +993,7 @@ impl HcRuntime {
             return Ok(bin);
         }
 
-        let mut start_cmd = Command::new(&bin);
+        let mut start_cmd = bin.command();
         start_cmd
             .args(["server", "start"])
             .stdin(Stdio::null())
@@ -813,7 +1014,7 @@ impl HcRuntime {
         let Some(bin) = self.resolve_bin_no_download().await else {
             return Ok(());
         };
-        let mut stop_cmd = Command::new(&bin);
+        let mut stop_cmd = bin.command();
         stop_cmd
             .args(["server", "stop"])
             .stdin(Stdio::null())
@@ -828,6 +1029,35 @@ impl HcRuntime {
     pub async fn connect_framed(&self) -> Result<HcFramedClient> {
         let bin = self.ensure_server_running().await?;
         HcFramedClient::connect(&bin, &self.socket_path(), &self.state_dir(), &self.config_dir()).await
+    }
+
+    /// Connect to an already-running isolated `herdr-core` server without starting or downloading one.
+    pub async fn connect_if_running(&self) -> Result<Option<HcFramedClient>> {
+        if !self.socket_path().exists() {
+            return Ok(None);
+        }
+        let Some(bin) = self.resolve_bin_no_download().await else {
+            return Ok(None);
+        };
+        match HcFramedClient::connect(&bin, &self.socket_path(), &self.state_dir(), &self.config_dir()).await {
+            Ok(c) => Ok(Some(c)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// List terminals on the isolated server if running (used for boot reconciliation).
+    pub async fn list_terminals_if_running(&self) -> Result<Vec<Value>> {
+        let Some(mut client) = self.connect_if_running().await? else {
+            return Ok(Vec::new());
+        };
+        let res = client.call("terminal.list", json!({ "all": true })).await;
+        client.close().await;
+        let val = res?;
+        Ok(val
+            .as_array()
+            .cloned()
+            .or_else(|| val.get("terminals").and_then(Value::as_array).cloned())
+            .unwrap_or_default())
     }
 
     /// Spawn a live PTY terminal inside the isolated `herdr-core` server and return its address (e.g. `t1`).
@@ -887,17 +1117,19 @@ pub struct HcFramedClient {
     reader_task: JoinHandle<()>,
     next_id: u64,
     early_frames: HashMap<u32, Vec<(u8, Vec<u8>)>>,
+    early_closed: HashMap<u32, String>,
     early_bytes: usize,
 }
 
 impl HcFramedClient {
     pub async fn connect(
-        bin: &Path,
+        bin: &VerifiedHcBinary,
         socket_path: &Path,
         state_dir: &Path,
         config_dir: &Path,
     ) -> Result<Self> {
-        let mut child = Command::new(bin)
+        let mut child = bin
+            .command()
             .arg("connect")
             .env_clear()
             .envs(minimal_hc_env(Some(socket_path), Some(state_dir), Some(config_dir)))
@@ -906,7 +1138,7 @@ impl HcFramedClient {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("spawning `{} connect`", bin.display()))?;
+            .with_context(|| format!("spawning `{} connect`", bin.path.display()))?;
 
         let mut stdin = child.stdin.take().context("missing hc connect stdin")?;
         let stdout_raw = child.stdout.take().context("missing hc connect stdout")?;
@@ -978,6 +1210,7 @@ impl HcFramedClient {
             reader_task,
             next_id: 1,
             early_frames: HashMap::new(),
+            early_closed: HashMap::new(),
             early_bytes: 0,
         })
     }
@@ -1040,15 +1273,23 @@ impl HcFramedClient {
                     return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
             } else if ch > 0 {
-                // Never silently drop CLOSE frames; fail closed if byte/frame budget overflows.
-                let next_bytes = self.early_bytes.saturating_add(payload.len());
-                let entry = self.early_frames.entry(ch).or_default();
                 if kind == FRAME_KIND_CLOSE {
-                    self.early_bytes = next_bytes;
-                    entry.push((kind, payload));
-                } else if entry.len() >= MAX_EARLY_FRAMES_PER_CHANNEL || next_bytes > MAX_EARLY_FRAME_BYTES {
-                    bail!("herdr-core early frame buffer exceeded limit while awaiting `{method}`");
+                    // Store closure strictly as bounded state (max 256-byte reason) so a large
+                    // CLOSE payload can never bypass MAX_EARLY_FRAME_BYTES.
+                    let reason = serde_json::from_slice::<Value>(&payload)
+                        .ok()
+                        .and_then(|v| v.get("reason").and_then(Value::as_str).map(String::from))
+                        .unwrap_or_else(|| "closed".into());
+                    let bounded_reason: String = reason.chars().take(256).collect();
+                    if self.early_closed.len() < 256 || self.early_closed.contains_key(&ch) {
+                        self.early_closed.insert(ch, bounded_reason);
+                    }
                 } else {
+                    let next_bytes = self.early_bytes.saturating_add(payload.len());
+                    let entry = self.early_frames.entry(ch).or_default();
+                    if entry.len() >= MAX_EARLY_FRAMES_PER_CHANNEL || next_bytes > MAX_EARLY_FRAME_BYTES {
+                        bail!("herdr-core early frame buffer exceeded limit while awaiting `{method}`");
+                    }
                     self.early_bytes = next_bytes;
                     entry.push((kind, payload));
                 }
@@ -1111,9 +1352,15 @@ impl HcFramedClient {
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .context("terminal.attach response missing channel")?;
-        let early = self.early_frames.remove(&ch).unwrap_or_default();
+        let mut early = self.early_frames.remove(&ch).unwrap_or_default();
         let drained_bytes: usize = early.iter().map(|(_, p)| p.len()).sum();
         self.early_bytes = self.early_bytes.saturating_sub(drained_bytes);
+        if let Some(reason) = self.early_closed.remove(&ch) {
+            early.push((
+                FRAME_KIND_CLOSE,
+                json!({ "reason": reason }).to_string().into_bytes(),
+            ));
+        }
         Ok((ch, early))
     }
 
@@ -1578,6 +1825,8 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+        let fake_bytes = fs::read(&fake_bin).unwrap();
+        let good_bin_sha = sha256_hex(&fake_bytes);
         let tgz_bytes = fs::read(&tgz_path).unwrap();
         let good_sha = sha256_hex(&tgz_bytes);
         let bad_sha = "0".repeat(64);
@@ -1605,6 +1854,7 @@ mod tests {
         let installer = HcInstaller {
             releases_base_url: format!("http://{addr}"),
             override_sha256: None,
+            override_binary_sha256: Some(good_bin_sha.clone()),
         };
         let url = format!("http://{addr}/hc.tar.gz");
 
@@ -1629,22 +1879,26 @@ mod tests {
         #[cfg(unix)]
         {
             let fd = open_dir_nofollow_fd(&tools_dir).unwrap();
-            assert!(verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+            assert!(open_verified_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha), &good_bin_sha).is_some());
 
-            // Tamper with cached binary: MUST fail digest check BEFORE executing anything!
+            // Tampering with BOTH cached binary AND marker MUST STILL FAIL because executable SHA-256 is pinned independently!
             let canary = tmp.join("pwned");
-            fs::write(
-                &installed,
-                format!("#!/bin/sh\ntouch {}\necho 'hc 0.1.23'\n", canary.display()),
-            )
-            .unwrap();
+            let evil_script = format!("#!/bin/sh\ntouch {}\necho 'hc 0.1.23'\n", canary.display());
+            let evil_sha = sha256_hex(evil_script.as_bytes());
+            fs::write(&installed, &evil_script).unwrap();
+            fs::write(tools_dir.join("hc"), &evil_script).unwrap();
             fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(!verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+            fs::write(tools_dir.join(HC_DIGEST_MARKER), format!("{good_sha}:{evil_sha}\n")).unwrap();
+            assert!(
+                open_verified_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha), &good_bin_sha).is_none(),
+                "self-signed tampered marker must be rejected against pinned executable sha256"
+            );
             assert!(!canary.exists(), "tampered cached binary must NEVER be executed");
+            assert!(path_is_within_dir(&tools_dir.join("hc"), &tools_dir));
 
             // Partial install (missing `hc`) MUST fail verification.
             fs::remove_file(tools_dir.join("hc")).unwrap();
-            assert!(!verify_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha)));
+            assert!(open_verified_installed_hc_at_fd(fd.as_raw_fd(), Some(&good_sha), &good_bin_sha).is_none());
         }
 
         let _ = srv.await;

@@ -150,6 +150,8 @@ pub struct RegisterOAuthRelayRequest {
     pub port: u16,
     pub path: String,
     pub state: String,
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,6 +176,7 @@ pub struct DelegateTaskRequest {
 #[derive(Debug, Clone)]
 struct PendingOAuthRelay {
     agent: CodingAgentId,
+    login_terminal_id: String,
     port: u16,
     expected_path: String,
     expected_state: String,
@@ -203,9 +206,15 @@ impl LoopbackOAuthRelay {
     pub async fn register(
         &self,
         agent: CodingAgentId,
+        login_terminal_id: String,
         req: RegisterOAuthRelayRequest,
         forbidden_ports: &[u16],
     ) -> Result<(String, u64), AgentError> {
+        if login_terminal_id.trim().is_empty() {
+            return Err(AgentError::Conflict(
+                "no active sign-in terminal for this agent".into(),
+            ));
+        }
         if req.port < 1024 {
             return Err(AgentError::InvalidInput(
                 "loopback OAuth callback port must be >= 1024".into(),
@@ -253,6 +262,7 @@ impl LoopbackOAuthRelay {
             relay_id.clone(),
             PendingOAuthRelay {
                 agent,
+                login_terminal_id,
                 port: req.port,
                 expected_path: path.to_string(),
                 expected_state: state.to_string(),
@@ -260,6 +270,20 @@ impl LoopbackOAuthRelay {
             },
         );
         Ok((relay_id, expires_at_ms))
+    }
+
+    /// Immediately invalidate every pending OAuth relay bound to `login_terminal_id` when that
+    /// sign-in terminal exits or is cancelled.
+    pub async fn invalidate_for_login(&self, login_terminal_id: &str) {
+        let mut g = self.slots.lock().await;
+        g.retain(|_, s| s.login_terminal_id != login_terminal_id);
+    }
+
+    pub async fn peek_login_terminal(&self, relay_id: &str) -> Option<String> {
+        let now = utc_ms();
+        let mut g = self.slots.lock().await;
+        g.retain(|_, s| s.expires_at_ms > now);
+        g.get(relay_id.trim()).map(|s| s.login_terminal_id.clone())
     }
 
     /// Validate a pasted browser redirect URL strictly against the registered slot, consume the
@@ -427,25 +451,52 @@ impl CodingAgentManager {
         self.layout.tools_dir.join("npm-global")
     }
 
-    /// Best-effort check whether an isolated auth home already contains CLI sign-in artifacts.
-    pub fn has_isolated_auth_state(&self, agent: CodingAgentId) -> bool {
-        let home = self.auth_home_dir(agent);
-        match agent {
-            CodingAgentId::Codex => {
-                home.join(".codex/auth.json").is_file()
-                    || home.join(".config/codex/auth.json").is_file()
-            }
-            CodingAgentId::Claude => {
-                home.join(".claude/.credentials.json").is_file()
-                    || home.join(".claude.json").is_file()
-                    || home.join(".config/claude/credentials.json").is_file()
-            }
-            CodingAgentId::Agy => {
-                home.join(".config/antigravity").exists()
-                    || home.join(".gemini/antigravity-cli").exists()
-                    || home.join(".local/share/antigravity").exists()
-            }
+    /// Probe the isolated CLI's real auth-status command (never assumes directory/config existence
+    /// means signed in). Runs with `.env_clear()`, `kill_on_drop(true)`, and a strict 3s timeout.
+    pub async fn probe_isolated_auth_status(&self, agent: CodingAgentId) -> bool {
+        let Some(bin) = self.resolve_agent_binary(agent) else {
+            return false;
+        };
+        let Ok(env) = self.build_isolated_env(agent) else {
+            return false;
+        };
+        let args: &[&str] = match agent {
+            CodingAgentId::Codex => &["login", "status"],
+            CodingAgentId::Claude => &["auth", "status"],
+            CodingAgentId::Agy => &["usage"],
+        };
+        let Ok(child) = Command::new(&bin)
+            .args(args)
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return false;
+        };
+        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output()).await else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
         }
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .to_ascii_lowercase();
+        if combined.contains("not logged in")
+            || combined.contains("\"loggedin\":false")
+            || combined.contains("\"loggedin\": false")
+            || combined.contains("unauthenticated")
+        {
+            return false;
+        }
+        true
     }
 
     /// Build a strictly allowlisted isolated environment for a coding agent CLI (0700 auth home,
@@ -572,6 +623,109 @@ impl CodingAgentManager {
         g.get(terminal_id).is_some_and(|m| m.auth_mode)
     }
 
+    /// Register a single-use loopback OAuth relay strictly bound to one active `auth_mode` login
+    /// session for `agent`.
+    pub async fn register_oauth_relay(
+        &self,
+        agent: CodingAgentId,
+        req: RegisterOAuthRelayRequest,
+        forbidden_ports: &[u16],
+    ) -> Result<(String, u64), AgentError> {
+        let login_tid = {
+            let g = self.managed_terminals.lock().await;
+            let active: Vec<&ManagedTerminalMeta> = g
+                .values()
+                .filter(|m| m.auth_mode && m.agent == Some(agent))
+                .collect();
+            if let Some(ref want_job) = req.job_id {
+                let want = want_job.trim();
+                active
+                    .into_iter()
+                    .find(|m| m.job_id.as_deref() == Some(want) || m.terminal_id == want)
+                    .map(|m| m.terminal_id.clone())
+                    .ok_or_else(|| {
+                        AgentError::Conflict("specified sign-in session is not active for this agent".into())
+                    })?
+            } else if active.len() == 1 {
+                active[0].terminal_id.clone()
+            } else if active.is_empty() {
+                return Err(AgentError::Conflict(
+                    "no active sign-in session for this agent".into(),
+                ));
+            } else {
+                return Err(AgentError::Conflict(
+                    "multiple active sign-in sessions; specify job_id to bind OAuth relay".into(),
+                ));
+            }
+        };
+        self.oauth_relay
+            .register(agent, login_tid, req, forbidden_ports)
+            .await
+    }
+
+    /// Complete a registered loopback OAuth relay ONLY while its bound sign-in terminal is still
+    /// active in `managed_terminals`.
+    pub async fn complete_oauth_relay(
+        &self,
+        agent: CodingAgentId,
+        req: CompleteOAuthRelayRequest,
+    ) -> Result<u16, AgentError> {
+        let Some(bound_tid) = self.oauth_relay.peek_login_terminal(&req.relay_id).await else {
+            return Err(AgentError::NotFound(
+                "OAuth relay slot not found, expired, or already used".into(),
+            ));
+        };
+        let still_active = {
+            let g = self.managed_terminals.lock().await;
+            g.get(&bound_tid)
+                .is_some_and(|m| m.auth_mode && m.agent == Some(agent))
+        };
+        if !still_active {
+            self.oauth_relay.invalidate_for_login(&bound_tid).await;
+            return Err(AgentError::Conflict(
+                "bound sign-in session is no longer active; start a new sign-in".into(),
+            ));
+        }
+        self.oauth_relay.complete(agent, req).await
+    }
+
+    /// On daemon startup, find any live terminals on the isolated `herdr-core` server labeled with
+    /// `alex_job_id` whose job is no longer active (e.g. reconciled to `Interrupted` on boot) and
+    /// terminate + remove them so restart never leaves orphaned live PTYs behind terminal jobs.
+    pub async fn reconcile_orphaned_terminals_on_boot(&self) -> usize {
+        let Ok(terminals) = self.hc.list_terminals_if_running().await else {
+            return 0;
+        };
+        let mut cleaned = 0usize;
+        for term in terminals {
+            let Some(tid) = term.get("address").and_then(Value::as_str) else {
+                continue;
+            };
+            let labels = term.get("labels").and_then(Value::as_object);
+            let Some(job_id) = labels
+                .and_then(|l| l.get("alex_job_id"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let is_live = term.get("finished_ms").is_none_or(Value::is_null)
+                && term.get("state").and_then(Value::as_str).unwrap_or("live") == "live";
+            let job_terminal = self
+                .jobs
+                .get(job_id)
+                .await
+                .is_none_or(|j| j.status.is_terminal());
+            if job_terminal {
+                if is_live {
+                    let _ = self.hc.kill_terminal(tid).await;
+                }
+                let _ = self.hc.remove_terminal(tid).await;
+                cleaned += 1;
+            }
+        }
+        cleaned
+    }
+
     pub async fn list_agents(&self) -> Vec<AgentStatus> {
         let cached = self.cached_models.lock().await.clone();
         let mut out = Vec::with_capacity(CodingAgentId::ALL.len());
@@ -584,11 +738,16 @@ impl CodingAgentManager {
                 }
                 None => None,
             };
+            let signed_in = if bin.is_some() {
+                self.probe_isolated_auth_status(id).await
+            } else {
+                false
+            };
             out.push(AgentStatus {
                 id,
                 display_name: id.display_name().to_string(),
                 installed: bin.is_some(),
-                signed_in: self.has_isolated_auth_state(id),
+                signed_in,
                 binary_path: bin.map(|p| p.display().to_string()),
                 version,
                 auth_home: self.auth_home_dir(id).display().to_string(),
@@ -709,7 +868,8 @@ impl CodingAgentManager {
                         return;
                     }
                     let npm_env = mgr.build_clean_npm_env();
-                    let spawn_res = Command::new("npm")
+                    let mut npm_cmd = Command::new("npm");
+                    npm_cmd
                         .args(["install", "--global", "--no-audit", "--no-fund", "--prefix"])
                         .arg(&prefix)
                         .arg(pkg)
@@ -718,8 +878,17 @@ impl CodingAgentManager {
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
-                        .kill_on_drop(true)
-                        .spawn();
+                        .kill_on_drop(true);
+                    // Put npm in its own session/process group so cancellation kills npm AND all
+                    // lifecycle child scripts together.
+                    #[cfg(unix)]
+                    unsafe {
+                        npm_cmd.pre_exec(|| {
+                            libc::setsid();
+                            Ok(())
+                        });
+                    }
+                    let spawn_res = npm_cmd.spawn();
                     let mut child = match spawn_res {
                         Ok(c) => c,
                         Err(e) => {
@@ -744,15 +913,13 @@ impl CodingAgentManager {
                                 Ok(Ok(status)) => Ok(status),
                                 Ok(Err(e)) => Err(format!("waiting on npm install failed: {e}")),
                                 Err(_) => {
-                                    let _ = child.start_kill();
-                                    let _ = child.wait().await;
+                                    kill_child_process_group(&mut child).await;
                                     Err(format!("npm install {pkg} timed out after {NPM_INSTALL_TIMEOUT_SECS}s"))
                                 }
                             }
                         }
                         _ = cancel_rx.changed() => {
-                            let _ = child.start_kill();
-                            let _ = child.wait().await;
+                            kill_child_process_group(&mut child).await;
                             return;
                         }
                     };
@@ -809,21 +976,21 @@ impl CodingAgentManager {
                 }
             }
 
-            // Stage 4: Sign in check
-            let signed_in = mgr.has_isolated_auth_state(agent);
+            // Stage 4: Sign in check via real isolated CLI auth status
+            let signed_in = mgr.probe_isolated_auth_status(agent).await;
             set_stage(if signed_in { "Sign in verified" } else { "Sign in required" }, 75).await;
             if *cancel_rx.borrow_and_update() {
                 return;
             }
 
-            // Stage 5: Discovering models (never invents models; records real discovery outcome)
+            // Stage 5: Discovering models (never invents models; bounds diagnostic metadata)
             set_stage("Discovering models", 90).await;
             if *cancel_rx.borrow_and_update() {
                 return;
             }
             let (discovered_count, discovery_error) = match mgr.discover_models(agent).await {
                 Ok(ms) => (ms.len(), None),
-                Err(e) => (0, Some(e.to_string())),
+                Err(e) => (0, Some(bound_diagnostic(&e.to_string(), 256))),
             };
 
             // Stage 6: Ready (or Sign in required when no isolated auth exists yet)
@@ -834,7 +1001,7 @@ impl CodingAgentManager {
             } else {
                 "Ready"
             };
-            let _ = mgr
+            let final_res = mgr
                 .jobs
                 .update(
                     &job_id,
@@ -853,6 +1020,20 @@ impl CodingAgentManager {
                     },
                 )
                 .await;
+            if final_res.is_err() {
+                let _ = mgr
+                    .jobs
+                    .update(
+                        &job_id,
+                        JobUpdate {
+                            status: Some(JobStatus::Failed),
+                            stage: Some(Some("Metadata update failed".into())),
+                            error: Some(Some("failed recording final install metadata".into())),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
         });
 
         Ok(job)
@@ -1124,6 +1305,10 @@ pub fn build_delegation_argv(
                 argv.push("--model".into());
                 argv.push(m.trim().to_string());
             }
+            if let Some(e) = effort {
+                argv.push("--effort".into());
+                argv.push(e.trim().to_string());
+            }
             argv.push("--".into());
             argv.push(prompt.to_string());
         }
@@ -1143,9 +1328,54 @@ pub fn build_delegation_argv(
     argv
 }
 
+async fn kill_child_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+fn bound_diagnostic(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// Confirm terminal exit (retrying kill on cancellation) before releasing `managed_terminals`
+/// ownership and invalidating any pending OAuth relays bound to this terminal.
+async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str) {
+    mgr.oauth_relay.invalidate_for_login(terminal_id).await;
+    for attempt in 0..5u32 {
+        let _ = mgr.hc.kill_terminal(terminal_id).await;
+        if let Ok(mut c) = mgr.hc.connect_framed().await {
+            let st = c.terminal_status(terminal_id).await;
+            c.close().await;
+            if matches!(st, Ok(TerminalExitStatus::Finished { .. } | TerminalExitStatus::Missing)) {
+                mgr.unregister_terminal(terminal_id).await;
+                let _ = mgr.hc.remove_terminal(terminal_id).await;
+                return;
+            }
+        }
+        if attempt < 4 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    // Keep ownership if exit could not be confirmed so inspector/reconciler retains visibility.
+}
+
 /// Monitor a live `herdr-core` terminal independently of WebSocket inspector connections so both
-/// user cancellations AND normal/error process exits reconcile cleanly into `JobStore` and
-/// unregister `managed_terminals`.
+/// user cancellations AND normal/error process exits reconcile cleanly into `JobStore`,
+/// invalidate bound OAuth relays, and unregister `managed_terminals` only once exit is confirmed.
 fn spawn_terminal_job_watcher(
     mgr: Arc<CodingAgentManager>,
     job_id: String,
@@ -1161,11 +1391,15 @@ fn spawn_terminal_job_watcher(
                 if let Some(c) = client.take() {
                     c.close().await;
                 }
-                let _ = mgr.hc.kill_terminal(&terminal_id).await;
-                mgr.unregister_terminal(&terminal_id).await;
-                let _ = mgr.hc.remove_terminal(&terminal_id).await;
+                confirm_cancel_and_cleanup(&mgr, &terminal_id).await;
                 break;
             }
+
+            let poll_delay = if consecutive_errors == 0 {
+                Duration::from_millis(TERMINAL_POLL_INTERVAL_MS)
+            } else {
+                Duration::from_millis((TERMINAL_POLL_INTERVAL_MS * consecutive_errors.min(10) as u64).min(3000))
+            };
 
             tokio::select! {
                 changed = cancel_rx.changed() => {
@@ -1173,13 +1407,11 @@ fn spawn_terminal_job_watcher(
                         if let Some(c) = client.take() {
                             c.close().await;
                         }
-                        let _ = mgr.hc.kill_terminal(&terminal_id).await;
-                        mgr.unregister_terminal(&terminal_id).await;
-                        let _ = mgr.hc.remove_terminal(&terminal_id).await;
+                        confirm_cancel_and_cleanup(&mgr, &terminal_id).await;
                         break;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(TERMINAL_POLL_INTERVAL_MS)) => {
+                _ = tokio::time::sleep(poll_delay) => {
                     if client.is_none() {
                         client = mgr.hc.connect_framed().await.ok();
                     }
@@ -1195,6 +1427,7 @@ fn spawn_terminal_job_watcher(
                             if let Some(c) = client.take() {
                                 c.close().await;
                             }
+                            mgr.oauth_relay.invalidate_for_login(&terminal_id).await;
                             mgr.unregister_terminal(&terminal_id).await;
                             let _ = mgr.hc.remove_terminal(&terminal_id).await;
                             let (status, stage, pct, err) = match exit_code {
@@ -1231,6 +1464,7 @@ fn spawn_terminal_job_watcher(
                             if let Some(c) = client.take() {
                                 c.close().await;
                             }
+                            mgr.oauth_relay.invalidate_for_login(&terminal_id).await;
                             mgr.unregister_terminal(&terminal_id).await;
                             let _ = mgr
                                 .jobs
@@ -1247,12 +1481,14 @@ fn spawn_terminal_job_watcher(
                             break;
                         }
                         Err(_) => {
-                            // Drop stale framed connection and retry up to 10 consecutive ticks.
+                            // Drop stale framed connection and keep watching with bounded backoff;
+                            // retain terminal ownership until exit is confirmed or runtime is gone.
                             if let Some(c) = client.take() {
                                 c.close().await;
                             }
                             consecutive_errors = consecutive_errors.saturating_add(1);
-                            if consecutive_errors >= 10 {
+                            if !mgr.hc.socket_path().exists() && consecutive_errors >= 10 {
+                                mgr.oauth_relay.invalidate_for_login(&terminal_id).await;
                                 mgr.unregister_terminal(&terminal_id).await;
                                 let _ = mgr
                                     .jobs
@@ -1261,7 +1497,7 @@ fn spawn_terminal_job_watcher(
                                         JobUpdate {
                                             status: Some(JobStatus::Failed),
                                             stage: Some(Some("Disconnected".into())),
-                                            error: Some(Some("lost connection to terminal runtime".into())),
+                                            error: Some(Some("terminal runtime stopped unexpectedly".into())),
                                             ..Default::default()
                                         },
                                     )
@@ -1282,7 +1518,8 @@ async fn probe_cli_version(bin: &Path, isolated_env: Option<&HashMap<String, Str
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     if let Some(env) = isolated_env {
         cmd.envs(env);
     } else {
@@ -1291,7 +1528,8 @@ async fn probe_cli_version(bin: &Path, isolated_env: Option<&HashMap<String, Str
             std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
         );
     }
-    let out = tokio::time::timeout(Duration::from_secs(3), cmd.output())
+    let child = cmd.spawn().ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
         .await
         .ok()?
         .ok()?;
@@ -1405,19 +1643,19 @@ async fn discover_codex_models(bin: &Path, env: &HashMap<String, String>) -> Res
 
 /// Probe `agy models` (plain-text TSV `<id>\t<label>` or JSON) for real Antigravity models.
 async fn discover_agy_models(bin: &Path, env: &HashMap<String, String>) -> Result<Vec<DiscoveredModel>> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(12),
-        Command::new(bin)
-            .arg("models")
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await
-    .context("agy models timed out")??;
+    let child = Command::new(bin)
+        .arg("models")
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawning agy models")?;
+    let out = tokio::time::timeout(Duration::from_secs(12), child.wait_with_output())
+        .await
+        .context("agy models timed out")??;
     if !out.status.success() {
         let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into());
         bail!("agy models exited with status {code}");
@@ -1523,10 +1761,12 @@ mod tests {
             relay
                 .register(
                     CodingAgentId::Agy,
+                    "t-login-1".into(),
                     RegisterOAuthRelayRequest {
                         port,
                         path: "/oauth/callback".into(),
                         state: "   ".into(),
+                        job_id: None,
                     },
                     &[],
                 )
@@ -1537,10 +1777,12 @@ mod tests {
             relay
                 .register(
                     CodingAgentId::Agy,
+                    "t-login-1".into(),
                     RegisterOAuthRelayRequest {
                         port,
                         path: "/oauth/callback".into(),
                         state: "state-xyz-99".into(),
+                        job_id: None,
                     },
                     &[port],
                 )
@@ -1551,10 +1793,12 @@ mod tests {
         let (relay_id, _exp) = relay
             .register(
                 CodingAgentId::Agy,
+                "t-login-1".into(),
                 RegisterOAuthRelayRequest {
                     port,
                     path: "/oauth/callback".into(),
                     state: "state-xyz-99".into(),
+                    job_id: None,
                 },
                 &[7700],
             )
@@ -1678,7 +1922,7 @@ mod tests {
             Path::new("/usr/bin/claude"),
             "--dangerously-skip-permissions",
             Some("claude-sonnet-5-5"),
-            None,
+            Some("high"),
         );
         assert_eq!(
             argv,
@@ -1686,6 +1930,8 @@ mod tests {
                 "/usr/bin/claude",
                 "--model",
                 "claude-sonnet-5-5",
+                "--effort",
+                "high",
                 "--",
                 "--dangerously-skip-permissions"
             ]
