@@ -322,17 +322,46 @@ fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> boo
     {
         return false;
     }
-    normalize_authority(authority, scheme).eq_ignore_ascii_case(&normalize_authority(req_host, expected_scheme))
+    let Some((orig_host, orig_port)) = parse_authority_host_port(authority, scheme) else {
+        return false;
+    };
+    let Some((req_host_part, req_port)) = parse_authority_host_port(req_host, expected_scheme) else {
+        return false;
+    };
+    orig_port == req_port && orig_host.eq_ignore_ascii_case(req_host_part)
 }
 
-fn normalize_authority(authority: &str, scheme: &str) -> String {
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    if let Some(stripped) = authority.strip_suffix(default_port)
-        && (!stripped.contains(':') || stripped.ends_with(']'))
-    {
-        return stripped.to_string();
+fn parse_authority_host_port<'a>(authority: &'a str, scheme: &str) -> Option<(&'a str, u16)> {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &authority[..close + 2];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            Some((host, default_port))
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            let port = parse_decimal_port(port_str)?;
+            Some((host, port))
+        } else {
+            None
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = parse_decimal_port(port_str)?;
+        Some((host, port))
+    } else {
+        (!authority.is_empty()).then_some((authority, default_port))
     }
-    authority.to_string()
+}
+
+fn parse_decimal_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = raw.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
 }
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -634,10 +663,10 @@ mod tests {
             Some(tok.as_str())
         );
 
-        // Same-origin passes (including normalized default port :443); cross-site or scheme downgrade fails closed.
+        // Same-origin passes (including numeric port normalization :0443 == :443 == default); cross-site or scheme downgrade fails closed.
         assert!(check_same_origin(
-            Some("alex.example.test"),
-            Some("https://alex.example.test:443"),
+            Some("alex.example.test:443"),
+            Some("https://alex.example.test:0443"),
             Some("same-origin"),
             None,
             None,
