@@ -20,7 +20,7 @@ import { createAlexRegistry } from './jsonRender/registry';
 import { fetchOntologyState } from './lib/ontologyApi';
 import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
-import { unlockAudio } from './lib/speech';
+import { VoiceFeedback, type Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
 
 const THEME_KEY = 'alex.theme';
@@ -168,7 +168,8 @@ export function App() {
   const [scoreVersion, setScoreVersion] = useState<string | null>('1.0.3');
   const [considering, setConsidering] = useState<PurposeId | null>(null);
   const [dictating, setDictating] = useState(false);
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [micCheck, setMicCheck] = useState(() => new URLSearchParams(window.location.search).get('voice') === 'mic');
+  const [voiceOpen, setVoiceOpen] = useState(micCheck);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('speaking');
   const level = useRef(0);
 
@@ -290,7 +291,15 @@ export function App() {
   const toggleMenu = useCallback(() => setMenuOpen((v) => !v), []);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const toggleTheme = useCallback(() => setTheme((t) => (t === 'day' ? 'night' : 'day')), []);
-  const openVoice = useCallback(() => { unlockAudio(); setVoicePhase('speaking'); setVoiceOpen(true); }, []);
+  const [votes, setVotes] = useState<Record<string, Vote>>({});
+  const onVote = (id: string, vote: Vote) => setVotes(prev => ({...prev, [id]:vote}));
+  useEffect(() => { if (!alex.turns.length) setVotes({}); }, [alex.turns.length]);
+  const openVoice = useCallback(() => {
+    if (dictating || !inConversation) return;
+    setMicCheck(false);
+    setVoicePhase('ready');
+    setVoiceOpen(true);
+  }, [dictating, inConversation]);
   const closeVoice = useCallback(() => setVoiceOpen(false), []);
 
   useEffect(() => {
@@ -373,7 +382,8 @@ export function App() {
 
             <JSONUIProvider registry={registry} handlers={handlers}>
               <ConnectContext.Provider value={connect}>
-                <Conversation turns={alex.turns} registry={registry} />
+                <Conversation turns={alex.turns} registry={registry}
+                  feedback={id => votes[id] && <VoiceFeedback vote={votes[id]} change={v=>onVote(id,v)} />} />
               </ConnectContext.Provider>
             </JSONUIProvider>
 
@@ -442,8 +452,12 @@ export function App() {
       />
 
       <PatchStream open={inConversation && streamOpen} wire={alex.wire} />
-      {voiceOpen && <VoiceStage turns={alex.turns} busy={busy} level={level} onPhase={setVoicePhase} onSay={alex.send} onClose={closeVoice} />}
-      {inConversation && (
+      {voiceOpen && (
+        <VoiceStage initialCheck={micCheck} turns={alex.turns} busy={busy} level={level}
+          onPhase={setVoicePhase} onSay={alex.send} onStop={alex.stopVoice}
+          onClose={closeVoice} votes={votes} onVote={onVote} />
+      )}
+      {inConversation && !voiceOpen && (
         <AlexOrb state={orbState} anchor={voiceOpen ? 'voice' : docked ? 'dock' : 'hero'} level={level} pulse={alex.shimmer} />
       )}
     </div>

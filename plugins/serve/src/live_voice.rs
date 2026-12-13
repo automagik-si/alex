@@ -44,8 +44,8 @@ use crate::expression::{
     apply_drama3_expression_tag,
 };
 
-/// Default Drama 3 speech endpoint on the self-hosted cluster (overridable via `ALEX_LIVE_TTS_URL`).
-pub const DEFAULT_LIVE_TTS_URL: &str = "http://100.122.189.14:8102/v1/audio/speech";
+mod studio;
+
 pub const DEFAULT_LIVE_LLM_MODEL: &str = "alex-voice";
 pub const DEFAULT_LIVE_OUTPUT_SAMPLE_RATE: u32 = 24_000;
 const VAD_SAMPLE_RATE: u32 = 16_000;
@@ -96,7 +96,7 @@ impl LiveVoiceConfig {
                     Some(t)
                 }
             }
-            Err(_) => Some(DEFAULT_LIVE_TTS_URL.to_string()),
+            Err(_) => None,
         };
         let stt_url = env_non_empty("ALEX_LIVE_STT_URL");
         let stt_model = env_non_empty("ALEX_LIVE_STT_MODEL").unwrap_or_else(|| "whisper-1".into());
@@ -285,7 +285,7 @@ pub fn encode_mono_wav_16bit(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 
 /// Build an RFC 7578 `multipart/form-data` body for OpenAI-compatible `POST /v1/audio/transcriptions`
 /// without pulling any extra crate dependencies.
-fn build_stt_multipart(wav_bytes: &[u8], model: &str) -> (String, Vec<u8>) {
+fn build_stt_multipart(wav_bytes: &[u8], model: &str, language: Option<&str>) -> (String, Vec<u8>) {
     let boundary = format!("----AlexLiveStt{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::with_capacity(wav_bytes.len() + 512);
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -297,35 +297,49 @@ fn build_stt_multipart(wav_bytes: &[u8], model: &str) -> (String, Vec<u8>) {
     body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
     body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
     body.extend_from_slice(model.as_bytes());
+    if let Some(lang) = language {
+        body.extend_from_slice(format!("\r\n--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+        body.extend_from_slice(lang.as_bytes());
+    }
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn live_http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent("alex-live-voice/0.5")
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 async fn transcribe_utterance_stt(
     http: &reqwest::Client,
     stt_url: &str,
-    stt_model: &str,
+    cfg: &LiveVoiceConfig,
     samples_16k: &[i16],
     api_key: Option<&str>,
 ) -> Result<String, String> {
     let wav_bytes = encode_mono_wav_16bit(samples_16k, VAD_SAMPLE_RATE);
-    let (content_type, body) = build_stt_multipart(&wav_bytes, stt_model);
-    let mut req = http
-        .post(stt_url)
+    let (content_type, body) = build_stt_multipart(&wav_bytes, &cfg.stt_model, None);
+    let endpoint = studio::Endpoint::new(
+        stt_url,
+        &cfg.llm_base_url,
+        api_key,
+        "ALEX_LIVE_STT_API_KEY_ENV",
+        &studio::setting,
+    )
+    .ok_or_else(|| "Invalid STT endpoint configuration".to_string())?;
+    let resp = endpoint
+        .post(http)
         .header("content-type", content_type)
         .body(body)
-        .timeout(Duration::from_secs(20));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
-    }
-    let resp = req
+        .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("STT request failed: {}", describe_transport_error(&e)))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("STT HTTP {code}: {}", truncate_utf8(&txt, 200)));
+        return Err(format!("STT HTTP {code}"));
     }
     let parsed: Value = resp
         .json()
@@ -958,10 +972,10 @@ pub async fn run_live_voice_session(
     let cfg = Arc::new(cfg);
     // Keep idle pool timeout strictly below uvicorn's 5s HTTP/1.1 keep-alive window
     // so paused turns never write POST /v1/audio/speech onto a closed socket.
-    let http = reqwest::Client::builder()
-        .pool_idle_timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let Ok(http) = live_http_builder().pool_idle_timeout(Duration::from_secs(3)).build() else {
+        let _ = out_tx.send(json!({"type":"error","code":"http_unavailable"}));
+        return;
+    };
 
     let api_key = resolve_api_key_with_source(None, cfg.api_key_env.as_deref())
         .map(|(k, _)| k)
@@ -984,6 +998,11 @@ pub async fn run_live_voice_session(
         let ev_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
             "session.update" => {
+                if frame.pointer("/session/mode").and_then(Value::as_str) == Some("studio.audio.v1") {
+                    state.cancel_active_speech(&out_tx, false);
+                    studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
+                    return;
+                }
                 if let Some(sess) = frame.get("session") {
                     if let Some(inst) = sess.get("instructions").and_then(Value::as_str)
                         && !inst.trim().is_empty()
@@ -1145,7 +1164,7 @@ pub async fn run_live_voice_session(
                     match transcribe_utterance_stt(
                         &http,
                         stt_url,
-                        &cfg.stt_model,
+                        &cfg,
                         &utt,
                         api_key.as_deref(),
                     )
@@ -1184,7 +1203,7 @@ pub async fn run_live_voice_session(
                     match transcribe_utterance_stt(
                         &http,
                         stt_url,
-                        &cfg.stt_model,
+                        &cfg,
                         &utt,
                         api_key.as_deref(),
                     )
@@ -1296,7 +1315,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_mock_http_server(
+    pub(super) async fn spawn_mock_http_server(
         handler: impl Fn(String, Vec<u8>) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
     ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1629,6 +1648,7 @@ mod tests {
 
     #[tokio::test]
     async fn drama3_tts_retries_once_on_dropped_connection_and_sanitizes_errors() {
+        ensure_rustls_provider();
         let wav_ok = encode_mono_wav_16bit(&vec![1200i16; 882], 44_100);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1687,6 +1707,7 @@ mod tests {
 
     #[tokio::test]
     async fn voice_brain_emits_expression_updated_and_applies_drama3_tag() {
+        ensure_rustls_provider();
         let tools = build_voice_tools(false);
         let enum_vals = tools[0]["function"]["parameters"]["properties"]["expression"]["enum"]
             .as_array()
