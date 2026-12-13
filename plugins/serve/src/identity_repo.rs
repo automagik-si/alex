@@ -8,14 +8,18 @@
 //!
 //! Zero bloat added to `crates/alex-harness` or `crates/alex-agentd`.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, File};
 use std::io::Write as _;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -27,6 +31,36 @@ pub const MAX_TAGLINE_CHARS: usize = 160;
 pub const MAX_HANDLE_CHARS: usize = 64;
 pub const WCAG_AA_TEXT_RATIO: f64 = 4.5;
 pub const WCAG_AA_CONTROL_RATIO: f64 = 3.0;
+
+const MANAGED_IDENTITY_PATHS: &[&str] = &[".gitignore", "identity.json", "SOUL.md", "voice/voice.json"];
+
+/// Typed error for `/_alex/identity*` operations so HTTP handlers return exact status codes.
+#[derive(Debug, Clone)]
+pub enum IdentityError {
+    InvalidInput(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl IdentityError {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::InvalidInput(_) => 400,
+            Self::Conflict(_) => 409,
+            Self::Internal(_) => 500,
+        }
+    }
+}
+
+impl fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(m) | Self::Conflict(m) | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for IdentityError {}
 
 /// Canonical `.gitignore` enforced inside `/alex/repo/` so private runtime state,
 /// credentials, raw voice audio, model weights, and traces never enter Git.
@@ -141,37 +175,58 @@ impl AlexVolumeLayout {
         self.jobs_dir.join("jobs.jsonl")
     }
 
-    /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions.
+    pub fn volume_lock_path(&self) -> PathBuf {
+        self.daemon_dir.join("volume.lock")
+    }
+
+    /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions
+    /// and symlink confinement.
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [
-            &self.root,
-            &self.repo_dir,
-            &self.pet_dir,
-            &self.voice_dir,
-            &self.workflows_dir,
-            &self.memory_dir,
-            &self.runtime_dir,
-            &self.tools_dir,
-        ] {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("creating directory {}", dir.display()))?;
-        }
-        for private_dir in [
-            &self.auth_dir,
-            &self.jobs_dir,
-            &self.traces_dir,
-            &self.voice_raw_dir,
-            &self.pet_drafts_dir,
-            &self.daemon_dir,
-        ] {
-            fs::create_dir_all(private_dir)
-                .with_context(|| format!("creating private runtime directory {}", private_dir.display()))?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700));
-            }
+        ensure_dir_nofollow(&self.root, None)?;
+        ensure_confined_dir(&self.root, &["repo"], None)?;
+        ensure_confined_dir(&self.root, &["repo", "pet"], None)?;
+        ensure_confined_dir(&self.root, &["repo", "voice"], None)?;
+        ensure_confined_dir(&self.root, &["repo", "workflows"], None)?;
+        ensure_confined_dir(&self.root, &["repo", "memory"], None)?;
+        ensure_confined_dir(&self.root, &["runtime"], None)?;
+        ensure_confined_dir(&self.root, &["runtime", "tools"], None)?;
+        for private in ["auth", "jobs", "traces", "voice-raw", "pet-drafts", "daemon"] {
+            ensure_confined_dir(&self.root, &["runtime", private], Some(0o700))?;
         }
         Ok(())
+    }
+}
+
+/// Exclusive process lock bound to `<alex_dir>/runtime/daemon/volume.lock`.
+/// Held for the full daemon lifetime so two daemons cannot claim or reconcile the same `/alex` volume.
+pub struct VolumeLock {
+    _file: File,
+}
+
+impl VolumeLock {
+    pub fn acquire(layout: &AlexVolumeLayout) -> Result<Self> {
+        ensure_dir_nofollow(&layout.root, None)?;
+        ensure_confined_dir(&layout.root, &["runtime"], None)?;
+        ensure_confined_dir(&layout.root, &["runtime", "daemon"], Some(0o700))?;
+        let file = open_regular_file_confined(&layout.daemon_dir, "volume.lock", true, false, true, Some(0o600))
+            .with_context(|| format!("opening volume lock {}", layout.volume_lock_path().display()))?;
+        #[cfg(unix)]
+        {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    bail!(
+                        "alex volume `{}` is already locked by another running daemon",
+                        layout.root.display()
+                    );
+                }
+                return Err(err).with_context(|| {
+                    format!("locking volume lock {}", layout.volume_lock_path().display())
+                });
+            }
+        }
+        Ok(Self { _file: file })
     }
 }
 
@@ -284,6 +339,9 @@ impl VoiceConfig {
             if !is_hex_len(clean, 64) {
                 bail!("voice.adapter_sha256 must be a 64-hex SHA-256 digest");
             }
+            if self.consent_ref.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                bail!("voice.consent_ref is required whenever voice.adapter_sha256 is set");
+            }
         }
         if let Some(ref consent) = self.consent_ref {
             validate_clean_text("voice.consent_ref", consent, 1, 128)?;
@@ -299,6 +357,7 @@ impl VoiceConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentityUpdateRequest {
     pub identity: IdentityManifest,
     #[serde(default)]
@@ -334,6 +393,8 @@ impl IdentityRepo {
             git_lock: Mutex::new(()),
         };
         repo.ensure_git_bootstrap()?;
+        // Validate the committed HEAD snapshot fail-closed at startup.
+        repo.read_snapshot_sync().map_err(|e| anyhow!("{e}"))?;
         Ok(repo)
     }
 
@@ -355,56 +416,86 @@ impl IdentityRepo {
             }
         }
 
-        let mut wrote_any = false;
-        if !self.layout.gitignore_path().exists() {
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.gitignore_path(), REPO_GITIGNORE.as_bytes())?;
-            wrote_any = true;
+        let head = self.head_sha_sync();
+        let existing_tree = match head.as_deref() {
+            Some(sha) => self.read_tree_entries_sync(sha)?,
+            None => HashMap::new(),
+        };
+
+        let mut changes: Vec<(&str, Option<Vec<u8>>)> = Vec::new();
+        if !existing_tree.contains_key(".gitignore") {
+            let content = read_existing_regular_or_default(
+                &self.layout.repo_dir,
+                ".gitignore",
+                REPO_GITIGNORE.as_bytes(),
+            )?;
+            changes.push((".gitignore", Some(content)));
         }
-        if !self.layout.identity_json_path().exists() {
+        if !existing_tree.contains_key("identity.json") {
             let default_id = IdentityManifest::default();
             default_id.validate()?;
-            let mut body = serde_json::to_string_pretty(&default_id)?;
-            body.push('\n');
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.identity_json_path(), body.as_bytes())?;
-            wrote_any = true;
+            let mut default_bytes = serde_json::to_string_pretty(&default_id)?;
+            default_bytes.push('\n');
+            let content = read_existing_regular_or_default(
+                &self.layout.repo_dir,
+                "identity.json",
+                default_bytes.as_bytes(),
+            )?;
+            let parsed: IdentityManifest =
+                serde_json::from_slice(&content).context("parsing existing identity.json")?;
+            parsed.validate()?;
+            changes.push(("identity.json", Some(content)));
         }
-        if !self.layout.soul_md_path().exists() {
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.soul_md_path(), DEFAULT_SOUL_MD.as_bytes())?;
-            wrote_any = true;
+        if !existing_tree.contains_key("SOUL.md") {
+            let content = read_existing_regular_or_default(
+                &self.layout.repo_dir,
+                "SOUL.md",
+                DEFAULT_SOUL_MD.as_bytes(),
+            )?;
+            validate_soul_bytes(&content)?;
+            changes.push(("SOUL.md", Some(content)));
         }
-        if !self.layout.voice_json_path().exists() {
+        if !existing_tree.contains_key("voice/voice.json") {
             let default_voice = VoiceConfig::default();
             default_voice.validate()?;
-            let mut body = serde_json::to_string_pretty(&default_voice)?;
-            body.push('\n');
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.voice_json_path(), body.as_bytes())?;
-            wrote_any = true;
+            let mut default_bytes = serde_json::to_string_pretty(&default_voice)?;
+            default_bytes.push('\n');
+            let content = read_existing_regular_or_default(
+                &self.layout.repo_dir,
+                "voice/voice.json",
+                default_bytes.as_bytes(),
+            )?;
+            let parsed: VoiceConfig =
+                serde_json::from_slice(&content).context("parsing existing voice/voice.json")?;
+            parsed.validate()?;
+            changes.push(("voice/voice.json", Some(content)));
         }
 
-        let has_head = self.head_sha_sync().is_some();
-        if wrote_any || !has_head {
-            let _ = self.stage_and_commit_sync("chore(identity): initialize alex.identity.v1")?;
+        if head.is_none() || !changes.is_empty() {
+            let _ = self
+                .commit_managed_transaction(&changes, "chore(identity): initialize alex.identity.v1")
+                .map_err(|e| anyhow!("{e}"))?;
         }
         Ok(())
     }
 
-    pub async fn snapshot(&self) -> Result<IdentitySnapshot> {
+    pub async fn snapshot(&self) -> Result<IdentitySnapshot, IdentityError> {
         let _guard = self.git_lock.lock().await;
         self.read_snapshot_sync()
     }
 
-    pub async fn update(&self, req: IdentityUpdateRequest) -> Result<IdentitySnapshot> {
-        req.identity.validate()?;
+    pub async fn update(&self, req: IdentityUpdateRequest) -> Result<IdentitySnapshot, IdentityError> {
+        req.identity
+            .validate()
+            .map_err(|e| IdentityError::InvalidInput(format!("{e:#}")))?;
         if let Some(ref soul) = req.soul {
-            if soul.len() > MAX_SOUL_BYTES {
-                bail!("SOUL.md exceeds {MAX_SOUL_BYTES} byte limit");
-            }
-            if soul.contains('\0') {
-                bail!("SOUL.md must not contain NUL bytes");
-            }
+            validate_soul_bytes(soul.as_bytes())
+                .map_err(|e| IdentityError::InvalidInput(format!("{e:#}")))?;
         }
         if let Some(ref voice) = req.voice {
-            voice.validate()?;
+            voice
+                .validate()
+                .map_err(|e| IdentityError::InvalidInput(format!("{e:#}")))?;
         }
         let commit_msg = sanitize_commit_message(
             req.commit_message
@@ -412,91 +503,503 @@ impl IdentityRepo {
                 .unwrap_or("chore(identity): update alex.identity.v1"),
         );
 
-        let _guard = self.git_lock.lock().await;
-        let mut id_body = serde_json::to_string_pretty(&req.identity)?;
+        let mut id_body = serde_json::to_string_pretty(&req.identity)
+            .map_err(|e| IdentityError::Internal(format!("serializing identity.json: {e}")))?;
         id_body.push('\n');
-        write_atomic_checked(&self.layout.repo_dir, &self.layout.identity_json_path(), id_body.as_bytes())?;
 
-        if let Some(ref soul) = req.soul {
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.soul_md_path(), soul.as_bytes())?;
+        let mut changes: Vec<(&str, Option<Vec<u8>>)> = vec![("identity.json", Some(id_body.into_bytes()))];
+        if let Some(soul) = req.soul {
+            changes.push(("SOUL.md", Some(soul.into_bytes())));
         }
         if let Some(ref voice) = req.voice {
-            let mut v_body = serde_json::to_string_pretty(voice)?;
+            let mut v_body = serde_json::to_string_pretty(voice)
+                .map_err(|e| IdentityError::Internal(format!("serializing voice/voice.json: {e}")))?;
             v_body.push('\n');
-            write_atomic_checked(&self.layout.repo_dir, &self.layout.voice_json_path(), v_body.as_bytes())?;
+            changes.push(("voice/voice.json", Some(v_body.into_bytes())));
         }
 
-        self.stage_and_commit_sync(&commit_msg)?;
-        self.read_snapshot_sync()
-    }
-
-    pub async fn revert_last(&self) -> Result<IdentitySnapshot> {
         let _guard = self.git_lock.lock().await;
-        let count = self.commit_count_sync();
-        if count <= 1 {
-            bail!("cannot revert the initial identity commit");
-        }
-        let out = run_git(&self.layout.repo_dir, &["revert", "--no-edit", "HEAD"])?;
-        if !out.status.success() {
-            let _ = run_git(&self.layout.repo_dir, &["revert", "--abort"]);
-            bail!(
-                "git revert failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        self.commit_managed_transaction(&changes, &commit_msg)?;
         self.read_snapshot_sync()
     }
 
-    fn read_snapshot_sync(&self) -> Result<IdentitySnapshot> {
-        let identity: IdentityManifest = serde_json::from_str(
-            &fs::read_to_string(self.layout.identity_json_path())
-                .context("reading identity.json")?,
-        )
-        .context("parsing identity.json")?;
-        identity.validate()?;
+    pub async fn revert_last(&self) -> Result<IdentitySnapshot, IdentityError> {
+        let _guard = self.git_lock.lock().await;
+        let head = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Conflict("identity repository has no commits".into()))?;
+        let parents = self
+            .commit_parents_sync(&head)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if parents.is_empty() {
+            return Err(IdentityError::Conflict(
+                "cannot revert the initial identity commit".into(),
+            ));
+        }
+        if parents.len() > 1 {
+            return Err(IdentityError::Conflict(
+                "cannot automatically revert a merge commit".into(),
+            ));
+        }
+        let parent_sha = &parents[0];
 
-        let soul = fs::read_to_string(self.layout.soul_md_path()).unwrap_or_else(|_| DEFAULT_SOUL_MD.to_string());
-        let voice: VoiceConfig = fs::read_to_string(self.layout.voice_json_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let has_custom_pet = self.layout.pet_dir.join("pet.json").is_file();
+        // Verify HEAD touched ONLY managed identity files so an intervening owner commit
+        // (e.g. memory/ or workflows/) is never undone wholesale.
+        let touched = self
+            .commit_touched_paths_sync(&head)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if touched.is_empty() {
+            return Err(IdentityError::Conflict(
+                "HEAD commit modified no files; nothing to revert".into(),
+            ));
+        }
+        for p in &touched {
+            if !MANAGED_IDENTITY_PATHS.contains(&p.as_str()) {
+                return Err(IdentityError::Conflict(format!(
+                    "HEAD commit modified non-identity path `{p}`; refusing automatic revert"
+                )));
+            }
+        }
+
+        let parent_tree = self
+            .read_tree_entries_sync(parent_sha)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+
+        let mut owned_changes: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        for p in &touched {
+            match parent_tree.get(p) {
+                Some(entry) => {
+                    if !entry.is_regular_file() {
+                        return Err(IdentityError::Internal(format!(
+                            "parent revision has non-regular file mode `{}` for `{p}`",
+                            entry.mode
+                        )));
+                    }
+                    let bytes = self
+                        .read_blob_sync(&entry.oid)
+                        .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                    if p == "identity.json" {
+                        let parsed: IdentityManifest = serde_json::from_slice(&bytes)
+                            .map_err(|e| IdentityError::Internal(format!("invalid parent identity.json: {e}")))?;
+                        parsed
+                            .validate()
+                            .map_err(|e| IdentityError::Internal(format!("invalid parent identity.json: {e:#}")))?;
+                    } else if p == "SOUL.md" {
+                        validate_soul_bytes(&bytes)
+                            .map_err(|e| IdentityError::Internal(format!("invalid parent SOUL.md: {e:#}")))?;
+                    } else if p == "voice/voice.json" {
+                        let parsed: VoiceConfig = serde_json::from_slice(&bytes)
+                            .map_err(|e| IdentityError::Internal(format!("invalid parent voice/voice.json: {e}")))?;
+                        parsed
+                            .validate()
+                            .map_err(|e| IdentityError::Internal(format!("invalid parent voice/voice.json: {e:#}")))?;
+                    }
+                    owned_changes.push((p.clone(), Some(bytes)));
+                }
+                None => {
+                    if p == "identity.json" {
+                        return Err(IdentityError::Conflict(
+                            "cannot revert to a revision without identity.json".into(),
+                        ));
+                    }
+                    owned_changes.push((p.clone(), None));
+                }
+            }
+        }
+
+        let refs: Vec<(&str, Option<Vec<u8>>)> = owned_changes
+            .into_iter()
+            .map(|(p, data)| {
+                let static_path = MANAGED_IDENTITY_PATHS
+                    .iter()
+                    .copied()
+                    .find(|m| *m == p.as_str())
+                    .expect("verified managed path");
+                (static_path, data)
+            })
+            .collect();
+        let short_head = &head[..head.len().min(8)];
+        let msg = format!("revert(identity): revert {short_head}");
+        self.commit_managed_transaction(&refs, &msg)?;
+        self.read_snapshot_sync()
+    }
+
+    /// Read snapshot directly from the committed `HEAD` Git revision (never following working-tree
+    /// symlinks and never serving half-written/uncommitted PUTs).
+    fn read_snapshot_sync(&self) -> Result<IdentitySnapshot, IdentityError> {
+        let head = self
+            .head_sha_sync()
+            .ok_or_else(|| IdentityError::Internal("identity repository has no HEAD commit".into()))?;
+        let entries = self
+            .read_tree_entries_sync(&head)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+
+        let id_entry = entries
+            .get("identity.json")
+            .ok_or_else(|| IdentityError::Internal("HEAD commit is missing identity.json".into()))?;
+        if !id_entry.is_regular_file() {
+            return Err(IdentityError::Internal(format!(
+                "refusing non-regular file mode `{}` for identity.json",
+                id_entry.mode
+            )));
+        }
+        let id_bytes = self
+            .read_blob_sync(&id_entry.oid)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let identity: IdentityManifest = serde_json::from_slice(&id_bytes)
+            .map_err(|e| IdentityError::Internal(format!("parsing identity.json: {e}")))?;
+        identity
+            .validate()
+            .map_err(|e| IdentityError::Internal(format!("validating identity.json: {e:#}")))?;
+
+        let soul = match entries.get("SOUL.md") {
+            Some(entry) => {
+                if !entry.is_regular_file() {
+                    return Err(IdentityError::Internal(format!(
+                        "refusing non-regular file mode `{}` for SOUL.md",
+                        entry.mode
+                    )));
+                }
+                let bytes = self
+                    .read_blob_sync(&entry.oid)
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                validate_soul_bytes(&bytes)
+                    .map_err(|e| IdentityError::Internal(format!("validating SOUL.md: {e:#}")))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| IdentityError::Internal(format!("SOUL.md is not valid UTF-8: {e}")))?
+            }
+            None => DEFAULT_SOUL_MD.to_string(),
+        };
+
+        let voice = match entries.get("voice/voice.json") {
+            Some(entry) => {
+                if !entry.is_regular_file() {
+                    return Err(IdentityError::Internal(format!(
+                        "refusing non-regular file mode `{}` for voice/voice.json",
+                        entry.mode
+                    )));
+                }
+                let bytes = self
+                    .read_blob_sync(&entry.oid)
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                let parsed: VoiceConfig = serde_json::from_slice(&bytes)
+                    .map_err(|e| IdentityError::Internal(format!("parsing voice/voice.json: {e}")))?;
+                parsed
+                    .validate()
+                    .map_err(|e| IdentityError::Internal(format!("validating voice/voice.json: {e:#}")))?;
+                parsed
+            }
+            None => VoiceConfig::default(),
+        };
+
+        let has_custom_pet = match entries.get("pet/pet.json") {
+            Some(entry) if entry.is_regular_file() => true,
+            Some(entry) => {
+                return Err(IdentityError::Internal(format!(
+                    "refusing non-regular file mode `{}` for pet/pet.json",
+                    entry.mode
+                )));
+            }
+            None => false,
+        };
 
         Ok(IdentitySnapshot {
             identity,
             soul,
             voice,
-            head_sha: self.head_sha_sync(),
+            head_sha: Some(head),
             commit_count: self.commit_count_sync(),
             has_custom_pet,
         })
     }
 
-    fn stage_and_commit_sync(&self, message: &str) -> Result<bool> {
-        let add = run_git(
-            &self.layout.repo_dir,
-            &["add", ".gitignore", "identity.json", "SOUL.md", "voice/voice.json"],
-        )?;
-        if !add.status.success() {
-            bail!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            );
+    /// Atomically commit ONLY the requested managed identity paths using an isolated temporary Git
+    /// index so unrelated user-staged files in `.git/index` are never touched or committed.
+    ///
+    /// Order of operations guarantees zero partial leaks on failure:
+    /// 1. Stage all worktree replacements into FD-anchored `O_NOFOLLOW` temp files (fails before
+    ///    mutating Git if any worktree path/parent was replaced with a symlink).
+    /// 2. Write blobs (`git hash-object -w`), update isolated `GIT_INDEX_FILE` initialized from
+    ///    `HEAD`, `git write-tree`, skip if tree unchanged, `git commit-tree`, CAS `git update-ref`.
+    /// 3. Update ONLY the managed paths in the default `.git/index` and atomically `renameat`
+    ///    (or `unlinkat`) the worktree files.
+    fn commit_managed_transaction(
+        &self,
+        changes: &[(&str, Option<Vec<u8>>)],
+        message: &str,
+    ) -> Result<bool, IdentityError> {
+        // 1. Prepare FD-anchored worktree temp files BEFORE touching Git.
+        let mut staged_writes: Vec<StagedWrite> = Vec::new();
+        let mut removals: Vec<&str> = Vec::new();
+        for (rel_path, opt_bytes) in changes {
+            match opt_bytes {
+                Some(bytes) => {
+                    let sw = StagedWrite::prepare(&self.layout.repo_dir, rel_path, bytes, 0o644)
+                        .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                    staged_writes.push(sw);
+                }
+                None => {
+                    removals.push(rel_path);
+                }
+            }
         }
-        let status = run_git(&self.layout.repo_dir, &["status", "--porcelain"])?;
-        if status.status.success() && status.stdout.is_empty() && self.head_sha_sync().is_some() {
-            return Ok(false);
+
+        // 2. Build the new tree in an isolated temporary Git index outside /alex/repo/.
+        ensure_confined_dir(&self.layout.root, &["runtime", "daemon"], Some(0o700))
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let tmp_index_path = self
+            .layout
+            .daemon_dir
+            .join(format!("git-index.{}.tmp", uuid::Uuid::new_v4()));
+        let _tmp_index_guard = TempFileGuard(tmp_index_path.clone());
+
+        let old_head = self.head_sha_sync();
+        if let Some(ref head_sha) = old_head {
+            let out = run_git_with_index(&self.layout.repo_dir, &tmp_index_path, &["read-tree", head_sha])
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+            if !out.status.success() {
+                return Err(IdentityError::Internal(format!(
+                    "git read-tree failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
         }
-        let commit = run_git(&self.layout.repo_dir, &["commit", "-m", message])?;
-        if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            let stdout = String::from_utf8_lossy(&commit.stdout);
-            if stdout.contains("nothing to commit") || stderr.contains("nothing to commit") {
+
+        let mut blob_updates: Vec<(&str, Option<String>)> = Vec::with_capacity(changes.len());
+        for (rel_path, opt_bytes) in changes {
+            match opt_bytes {
+                Some(bytes) => {
+                    let oid = self
+                        .hash_object_write_sync(bytes)
+                        .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                    let cacheinfo = format!("100644,{oid},{rel_path}");
+                    let out = run_git_with_index(
+                        &self.layout.repo_dir,
+                        &tmp_index_path,
+                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                    )
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                    if !out.status.success() {
+                        return Err(IdentityError::Internal(format!(
+                            "git update-index failed for {rel_path}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )));
+                    }
+                    blob_updates.push((*rel_path, Some(oid)));
+                }
+                None => {
+                    let out = run_git_with_index(
+                        &self.layout.repo_dir,
+                        &tmp_index_path,
+                        &["update-index", "--force-remove", "--", rel_path],
+                    )
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                    if !out.status.success() {
+                        return Err(IdentityError::Internal(format!(
+                            "git update-index --force-remove failed for {rel_path}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        )));
+                    }
+                    blob_updates.push((*rel_path, None));
+                }
+            }
+        }
+
+        let wt_out = run_git_with_index(&self.layout.repo_dir, &tmp_index_path, &["write-tree"])
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !wt_out.status.success() {
+            return Err(IdentityError::Internal(format!(
+                "git write-tree failed: {}",
+                String::from_utf8_lossy(&wt_out.stderr).trim()
+            )));
+        }
+        let new_tree = String::from_utf8_lossy(&wt_out.stdout).trim().to_string();
+
+        // Check if the new tree differs from HEAD^{tree}.
+        if let Some(ref head_sha) = old_head {
+            let head_tree_out = run_git(&self.layout.repo_dir, &["rev-parse", &format!("{head_sha}^{{tree}}")])
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+            if head_tree_out.status.success()
+                && String::from_utf8_lossy(&head_tree_out.stdout).trim() == new_tree
+            {
+                // Still sync worktree files in case worktree drifted from HEAD, without creating an empty commit.
+                for sw in staged_writes {
+                    sw.commit().map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                }
+                for rel_path in removals {
+                    let _ = unlink_confined_if_exists(&self.layout.repo_dir, rel_path);
+                }
                 return Ok(false);
             }
-            bail!("git commit failed: {}", stderr.trim());
         }
+
+        // Create the commit object and atomically advance HEAD with CAS on old_head.
+        let mut ct_args = vec!["commit-tree", new_tree.as_str()];
+        if let Some(ref head_sha) = old_head {
+            ct_args.push("-p");
+            ct_args.push(head_sha.as_str());
+        }
+        ct_args.push("-m");
+        ct_args.push(message);
+        let ct_out = run_git(&self.layout.repo_dir, &ct_args)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !ct_out.status.success() {
+            return Err(IdentityError::Internal(format!(
+                "git commit-tree failed: {}",
+                String::from_utf8_lossy(&ct_out.stderr).trim()
+            )));
+        }
+        let new_commit = String::from_utf8_lossy(&ct_out.stdout).trim().to_string();
+
+        let mut ur_args = vec!["update-ref", "-m", message, "HEAD", new_commit.as_str()];
+        if let Some(ref head_sha) = old_head {
+            ur_args.push(head_sha.as_str());
+        }
+        let ur_out = run_git(&self.layout.repo_dir, &ur_args)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !ur_out.status.success() {
+            return Err(IdentityError::Conflict(format!(
+                "git update-ref failed (concurrent repository modification): {}",
+                String::from_utf8_lossy(&ur_out.stderr).trim()
+            )));
+        }
+
+        // 3. Sync ONLY the committed managed paths into the default index (leaving unrelated
+        // user-staged files completely untouched) and atomically move worktree files into place.
+        for (rel_path, opt_oid) in &blob_updates {
+            let _ = match opt_oid {
+                Some(oid) => {
+                    let cacheinfo = format!("100644,{oid},{rel_path}");
+                    run_git(
+                        &self.layout.repo_dir,
+                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                    )
+                }
+                None => run_git(
+                    &self.layout.repo_dir,
+                    &["update-index", "--force-remove", "--", rel_path],
+                ),
+            };
+        }
+        for sw in staged_writes {
+            sw.commit()
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        }
+        for rel_path in removals {
+            unlink_confined_if_exists(&self.layout.repo_dir, rel_path)
+                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        }
+
         Ok(true)
+    }
+
+    fn hash_object_write_sync(&self, bytes: &[u8]) -> Result<String> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(&self.layout.repo_dir)
+            .args(["hash-object", "-w", "--stdin"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawning git hash-object")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes).context("writing blob to git hash-object")?;
+        }
+        let out = child.wait_with_output().context("waiting for git hash-object")?;
+        if !out.status.success() {
+            bail!(
+                "git hash-object failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if oid.is_empty() {
+            bail!("git hash-object returned empty oid");
+        }
+        Ok(oid)
+    }
+
+    fn read_tree_entries_sync(&self, rev: &str) -> Result<HashMap<String, GitTreeEntry>> {
+        let out = run_git(
+            &self.layout.repo_dir,
+            &[
+                "ls-tree",
+                "-r",
+                "-z",
+                rev,
+                "--",
+                ".gitignore",
+                "identity.json",
+                "SOUL.md",
+                "voice/voice.json",
+                "pet/pet.json",
+            ],
+        )?;
+        if !out.status.success() {
+            bail!(
+                "git ls-tree failed for `{rev}`: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let mut map = HashMap::new();
+        for record in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let meta = std::str::from_utf8(&record[..tab_pos]).context("utf8 ls-tree meta")?;
+            let path = std::str::from_utf8(&record[tab_pos + 1..]).context("utf8 ls-tree path")?;
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next().unwrap_or("").to_string();
+            let _kind = parts.next().unwrap_or("");
+            let oid = parts.next().unwrap_or("").to_string();
+            map.insert(path.to_string(), GitTreeEntry { mode, oid });
+        }
+        Ok(map)
+    }
+
+    fn read_blob_sync(&self, oid: &str) -> Result<Vec<u8>> {
+        let out = run_git(&self.layout.repo_dir, &["cat-file", "blob", oid])?;
+        if !out.status.success() {
+            bail!(
+                "git cat-file blob `{oid}` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    fn commit_parents_sync(&self, rev: &str) -> Result<Vec<String>> {
+        let out = run_git(&self.layout.repo_dir, &["rev-list", "--parents", "-n", "1", rev])?;
+        if !out.status.success() {
+            bail!(
+                "git rev-list --parents failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        Ok(line.split_whitespace().skip(1).map(|s| s.to_string()).collect())
+    }
+
+    fn commit_touched_paths_sync(&self, rev: &str) -> Result<Vec<String>> {
+        let out = run_git(
+            &self.layout.repo_dir,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", rev],
+        )?;
+        if !out.status.success() {
+            bail!(
+                "git diff-tree failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let mut paths = Vec::new();
+        for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            paths.push(std::str::from_utf8(rec).context("utf8 diff-tree path")?.to_string());
+        }
+        Ok(paths)
     }
 
     fn head_sha_sync(&self) -> Option<String> {
@@ -517,6 +1020,36 @@ impl IdentityRepo {
     }
 }
 
+struct GitTreeEntry {
+    mode: String,
+    oid: String,
+}
+
+impl GitTreeEntry {
+    fn is_regular_file(&self) -> bool {
+        self.mode == "100644" || self.mode == "100755"
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn validate_soul_bytes(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_SOUL_BYTES {
+        bail!("SOUL.md exceeds {MAX_SOUL_BYTES} byte limit");
+    }
+    if bytes.contains(&0) {
+        bail!("SOUL.md must not contain NUL bytes");
+    }
+    std::str::from_utf8(bytes).context("SOUL.md must be valid UTF-8")?;
+    Ok(())
+}
+
 fn run_git(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Command::new("git")
         .arg("-C")
@@ -531,31 +1064,464 @@ fn run_git(repo_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("running git {:?} in {}", args, repo_dir.display()))
 }
 
-fn write_atomic_checked(repo_root: &Path, target: &Path, data: &[u8]) -> Result<()> {
-    let parent = target.parent().context("missing parent dir")?;
-    fs::create_dir_all(parent)?;
-    let canon_root = repo_root.canonicalize().context("canonicalizing repo root")?;
-    let canon_parent = parent.canonicalize().context("canonicalizing target parent")?;
-    if !canon_parent.starts_with(&canon_root) {
-        bail!("refusing write outside identity repo root");
+fn run_git_with_index(repo_dir: &Path, index_file: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["-c", "user.name=Alex", "-c", "user.email=alex@local", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_INDEX_FILE", index_file)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running git {:?} with isolated index in {}", args, repo_dir.display()))
+}
+
+/// Ensure a root directory exists (without following a symlink at `path`) and enforce `mode` via `fchmod`.
+pub(crate) fn ensure_dir_nofollow(path: &Path, mode: Option<u32>) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing symlink directory at {}", path.display());
+        }
+    } else {
+        fs::create_dir_all(path).with_context(|| format!("creating directory {}", path.display()))?;
     }
-    if target.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing write through symlink at {}", target.display());
-    }
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        uuid::Uuid::new_v4()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts.open(&tmp).with_context(|| format!("creating temp file {}", tmp.display()))?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, target).with_context(|| format!("renaming {} -> {}", tmp.display(), target.display()))?;
+    {
+        let fd = open_dir_fd_nofollow(path)?;
+        if let Some(m) = mode {
+            enforce_fd_mode(fd.as_raw_fd(), m)
+                .with_context(|| format!("enforcing mode {m:04o} on {}", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+    }
+    Ok(())
+}
+
+/// Walk and create relative subdirectories anchored to `root` via `openat(..., O_DIRECTORY | O_NOFOLLOW)`,
+/// enforcing `mode` on the final directory via `fchmod`.
+pub(crate) fn ensure_confined_dir(root: &Path, rel_parts: &[&str], final_mode: Option<u32>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut dir_fd = open_dir_fd_nofollow(root)?;
+        for (idx, part) in rel_parts.iter().enumerate() {
+            validate_path_component(part)?;
+            let is_last = idx + 1 == rel_parts.len();
+            let create_mode = if is_last {
+                final_mode.unwrap_or(0o755)
+            } else {
+                0o755
+            };
+            let c_part = cstring_from_str(part)?;
+            let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_part.as_ptr(), create_mode as libc::mode_t) };
+            if mk_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err).with_context(|| format!("mkdirat `{part}` under {}", root.display()));
+                }
+            }
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_part.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("openat directory `{part}` under {}", root.display()));
+            }
+            let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+            if is_last && let Some(m) = final_mode {
+                enforce_fd_mode(next_fd.as_raw_fd(), m)
+                    .with_context(|| format!("fchmod {m:04o} on `{part}` under {}", root.display()))?;
+            }
+            dir_fd = next_fd;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = final_mode;
+        let mut cur = root.to_path_buf();
+        for part in rel_parts {
+            validate_path_component(part)?;
+            cur.push(part);
+        }
+        fs::create_dir_all(&cur).with_context(|| format!("creating {}", cur.display()))?;
+        Ok(())
+    }
+}
+
+/// Open a regular file strictly inside `dir` without following symlinks or blocking on FIFOs,
+/// verifying `S_IFREG` and optionally enforcing exact Unix permissions via `fchmod`.
+pub(crate) fn open_regular_file_confined(
+    dir: &Path,
+    file_name: &str,
+    read_write: bool,
+    append: bool,
+    create: bool,
+    enforce_mode: Option<u32>,
+) -> Result<File> {
+    validate_path_component(file_name)?;
+    #[cfg(unix)]
+    {
+        let dir_fd = open_dir_fd_nofollow(dir)?;
+        let c_name = cstring_from_str(file_name)?;
+        let mut flags = if read_write {
+            libc::O_RDWR
+        } else if append {
+            libc::O_WRONLY
+        } else {
+            libc::O_RDONLY
+        };
+        if append {
+            flags |= libc::O_APPEND;
+        }
+        if create {
+            flags |= libc::O_CREAT;
+        }
+        flags |= libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let create_mode = enforce_mode.unwrap_or(0o600) as libc::c_uint;
+        let raw_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags, create_mode) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("openat `{file_name}` in {}", dir.display()));
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let st = fstat_fd(owned.as_raw_fd())?;
+        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+            bail!(
+                "refusing non-regular file `{file_name}` in {}",
+                dir.display()
+            );
+        }
+        // Clear O_NONBLOCK now that we proved the target is a regular file.
+        let cur_fl = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+        if cur_fl >= 0 && (cur_fl & libc::O_NONBLOCK) != 0 {
+            let _ = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur_fl & !libc::O_NONBLOCK) };
+        }
+        if let Some(m) = enforce_mode {
+            enforce_fd_mode(owned.as_raw_fd(), m)
+                .with_context(|| format!("enforcing mode {m:04o} on `{file_name}` in {}", dir.display()))?;
+        }
+        Ok(File::from(owned))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = enforce_mode;
+        let path = dir.join(file_name);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(!append || read_write)
+            .write(read_write || append)
+            .append(append)
+            .create(create);
+        let file = opts.open(&path).with_context(|| format!("opening {}", path.display()))?;
+        if !file.metadata()?.is_file() {
+            bail!("refusing non-regular file {}", path.display());
+        }
+        Ok(file)
+    }
+}
+
+fn read_existing_regular_or_default(repo_root: &Path, rel_path: &str, default_bytes: &[u8]) -> Result<Vec<u8>> {
+    let (parent_parts, leaf) = split_rel_path(rel_path)?;
+    #[cfg(unix)]
+    {
+        let dir_fd = open_confined_subdir(repo_root, &parent_parts)?;
+        let c_leaf = cstring_from_str(leaf)?;
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Ok(default_bytes.to_vec());
+            }
+            return Err(err).with_context(|| format!("opening existing `{rel_path}`"));
+        }
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let st = fstat_fd(owned.as_raw_fd())?;
+        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+            bail!("refusing non-regular file `{rel_path}` in identity repo");
+        }
+        let mut file = File::from(owned);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut buf)?;
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut p = repo_root.to_path_buf();
+        for part in parent_parts {
+            p.push(part);
+        }
+        p.push(leaf);
+        match fs::read(&p) {
+            Ok(b) => Ok(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_bytes.to_vec()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+struct StagedWrite {
+    #[cfg(unix)]
+    dir_fd: OwnedFd,
+    #[cfg(not(unix))]
+    dir_path: PathBuf,
+    tmp_name: String,
+    target_name: String,
+    committed: bool,
+}
+
+impl StagedWrite {
+    fn prepare(repo_root: &Path, rel_path: &str, data: &[u8], file_mode: u32) -> Result<Self> {
+        let (parent_parts, leaf) = split_rel_path(rel_path)?;
+        let tmp_name = format!(".{leaf}.tmp.{}", uuid::Uuid::new_v4());
+        #[cfg(unix)]
+        {
+            if !parent_parts.is_empty() {
+                ensure_confined_dir(repo_root, &parent_parts, None)?;
+            }
+            let dir_fd = open_confined_subdir(repo_root, &parent_parts)?;
+            // Reject an existing symlink or directory at target before even creating the commit.
+            let c_leaf = cstring_from_str(leaf)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let st_rc = unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if st_rc == 0 {
+                let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+                if kind != libc::S_IFREG as u32 {
+                    bail!("refusing to overwrite non-regular file `{rel_path}`");
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| format!("fstatat `{rel_path}`"));
+                }
+            }
+
+            let c_tmp = cstring_from_str(&tmp_name)?;
+            let raw_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    file_mode as libc::c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("creating temp file `{tmp_name}` for `{rel_path}`"));
+            }
+            let mut f = unsafe { File::from_raw_fd(raw_fd) };
+            let staged = Self {
+                dir_fd,
+                tmp_name,
+                target_name: leaf.to_string(),
+                committed: false,
+            };
+            f.write_all(data)?;
+            f.sync_all()?;
+            enforce_fd_mode(f.as_raw_fd(), file_mode)?;
+            drop(f);
+            Ok(staged)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file_mode;
+            let mut dir_path = repo_root.to_path_buf();
+            for part in parent_parts {
+                dir_path.push(part);
+            }
+            fs::create_dir_all(&dir_path)?;
+            let tmp_path = dir_path.join(&tmp_name);
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+            let staged = Self {
+                dir_path,
+                tmp_name,
+                target_name: leaf.to_string(),
+                committed: false,
+            };
+            f.write_all(data)?;
+            f.sync_all()?;
+            Ok(staged)
+        }
+    }
+
+    fn commit(mut self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let c_tmp = cstring_from_str(&self.tmp_name)?;
+            let c_target = cstring_from_str(&self.target_name)?;
+            let rc = unsafe {
+                libc::renameat(
+                    self.dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    self.dir_fd.as_raw_fd(),
+                    c_target.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("renameat `{}` -> `{}`", self.tmp_name, self.target_name));
+            }
+            let _ = unsafe { libc::fsync(self.dir_fd.as_raw_fd()) };
+            self.committed = true;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            fs::rename(self.dir_path.join(&self.tmp_name), self.dir_path.join(&self.target_name))?;
+            self.committed = true;
+            Ok(())
+        }
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.committed {
+            #[cfg(unix)]
+            if let Ok(c_tmp) = cstring_from_str(&self.tmp_name) {
+                unsafe {
+                    libc::unlinkat(self.dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_file(self.dir_path.join(&self.tmp_name));
+            }
+        }
+    }
+}
+
+fn unlink_confined_if_exists(repo_root: &Path, rel_path: &str) -> Result<()> {
+    let (parent_parts, leaf) = split_rel_path(rel_path)?;
+    #[cfg(unix)]
+    {
+        let dir_fd = open_confined_subdir(repo_root, &parent_parts)?;
+        let c_leaf = cstring_from_str(leaf)?;
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err).with_context(|| format!("unlinkat `{rel_path}`"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut p = repo_root.to_path_buf();
+        for part in parent_parts {
+            p.push(part);
+        }
+        p.push(leaf);
+        match fs::remove_file(&p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn split_rel_path(rel_path: &str) -> Result<(Vec<&str>, &str)> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.is_empty() {
+        bail!("empty relative path");
+    }
+    for p in &parts {
+        validate_path_component(p)?;
+    }
+    let (&leaf, parents) = parts.split_last().context("missing file name")?;
+    Ok((parents.to_vec(), leaf))
+}
+
+fn validate_path_component(part: &str) -> Result<()> {
+    if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\0') {
+        bail!("invalid path component `{part}`");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn cstring_from_str(s: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(s.as_bytes()).context("path contains interior NUL")
+}
+
+#[cfg(unix)]
+fn open_dir_fd_nofollow(path: &Path) -> Result<OwnedFd> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .context("directory path contains interior NUL")?;
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("opening directory {} with O_NOFOLLOW", path.display()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(unix)]
+fn open_confined_subdir(root: &Path, parts: &[&str]) -> Result<OwnedFd> {
+    let mut dir_fd = open_dir_fd_nofollow(root)?;
+    for part in parts {
+        validate_path_component(part)?;
+        let c_part = cstring_from_str(part)?;
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("openat directory `{part}` under {}", root.display()));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn fstat_fd(fd: RawFd) -> Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("fstat failed");
+    }
+    Ok(st)
+}
+
+#[cfg(unix)]
+fn enforce_fd_mode(fd: RawFd, target_mode: u32) -> Result<()> {
+    let st = fstat_fd(fd)?;
+    if (st.st_mode as u32 & 0o7777) != target_mode {
+        if unsafe { libc::fchmod(fd, target_mode as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("fchmod failed");
+        }
+    }
     Ok(())
 }
 
@@ -659,6 +1625,11 @@ mod tests {
     async fn identity_repo_bootstrap_update_wcag_and_revert() {
         let root = std::env::temp_dir().join(format!("alex-id-repo-{}", uuid::Uuid::new_v4()));
         let layout = AlexVolumeLayout::new(root.clone());
+
+        // Exclusive volume lock prevents a second daemon from claiming the same /alex volume.
+        let lock1 = VolumeLock::acquire(&layout).expect("first volume lock");
+        assert!(VolumeLock::acquire(&layout).is_err(), "second concurrent lock must fail");
+
         let repo = IdentityRepo::open_or_init(layout.clone()).expect("bootstrap repo");
 
         // Verify all runtime directories exist strictly outside repo/.
@@ -687,23 +1658,46 @@ mod tests {
         assert!(snap0.head_sha.is_some());
 
         // Cannot revert initial commit.
-        assert!(repo.revert_last().await.is_err());
+        assert!(matches!(repo.revert_last().await, Err(IdentityError::Conflict(_))));
 
         // Low-contrast palette MUST be rejected fail-closed (WCAG 2.2 AA).
         let mut bad = snap0.identity.clone();
-        bad.night.fg = "#1a1816".into(); // too close to #0f0d0c
-        assert!(
+        bad.night.fg = "#1a1816".into();
+        assert!(matches!(
             repo.update(IdentityUpdateRequest {
                 identity: bad,
                 soul: None,
                 voice: None,
                 commit_message: None,
             })
-            .await
-            .is_err()
-        );
+            .await,
+            Err(IdentityError::InvalidInput(_))
+        ));
 
-        // Valid metamorphosis commits atomically to Git.
+        // Custom voice adapter WITHOUT consent_ref MUST be rejected fail-closed.
+        assert!(matches!(
+            repo.update(IdentityUpdateRequest {
+                identity: snap0.identity.clone(),
+                soul: None,
+                voice: Some(VoiceConfig {
+                    provider: "openbmb/VoxCPM2".into(),
+                    base_model_sha: DEFAULT_VOXCPM2_BASE_SHA.into(),
+                    adapter_sha256: Some("a".repeat(64)),
+                    consent_ref: None,
+                    sample_rate_hz: 48_000,
+                }),
+                commit_message: None,
+            })
+            .await,
+            Err(IdentityError::InvalidInput(_))
+        ));
+
+        // Stage an unrelated user file in memory/ — identity PUT MUST NOT commit it!
+        fs::write(layout.memory_dir.join("notes.md"), "staged user note\n").unwrap();
+        let add_user = run_git(&layout.repo_dir, &["add", "memory/notes.md"]).unwrap();
+        assert!(add_user.status.success());
+
+        // Valid metamorphosis commits atomically to Git without pulling in memory/notes.md.
         let mut next = snap0.identity.clone();
         next.name = "Nova".into();
         next.tagline = "Calm clarity".into();
@@ -726,10 +1720,67 @@ mod tests {
         assert_eq!(snap1.commit_count, 2);
         assert_ne!(snap1.head_sha, snap0.head_sha);
 
-        // Revert restores Alex cleanly with a 3rd revert commit.
+        // Verify memory/notes.md was NOT committed and remains staged in the owner's index!
+        let touched = repo.commit_touched_paths_sync(snap1.head_sha.as_deref().unwrap()).unwrap();
+        assert!(!touched.iter().any(|p| p == "memory/notes.md"), "unrelated staged file committed: {touched:?}");
+        let staged = run_git(&layout.repo_dir, &["diff", "--cached", "--name-only"]).unwrap();
+        assert!(
+            String::from_utf8_lossy(&staged.stdout).contains("memory/notes.md"),
+            "owner staged file must remain staged"
+        );
+
+        // Revert restores Alex cleanly with a 3rd revert commit while keeping memory/notes.md staged.
         let snap2 = repo.revert_last().await.expect("revert");
         assert_eq!(snap2.identity.name, "Alex");
         assert_eq!(snap2.commit_count, 3);
+
+        // If owner commits memory/notes.md, revert_last refuses fail-closed instead of undoing owner work!
+        let commit_user = run_git(&layout.repo_dir, &["commit", "-m", "owner note"]).unwrap();
+        assert!(commit_user.status.success());
+        assert!(matches!(repo.revert_last().await, Err(IdentityError::Conflict(_))));
+
+        // Symlinked SOUL.md in worktree causes PUT to fail BEFORE advancing HEAD, and GET still serves committed Alex!
+        #[cfg(unix)]
+        {
+            fs::remove_file(layout.soul_md_path()).unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", layout.soul_md_path()).unwrap();
+            let mut attempt = snap2.identity.clone();
+            attempt.name = "ShouldNotLeak".into();
+            assert!(
+                repo.update(IdentityUpdateRequest {
+                    identity: attempt,
+                    soul: Some("# Hijack\n".into()),
+                    voice: None,
+                    commit_message: None,
+                })
+                .await
+                .is_err()
+            );
+            let after_fail = repo.snapshot().await.expect("committed snapshot intact");
+            assert_eq!(after_fail.identity.name, "Alex");
+            assert!(after_fail.soul.contains("# Alex"));
+        }
+
+        drop(lock1);
+        let _lock2 = VolumeLock::acquire(&layout).expect("re-acquire after release");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn identity_repo_fails_closed_on_corrupt_committed_voice_json() {
+        let root = std::env::temp_dir().join(format!("alex-id-corrupt-{}", uuid::Uuid::new_v4()));
+        let layout = AlexVolumeLayout::new(root.clone());
+        let repo = IdentityRepo::open_or_init(layout.clone()).expect("bootstrap");
+
+        // Commit malformed voice/voice.json directly into Git.
+        fs::write(layout.voice_json_path(), b"{not valid json").unwrap();
+        assert!(run_git(&layout.repo_dir, &["add", "voice/voice.json"]).unwrap().status.success());
+        assert!(run_git(&layout.repo_dir, &["commit", "-m", "corrupt voice"]).unwrap().status.success());
+
+        // Must fail closed instead of silently substituting VoiceConfig::default().
+        assert!(repo.snapshot().await.is_err());
+        assert!(IdentityRepo::open_or_init(layout).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

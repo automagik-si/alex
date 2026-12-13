@@ -1,17 +1,15 @@
 //! Unified `alex-jobs` contract (RFC 0007 §3.4):
 //! - Durable append-only JSONL state under `/alex/runtime/jobs/jobs.jsonl` (mode `0600`)
-//! - Startup restart reconciliation (marks interrupted `queued|running` jobs `failed` cleanly)
-//! - Live SSE broadcast stream (`snapshot` replay on connect + real-time updates)
+//! - Startup restart reconciliation + torn-tail truncation (marks interrupted `queued|running` jobs `failed` cleanly)
+//! - Live cursor-coupled SSE broadcast stream (`snapshot` replay on connect + strictly ordered real-time updates)
 //! - Cancellation hook registry for running tasks
 //!
 //! Kinds: `agent.install`, `pet.studio`, `voice.train`, `code.delegate`, `simworld.eval`
 //! States: `queued` -> `running` -> `succeeded | failed | cancelled`
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fmt;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,12 +19,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, watch};
 
+use crate::identity_repo::{ensure_dir_nofollow, open_regular_file_confined};
+
 pub const MAX_ACTIVE_JOBS: usize = 64;
 pub const MAX_RETAINED_JOBS: usize = 256;
 pub const MAX_TITLE_CHARS: usize = 160;
 pub const MAX_STAGE_CHARS: usize = 96;
 pub const MAX_ERROR_CHARS: usize = 512;
 pub const MAX_METADATA_BYTES: usize = 8 * 1024;
+
+/// Typed error for `/_alex/jobs*` operations so HTTP handlers map status codes accurately.
+#[derive(Debug, Clone)]
+pub enum JobError {
+    InvalidInput(String),
+    NotFound(String),
+    Conflict(String),
+    TooManyRequests(String),
+    Internal(String),
+}
+
+impl JobError {
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::InvalidInput(_) => 400,
+            Self::NotFound(_) => 404,
+            Self::Conflict(_) => 409,
+            Self::TooManyRequests(_) => 429,
+            Self::Internal(_) => 500,
+        }
+    }
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::TooManyRequests(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for JobError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum JobKind {
@@ -88,6 +124,14 @@ impl JobStatus {
 
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::Queued => matches!(next, Self::Queued | Self::Running | Self::Failed | Self::Cancelled),
+            Self::Running => matches!(next, Self::Running | Self::Succeeded | Self::Failed | Self::Cancelled),
+            Self::Succeeded | Self::Failed | Self::Cancelled => false,
+        }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -154,6 +198,7 @@ pub struct JobUpdate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobEvent {
+    pub seq: u64,
     pub event: String,
     pub ts_utc_ms: u64,
     pub job: AlexJob,
@@ -167,10 +212,12 @@ struct JobLogRecord {
 }
 
 struct JobStoreInner {
-    jsonl_path: PathBuf,
+    jsonl_dir: PathBuf,
+    jsonl_name: String,
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
+    event_seq: u64,
 }
 
 /// Durable, broadcast-backed job store for `/_alex/jobs*`.
@@ -181,42 +228,73 @@ pub struct JobStore {
 }
 
 impl JobStore {
-    /// Open (or create) the durable JSONL job log and reconcile any interrupted `queued|running`
-    /// jobs from a prior process lifecycle cleanly to `failed`.
+    /// Open (or create) the durable JSONL job log with strict `O_NOFOLLOW`/`0600` confinement,
+    /// repair any torn crash tail cleanly before appending, and reconcile interrupted `queued|running`
+    /// jobs from a prior process lifecycle to `failed`.
     pub fn open_and_reconcile(jsonl_path: PathBuf) -> Result<Arc<Self>> {
-        if let Some(parent) = jsonl_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating jobs dir {}", parent.display()))?;
-            #[cfg(unix)]
-            {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
+        let jsonl_dir = jsonl_path
+            .parent()
+            .context("jobs.jsonl path missing parent directory")?
+            .to_path_buf();
+        let jsonl_name = jsonl_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("jobs.jsonl path missing valid UTF-8 filename")?
+            .to_string();
+
+        ensure_dir_nofollow(&jsonl_dir, Some(0o700))?;
+        let mut file = open_regular_file_confined(&jsonl_dir, &jsonl_name, true, false, true, Some(0o600))
+            .with_context(|| format!("opening jobs log {}", jsonl_path.display()))?;
+
+        let mut raw_bytes = Vec::new();
+        file.read_to_end(&mut raw_bytes)
+            .with_context(|| format!("reading jobs log {}", jsonl_path.display()))?;
 
         let mut jobs: HashMap<String, AlexJob> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
-        if jsonl_path.exists() {
-            if jsonl_path.symlink_metadata()?.file_type().is_symlink() {
-                bail!("refusing to open symlinked jobs log {}", jsonl_path.display());
-            }
-            let file = fs::File::open(&jsonl_path)
-                .with_context(|| format!("opening jobs log {}", jsonl_path.display()))?;
-            let reader = BufReader::new(file);
-            for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+
+        // Parse every newline-terminated line and track the byte boundary of the last complete line.
+        let mut pos = 0usize;
+        while let Some(rel_nl) = raw_bytes[pos..].iter().position(|&b| b == b'\n') {
+            let line_end = pos + rel_nl;
+            if let Ok(line_str) = std::str::from_utf8(&raw_bytes[pos..line_end]) {
+                let trimmed = line_str.trim();
+                if !trimmed.is_empty()
+                    && let Ok(rec) = serde_json::from_str::<JobLogRecord>(trimmed)
+                {
+                    if !jobs.contains_key(&rec.job.id) {
+                        order.push(rec.job.id.clone());
+                    }
+                    jobs.insert(rec.job.id.clone(), rec.job);
                 }
-                // Ignore a torn trailing JSON line cleanly on crash recovery.
-                let Ok(rec) = serde_json::from_str::<JobLogRecord>(trimmed) else {
-                    continue;
-                };
+            }
+            pos = line_end + 1;
+        }
+
+        // Repair any non-newline-terminated trailing bytes BEFORE allowing any new append.
+        if pos < raw_bytes.len() {
+            let tail = &raw_bytes[pos..];
+            let valid_tail = std::str::from_utf8(tail)
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| serde_json::from_str::<JobLogRecord>(s).ok());
+            if let Some(rec) = valid_tail {
                 if !jobs.contains_key(&rec.job.id) {
                     order.push(rec.job.id.clone());
                 }
                 jobs.insert(rec.job.id.clone(), rec.job);
+                file.seek(SeekFrom::End(0))?;
+                file.write_all(b"\n")?;
+                file.sync_data()?;
+            } else {
+                // Truncate torn crash fragment so the next record starts cleanly on its own line.
+                file.set_len(pos as u64)
+                    .with_context(|| format!("truncating torn tail in {}", jsonl_path.display()))?;
+                file.sync_data()?;
             }
         }
+        drop(file);
 
         // Reconcile any non-terminal jobs interrupted by restart/upgrade.
         let now = utc_ms();
@@ -233,7 +311,8 @@ impl JobStore {
                 job.updated_at_ms = now;
                 job.finished_at_ms = Some(now);
                 append_jsonl_record(
-                    &jsonl_path,
+                    &jsonl_dir,
+                    &jsonl_name,
                     &JobLogRecord {
                         ts_utc_ms: now,
                         event: "job.failed".to_string(),
@@ -248,10 +327,12 @@ impl JobStore {
         let (events, _) = broadcast::channel(256);
         Ok(Arc::new(Self {
             inner: Mutex::new(JobStoreInner {
-                jsonl_path,
+                jsonl_dir,
+                jsonl_name,
                 jobs,
                 order,
                 cancel_hooks: HashMap::new(),
+                event_seq: 0,
             }),
             events,
             reconciled_on_boot: reconciled,
@@ -266,27 +347,56 @@ impl JobStore {
         self.events.subscribe()
     }
 
+    /// Atomically subscribe to live events and capture a consistent snapshot + event cursor `seq`
+    /// under the store mutex so SSE clients never miss or reorder events around snapshot delivery.
+    pub async fn subscribe_with_snapshot(&self) -> (u64, Vec<AlexJob>, u64, broadcast::Receiver<JobEvent>) {
+        let g = self.inner.lock().await;
+        let rx = self.events.subscribe();
+        let jobs = list_from_inner(&g, None, None);
+        (g.event_seq, jobs, self.reconciled_on_boot, rx)
+    }
+
+    /// Capture a consistent snapshot + event cursor `seq` (used for SSE lag resync).
+    pub async fn snapshot_with_cursor(&self) -> (u64, Vec<AlexJob>, u64) {
+        let g = self.inner.lock().await;
+        let jobs = list_from_inner(&g, None, None);
+        (g.event_seq, jobs, self.reconciled_on_boot)
+    }
+
     /// Create a new `queued` job durably and return `(job, cancel_rx)`.
-    pub async fn create(&self, req: CreateJobRequest) -> Result<(AlexJob, watch::Receiver<bool>)> {
-        let title = sanitize_bounded_str("title", &req.title, 1, MAX_TITLE_CHARS)?;
+    pub async fn create(&self, req: CreateJobRequest) -> Result<(AlexJob, watch::Receiver<bool>), JobError> {
+        let title = sanitize_bounded_str("title", &req.title, 1, MAX_TITLE_CHARS)
+            .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?;
         let stage = match req.stage.as_deref() {
-            Some(s) if !s.trim().is_empty() => Some(sanitize_bounded_str("stage", s, 1, MAX_STAGE_CHARS)?),
+            Some(s) if !s.trim().is_empty() => Some(
+                sanitize_bounded_str("stage", s, 1, MAX_STAGE_CHARS)
+                    .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+            ),
             _ => None,
         };
         let external_job_id = match req.external_job_id.as_deref() {
-            Some(s) if !s.trim().is_empty() => Some(sanitize_id_field("external_job_id", s, 128)?),
+            Some(s) if !s.trim().is_empty() => Some(
+                sanitize_id_field("external_job_id", s, 128)
+                    .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+            ),
             _ => None,
         };
         let terminal_id = match req.terminal_id.as_deref() {
-            Some(s) if !s.trim().is_empty() => Some(sanitize_id_field("terminal_id", s, 128)?),
+            Some(s) if !s.trim().is_empty() => Some(
+                sanitize_id_field("terminal_id", s, 128)
+                    .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+            ),
             _ => None,
         };
-        let metadata = validate_metadata(req.metadata.unwrap_or_else(|| Value::Object(Default::default())))?;
+        let metadata = validate_metadata(req.metadata.unwrap_or_else(|| Value::Object(Default::default())))
+            .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?;
 
         let mut g = self.inner.lock().await;
         let active_count = g.jobs.values().filter(|j| !j.status.is_terminal()).count();
         if active_count >= MAX_ACTIVE_JOBS {
-            bail!("active job limit reached ({MAX_ACTIVE_JOBS}); wait for running jobs or cancel one first");
+            return Err(JobError::TooManyRequests(format!(
+                "active job limit reached ({MAX_ACTIVE_JOBS}); wait for running jobs or cancel one first"
+            )));
         }
 
         let now = utc_ms();
@@ -307,19 +417,24 @@ impl JobStore {
             finished_at_ms: None,
         };
 
+        append_jsonl_record(
+            &g.jsonl_dir,
+            &g.jsonl_name,
+            &JobLogRecord {
+                ts_utc_ms: now,
+                event: "job.created".to_string(),
+                job: job.clone(),
+            },
+        )
+        .map_err(|e| JobError::Internal(format!("{e:#}")))?;
+
+        g.event_seq = g.event_seq.saturating_add(1);
         let ev = JobEvent {
+            seq: g.event_seq,
             event: "job.created".to_string(),
             ts_utc_ms: now,
             job: job.clone(),
         };
-        append_jsonl_record(
-            &g.jsonl_path,
-            &JobLogRecord {
-                ts_utc_ms: now,
-                event: ev.event.clone(),
-                job: job.clone(),
-            },
-        )?;
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         g.order.push(id.clone());
@@ -327,8 +442,6 @@ impl JobStore {
         g.cancel_hooks.insert(id, cancel_tx);
         let inner = &mut *g;
         trim_retained(&mut inner.jobs, &mut inner.order);
-        drop(g);
-
         let _ = self.events.send(ev);
         Ok((job, cancel_rx))
     }
@@ -341,34 +454,35 @@ impl JobStore {
     /// List jobs newest-first with optional `kind` and `status` filters.
     pub async fn list(&self, kind: Option<JobKind>, status: Option<JobStatus>) -> Vec<AlexJob> {
         let g = self.inner.lock().await;
-        g.order
-            .iter()
-            .rev()
-            .filter_map(|id| g.jobs.get(id))
-            .filter(|j| kind.is_none_or(|k| j.kind == k))
-            .filter(|j| status.is_none_or(|s| j.status == s))
-            .cloned()
-            .collect()
+        list_from_inner(&g, kind, status)
     }
 
-    /// Apply a state or progress transition durably. Refuses transitions out of terminal states.
-    pub async fn update(&self, id: &str, patch: JobUpdate) -> Result<AlexJob> {
+    /// Apply a state or progress transition durably. Enforces the state machine centrally and
+    /// signals the cancellation hook if transitioning to `cancelled`.
+    pub async fn update(&self, id: &str, patch: JobUpdate) -> Result<AlexJob, JobError> {
         let mut g = self.inner.lock().await;
         let existing = g
             .jobs
             .get(id)
-            .with_context(|| format!("job `{id}` not found"))?
+            .ok_or_else(|| JobError::NotFound(format!("job `{id}` not found")))?
             .clone();
         if existing.status.is_terminal() {
-            bail!(
+            return Err(JobError::Conflict(format!(
                 "job `{id}` is already in terminal state `{}`",
                 existing.status.as_str()
-            );
+            )));
         }
 
-        let mut next = existing;
+        let mut next = existing.clone();
         let now = utc_ms();
         if let Some(st) = patch.status {
+            if !existing.status.can_transition_to(st) {
+                return Err(JobError::Conflict(format!(
+                    "invalid job transition `{}` -> `{}` for `{id}`",
+                    existing.status.as_str(),
+                    st.as_str()
+                )));
+            }
             next.status = st;
             if st.is_terminal() {
                 next.finished_at_ms = Some(now);
@@ -379,7 +493,10 @@ impl JobStore {
         }
         if let Some(stage_opt) = patch.stage {
             next.stage = match stage_opt {
-                Some(s) if !s.trim().is_empty() => Some(sanitize_bounded_str("stage", &s, 1, MAX_STAGE_CHARS)?),
+                Some(s) if !s.trim().is_empty() => Some(
+                    sanitize_bounded_str("stage", &s, 1, MAX_STAGE_CHARS)
+                        .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+                ),
                 _ => None,
             };
         }
@@ -388,13 +505,19 @@ impl JobStore {
         }
         if let Some(ext_opt) = patch.external_job_id {
             next.external_job_id = match ext_opt {
-                Some(s) if !s.trim().is_empty() => Some(sanitize_id_field("external_job_id", &s, 128)?),
+                Some(s) if !s.trim().is_empty() => Some(
+                    sanitize_id_field("external_job_id", &s, 128)
+                        .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+                ),
                 _ => None,
             };
         }
         if let Some(term_opt) = patch.terminal_id {
             next.terminal_id = match term_opt {
-                Some(s) if !s.trim().is_empty() => Some(sanitize_id_field("terminal_id", &s, 128)?),
+                Some(s) if !s.trim().is_empty() => Some(
+                    sanitize_id_field("terminal_id", &s, 128)
+                        .map_err(|e| JobError::InvalidInput(format!("{e:#}")))?,
+                ),
                 _ => None,
             };
         }
@@ -402,7 +525,7 @@ impl JobStore {
             next.error = err_opt.map(|e| truncate_clean(&e, MAX_ERROR_CHARS));
         }
         if let Some(meta) = patch.metadata {
-            next.metadata = validate_metadata(meta)?;
+            next.metadata = validate_metadata(meta).map_err(|e| JobError::InvalidInput(format!("{e:#}")))?;
         }
         next.updated_at_ms = now;
 
@@ -412,86 +535,66 @@ impl JobStore {
             JobStatus::Cancelled => "job.cancelled",
             JobStatus::Queued | JobStatus::Running => "job.updated",
         };
+        append_jsonl_record(
+            &g.jsonl_dir,
+            &g.jsonl_name,
+            &JobLogRecord {
+                ts_utc_ms: now,
+                event: ev_name.to_string(),
+                job: next.clone(),
+            },
+        )
+        .map_err(|e| JobError::Internal(format!("{e:#}")))?;
+
+        g.event_seq = g.event_seq.saturating_add(1);
         let ev = JobEvent {
+            seq: g.event_seq,
             event: ev_name.to_string(),
             ts_utc_ms: now,
             job: next.clone(),
         };
-        append_jsonl_record(
-            &g.jsonl_path,
-            &JobLogRecord {
-                ts_utc_ms: now,
-                event: ev.event.clone(),
-                job: next.clone(),
-            },
-        )?;
 
-        if next.status.is_terminal() {
+        if next.status == JobStatus::Cancelled {
+            if let Some(tx) = g.cancel_hooks.remove(id) {
+                let _ = tx.send(true);
+            }
+        } else if next.status.is_terminal() {
             g.cancel_hooks.remove(id);
         }
         g.jobs.insert(id.to_string(), next.clone());
-        drop(g);
-
         let _ = self.events.send(ev);
         Ok(next)
     }
 
     /// Cancel a `queued` or `running` job, signaling its cancellation hook and persisting durably.
-    pub async fn cancel(&self, id: &str) -> Result<AlexJob> {
-        let mut g = self.inner.lock().await;
-        let existing = g
-            .jobs
-            .get(id)
-            .with_context(|| format!("job `{id}` not found"))?
-            .clone();
-        if existing.status.is_terminal() {
-            bail!(
-                "job `{id}` is already in terminal state `{}`",
-                existing.status.as_str()
-            );
-        }
-
-        let now = utc_ms();
-        let mut next = existing;
-        next.status = JobStatus::Cancelled;
-        next.updated_at_ms = now;
-        next.finished_at_ms = Some(now);
-
-        let ev = JobEvent {
-            event: "job.cancelled".to_string(),
-            ts_utc_ms: now,
-            job: next.clone(),
-        };
-        append_jsonl_record(
-            &g.jsonl_path,
-            &JobLogRecord {
-                ts_utc_ms: now,
-                event: ev.event.clone(),
-                job: next.clone(),
+    pub async fn cancel(&self, id: &str) -> Result<AlexJob, JobError> {
+        self.update(
+            id,
+            JobUpdate {
+                status: Some(JobStatus::Cancelled),
+                ..Default::default()
             },
-        )?;
-
-        if let Some(tx) = g.cancel_hooks.remove(id) {
-            let _ = tx.send(true);
-        }
-        g.jobs.insert(id.to_string(), next.clone());
-        drop(g);
-
-        let _ = self.events.send(ev);
-        Ok(next)
+        )
+        .await
     }
 }
 
-fn append_jsonl_record(path: &Path, rec: &JobLogRecord) -> Result<()> {
+fn list_from_inner(g: &JobStoreInner, kind: Option<JobKind>, status: Option<JobStatus>) -> Vec<AlexJob> {
+    g.order
+        .iter()
+        .rev()
+        .filter_map(|id| g.jobs.get(id))
+        .filter(|j| kind.is_none_or(|k| j.kind == k))
+        .filter(|j| status.is_none_or(|s| j.status == s))
+        .cloned()
+        .collect()
+}
+
+fn append_jsonl_record(dir: &Path, name: &str, rec: &JobLogRecord) -> Result<()> {
     let mut line = serde_json::to_string(rec)?;
     line.push('\n');
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts
-        .open(path)
-        .with_context(|| format!("opening jobs jsonl {}", path.display()))?;
+    let mut f = open_regular_file_confined(dir, name, false, true, true, Some(0o600))
+        .with_context(|| format!("opening jobs jsonl `{name}` in {}", dir.display()))?;
     f.write_all(line.as_bytes())?;
     f.sync_data()?;
     Ok(())
@@ -558,6 +661,35 @@ fn validate_metadata(val: Value) -> Result<Value> {
     Ok(val)
 }
 
+const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "bearer",
+    "apikey",
+    "privatekey",
+    "authorization",
+    "cookie",
+    "authcode",
+    "oauthcode",
+    "codeverifier",
+    "redirecturl",
+    "redirecturi",
+    "callbackurl",
+    "callbackuri",
+    "sessionid",
+    "jwt",
+];
+
+fn normalize_key(k: &str) -> String {
+    k.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn check_no_secret_keys(val: &Value, depth: usize) -> Result<()> {
     if depth > 8 {
         bail!("metadata nesting exceeds maximum depth (8)");
@@ -565,25 +697,8 @@ fn check_no_secret_keys(val: &Value, depth: usize) -> Result<()> {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "token"
-                        | "access_token"
-                        | "refresh_token"
-                        | "id_token"
-                        | "api_key"
-                        | "apikey"
-                        | "password"
-                        | "secret"
-                        | "authorization"
-                        | "cookie"
-                        | "private_key"
-                ) || lower.ends_with("_token")
-                    || lower.ends_with("_secret")
-                    || lower.ends_with("_password")
-                    || lower.ends_with("_api_key")
-                {
+                let norm = normalize_key(k);
+                if FORBIDDEN_KEY_SUBSTRINGS.iter().any(|bad| norm.contains(bad)) {
                     bail!("metadata key `{k}` is forbidden (credentials must never enter alex-jobs)");
                 }
                 check_no_secret_keys(v, depth + 1)?;
@@ -602,6 +717,7 @@ fn check_no_secret_keys(val: &Value, depth: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, OpenOptions};
 
     #[tokio::test]
     async fn jobs_lifecycle_sse_cancel_and_restart_reconciliation() {
@@ -610,24 +726,43 @@ mod tests {
         let store = JobStore::open_and_reconcile(jsonl.clone()).expect("open store");
         assert_eq!(store.reconciled_on_boot(), 0);
 
-        let mut rx = store.subscribe();
+        let (snap_seq, snap_jobs, _, mut rx) = store.subscribe_with_snapshot().await;
+        assert_eq!(snap_seq, 0);
+        assert!(snap_jobs.is_empty());
 
-        // Reject forbidden secret metadata keys fail-closed.
-        assert!(
-            store
-                .create(CreateJobRequest {
-                    kind: JobKind::AgentInstall,
-                    title: "install codex".into(),
-                    stage: None,
-                    external_job_id: None,
-                    terminal_id: None,
-                    metadata: Some(serde_json::json!({ "access_token": "leak" })),
-                })
-                .await
-                .is_err()
-        );
+        // Reject forbidden secret/OAuth metadata keys across camelCase, snake_case, and hyphenated forms.
+        for bad_key in [
+            "access_token",
+            "accessToken",
+            "clientSecret",
+            "oauth_code",
+            "codeVerifier",
+            "redirect_url",
+            "callbackUrl",
+            "x-api-key",
+            "session_id",
+        ] {
+            let mut obj = serde_json::Map::new();
+            obj.insert(bad_key.to_string(), Value::String("leak".into()));
+            assert!(
+                matches!(
+                    store
+                        .create(CreateJobRequest {
+                            kind: JobKind::AgentInstall,
+                            title: "install codex".into(),
+                            stage: None,
+                            external_job_id: None,
+                            terminal_id: None,
+                            metadata: Some(Value::Object(obj)),
+                        })
+                        .await,
+                    Err(JobError::InvalidInput(_))
+                ),
+                "expected key `{bad_key}` to be rejected"
+            );
+        }
 
-        // Create two jobs: cancel one, leave one running across simulated restart.
+        // Create two jobs: cancel one via update(Cancelled) (must fire hook!), leave one running.
         let (j1, mut cancel_rx1) = store
             .create(CreateJobRequest {
                 kind: JobKind::PetStudio,
@@ -642,13 +777,23 @@ mod tests {
         assert_eq!(j1.status, JobStatus::Queued);
         let ev1 = rx.recv().await.expect("created event");
         assert_eq!(ev1.event, "job.created");
+        assert_eq!(ev1.seq, 1);
         assert_eq!(ev1.job.id, j1.id);
 
-        let cancelled = store.cancel(&j1.id).await.expect("cancel j1");
+        let cancelled = store
+            .update(
+                &j1.id,
+                JobUpdate {
+                    status: Some(JobStatus::Cancelled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("cancel j1 via update");
         assert_eq!(cancelled.status, JobStatus::Cancelled);
-        assert!(*cancel_rx1.borrow_and_update());
+        assert!(*cancel_rx1.borrow_and_update(), "update(Cancelled) must signal cancel_rx");
         // Cannot cancel terminal job twice.
-        assert!(store.cancel(&j1.id).await.is_err());
+        assert!(matches!(store.cancel(&j1.id).await, Err(JobError::Conflict(_))));
 
         let (j2, _cancel_rx2) = store
             .create(CreateJobRequest {
@@ -676,21 +821,84 @@ mod tests {
         assert_eq!(running.status, JobStatus::Running);
         assert_eq!(running.progress_pct, Some(42));
 
-        // Append a simulated torn trailing line as if the container crashed mid-write.
+        // Transition running -> queued MUST be rejected!
+        assert!(matches!(
+            store
+                .update(
+                    &j2.id,
+                    JobUpdate {
+                        status: Some(JobStatus::Queued),
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(JobError::Conflict(_))
+        ));
+
+        // Append a simulated torn trailing line (NO trailing newline) + relax file mode to 0644 to test fchmod repair.
         let mut f = OpenOptions::new().append(true).open(&jsonl).unwrap();
         f.write_all(b"{\"ts_utc_ms\":123,\"event\":\"truncated").unwrap();
         drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&jsonl, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         drop(store);
 
-        // Re-open store -> must survive torn line & reconcile running j2 to failed while preserving external_job_id!
-        let rebooted = JobStore::open_and_reconcile(jsonl.clone()).expect("reboot reconcile");
-        assert_eq!(rebooted.reconciled_on_boot(), 1);
-        let j1_after = rebooted.get(&j1.id).await.expect("j1 preserved");
-        assert_eq!(j1_after.status, JobStatus::Cancelled);
-        let j2_after = rebooted.get(&j2.id).await.expect("j2 reconciled");
-        assert_eq!(j2_after.status, JobStatus::Failed);
-        assert_eq!(j2_after.external_job_id.as_deref(), Some("verda-gpu-99"));
-        assert!(j2_after.error.as_deref().unwrap_or("").contains("restart"));
+        // Reboot #1 -> truncates torn tail, enforces 0600, and reconciles running j2 to failed!
+        let rebooted1 = JobStore::open_and_reconcile(jsonl.clone()).expect("reboot #1 reconcile");
+        assert_eq!(rebooted1.reconciled_on_boot(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&jsonl).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "jobs.jsonl mode must be enforced to 0600");
+        }
+        let j2_after1 = rebooted1.get(&j2.id).await.expect("j2 reconciled");
+        assert_eq!(j2_after1.status, JobStatus::Failed);
+        assert_eq!(j2_after1.external_job_id.as_deref(), Some("verda-gpu-99"));
+
+        // Create a NEW job after torn-tail recovery.
+        let (j3, _) = rebooted1
+            .create(CreateJobRequest {
+                kind: JobKind::SimworldEval,
+                title: "post-recovery eval".into(),
+                stage: None,
+                external_job_id: None,
+                terminal_id: None,
+                metadata: None,
+            })
+            .await
+            .expect("create j3 after recovery");
+        let _ = rebooted1
+            .update(
+                &j3.id,
+                JobUpdate {
+                    status: Some(JobStatus::Running),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let _ = rebooted1
+            .update(
+                &j3.id,
+                JobUpdate {
+                    status: Some(JobStatus::Succeeded),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        drop(rebooted1);
+
+        // Reboot #2 -> MUST preserve reconciled j2 (NOT re-reconcile it!) AND newly created j3!
+        let rebooted2 = JobStore::open_and_reconcile(jsonl.clone()).expect("reboot #2");
+        assert_eq!(rebooted2.reconciled_on_boot(), 0, "j2 must remain durably failed across 2nd reboot");
+        assert_eq!(rebooted2.get(&j1.id).await.unwrap().status, JobStatus::Cancelled);
+        assert_eq!(rebooted2.get(&j2.id).await.unwrap().status, JobStatus::Failed);
+        assert_eq!(rebooted2.get(&j3.id).await.unwrap().status, JobStatus::Succeeded);
 
         let _ = fs::remove_dir_all(&dir);
     }

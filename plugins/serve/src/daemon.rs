@@ -59,7 +59,7 @@ use crate::anthropic_bridge::{
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
-use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest};
+use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::live_voice::{LiveVoiceConfig, serve_live_voice_websocket};
 use alex_harness::compaction::{
@@ -276,6 +276,7 @@ struct Daemon {
     mount_registry: Arc<crate::mount::MountRegistry>,
     #[cfg(feature = "mounts")]
     mount_dispatcher: crate::mount::DualToolDispatcher,
+    _volume_lock: VolumeLock,
     identity_repo: Arc<IdentityRepo>,
     jobs: Arc<JobStore>,
 }
@@ -1502,6 +1503,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let binary_sha256 = compute_self_binary_sha256();
     let evolution_dir = resolve_evolution_dir(&cfg);
     let alex_layout = AlexVolumeLayout::new(cfg.alex_dir.clone());
+    let volume_lock = VolumeLock::acquire(&alex_layout)
+        .with_context(|| format!("acquiring exclusive /alex volume lock at {}", cfg.alex_dir.display()))?;
     let identity_repo = Arc::new(
         IdentityRepo::open_or_init(alex_layout)
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
@@ -1565,6 +1568,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         mount_registry,
         #[cfg(feature = "mounts")]
         mount_dispatcher,
+        _volume_lock: volume_lock,
         identity_repo,
         jobs,
     });
@@ -1714,6 +1718,34 @@ async fn serve_observer(daemon: Arc<Daemon>, stream: TcpStream) {
         }
     }
     daemon.attachments.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn decode_query_component(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+                let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
 }
 
 async fn serve_http<S>(daemon: Arc<Daemon>, mut stream: S)
@@ -1935,7 +1967,7 @@ where
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
                 }
                 Err(e) => {
-                    let _ = write_http_json(&mut stream, 500, &json!({ "error": format!("{e:#}") })).await;
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                 }
             }
         }
@@ -1946,7 +1978,7 @@ where
                         let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
                     }
                     Err(e) => {
-                        let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("{e:#}") })).await;
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                     }
                 },
                 Err(e) => {
@@ -1960,9 +1992,7 @@ where
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
                 }
                 Err(e) => {
-                    let msg = format!("{e:#}");
-                    let code = if msg.contains("initial identity commit") { 409 } else { 500 };
-                    let _ = write_http_json(&mut stream, code, &json!({ "error": msg })).await;
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                 }
             }
         }
@@ -1973,9 +2003,7 @@ where
                         let _ = write_http_json(&mut stream, 201, &json!({ "job": job })).await;
                     }
                     Err(e) => {
-                        let msg = format!("{e:#}");
-                        let code = if msg.contains("active job limit") { 429 } else { 400 };
-                        let _ = write_http_json(&mut stream, code, &json!({ "error": msg })).await;
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                     }
                 },
                 Err(e) => {
@@ -1988,15 +2016,23 @@ where
             let mut kind_filter: Option<JobKind> = None;
             let mut status_filter: Option<JobStatus> = None;
             for pair in query.split('&').filter(|p| !p.is_empty()) {
-                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                if k == "kind" && !v.is_empty() {
-                    let Some(parsed) = JobKind::parse(v) else {
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let Ok(k) = decode_query_component(raw_k) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed percent-encoding in query key" })).await;
+                    return;
+                };
+                let Ok(v) = decode_query_component(raw_v) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed percent-encoding in query value" })).await;
+                    return;
+                };
+                if k == "kind" {
+                    let Some(parsed) = (!v.is_empty()).then(|| JobKind::parse(&v)).flatten() else {
                         let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("unknown job kind `{v}`") })).await;
                         return;
                     };
                     kind_filter = Some(parsed);
-                } else if k == "status" && !v.is_empty() {
-                    let Some(parsed) = JobStatus::parse(v) else {
+                } else if k == "status" {
+                    let Some(parsed) = (!v.is_empty()).then(|| JobStatus::parse(&v)).flatten() else {
                         let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("unknown job status `{v}`") })).await;
                         return;
                     };
@@ -2015,13 +2051,13 @@ where
             .await;
         }
         ("GET", "/_alex/jobs/events") => {
-            let mut rx = daemon.jobs.subscribe();
-            let initial = daemon.jobs.list(None, None).await;
+            let (mut last_seq, initial, reconciled, mut rx) = daemon.jobs.subscribe_with_snapshot().await;
             let snapshot_json = serde_json::to_string(&json!({
+                "seq": last_seq,
                 "jobs": initial,
-                "reconciled_on_boot": daemon.jobs.reconciled_on_boot(),
+                "reconciled_on_boot": reconciled,
             }))
-            .unwrap_or_else(|_| "{\"jobs\":[]}".into());
+            .unwrap_or_else(|_| "{\"seq\":0,\"jobs\":[],\"reconciled_on_boot\":0}".into());
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\nevent: snapshot\ndata: {snapshot_json}\n\n"
             );
@@ -2040,6 +2076,10 @@ where
                     ev = rx.recv() => {
                         match ev {
                             Ok(job_ev) => {
+                                if job_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                last_seq = job_ev.seq;
                                 if let Ok(data) = serde_json::to_string(&job_ev) {
                                     let frame = format!("event: {}\ndata: {data}\n\n", job_ev.event);
                                     if stream.write_all(frame.as_bytes()).await.is_err() {
@@ -2049,8 +2089,13 @@ where
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
-                                let resync = daemon.jobs.list(None, None).await;
-                                if let Ok(data) = serde_json::to_string(&json!({ "jobs": resync })) {
+                                let (new_seq, resync, rec) = daemon.jobs.snapshot_with_cursor().await;
+                                last_seq = new_seq;
+                                if let Ok(data) = serde_json::to_string(&json!({
+                                    "seq": new_seq,
+                                    "jobs": resync,
+                                    "reconciled_on_boot": rec,
+                                })) {
                                     let frame = format!("event: snapshot\ndata: {data}\n\n");
                                     if stream.write_all(frame.as_bytes()).await.is_err() {
                                         break;
@@ -2066,8 +2111,9 @@ where
         }
         ("POST", p) if p.starts_with("/_alex/jobs/") && p.ends_with("/cancel") => {
             let job_id = p
-                .trim_start_matches("/_alex/jobs/")
-                .trim_end_matches("/cancel");
+                .strip_prefix("/_alex/jobs/")
+                .and_then(|rest| rest.strip_suffix("/cancel"))
+                .unwrap_or("");
             if job_id.is_empty() || job_id.contains('/') {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid job id" })).await;
                 return;
@@ -2077,20 +2123,12 @@ where
                     let _ = write_http_json(&mut stream, 200, &json!({ "job": job })).await;
                 }
                 Err(e) => {
-                    let msg = format!("{e:#}");
-                    let code = if msg.contains("not found") {
-                        404
-                    } else if msg.contains("terminal state") {
-                        409
-                    } else {
-                        400
-                    };
-                    let _ = write_http_json(&mut stream, code, &json!({ "error": msg })).await;
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
                 }
             }
         }
         ("GET", p) if p.starts_with("/_alex/jobs/") => {
-            let job_id = p.trim_start_matches("/_alex/jobs/");
+            let job_id = p.strip_prefix("/_alex/jobs/").unwrap_or("");
             if job_id.is_empty() || job_id.contains('/') {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid job id" })).await;
                 return;
@@ -3969,6 +4007,30 @@ mod tests {
         assert!(initial_chunk.contains("event: snapshot"), "missing snapshot frame: {initial_chunk}");
         assert!(initial_chunk.contains(&job_id), "snapshot missing created job: {initial_chunk}");
 
+        // Malformed double-cancel path MUST be rejected (400), NOT cancel the job!
+        let (c_bad_cancel, _) = tcp_http_raw(
+            addr,
+            "POST",
+            &format!("/_alex/jobs/{job_id}/cancel/cancel"),
+            &h.token,
+            None,
+        )
+        .await;
+        assert_eq!(c_bad_cancel, 400);
+
+        // Empty query filter MUST be rejected (400).
+        let (c_empty_q, _) = tcp_http_raw(addr, "GET", "/_alex/jobs?kind=", &h.token, None).await;
+        assert_eq!(c_empty_q, 400);
+
+        // Second daemon attempting to claim the same /alex volume MUST fail while first is running.
+        let mut cfg_dup = DaemonConfig::from_defaults(tmp.join("r2"), tmp.join("w"));
+        cfg_dup.alex_dir = tmp.join("alex");
+        cfg_dup.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg_dup.allow_unauthenticated = true;
+        cfg_dup.enable_tools = false;
+        let (_stx2, srx2) = watch::channel(false);
+        assert!(start_daemon(cfg_dup, srx2).await.is_err(), "duplicate daemon on same /alex volume must fail");
+
         let (cc, bc) = tcp_http_raw(
             addr,
             "POST",
@@ -3986,8 +4048,10 @@ mod tests {
         let cancel_chunk = String::from_utf8_lossy(&buf[..n2]).into_owned();
         assert!(cancel_chunk.contains("event: job.cancelled"), "missing live cancel SSE: {cancel_chunk}");
         assert!(cancel_chunk.contains(&job_id));
+        assert!(cancel_chunk.contains("\"seq\":"), "missing monotonic seq in SSE: {cancel_chunk}");
 
-        let (cl, bl) = tcp_http_raw(addr, "GET", "/_alex/jobs?kind=agent.install&status=cancelled", &h.token, None).await;
+        // Percent-encoded query parameter MUST decode cleanly.
+        let (cl, bl) = tcp_http_raw(addr, "GET", "/_alex/jobs?kind=agent%2Einstall&status=cancelled", &h.token, None).await;
         assert_eq!(cl, 200);
         let listed: Value = serde_json::from_str(&bl).unwrap();
         assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
