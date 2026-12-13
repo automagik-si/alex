@@ -417,7 +417,7 @@ impl IdentityRepo {
             }
         }
 
-        let head = self.head_sha_sync();
+        let head = self.head_sha_checked_sync()?;
         let existing_tree = match head.as_deref() {
             Some(sha) => self.read_tree_entries_sync(sha)?,
             None => HashMap::new(),
@@ -524,7 +524,9 @@ impl IdentityRepo {
         }
 
         let _guard = self.git_lock.lock().await;
-        let old_head = self.head_sha_sync();
+        let old_head = self
+            .head_sha_checked_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
         self.commit_managed_transaction(old_head.as_deref(), &changes, &commit_msg)?;
         self.read_snapshot_sync()
     }
