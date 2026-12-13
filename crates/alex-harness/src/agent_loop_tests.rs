@@ -1918,6 +1918,7 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
         2,
         "yes",
         &msgs,
+        &[],
         DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
@@ -1945,6 +1946,7 @@ fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
         5,
         "yes",
         &msgs,
+        &[],
         DEFAULT_MAX_MEDIA_REQUEST_BYTES,
         &mut live,
     );
@@ -3320,6 +3322,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         1,
         "yes",
         &msgs1,
+        &[],
         4_500,
         &mut live1,
     );
@@ -3329,6 +3332,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         2,
         "yes",
         &msgs1,
+        &[],
         4_500,
         &mut live1,
     );
@@ -3370,6 +3374,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         1,
         "yes",
         &msgs_batch,
+        &[],
         4_500,
         &mut live_batch,
     );
@@ -3398,6 +3403,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         1,
         "yes",
         &msgs_cap,
+        &[],
         4_500,
         &mut live_cap,
     );
@@ -3408,6 +3414,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         3,
         "yes",
         &msgs_cap,
+        &[],
         4_500,
         &mut live_cap,
     );
@@ -3445,6 +3452,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         1,
         "yes",
         &msgs3,
+        &[],
         4_500,
         &mut live3,
     );
@@ -3454,6 +3462,7 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
         3,
         "yes",
         &msgs3,
+        &[],
         4_500,
         &mut live3,
     );
@@ -3467,6 +3476,58 @@ fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
     assert_eq!(rep3.stubbed_count, 0, "A must NOT be evicted when D is deduplicated");
     assert_eq!(rep3.kept_images, 4);
     assert_zero_orphan_backrefs(&msgs3);
+
+    // Case 5: Trailing `pending_media` containing a normalized full-frame `ContentPart::ImagePng`
+    // (e.g. grayscale JPEG converted to RGB8 PNG via `read`) under a 4,088-byte cap:
+    // Existing [A, B, C, D] @ 1,022 B each + re-request A alongside trailing_media [E @ 1,022 B].
+    // Simulation accounts for E so A re-attaches verbatim; pruning retains {C, D, A(new), E}
+    // with zero orphan back-refs!
+    let mut live5 = LivePngHistory::default();
+    let mut msgs5 = Vec::new();
+    let m5_1 = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &msgs5,
+        &[],
+        4_088,
+        &mut live5,
+    );
+    msgs5.push(m5_1);
+    let trailing_gray_e = vec![("gray.jpg".to_string(), ContentPart::from_png(&e))];
+    let m5_2 = build_pending_png_message(
+        vec![("a_again.png".into(), a.clone())],
+        2,
+        "yes",
+        &msgs5,
+        &trailing_gray_e,
+        4_088,
+        &mut live5,
+    );
+    let img_count_m5 = match &m5_2 {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(
+        img_count_m5, 1,
+        "A must re-attach verbatim when trailing pending_media E pushes old A out of protected window"
+    );
+    msgs5.push(m5_2);
+    msgs5.push(ChatMessage::User {
+        parts: vec![
+            ContentPart::Text("Inline multimodal attachment `gray.jpg`:".into()),
+            ContentPart::from_png(&e),
+        ],
+    });
+    let rep5 = prune_oldest_media_for_budget(&mut msgs5, 4_088, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep5.kept_images, 4);
+    assert!(rep5.bytes_after <= 4_088);
+    assert_zero_orphan_backrefs(&msgs5);
 }
 
 #[tokio::test]

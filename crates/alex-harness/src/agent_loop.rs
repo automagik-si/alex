@@ -781,6 +781,7 @@ fn build_pending_png_message(
     turn: u64,
     after_last_edit: &str,
     existing_messages: &[ChatMessage],
+    trailing_media: &[(String, ContentPart)],
     max_media_bytes: usize,
     live_pngs: &mut LivePngHistory,
 ) -> ChatMessage {
@@ -795,10 +796,11 @@ fn build_pending_png_message(
     }
 
     // Monotone fixed-point simulation (`false -> true` only, bounded by `pending_pngs.len()`):
-    // promotes any tentative back-reference whose SHA would be evicted by either the distinct
-    // frame window or `max_media_bytes` cap so zero orphan back-references can be emitted.
+    // models the complete turn tail (emitted `pending_pngs` + subsequent `trailing_media`,
+    // including any normalized `ContentPart::ImagePng` from `pending_media`) so zero orphan
+    // back-references can be emitted under either the distinct frame window or `max_media_bytes`.
     loop {
-        let candidate_tail: Vec<(Option<&str>, usize, bool)> = pending_pngs
+        let mut candidate_tail: Vec<(Option<&str>, usize, bool)> = pending_pngs
             .iter()
             .enumerate()
             .filter(|(i, _)| emit_verbatim[*i])
@@ -807,6 +809,27 @@ fn build_pending_png_message(
                 (Some(png.sha256.as_str()), png_data_url_bytes(png), is_full_frame)
             })
             .collect();
+        for (label, part) in trailing_media {
+            match part {
+                ContentPart::ImagePng { data_url, sha256, .. } => {
+                    candidate_tail.push((
+                        Some(sha256.as_str()),
+                        data_url.len(),
+                        !label.contains("#zoom("),
+                    ));
+                }
+                ContentPart::ImageUrl { url, .. } => {
+                    candidate_tail.push((None, url.len(), false));
+                }
+                ContentPart::InputAudio { data_base64, .. } => {
+                    candidate_tail.push((None, data_base64.len(), false));
+                }
+                ContentPart::MediaFile { url_or_data, .. } => {
+                    candidate_tail.push((None, url_or_data.len(), false));
+                }
+                ContentPart::Text(_) => {}
+            }
+        }
         let surviving = simulate_surviving_full_frame_png_shas(
             existing_messages,
             &candidate_tail,
@@ -2800,6 +2823,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 turn,
                 after_last_edit,
                 messages,
+                &pending_media,
                 media_budget_bytes,
                 &mut live_png_turns,
             );
