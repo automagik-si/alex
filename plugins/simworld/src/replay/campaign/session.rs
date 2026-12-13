@@ -48,9 +48,18 @@ impl Alex {
             child,
             thread: String::new(),
         };
-        let result = client.rpc("thread/start", "start", json!({
-            "model":run.plan.model,"ephemeral":true,"developerInstructions":run.prompts[index]
-        })).await?;
+        // Replace the ambient system prompt. Appending to it would admit unpinned instructions.
+        let result = client
+            .rpc(
+                "thread/start",
+                "start",
+                json!({
+                    "model": run.plan.model,
+                    "ephemeral": true,
+                    "baseInstructions": run.prompts[index],
+                }),
+            )
+            .await?;
         client.thread = result["thread"]["id"]
             .as_str()
             .filter(|id| !id.is_empty())
