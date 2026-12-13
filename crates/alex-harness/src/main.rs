@@ -382,8 +382,7 @@ fn parse_headless_args(raw: &[String]) -> Result<HeadlessArgs> {
         .filter(|&n| n > 0);
     let env_max_media_bytes = std::env::var("ALEX_MAX_MEDIA_BYTES")
         .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0);
+        .and_then(|s| s.trim().parse::<usize>().ok());
     let env_worker_max_tokens = std::env::var("ALEX_WORKER_MAX_TOKENS")
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
@@ -1171,6 +1170,8 @@ async fn run_tui(args: &[String]) -> Result<()> {
         max_parallel: parsed.max_parallel,
         fast: parsed.fast,
         role_policy: parsed.role_policy,
+        compact_at_tokens: parsed.compact_at_tokens,
+        max_media_request_bytes: parsed.max_media_request_bytes,
     })
     .await
 }

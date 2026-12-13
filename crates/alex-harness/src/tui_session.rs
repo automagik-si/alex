@@ -59,6 +59,8 @@ pub struct TuiSessionOptions {
     pub max_parallel: usize,
     pub fast: bool,
     pub role_policy: RolePolicy,
+    pub compact_at_tokens: Option<u64>,
+    pub max_media_request_bytes: Option<usize>,
 }
 
 /// Launch the interactive Codex-grade inline Ratatui TUI wired onto the Alex harness.
@@ -391,8 +393,8 @@ pub async fn run_tui_backend(
                     workspace: opts.workspace.clone(),
                     turn_progress: Some(Arc::clone(&progress)),
                     role_policy: Arc::new(opts.role_policy.clone()),
-                    compact_at_tokens: None,
-                    max_media_request_bytes: None,
+                    compact_at_tokens: opts.compact_at_tokens,
+                    max_media_request_bytes: opts.max_media_request_bytes,
                 };
                 let tool_ctx_c = Arc::clone(&tool_ctx);
                 let log_c = session_log.clone();
@@ -827,6 +829,8 @@ mod tests {
             max_parallel: 2,
             fast: false,
             role_policy: RolePolicy::default(),
+            compact_at_tokens: None,
+            max_media_request_bytes: None,
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-test").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -981,6 +985,8 @@ mod tests {
             max_parallel: 1,
             fast: false,
             role_policy: RolePolicy::default(),
+            compact_at_tokens: None,
+            max_media_request_bytes: None,
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-stream").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1118,6 +1124,8 @@ mod tests {
             max_parallel: 2,
             fast: false,
             role_policy: RolePolicy::default(),
+            compact_at_tokens: None,
+            max_media_request_bytes: None,
         };
         let log = SessionLog::open_parent(&opts.sessions_root, &opts.workspace, "tui-cancel-tool").unwrap();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

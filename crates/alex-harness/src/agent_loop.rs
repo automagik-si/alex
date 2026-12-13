@@ -744,7 +744,13 @@ fn build_pending_png_message(
     parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
     for (label, png) in pending_pngs {
         let sha12 = &png.sha256[..png.sha256.len().min(12)];
-        if let Some((prev_turn, prev_label)) = live_png_turns.get(&png.sha256) {
+        // Only deduplicate against live images that are guaranteed to stay protected or were just
+        // attached in the previous turn; re-inspecting an older frame after 4+ newer frames re-attaches
+        // fresh bytes at the tail so proactive media pruning never leaves an orphan back-reference.
+        let can_dedup = live_png_turns.get(&png.sha256).filter(|(prev_turn, _)| {
+            live_png_turns.len() < MEDIA_BUDGET_KEEP_NEWEST_PNGS || turn.saturating_sub(*prev_turn) <= 1
+        });
+        if let Some((prev_turn, prev_label)) = can_dedup {
             parts.push(ContentPart::Text(format!(
                 "Lossless PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={sha12}) is byte-identical to previously attached image `{prev_label}` from turn={prev_turn}; duplicate image payload omitted.",
                 png.width, png.height
@@ -1171,6 +1177,42 @@ pub(crate) fn run_loop_on_messages<'a>(
         let mut should_prewarm_this_turn = false;
         let mut prewarm_prefer_warm_fork = true;
 
+        // Proactive inline media request-body byte budget BEFORE compaction & turn dispatch:
+        // prunes ONLY oldest media/zoom crops while preserving newest full-frame PNGs so neither
+        // warm-fork compaction nor the main LLM turn ever blows HTTP 400/413 body limits.
+        let media_budget_bytes = opts
+            .max_media_request_bytes
+            .unwrap_or(DEFAULT_MAX_MEDIA_REQUEST_BYTES);
+        let media_budget_report = prune_oldest_media_for_budget(
+            messages,
+            media_budget_bytes,
+            MEDIA_BUDGET_KEEP_NEWEST_PNGS,
+            "request media byte budget",
+        );
+        if media_budget_report.stubbed_count > 0 {
+            if let Some(h) = pending_prewarm.take() {
+                h.abort();
+            }
+            for sha in &media_budget_report.dropped_sha256s {
+                live_png_turns.remove(sha);
+            }
+            *known_input_tokens = estimate_messages_tokens(messages, &tools);
+            compacted_before_turn = true;
+            prev_prefix_tokens = None;
+            log.write_record(&json!({
+                "type": "media_budget_pruned",
+                "ts_utc_ms": utc_ms(),
+                "turn": turn,
+                "stubbed_images": media_budget_report.stubbed_count,
+                "kept_images": media_budget_report.kept_images,
+                "dropped_sha256s": media_budget_report.dropped_sha256s,
+                "bytes_before": media_budget_report.bytes_before,
+                "bytes_after": media_budget_report.bytes_after,
+                "budget_bytes": media_budget_bytes,
+            }));
+            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
+        }
+
         let est_before = estimate_messages_tokens(messages, &tools).max(*known_input_tokens);
         if let Some((soft_tokens, hard_window)) = opts.single_window_budget {
             // Disposable single-window worker contract: ZERO compaction!
@@ -1295,39 +1337,6 @@ pub(crate) fn run_loop_on_messages<'a>(
                     TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
                 }
             }
-        }
-
-        // Proactive inline media request-body byte budget: prune ONLY oldest media/zoom crops while
-        // preserving the newest full-frame PNGs BEFORE dispatch so accumulated lossless screenshots
-        // never blow HTTP reverse-proxy / vLLM Rust frontend body limits. Zero mutation below cap.
-        let media_budget_bytes = opts
-            .max_media_request_bytes
-            .unwrap_or(DEFAULT_MAX_MEDIA_REQUEST_BYTES);
-        let media_budget_report = prune_oldest_media_for_budget(
-            messages,
-            media_budget_bytes,
-            MEDIA_BUDGET_KEEP_NEWEST_PNGS,
-            "request media byte budget",
-        );
-        if media_budget_report.stubbed_count > 0 {
-            for sha in &media_budget_report.dropped_sha256s {
-                live_png_turns.remove(sha);
-            }
-            *known_input_tokens = estimate_messages_tokens(messages, &tools);
-            compacted_before_turn = true;
-            prev_prefix_tokens = None;
-            log.write_record(&json!({
-                "type": "media_budget_pruned",
-                "ts_utc_ms": utc_ms(),
-                "turn": turn,
-                "stubbed_images": media_budget_report.stubbed_count,
-                "kept_images": media_budget_report.kept_images,
-                "dropped_sha256s": media_budget_report.dropped_sha256s,
-                "bytes_before": media_budget_report.bytes_before,
-                "bytes_after": media_budget_report.bytes_after,
-                "budget_bytes": media_budget_bytes,
-            }));
-            TurnProgress::sync_messages(&opts.turn_progress, messages, *known_input_tokens);
         }
 
         let turn_started = Instant::now();
@@ -1475,6 +1484,9 @@ pub(crate) fn run_loop_on_messages<'a>(
                             }
                         }
                         if let Some(rep) = applied_report {
+                            if let Some(h) = pending_prewarm.take() {
+                                h.abort();
+                            }
                             media_degraded = true;
                             compacted_before_turn = true;
                             prev_prefix_tokens = None;
@@ -1514,8 +1526,17 @@ pub(crate) fn run_loop_on_messages<'a>(
             }
             Err(err) => {
                 if opts.single_window_budget.is_some()
-                    && matches!(err.downcast_ref::<LlmError>(), Some(LlmError::ContextOverflow(_)))
+                    && let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
                 {
+                    if let Some(mc) = ov.max_context
+                        && mc >= 4_096
+                        && (mc as u32) < effective_ctx_window
+                    {
+                        effective_ctx_window = mc as u32;
+                    }
+                    if let Some(it) = ov.input_tokens {
+                        *known_input_tokens = (*known_input_tokens).max(it);
+                    }
                     status = "worker_window_exhausted".to_string();
                     final_answer = format!("Disposable task exceeded single-window context limit on turn {turn}: {err:#}");
                 } else {
@@ -2313,6 +2334,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let run_id = opts.run_id.clone();
                 let ws = opts.workspace.clone();
                 let sub_metrics_c = Arc::clone(&turn_subagents);
+                let max_media_c = opts.max_media_request_bytes;
                 handles.push(tokio::spawn(async move {
                     view_c.on_tool_start(&agent_c, turn, &tc.name, &tc.arguments);
                     let t0 = Instant::now();
@@ -2343,6 +2365,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             &ws,
                             &tc.arguments,
                             sub_metrics_c,
+                            max_media_c,
                         )
                         .await
                     } else {
@@ -2426,6 +2449,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         &opts.workspace,
                         &tc.arguments,
                         Arc::clone(&turn_subagents),
+                        opts.max_media_request_bytes,
                     )
                     .await
                 } else {
@@ -2799,14 +2823,32 @@ pub(crate) fn run_loop_on_messages<'a>(
         let max_handoff_input = (handoff_window as u64)
             .saturating_sub(handoff_max_tokens as u64)
             .saturating_sub(CONTEXT_SAFETY_MARGIN);
-        let mut est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[])
+        let local_before_trim = estimate_messages_tokens(&handoff_msgs, &[]);
+        let mut est_handoff_input = local_before_trim
             .max(est_before_handoff.saturating_add(handoff_msg_delta));
-        if est_handoff_input > max_handoff_input && status == "worker_window_exhausted" {
-            // Trim ONLY the throwaway `handoff_msgs` clone (never mutating worker history) so an
-            // exhausted worker still produces a concise bounded plain-text handoff instead of
-            // dropping its in-memory context completely.
-            trim_handoff_messages_to_fit(&mut handoff_msgs, max_handoff_input);
-            est_handoff_input = estimate_messages_tokens(&handoff_msgs, &[]);
+        if est_handoff_input > max_handoff_input
+            && matches!(status.as_str(), "worker_window_exhausted" | "max_turns_reached")
+            && max_handoff_input > 0
+        {
+            // Account for tokenizer drift between server-measured prompt tokens and our local
+            // estimator so we NEVER resend an unchanged overflowing payload.
+            let drift_num = est_handoff_input.max(local_before_trim);
+            let drift_den = local_before_trim.max(1);
+            let local_target = if drift_num > drift_den {
+                max_handoff_input.saturating_mul(drift_den) / drift_num
+            } else {
+                max_handoff_input
+            };
+            trim_handoff_messages_to_fit(&mut handoff_msgs, local_target, true);
+            let local_after_trim = estimate_messages_tokens(&handoff_msgs, &[]);
+            est_handoff_input = if drift_num > drift_den {
+                local_after_trim
+                    .saturating_mul(drift_num)
+                    .div_ceil(drift_den)
+                    .max(local_after_trim)
+            } else {
+                local_after_trim
+            };
         }
         if est_handoff_input <= max_handoff_input && max_handoff_input > 0 {
             let handoff_opts = StreamTurnOpts {
@@ -3132,8 +3174,19 @@ fn strip_harness_context_prefixes(scrubbed: &str) -> String {
     rest.to_string()
 }
 
-fn trim_handoff_messages_to_fit(handoff_msgs: &mut Vec<ChatMessage>, max_input_tokens: u64) {
-    if estimate_messages_tokens(handoff_msgs, &[]) <= max_input_tokens {
+fn prepend_user_text(msg: &mut ChatMessage, prefix: &str) {
+    if let ChatMessage::User { parts } = msg {
+        parts.insert(0, ContentPart::Text(prefix.to_string()));
+    }
+}
+
+fn trim_handoff_messages_to_fit(
+    handoff_msgs: &mut Vec<ChatMessage>,
+    max_input_tokens: u64,
+    force_reduce: bool,
+) {
+    let initial_est = estimate_messages_tokens(handoff_msgs, &[]);
+    if !force_reduce && initial_est <= max_input_tokens {
         return;
     }
     // 1. Strip inline media attachments and compact oversized tool outputs in the throwaway clone.
@@ -3150,43 +3203,65 @@ fn trim_handoff_messages_to_fit(handoff_msgs: &mut Vec<ChatMessage>, max_input_t
             );
         }
     }
-    if estimate_messages_tokens(handoff_msgs, &[]) <= max_input_tokens {
+    let after_media_trim = estimate_messages_tokens(handoff_msgs, &[]);
+    if after_media_trim <= max_input_tokens && (!force_reduce || after_media_trim < initial_est) {
         return;
     }
-    // 2. Drop oldest middle turns after initial (system, user) prefix on safe turn boundaries while
-    // preserving the final `<auto_handoff>` prompt and as much recent context as fits.
+    // 2. Drop oldest middle turns after initial (system, user) prefix on strict role-alternation
+    // boundaries (`Assistant` start after initial `User`, never leaving orphan `Tool` or consecutive
+    // `User` messages) while preserving the trailing `<auto_handoff>` prompt.
     let prefix_len = handoff_msgs.len().min(2);
     if handoff_msgs.len() <= prefix_len + 1 {
         return;
     }
     let last_idx = handoff_msgs.len() - 1;
+    let prefix_ends_with_user = prefix_len > 0 && matches!(handoff_msgs[prefix_len - 1], ChatMessage::User { .. });
     let mut keep_start = prefix_len + 1;
     while keep_start < last_idx {
-        // Never start tail on an orphaned `ChatMessage::Tool` result.
-        while keep_start < last_idx && matches!(handoff_msgs[keep_start], ChatMessage::Tool { .. }) {
+        // Advance to a valid turn start: never an orphaned `Tool` result, and never a `User`
+        // directly following the initial `User` prefix.
+        while keep_start < last_idx
+            && (matches!(handoff_msgs[keep_start], ChatMessage::Tool { .. })
+                || (prefix_ends_with_user && matches!(handoff_msgs[keep_start], ChatMessage::User { .. })))
+        {
             keep_start += 1;
         }
-        let mut candidate = Vec::with_capacity(prefix_len + 1 + (handoff_msgs.len() - keep_start));
+        if keep_start >= last_idx {
+            break;
+        }
+        let dropped = keep_start.saturating_sub(prefix_len);
+        let mut candidate = Vec::with_capacity(prefix_len + (handoff_msgs.len() - keep_start));
         candidate.extend_from_slice(&handoff_msgs[..prefix_len]);
-        candidate.push(ChatMessage::user_text(format!(
-            "[{} earlier worker messages trimmed to fit bounded handoff budget]",
-            keep_start.saturating_sub(prefix_len)
-        )));
         candidate.extend_from_slice(&handoff_msgs[keep_start..]);
+        if let Some(last) = candidate.last_mut() {
+            prepend_user_text(
+                last,
+                &format!("[{dropped} earlier worker messages trimmed to fit bounded handoff budget]\n\n"),
+            );
+        }
         if estimate_messages_tokens(&candidate, &[]) <= max_input_tokens {
             *handoff_msgs = candidate;
             return;
         }
         keep_start += 1;
     }
-    // Final minimal fallback: prefix + trimming notice + `<auto_handoff>` prompt.
+    // Minimal fallback: merge the trim notice + `<auto_handoff>` into the initial User message
+    // when prefix ends with User (zero consecutive User messages!).
     let tail_prompt = handoff_msgs[last_idx].clone();
     let dropped = last_idx.saturating_sub(prefix_len);
     handoff_msgs.truncate(prefix_len);
-    handoff_msgs.push(ChatMessage::user_text(format!(
-        "[{dropped} earlier worker messages trimmed to fit bounded handoff budget]"
-    )));
-    handoff_msgs.push(tail_prompt);
+    let note = format!("\n\n[{dropped} earlier worker messages trimmed to fit bounded handoff budget]\n\n");
+    if prefix_ends_with_user
+        && let Some(ChatMessage::User { parts: prefix_parts }) = handoff_msgs.last_mut()
+        && let ChatMessage::User { parts: tail_parts } = tail_prompt
+    {
+        prefix_parts.push(ContentPart::Text(note));
+        prefix_parts.extend(tail_parts);
+    } else {
+        let mut final_msg = tail_prompt;
+        prepend_user_text(&mut final_msg, &note);
+        handoff_msgs.push(final_msg);
+    }
 }
 
 fn parse_task_files_field(id: &str, raw: Option<&Value>) -> std::result::Result<Vec<String>, String> {
@@ -3357,6 +3432,7 @@ async fn run_single_subagent_worker(
     ws: PathBuf,
     task: ValidatedWorkerTask,
     subagent_metrics: Arc<TurnSubagentMetrics>,
+    max_media_request_bytes: Option<usize>,
 ) -> SingleWorkerOutput {
     let ValidatedWorkerTask {
         id,
@@ -3553,12 +3629,17 @@ async fn run_single_subagent_worker(
         alex_role: "subagent",
         parent_session_id: Some(parent_session_id.clone()),
         single_window_budget: Some((
-            if worker_client.config.context_window > WORKER_HARD_CONTEXT_WINDOW {
-                soft_context_tokens.max((worker_client.config.context_window as u64 * 75) / 100)
-            } else {
-                soft_context_tokens
-            }
-            .min(worker_client.config.context_window as u64),
+            {
+                let cw = worker_client.config.context_window as u64;
+                let hard_cutoff = cw.saturating_sub(CONTEXT_SAFETY_MARGIN);
+                let proportional_soft = (cw.saturating_mul(75)) / 100;
+                let base_soft = if worker_client.config.context_window > WORKER_HARD_CONTEXT_WINDOW {
+                    soft_context_tokens.max(proportional_soft)
+                } else {
+                    soft_context_tokens.min(proportional_soft)
+                };
+                base_soft.min(hard_cutoff.saturating_sub(1_024))
+            },
             worker_client.config.context_window,
         )),
         task_types: task_types_c.clone(),
@@ -3572,7 +3653,7 @@ async fn run_single_subagent_worker(
         turn_progress: None,
         role_policy: Arc::clone(&role_policy),
         compact_at_tokens: None,
-        max_media_request_bytes: None,
+        max_media_request_bytes,
     };
 
     let mut loop_res = run_loop(&worker_client, child_ctx.clone(), sub_log.clone(), make_opts()).await;
@@ -3822,6 +3903,7 @@ async fn execute_workflow_task(
     workflow_name: &str,
     workflow_args: Value,
     subagent_metrics: Arc<TurnSubagentMetrics>,
+    max_media_request_bytes: Option<usize>,
 ) -> (ToolOutcome, Vec<TaskBenchRecord>) {
     let spec = match workflows.resolve(workflow_name) {
         Ok(s) => s.clone(),
@@ -4087,6 +4169,7 @@ async fn execute_workflow_task(
                         ws,
                         worker_task,
                         worker_metrics,
+                        max_media_request_bytes,
                     )
                     .await;
                     bench_sink.lock().await.push(out.bench_rec);
@@ -4210,6 +4293,7 @@ async fn execute_task_tool(
         workspace,
         raw_args,
         Arc::new(TurnSubagentMetrics::default()),
+        None,
     )
     .await
 }
@@ -4231,6 +4315,7 @@ async fn execute_task_tool_with_caps(
     workspace: &PathBuf,
     raw_args: &str,
     subagent_metrics: Arc<TurnSubagentMetrics>,
+    max_media_request_bytes: Option<usize>,
 ) -> (ToolOutcome, Vec<TaskBenchRecord>) {
     let args: Value = match serde_json::from_str(raw_args) {
         Ok(v) => v,
@@ -4297,6 +4382,7 @@ async fn execute_task_tool_with_caps(
             wf_name,
             wf_args,
             subagent_metrics,
+            max_media_request_bytes,
         )
         .await;
     }
@@ -4431,6 +4517,7 @@ async fn execute_task_tool_with_caps(
             wf_name,
             wf_args,
             subagent_metrics,
+            max_media_request_bytes,
         )
         .await;
     }
@@ -4618,6 +4705,7 @@ async fn execute_task_tool_with_caps(
                 ws,
                 task,
                 worker_metrics,
+                max_media_request_bytes,
             )
             .await
         }));

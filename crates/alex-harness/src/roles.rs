@@ -191,6 +191,12 @@ pub struct RolePolicy {
     /// terminates as `status = "unverified"` rather than silently passing.
     #[serde(default)]
     pub strict_verifier_gate: bool,
+    /// Explicit CLI `--worker-max-tokens` override preserved across same-route tuple matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_worker_max_tokens: Option<u32>,
+    /// Explicit CLI `--worker-context-window` override preserved across same-route tuple matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_worker_context_window: Option<u32>,
 }
 
 impl RolesFile {
@@ -552,6 +558,14 @@ impl RolePolicy {
                 }
                 w_cw = Some(cw);
             }
+            if let (Some(mt), Some(cw)) = (w_mt, w_cw)
+                && cw < mt.saturating_add(4_096)
+            {
+                bail!(
+                    "worker context_window ({cw}) is too small for worker max_tokens ({mt}); need at least {}",
+                    mt.saturating_add(4_096)
+                );
+            }
             let w_model = if let Some(m) = cli
                 .worker_model
                 .as_deref()
@@ -744,6 +758,8 @@ impl RolePolicy {
             allowed_worker_tuples,
             worker_explicit,
             strict_verifier_gate,
+            cli_worker_max_tokens: cli.worker_max_tokens,
+            cli_worker_context_window: cli.worker_context_window,
         })
     }
 
@@ -837,13 +853,13 @@ impl RolePolicy {
                 if switched_route {
                     // Switching to another named route replaces route-scoped limits cleanly
                     // (clearing old limits if the destination route omits them).
-                    max_tokens = tuple.max_tokens;
-                    context_window = tuple.context_window;
+                    max_tokens = self.cli_worker_max_tokens.or(tuple.max_tokens);
+                    context_window = self.cli_worker_context_window.or(tuple.context_window);
                 } else {
-                    if tuple.max_tokens.is_some() {
+                    if self.cli_worker_max_tokens.is_none() && tuple.max_tokens.is_some() {
                         max_tokens = tuple.max_tokens;
                     }
-                    if tuple.context_window.is_some() {
+                    if self.cli_worker_context_window.is_none() && tuple.context_window.is_some() {
                         context_window = tuple.context_window;
                     }
                 }
@@ -912,28 +928,41 @@ impl RolePolicy {
         }
         if let Some(explicit_mt) = target.max_tokens {
             let bounded_mt = explicit_mt.clamp(1_024, 131_072);
-            wcfg.max_tokens = bounded_mt;
-            let default_cw = if bounded_mt > WORKER_DEFAULT_MAX_TOKENS {
-                // Ensure expanded worker output budgets (e.g. 32K/49K) retain ample prompt headroom
-                // up to the parent context window instead of choking inside the legacy 65K cap.
-                WORKER_HARD_CONTEXT_WINDOW
-                    .saturating_add(bounded_mt)
-                    .min(parent_cfg.context_window.max(WORKER_HARD_CONTEXT_WINDOW))
+            if let Some(explicit_cw) = target.context_window {
+                // Never inflate an explicitly configured context_window beyond its declared ceiling.
+                if explicit_cw < bounded_mt.saturating_add(4_096) {
+                    bail!(
+                        "worker context_window ({explicit_cw}) is too small for worker max_tokens ({bounded_mt}); need at least {}",
+                        bounded_mt.saturating_add(4_096)
+                    );
+                }
+                wcfg.context_window = explicit_cw;
+                wcfg.max_tokens = bounded_mt;
             } else {
-                WORKER_HARD_CONTEXT_WINDOW
-            };
-            wcfg.context_window = target
-                .context_window
-                .unwrap_or(default_cw)
-                .clamp(bounded_mt.saturating_add(4_096).min(262_144), 262_144);
+                // Inferred context window: expand for large explicit output budgets ONLY within
+                // the parent's actual context ceiling; if parent is smaller, clamp max_tokens instead
+                // of inflating context_window past parent capacity.
+                let parent_cap = parent_cfg.context_window.max(8_192);
+                let inferred_cw = if bounded_mt > WORKER_DEFAULT_MAX_TOKENS {
+                    WORKER_HARD_CONTEXT_WINDOW
+                        .saturating_add(bounded_mt)
+                        .min(parent_cap)
+                } else {
+                    WORKER_HARD_CONTEXT_WINDOW.min(parent_cap)
+                };
+                wcfg.context_window = inferred_cw;
+                wcfg.max_tokens = bounded_mt.min(inferred_cw.saturating_sub(4_096).max(1_024));
+            }
         } else {
-            let target_cw = target.context_window.unwrap_or(WORKER_HARD_CONTEXT_WINDOW);
-            wcfg.context_window = if target.context_window.is_some() {
-                target_cw.clamp(8_192, 262_144)
-            } else {
-                target_cw.min(WORKER_HARD_CONTEXT_WINDOW)
+            let parent_cap = parent_cfg.context_window.max(8_192);
+            wcfg.context_window = match target.context_window {
+                Some(explicit_cw) => explicit_cw.clamp(8_192, 262_144),
+                None => WORKER_HARD_CONTEXT_WINDOW.min(parent_cap),
             };
-            wcfg.max_tokens = parent_cfg.max_tokens.min(WORKER_DEFAULT_MAX_TOKENS);
+            wcfg.max_tokens = parent_cfg
+                .max_tokens
+                .min(WORKER_DEFAULT_MAX_TOKENS)
+                .min(wcfg.context_window.saturating_sub(4_096).max(1_024));
         }
         AlexLlmClient::new(wcfg)
     }
@@ -1289,5 +1318,58 @@ mod tests {
         let wc_49k = pol_49k.build_worker_client(&parent_cfg, &wt_49k).unwrap();
         assert_eq!(wc_49k.config.max_tokens, 49_152);
         assert_eq!(wc_49k.config.context_window, 131_072);
+
+        // 4. Incompatible explicit (max_tokens, context_window) MUST fail closed — never inflate!
+        for (mt, cw) in [(32_768, 8_192), (49_152, 32_768), (131_072, 131_072)] {
+            assert!(
+                RolePolicy::resolve(
+                    None,
+                    &RoleCliOverrides {
+                        orchestrator_model: "Qwen/Qwen4-35B-A3B-FP8".into(),
+                        orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                        worker_max_tokens: Some(mt),
+                        worker_context_window: Some(cw),
+                        ..RoleCliOverrides::default()
+                    },
+                )
+                .is_err(),
+                "explicit worker max_tokens={mt} with context_window={cw} must fail closed"
+            );
+        }
+
+        // 5. Inferred context_window NEVER exceeds parent_cfg.context_window; max_tokens clamps instead.
+        let mut small_parent = parent_cfg.clone();
+        small_parent.context_window = 32_768;
+        let wc_small = pol_32k.build_worker_client(&small_parent, &wt_32k).unwrap();
+        assert_eq!(wc_small.config.context_window, 32_768);
+        assert_eq!(wc_small.config.max_tokens, 32_768 - 4_096);
+
+        // 6. Explicit CLI --worker-max-tokens preserves precedence over same-route allowed_worker_tuples.
+        let rf_same = RolesFile::parse_json(
+            r#"{
+              "routes": {
+                "w": { "base_url": "http://127.0.0.1:8401/v1", "max_tokens": 12000, "context_window": 131072 }
+              },
+              "worker": { "route": "w", "model": "swift-w", "effort": "high" },
+              "allowed_worker_tuples": [
+                { "route": "w", "model": "swift-w", "effort": "high" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let pol_cli_wins = RolePolicy::resolve(
+            Some(&rf_same),
+            &RoleCliOverrides {
+                orchestrator_model: "orch".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                worker_max_tokens: Some(32_768),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        let wt_cli = pol_cli_wins
+            .resolve_worker_for_task(&parent_cfg, Some("swift-w"), Some(ThinkingLevel::High))
+            .unwrap();
+        assert_eq!(wt_cli.max_tokens, Some(32_768), "CLI --worker-max-tokens must beat tuple route default");
     }
 }

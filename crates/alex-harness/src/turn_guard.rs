@@ -101,14 +101,16 @@ pub fn is_mutating_or_side_effect_tool(name: &str) -> bool {
     matches!(name, "write" | "edit" | "bash" | "bash_input" | "task" | "spawn_agent")
 }
 
-/// Step down thinking effort by one tier on length-only thinking spirals
-/// (`xhigh -> high -> medium -> low -> off`) so workers never waste a second full output budget
-/// at the exact effort tier that just exhausted `max_tokens` with zero content/tools.
+/// Step down thinking effort by one effective provider tier on length-only thinking spirals:
+/// - `XHigh` (`"xhigh"`) -> `High` (`"high"`)
+/// - `High` (`"high"`) / `Medium` (`"high"` on Qwen4) -> `Low` (`"low"`)
+/// - `Low` (`"low"`) / `Off` -> `Off`
+/// Guarantees the serialized `reasoning_effort` actually decreases on attempt 1 so workers never
+/// burn a second full output budget at the exact effective effort that just exhausted `max_tokens`.
 pub fn step_down_one_tier(current: ThinkingLevel) -> ThinkingLevel {
     match current {
         ThinkingLevel::XHigh => ThinkingLevel::High,
-        ThinkingLevel::High => ThinkingLevel::Medium,
-        ThinkingLevel::Medium => ThinkingLevel::Low,
+        ThinkingLevel::High | ThinkingLevel::Medium => ThinkingLevel::Low,
         ThinkingLevel::Low | ThinkingLevel::Off => ThinkingLevel::Off,
     }
 }
@@ -212,7 +214,10 @@ impl TurnGuardState {
                     1 => None,
                     2 => {
                         let stepped = if is_length_exhaustion
-                            && matches!(base_thinking, ThinkingLevel::Medium | ThinkingLevel::Low)
+                            && matches!(
+                                base_thinking,
+                                ThinkingLevel::High | ThinkingLevel::Medium | ThinkingLevel::Low
+                            )
                         {
                             ThinkingLevel::Off
                         } else {
@@ -430,6 +435,41 @@ mod tests {
             }
         );
         assert_eq!(guard.stats.spiral_recoveries, 3);
+
+        // Verify High -> Low -> Off -> Exhausted actually steps down effective Qwen4 effort on every attempt!
+        let mut g_high = TurnGuardState::default();
+        let h1 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Low),
+                ..
+            }
+        ));
+        assert_ne!(
+            ThinkingLevel::High.qwen4_effort(),
+            ThinkingLevel::Low.qwen4_effort(),
+            "High length-only attempt 1 must reduce effective serialized effort"
+        );
+        let h2 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h2,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
+
+        // Low -> Off immediately on length-only attempt 1.
+        let mut g_low = TurnGuardState::default();
+        let l1 = g_low.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::Low);
+        assert!(matches!(
+            l1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -484,6 +524,41 @@ mod tests {
         ));
         assert_eq!(guard.consecutive_spirals, 1);
         assert_eq!(guard.stats.spiral_recoveries, 3);
+
+        // Verify High -> Low -> Off -> Exhausted actually steps down effective Qwen4 effort on every attempt!
+        let mut g_high = TurnGuardState::default();
+        let h1 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Low),
+                ..
+            }
+        ));
+        assert_ne!(
+            ThinkingLevel::High.qwen4_effort(),
+            ThinkingLevel::Low.qwen4_effort(),
+            "High length-only attempt 1 must reduce effective serialized effort"
+        );
+        let h2 = g_high.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::High);
+        assert!(matches!(
+            h2,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
+
+        // Low -> Off immediately on length-only attempt 1.
+        let mut g_low = TurnGuardState::default();
+        let l1 = g_low.decide(TurnVerdict::LengthNoTools { has_content: false }, ThinkingLevel::Low);
+        assert!(matches!(
+            l1,
+            RecoveryAction::SteerAndContinue {
+                next_turn_thinking_override: Some(ThinkingLevel::Off),
+                ..
+            }
+        ));
     }
 
     #[test]

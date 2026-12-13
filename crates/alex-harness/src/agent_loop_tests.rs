@@ -930,13 +930,14 @@ async fn thinking_spiral_holds_header_effort_constant_and_recovers_via_append_on
         )
         .await;
 
-        // Turn 2 (Attempt 1): MUST hold reasoning_effort="high" constant (zero KV prefix bust!),
-        // keep full max_tokens budget (never choke mid-thought!), and append <turn_recovery>!
+        // Turn 2 (Attempt 1 on length-only spiral): MUST immediately step down effective provider
+        // effort ("high" -> "low"), keep full max_tokens budget (never choke mid-thought!), and
+        // append <turn_recovery>!
         let (mut s, _) = listener.accept().await.unwrap();
         let req2 = read_body(&mut s).await;
         assert_eq!(
-            req2["chat_template_kwargs"]["reasoning_effort"], "high",
-            "Attempt 1 spiral recovery MUST keep header reasoning_effort constant for KV reuse"
+            req2["chat_template_kwargs"]["reasoning_effort"], "low",
+            "Attempt 1 length-only spiral recovery MUST immediately step down effective provider effort"
         );
         let rec_max_tokens = req2["max_tokens"].as_u64().unwrap();
         assert_eq!(
@@ -3156,7 +3157,8 @@ async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff()
         .await;
 
         // 3. Worker hits `worker_window_exhausted` on turn 2 pre-check -> MUST emit bounded
-        //    zero-tool `worker_handoff` request (with trimmed history fitting budget)!
+        //    zero-tool `worker_handoff` request with ACTUAL trimmed history & zero consecutive
+        //    User messages!
         let (mut s3, _) = listener.accept().await.unwrap();
         let (hdr3, b3) = read_request_headers_and_body(&mut s3).await;
         assert!(
@@ -3164,6 +3166,19 @@ async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff()
             "expected worker_handoff header, got: {hdr3}"
         );
         assert!(b3.get("tools").is_none(), "handoff must disable tools");
+        let h_msgs = b3["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "trimmed handoff history must never contain consecutive User messages: {roles:?}"
+            );
+        }
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert!(
+            b3_str.contains("trimmed to fit bounded handoff budget") || h_msgs.len() <= 2,
+            "drift-aware handoff trim must actually reduce history when measured prompt exceeded window: {roles:?}"
+        );
         send_sse(
             &mut s3,
             "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote helper.js; remaining: wire import.\"},\"finish_reason\":\"stop\"}]}\n\n\

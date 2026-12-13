@@ -527,10 +527,11 @@ pub fn is_deterministic_media_server_error(body: &str) -> bool {
     mentions_media && mentions_shape
 }
 
-/// Non-overflow HTTP 400 (or deterministic upstream vision-preprocessor HTTP 500)
-/// when carrying inline media -> allow caller 1 degraded retry.
+/// Non-overflow HTTP 400 / 413 (or deterministic upstream vision-preprocessor HTTP 500)
+/// when carrying inline media -> allow caller progressive degraded retry.
 fn should_treat_as_media_bad_request(code: u16, has_images: bool, err_body: &str) -> bool {
-    has_images && (code == 400 || (code == 500 && is_deterministic_media_server_error(err_body)))
+    has_images
+        && (code == 400 || code == 413 || (code == 500 && is_deterministic_media_server_error(err_body)))
 }
 
 /// Returns true if any message currently carries an inline multimodal media attachment
@@ -755,14 +756,14 @@ pub fn prune_oldest_media_for_budget(
         }
     }
 
-    // Pass 2: if protected newest PNGs alone exceed budget, drop oldest protected ones while
-    // retaining at least 1 newest PNG when possible.
+    // Pass 2: if protected newest media alone still exceed `max_media_bytes`, drop oldest protected
+    // items too — including the final item if it alone exceeds the cap — so `bytes_after <= max_media_bytes`
+    // is strictly enforced whenever a positive budget is configured.
     if cur_bytes > max_media_bytes {
         let protected_indices: Vec<usize> = (0..slots.len())
             .filter(|&i| protected[i] && !stubbed_flags[i])
             .collect();
-        let drop_limit = protected_indices.len().saturating_sub(1);
-        for idx in protected_indices.into_iter().take(drop_limit) {
+        for idx in protected_indices {
             if cur_bytes <= max_media_bytes {
                 break;
             }
@@ -3789,5 +3790,45 @@ mod tests {
         assert_eq!(r3.stubbed_count, 1);
         assert_eq!(r3.kept_images, 0);
         assert!(!messages_have_images(&msgs));
+
+        // Single oversized attachment (e.g. 11 KB against 10 KB cap) MUST be pruned to honor the cap.
+        let mut single_over = vec![ChatMessage::User {
+            parts: vec![ContentPart::ImageUrl {
+                url: format!("data:image/png;base64,{}", "Z".repeat(11_000)),
+                detail: None,
+            }],
+        }];
+        let rep_single = prune_oldest_media_for_budget(&mut single_over, 10_000, 4, "budget");
+        assert_eq!(rep_single.stubbed_count, 1);
+        assert_eq!(rep_single.kept_images, 0);
+        assert!(rep_single.bytes_after <= 10_000);
+
+        // Multiple protected frames whose combined size exceeds budget: drops oldest protected frames
+        // until strictly within cap while keeping newest fitting frame(s).
+        let mut two_big = vec![
+            mk_png_msg("big1.png", "sha_big_1", 6_000),
+            mk_png_msg("big2.png", "sha_big_2", 6_000),
+        ];
+        let rep_two = prune_oldest_media_for_budget(&mut two_big, 7_000, 4, "budget");
+        assert_eq!(rep_two.stubbed_count, 1);
+        assert_eq!(rep_two.kept_images, 1);
+        assert_eq!(rep_two.dropped_sha256s, vec!["sha_big_1".to_string()]);
+        assert!(rep_two.bytes_after <= 7_000);
+
+        // Non-PNG MediaFile overflow is strictly capped too.
+        let mut pdf_over = vec![ChatMessage::User {
+            parts: vec![ContentPart::MediaFile {
+                mime_type: "application/pdf".into(),
+                filename: Some("big.pdf".into()),
+                url_or_data: "B".repeat(12_000),
+            }],
+        }];
+        let rep_pdf = prune_oldest_media_for_budget(&mut pdf_over, 10_000, 4, "budget");
+        assert_eq!(rep_pdf.stubbed_count, 1);
+        assert!(rep_pdf.bytes_after <= 10_000);
+
+        // HTTP 413 Payload Too Large with inline media classifies as MediaBadRequest.
+        assert!(should_treat_as_media_bad_request(413, true, "Payload Too Large"));
+        assert!(!should_treat_as_media_bad_request(413, false, "Payload Too Large"));
     }
 }
