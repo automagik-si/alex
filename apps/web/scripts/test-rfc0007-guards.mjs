@@ -172,6 +172,34 @@ function makeHarness(overrides = {}) {
   assert.equal(state.reconciledOnBoot, 0);
 }
 
+// 3b) SSE snapshot arriving while HTTP refresh is in-flight preserves both jobs and reconciled_on_boot
+{
+  const delayedHttp = deferred();
+  const { state, coord } = makeHarness({
+    fetchJobsList: () => delayedHttp.promise,
+  });
+
+  const refreshPromise = coord.refreshJobs();
+  coord.onSseSnapshot({
+    jobs: [{ id: 'j-snap', kind: 'pet.studio', status: 'succeeded', title: 'Fresh snapshot' }],
+    reconciled_on_boot: 3,
+  });
+  assert.equal(state.jobs[0].id, 'j-snap');
+  assert.equal(state.reconciledOnBoot, 3);
+
+  delayedHttp.resolve({
+    ok: true,
+    status: 200,
+    data: {
+      jobs: [{ id: 'j-old', kind: 'pet.studio', status: 'running', title: 'Stale HTTP' }],
+      reconciled_on_boot: 9,
+    },
+  });
+  assert.equal(await refreshPromise, 'stale');
+  assert.equal(state.jobs[0].id, 'j-snap');
+  assert.equal(state.reconciledOnBoot, 3);
+}
+
 // 4) Post-login onAuthenticated advances authGen so a late pre-login 401 cannot kick user out
 {
   const preLoginJobs = deferred();
@@ -218,6 +246,85 @@ function makeHarness(overrides = {}) {
   assert.equal(state.scheduledRetries[0].cleared, true);
 }
 
+// 5b) StrictMode-style dispose() + restart invalidates in-flight load & refresh (late 401/200 no-op)
+{
+  const oldId = deferred();
+  const oldJobs = deferred();
+  const freshJobs = deferred();
+  let idCalls = 0;
+  let jobsCalls = 0;
+  const freshIdentity = { ...SAMPLE_IDENTITY, head_sha: 'fresh-head' };
+  const { state, coord } = makeHarness({
+    fetchIdentitySnapshot: () => {
+      idCalls += 1;
+      return idCalls === 1
+        ? oldId.promise
+        : Promise.resolve({ ok: true, status: 200, data: freshIdentity });
+    },
+    fetchJobsList: () => {
+      jobsCalls += 1;
+      return jobsCalls === 1 ? oldJobs.promise : freshJobs.promise;
+    },
+  });
+
+  const staleLoad = coord.loadPersonalState();
+  const staleRefresh = coord.refreshJobs();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(idCalls, 1);
+  assert.equal(jobsCalls, 1);
+
+  // StrictMode cleanup -> dispose() invalidates both in-flight requests, then remount starts fresh
+  coord.dispose();
+  const freshLoad = coord.loadPersonalState();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(idCalls, 2);
+  assert.equal(jobsCalls, 2);
+
+  freshJobs.resolve({
+    ok: true,
+    status: 200,
+    data: {
+      jobs: [{ id: 'j-fresh', kind: 'code.delegate', status: 'running', title: 'Fresh' }],
+      reconciled_on_boot: 2,
+    },
+  });
+  await freshLoad;
+  assert.equal(state.authState, 'ready');
+  assert.equal(state.identitySnap.head_sha, 'fresh-head');
+  assert.equal(state.jobs[0].id, 'j-fresh');
+  assert.equal(state.reconciledOnBoot, 2);
+
+  // Now settle the pre-dispose requests: a late 401 and a late 200 must NOT clobber fresh state
+  oldJobs.resolve({ ok: false, status: 401, error: 'Stale pre-dispose 401' });
+  oldId.resolve({ ok: true, status: 200, data: SAMPLE_IDENTITY });
+  await Promise.all([staleLoad, staleRefresh]);
+  assert.equal(state.authState, 'ready');
+  assert.equal(state.identitySnap.head_sha, 'fresh-head');
+  assert.equal(state.jobs[0].id, 'j-fresh');
+  assert.equal(state.reconciledOnBoot, 2);
+}
+
+// 5c) Standalone dispose() with in-flight jobs 200 (no restart) must not write stale jobs
+{
+  const pendingJobs = deferred();
+  const { state, coord } = makeHarness({
+    fetchJobsList: () => pendingJobs.promise,
+  });
+  const staleRefresh = coord.refreshJobs();
+  coord.dispose();
+  pendingJobs.resolve({
+    ok: true,
+    status: 200,
+    data: {
+      jobs: [{ id: 'j-after-unmount', kind: 'code.delegate', status: 'running', title: 'Ghost' }],
+      reconciled_on_boot: 7,
+    },
+  });
+  assert.equal(await staleRefresh, 'stale');
+  assert.equal(state.jobs.length, 0);
+  assert.equal(state.reconciledOnBoot, 0);
+}
+
 // 6) encodeMonoPcm16Wav validates raw sampleRate strictly before rounding
 {
   for (const bad of [7999.75, 192000.25, 0, -48000, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -232,4 +339,4 @@ function makeHarness(overrides = {}) {
   }
 }
 
-console.log('test-rfc0007-guards: 6/6 PASS');
+console.log('test-rfc0007-guards: 9/9 PASS');
