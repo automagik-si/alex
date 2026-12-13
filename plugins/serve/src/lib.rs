@@ -10,9 +10,11 @@ use std::path::PathBuf;
 
 pub mod anthropic_bridge;
 pub mod codex_rpc;
+pub mod coding_agents;
 pub mod daemon;
 pub mod expression;
 pub mod fractal_cx;
+pub mod hc_bridge;
 pub mod identity_repo;
 pub mod jobs;
 pub mod live_voice;
