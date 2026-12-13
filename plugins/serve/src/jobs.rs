@@ -22,10 +22,10 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, watch};
 
 #[cfg(unix)]
-use crate::identity_repo::{open_dir_fd_nofollow, open_regular_file_at_fd};
-use crate::identity_repo::ensure_dir_nofollow;
+use crate::identity_repo::{ensure_confined_dir_fd, ensure_dir_nofollow_fd, open_regular_file_at_fd};
 #[cfg(not(unix))]
-use crate::identity_repo::open_regular_file_confined;
+use crate::identity_repo::{ensure_dir_nofollow, open_regular_file_confined};
+use crate::identity_repo::AlexVolumeLayout;
 
 pub const MAX_ACTIVE_JOBS: usize = 64;
 pub const MAX_RETAINED_JOBS: usize = 256;
@@ -222,6 +222,7 @@ struct JobStoreInner {
     #[cfg(unix)]
     jsonl_dir_fd: OwnedFd,
     jsonl_name: String,
+    needs_tail_repair: bool,
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
@@ -236,6 +237,19 @@ pub struct JobStore {
 }
 
 impl JobStore {
+    /// Open (or create) the durable JSONL job log anchored strictly to `/alex` volume root via
+    /// `openat(O_DIRECTORY | O_NOFOLLOW)` so ancestor swaps cannot redirect later appends.
+    pub fn open_and_reconcile_in_layout(layout: &AlexVolumeLayout) -> Result<Arc<Self>> {
+        #[cfg(unix)]
+        let dir_fd = ensure_confined_dir_fd(&layout.root, &["runtime", "jobs"], Some(0o700))?;
+        Self::open_and_reconcile_inner(
+            layout.jobs_dir.clone(),
+            #[cfg(unix)]
+            dir_fd,
+            "jobs.jsonl".to_string(),
+        )
+    }
+
     /// Open (or create) the durable JSONL job log with strict `O_NOFOLLOW`/`0600` confinement,
     /// repair any torn crash tail cleanly before appending, and reconcile interrupted `queued|running`
     /// jobs from a prior process lifecycle to `failed`.
@@ -250,9 +264,25 @@ impl JobStore {
             .context("jobs.jsonl path missing valid UTF-8 filename")?
             .to_string();
 
-        ensure_dir_nofollow(&jsonl_dir, Some(0o700))?;
         #[cfg(unix)]
-        let jsonl_dir_fd = open_dir_fd_nofollow(&jsonl_dir)?;
+        let dir_fd = ensure_dir_nofollow_fd(&jsonl_dir, Some(0o700))?;
+        #[cfg(not(unix))]
+        ensure_dir_nofollow(&jsonl_dir, Some(0o700))?;
+
+        Self::open_and_reconcile_inner(
+            jsonl_dir,
+            #[cfg(unix)]
+            dir_fd,
+            jsonl_name,
+        )
+    }
+
+    fn open_and_reconcile_inner(
+        jsonl_dir: PathBuf,
+        #[cfg(unix)] jsonl_dir_fd: OwnedFd,
+        jsonl_name: String,
+    ) -> Result<Arc<Self>> {
+        let jsonl_path = jsonl_dir.join(&jsonl_name);
         #[cfg(unix)]
         let mut file = open_regular_file_at_fd(
             jsonl_dir_fd.as_raw_fd(),
@@ -326,6 +356,7 @@ impl JobStore {
             .filter(|id| jobs.get(*id).is_some_and(|j| !j.status.is_terminal()))
             .cloned()
             .collect();
+        let mut needs_tail_repair = false;
         for id in ids_to_reconcile {
             if let Some(job) = jobs.get_mut(&id) {
                 job.status = JobStatus::Failed;
@@ -337,6 +368,7 @@ impl JobStore {
                     jsonl_dir_fd.as_raw_fd(),
                     &jsonl_dir,
                     &jsonl_name,
+                    &mut needs_tail_repair,
                     &JobLogRecord {
                         ts_utc_ms: now,
                         event: "job.failed".to_string(),
@@ -355,6 +387,7 @@ impl JobStore {
                 #[cfg(unix)]
                 jsonl_dir_fd,
                 jsonl_name,
+                needs_tail_repair,
                 jobs,
                 order,
                 cancel_hooks: HashMap::new(),
@@ -443,11 +476,13 @@ impl JobStore {
             finished_at_ms: None,
         };
 
+        let inner = &mut *g;
         append_jsonl_record(
             #[cfg(unix)]
-            g.jsonl_dir_fd.as_raw_fd(),
-            &g.jsonl_dir,
-            &g.jsonl_name,
+            inner.jsonl_dir_fd.as_raw_fd(),
+            &inner.jsonl_dir,
+            &inner.jsonl_name,
+            &mut inner.needs_tail_repair,
             &JobLogRecord {
                 ts_utc_ms: now,
                 event: "job.created".to_string(),
@@ -563,11 +598,13 @@ impl JobStore {
             JobStatus::Cancelled => "job.cancelled",
             JobStatus::Queued | JobStatus::Running => "job.updated",
         };
+        let inner = &mut *g;
         append_jsonl_record(
             #[cfg(unix)]
-            g.jsonl_dir_fd.as_raw_fd(),
-            &g.jsonl_dir,
-            &g.jsonl_name,
+            inner.jsonl_dir_fd.as_raw_fd(),
+            &inner.jsonl_dir,
+            &inner.jsonl_name,
+            &mut inner.needs_tail_repair,
             &JobLogRecord {
                 ts_utc_ms: now,
                 event: ev_name.to_string(),
@@ -620,10 +657,24 @@ fn list_from_inner(g: &JobStoreInner, kind: Option<JobKind>, status: Option<JobS
         .collect()
 }
 
+fn repair_torn_tail_in_place(f: &mut std::fs::File) -> Result<()> {
+    f.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    let last_nl = bytes.iter().rposition(|&b| b == b'\n').map(|idx| idx + 1).unwrap_or(0);
+    if last_nl < bytes.len() {
+        f.set_len(last_nl as u64)?;
+        f.sync_data()?;
+    }
+    f.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
 fn append_jsonl_record(
     #[cfg(unix)] dir_fd: std::os::unix::io::RawFd,
     dir: &Path,
     name: &str,
+    needs_tail_repair: &mut bool,
     rec: &JobLogRecord,
 ) -> Result<()> {
     let mut line = serde_json::to_string(rec)?;
@@ -634,13 +685,25 @@ fn append_jsonl_record(
     #[cfg(not(unix))]
     let mut f = open_regular_file_confined(dir, name, true, true, true, Some(0o600))
         .with_context(|| format!("opening jobs jsonl `{name}` in {}", dir.display()))?;
+
+    if *needs_tail_repair {
+        repair_torn_tail_in_place(&mut f)
+            .with_context(|| format!("repairing torn tail in jobs jsonl `{name}` before append"))?;
+        *needs_tail_repair = false;
+    }
+
     // Capture current file length so any short/interrupted write truncates cleanly back
-    // to a valid line boundary instead of corrupting subsequent appends.
+    // to a valid line boundary; if truncation/sync itself fails, flag needs_tail_repair
+    // so the next append repairs the boundary before writing any new record.
     let start_len = f.seek(SeekFrom::End(0))?;
-    if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
-        let _ = f.set_len(start_len);
-        let _ = f.sync_data();
-        return Err(e).with_context(|| format!("appending record to jobs jsonl `{name}`"));
+    if let Err(write_err) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
+        if let Err(repair_err) = f.set_len(start_len).and_then(|()| f.sync_data()) {
+            *needs_tail_repair = true;
+            return Err(write_err).context(format!(
+                "appending record to jobs jsonl `{name}` failed (tail rollback also failed: {repair_err})"
+            ));
+        }
+        return Err(write_err).with_context(|| format!("appending record to jobs jsonl `{name}`"));
     }
     Ok(())
 }

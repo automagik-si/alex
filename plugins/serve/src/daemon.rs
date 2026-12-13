@@ -1512,7 +1512,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         IdentityRepo::open_or_init(alex_layout)
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
     );
-    let jobs = JobStore::open_and_reconcile(identity_repo.layout().jobs_jsonl_path())
+    let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
         .context("opening /alex/runtime/jobs/jobs.jsonl")?;
     let fractal_cx = match &cfg.fractal_cx {
         Some(fcx_cfg) => {
