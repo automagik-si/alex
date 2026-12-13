@@ -5,7 +5,7 @@
 # Node 22+, Sharp (Pet Studio spritesheet composition), `git`, CA certificates, non-root UID/GID 1000,
 # and persistent `/alex` mount (`/alex/repo` Git identity repo + `/alex/runtime/*`).
 
-FROM oven/bun:1.2-slim AS web-builder
+FROM oven/bun:1.4.3-slim AS web-builder
 
 WORKDIR /web
 COPY apps/web/package.json apps/web/bun.lock ./
@@ -15,10 +15,9 @@ RUN bun run build
 
 FROM node:22-bookworm-slim AS node-runtime
 
-RUN mkdir -p /usr/local/lib/alex-node \
-    && cd /usr/local/lib/alex-node \
-    && npm init -y >/dev/null 2>&1 \
-    && npm install --omit=dev --no-audit --no-fund sharp@0.35.6 \
+WORKDIR /usr/local/lib/alex-node
+COPY docker/sharp/package.json docker/sharp/package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
     && rm -rf /root/.npm /tmp/*
 
 FROM rust:1.94.0-bookworm AS builder
@@ -75,7 +74,8 @@ COPY --from=node-runtime /usr/local/lib/alex-node /usr/local/lib/alex-node
 COPY --from=web-builder /web/dist /usr/local/share/alex/web
 COPY --from=builder /out/* /usr/local/bin/
 
-RUN NODE_PATH=/usr/local/lib/alex-node/node_modules /usr/local/bin/node -e "const s = require('sharp'); if (!s.versions || !s.versions.sharp) process.exit(1); console.log('sharp ok', s.versions.sharp);"
+RUN chmod -R a+rX /usr/local/share/alex/web /usr/local/lib/alex-node \
+    && NODE_PATH=/usr/local/lib/alex-node/node_modules /usr/local/bin/node -e "const s = require('sharp'); if (!s.versions || !s.versions.sharp) process.exit(1); console.log('sharp ok', s.versions.sharp);"
 
 ENV ALEX_DIR=/alex \
     ALEX_HOME=/alex/runtime/daemon \
@@ -93,6 +93,9 @@ WORKDIR /
 USER 1000:1000
 VOLUME ["/alex"]
 EXPOSE 7700
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:7700/_alex/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/alex-serve"]
 CMD ["daemon", "--listen", "0.0.0.0:7700", "--allow-non-loopback", "--alex-dir", "/alex", "--web-dir", "/usr/local/share/alex/web", "--cwd", "/alex/repo", "--runtime-dir", "/alex/runtime/daemon", "--data-dir", "/alex/runtime/daemon", "--evolution-dir", "/alex/runtime/daemon/evolution", "--token-file", "/run/arca-secrets/alex_daemon_token", "--no-lifeline"]

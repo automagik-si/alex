@@ -142,38 +142,69 @@ pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str>
 }
 
 /// Returns `true` if a URL query string attempts to pass credentials in query parameters
-/// (explicitly forbidden by RFC 0007 §3.1).
+/// (explicitly forbidden by RFC 0007 §3.1). Percent-decodes parameter names so `%74oken=...`
+/// cannot bypass the check; malformed percent-encoding fails closed (`true`).
 pub fn has_query_token_param(raw_path: &str) -> bool {
     let Some((_, query)) = raw_path.split_once('?') else {
         return false;
     };
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair).trim();
-        let norm: String = k
+        let raw_k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair).trim();
+        let Ok(decoded) = percent_decode_key(raw_k) else {
+            return true;
+        };
+        let norm: String = decoded
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if matches!(norm.as_str(), "token" | "accesstoken" | "apikey" | "auth" | "bearer" | "session") {
+        if matches!(
+            norm.as_str(),
+            "token" | "accesstoken" | "apikey" | "auth" | "bearer" | "session" | "sessionid" | "jwt" | "secret"
+        ) {
             return true;
         }
     }
     false
 }
 
-/// Determine whether the request arrived over HTTPS (via proxy header or non-loopback host).
+fn percent_decode_key(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+/// Determine whether the request arrived over HTTPS.
+///
+/// Non-loopback hosts (and requests missing `Host`) ALWAYS fail closed to `true` so an untrusted
+/// `X-Forwarded-Proto: http` header can never strip `Secure` or downgrade HTTPS Origin checks.
+/// Only loopback hosts inspect the rightmost `X-Forwarded-Proto` hop for local reverse proxies.
 pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) -> bool {
-    if let Some(proto) = x_forwarded_proto
-        .and_then(|p| p.split(',').next())
+    let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if !is_loopback_host(h) {
+        return true;
+    }
+    x_forwarded_proto
+        .and_then(|p| p.split(',').next_back())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return proto.eq_ignore_ascii_case("https");
-    }
-    match host.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(h) => !is_loopback_host(h),
-        None => true,
-    }
+        .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -246,7 +277,14 @@ pub fn check_same_origin(
     }
 
     if let Some(orig) = origin.map(str::trim).filter(|s| !s.is_empty()) {
-        return origin_matches_host(orig, host, is_secure);
+        if !origin_matches_host(orig, host, is_secure) {
+            return false;
+        }
+        // If caller also sent an explicit X-Alex-Csrf header, verify it instead of ignoring mismatches.
+        if let (Some(got), Some(expected)) = (csrf_header, expected_csrf) {
+            return constant_time_eq_bytes(got.as_bytes(), expected.as_bytes());
+        }
+        return true;
     }
 
     if require_origin_for_ws {
@@ -271,7 +309,8 @@ fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> boo
     } else {
         return false;
     };
-    if is_secure && scheme != "https" {
+    let expected_scheme = if is_secure { "https" } else { "http" };
+    if scheme != expected_scheme {
         return false;
     }
     if authority.is_empty()
@@ -283,7 +322,7 @@ fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> boo
     {
         return false;
     }
-    normalize_authority(authority, scheme).eq_ignore_ascii_case(&normalize_authority(req_host, scheme))
+    normalize_authority(authority, scheme).eq_ignore_ascii_case(&normalize_authority(req_host, expected_scheme))
 }
 
 fn normalize_authority(authority: &str, scheme: &str) -> String {
@@ -643,7 +682,36 @@ mod tests {
             false,
         ));
 
+        // Untrusted X-Forwarded-Proto: http MUST NOT downgrade non-loopback hosts!
+        assert!(is_secure_request(Some("alex.example.test"), Some("http")));
+        assert!(is_secure_request(Some("alex.example.test"), Some("http, http")));
+        assert!(!is_secure_request(Some("127.0.0.1:7700"), None));
+        assert!(is_secure_request(Some("127.0.0.1:7700"), Some("http, https")));
+        assert!(!is_secure_request(Some("127.0.0.1:7700"), Some("https, http")));
+
+        // Strict RFC 6454 scheme match: https:// origin rejected on http loopback, and http:// rejected on https.
+        assert!(!check_same_origin(
+            Some("127.0.0.1:7700"),
+            Some("https://127.0.0.1:7700"),
+            Some("same-origin"),
+            None,
+            None,
+            false,
+            false,
+        ));
+        // Explicit mismatched X-Alex-Csrf alongside matching Origin MUST fail closed.
+        assert!(!check_same_origin(
+            Some("alex.example.test"),
+            Some("https://alex.example.test"),
+            Some("same-origin"),
+            Some("wrong-csrf"),
+            Some(&info.csrf_token),
+            false,
+            true,
+        ));
+
         assert!(has_query_token_param("/_alex/auth/login?token=secret"));
+        assert!(has_query_token_param("/_alex/identity?%74oken=secret"));
         assert!(has_query_token_param("/v1/live?foo=1&access_token=abc"));
         assert!(!has_query_token_param("/_alex/jobs?kind=agent.install"));
 
