@@ -39,6 +39,18 @@ impl VerifierConfig {
     }
 }
 
+/// Structured audit diagnostic recorded for each length-truncated or empty verifier attempt
+/// so successful step-down retries never discard truncation telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierTruncatedAttempt {
+    pub attempt: usize,
+    pub finish_reason: String,
+    pub effort: String,
+    pub max_tokens: u32,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+}
+
 /// Structured audit record for one Visual Verifier evaluation round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifierRound {
@@ -55,6 +67,8 @@ pub struct VerifierRound {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_attempts: Vec<VerifierTruncatedAttempt>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +81,7 @@ pub struct VerifierState {
     pub last_reason: Option<String>,
     pub history: Vec<VerifierRound>,
     pub latest_fresh_pngs: Vec<(String, StoredPng)>,
+    pub last_truncated_attempts: Vec<VerifierTruncatedAttempt>,
 }
 
 impl VerifierState {
@@ -80,6 +95,7 @@ impl VerifierState {
             last_reason: None,
             history: Vec::new(),
             latest_fresh_pngs: Vec::new(),
+            last_truncated_attempts: Vec::new(),
         }
     }
 
@@ -100,6 +116,7 @@ impl VerifierState {
         route: Option<String>,
     ) {
         self.last_reason = Some(reason.to_string());
+        let truncated_attempts = std::mem::take(&mut self.last_truncated_attempts);
         self.history.push(VerifierRound {
             turn,
             decision: decision.to_string(),
@@ -110,6 +127,7 @@ impl VerifierState {
             model,
             effort,
             route,
+            truncated_attempts,
         });
     }
 
@@ -183,9 +201,31 @@ pub async fn run_visual_verifier(
     run_visual_verifier_with_effort(client, state, task_summary, agent_final_answer, ThinkingLevel::Low).await
 }
 
+fn verifier_max_tokens_for_effort(effort: ThinkingLevel) -> u32 {
+    match effort {
+        ThinkingLevel::Off | ThinkingLevel::Low => 2_048,
+        ThinkingLevel::Medium | ThinkingLevel::High => 16_384,
+        ThinkingLevel::XHigh => 32_768,
+    }
+}
+
+fn step_down_verifier_effort(effort: ThinkingLevel) -> ThinkingLevel {
+    match effort {
+        ThinkingLevel::XHigh => ThinkingLevel::High,
+        ThinkingLevel::High | ThinkingLevel::Medium => ThinkingLevel::Low,
+        ThinkingLevel::Low | ThinkingLevel::Off => ThinkingLevel::Off,
+    }
+}
+
 /// Run the fresh-context Visual Verifier side query with an explicit `effort` level and client
 /// (supporting independent cross-family verifier endpoints configured via `--roles-file` /
 /// `--verifier-model` / `--verifier-effort`).
+///
+/// Output token budget scales with `effort` (`Off|Low`: 2048, `Medium|High`: 16384, `XHigh`:
+/// 32768, bounded by `client.config.max_tokens`). If a response exhausts its reasoning budget
+/// (`finish_reason == "length"` or empty `content`), retries immediately step down effective
+/// thinking effort and preserve/expand output headroom (up to 3 bounded attempts) rather than
+/// repeating the exact same truncated request and aborting the run as `unverified`.
 pub async fn run_visual_verifier_with_effort(
     client: &AlexLlmClient,
     state: &mut VerifierState,
@@ -193,6 +233,7 @@ pub async fn run_visual_verifier_with_effort(
     agent_final_answer: &str,
     effort: ThinkingLevel,
 ) -> VerifierDecision {
+    state.last_truncated_attempts.clear();
     if !state.config.enabled || state.latest_fresh_pngs.is_empty() {
         return VerifierDecision::Approve {
             reason: "verifier skipped (disabled or no fresh PNGs)".to_string(),
@@ -236,32 +277,37 @@ pub async fn run_visual_verifier_with_effort(
         ChatMessage::System(sys.to_string()),
         ChatMessage::User { parts: user_parts },
     ];
-    let default_cap = if matches!(effort, ThinkingLevel::High | ThinkingLevel::XHigh) {
-        4_096
-    } else {
-        2_048
-    };
-    let max_tokens_override = Some(client.config.max_tokens.min(default_cap));
-    let opts = StreamTurnOpts {
-        overrides: RequestOverrides {
-            thinking_override: Some(effort),
-            temperature_override: Some(0.2),
-            max_tokens_override,
-            disable_tools: true,
-        },
-        alex_turn_kind: Some("verifier"),
-        replay_after_deltas: false,
-        max_transient_attempts: 1,
-        ..StreamTurnOpts::default()
-    };
-
+    let mut cur_effort = effort;
+    let mut cur_max_tokens = client.config.max_tokens.min(verifier_max_tokens_for_effort(effort));
     let mut last_err = String::new();
-    for _attempt in 0..2 {
+    let mut attempt = 0usize;
+    let mut max_attempts = 2usize;
+    while attempt < max_attempts {
+        attempt += 1;
         state.calls += 1;
-        match client.stream_turn_with_opts(&messages, &[], opts.clone(), |_| {}).await {
+        let opts = StreamTurnOpts {
+            overrides: RequestOverrides {
+                thinking_override: Some(cur_effort),
+                temperature_override: Some(0.2),
+                max_tokens_override: Some(cur_max_tokens),
+                disable_tools: true,
+            },
+            alex_turn_kind: Some("verifier"),
+            replay_after_deltas: false,
+            max_transient_attempts: 1,
+            ..StreamTurnOpts::default()
+        };
+        match client.stream_turn_with_opts(&messages, &[], opts, |_| {}).await {
             Ok(turn) => {
                 state.prefill_tokens = state.prefill_tokens.saturating_add(turn.usage.prompt_tokens);
-                if let Some(decision) = parse_verifier_decision(&turn.content) {
+                let is_length_truncated = turn.finish_reason.as_deref() == Some("length");
+                let is_empty = turn.content.trim().is_empty();
+                // Check length truncation BEFORE accepting any parsed JSON so a cut-off response
+                // that happens to contain `{...}` cannot bypass the required step-down retry.
+                if !is_length_truncated
+                    && !is_empty
+                    && let Some(decision) = parse_verifier_decision(&turn.content)
+                {
                     match &decision {
                         VerifierDecision::Approve { .. } => state.status = "approved".to_string(),
                         VerifierDecision::Reject { .. } => {
@@ -272,7 +318,40 @@ pub async fn run_visual_verifier_with_effort(
                     }
                     return decision;
                 }
-                last_err = format!("malformed verifier JSON: {}", turn.content.chars().take(160).collect::<String>());
+                if is_length_truncated || is_empty {
+                    let finish_reason = turn.finish_reason.as_deref().unwrap_or("none").to_string();
+                    state.last_truncated_attempts.push(VerifierTruncatedAttempt {
+                        attempt,
+                        finish_reason: finish_reason.clone(),
+                        effort: cur_effort.as_str().to_string(),
+                        max_tokens: cur_max_tokens,
+                        completion_tokens: turn.usage.completion_tokens,
+                        reasoning_tokens: turn.usage.reasoning_tokens,
+                    });
+                    last_err = format!(
+                        "empty/truncated verifier response (finish_reason={finish_reason}, effort={}, max_tokens={}, completion_tokens={}, reasoning_tokens={})",
+                        cur_effort.as_str(),
+                        cur_max_tokens,
+                        turn.usage.completion_tokens,
+                        turn.usage.reasoning_tokens,
+                    );
+                    let next_effort = step_down_verifier_effort(cur_effort);
+                    if next_effort != cur_effort {
+                        if attempt == 2 {
+                            max_attempts = 3;
+                        }
+                        cur_effort = next_effort;
+                    }
+                    cur_max_tokens = client
+                        .config
+                        .max_tokens
+                        .min(cur_max_tokens.saturating_mul(2).clamp(4_096, 32_768));
+                } else {
+                    last_err = format!(
+                        "malformed verifier JSON: {}",
+                        turn.content.chars().take(160).collect::<String>()
+                    );
+                }
             }
             Err(e) => {
                 last_err = format!("verifier request failed: {e:#}");
@@ -375,5 +454,168 @@ mod tests {
         assert!(matches!(verdict, VerifierDecision::Unverified { .. }));
         assert_eq!(state.calls, 2);
         assert_eq!(state.status, "unverified");
+    }
+
+    #[tokio::test]
+    async fn verifier_high_effort_scales_max_tokens_and_steps_down_on_length_truncation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Attempt 1: high effort must get 16,384 output budget; simulate reasoning-only length cut.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let n1 = s1.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(req1.contains("\"reasoning_effort\":\"high\""), "attempt 1 must run high: {req1}");
+            assert!(req1.contains("\"max_tokens\":16384"), "high effort verifier must scale max_tokens=16384: {req1}");
+            let body1 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep visual analysis...\"},\"finish_reason\":\"length\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":16384,\"completion_tokens_details\":{\"reasoning_tokens\":16384}}}\n\n\
+                         data: [DONE]\n\n";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+
+            // Attempt 2: MUST step down to low effort and expand max_tokens to 32,768 -> clean reject!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(req2.contains("\"reasoning_effort\":\"low\""), "attempt 2 must step down to low: {req2}");
+            assert!(req2.contains("\"max_tokens\":32768"), "attempt 2 must expand max_tokens=32768: {req2}");
+            let body2 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"hull clips dock\\\"}\"},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":24}}\n\n\
+                         data: [DONE]\n\n";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test".into());
+        cfg.max_tokens = 49_152;
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let mut state = VerifierState::new(VerifierConfig::for_visual_qc(true, false));
+        state.record_png("shot.png".into(), sample_png());
+
+        let verdict = run_visual_verifier_with_effort(&client, &mut state, "Regatta scene", "Done", ThinkingLevel::High).await;
+        server.await.unwrap();
+        assert_eq!(
+            verdict,
+            VerifierDecision::Reject { reason: "hull clips dock".into() }
+        );
+        assert_eq!(state.calls, 2);
+        assert_eq!(state.rejects, 1);
+        assert_eq!(state.status, "rejected");
+        // Structured truncation diagnostics MUST survive successful retry!
+        assert_eq!(state.last_truncated_attempts.len(), 1);
+        assert_eq!(state.last_truncated_attempts[0].attempt, 1);
+        assert_eq!(state.last_truncated_attempts[0].finish_reason, "length");
+        assert_eq!(state.last_truncated_attempts[0].effort, "high");
+        assert_eq!(state.last_truncated_attempts[0].max_tokens, 16_384);
+        assert_eq!(state.last_truncated_attempts[0].reasoning_tokens, 16_384);
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_parseable_json_when_finish_reason_is_length_and_retries() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 32768];
+            // Attempt 1: parseable JSON payload BUT finish_reason == "length" -> MUST NOT accept!
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.read(&mut buf).await.unwrap();
+            let body1 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"approve\\\",\\\"reason\\\":\\\"partial\\\"}\"},\"finish_reason\":\"length\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":16384,\"completion_tokens_details\":{\"reasoning_tokens\":16370}}}\n\n\
+                         data: [DONE]\n\n";
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+
+            // Attempt 2: clean stop verdict at stepped-down effort wins.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(req2.contains("\"reasoning_effort\":\"low\""), "must step down on length-truncated JSON: {req2}");
+            let body2 = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"reject\\\",\\\"reason\\\":\\\"missing reflection\\\"}\"},\"finish_reason\":\"stop\"}]}\n\n\
+                         data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":18}}\n\n\
+                         data: [DONE]\n\n";
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::High);
+        cfg.api_key = Some("test".into());
+        cfg.max_tokens = 49_152;
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let mut state = VerifierState::new(VerifierConfig::for_visual_qc(true, false));
+        state.record_png("shot.png".into(), sample_png());
+
+        let verdict = run_visual_verifier_with_effort(&client, &mut state, "Scene", "Done", ThinkingLevel::High).await;
+        server.await.unwrap();
+        assert_eq!(verdict, VerifierDecision::Reject { reason: "missing reflection".into() });
+        assert_eq!(state.calls, 2);
+        assert_eq!(state.last_truncated_attempts.len(), 1);
+        assert_eq!(state.last_truncated_attempts[0].finish_reason, "length");
+
+        // Recording the round drains `last_truncated_attempts` into history so a subsequent
+        // zero-call round (e.g. skipped_low_headroom) NEVER inherits prior truncation diagnostics!
+        state.record_round(10, "reject", 800, "missing reflection");
+        assert_eq!(state.history[0].truncated_attempts.len(), 1);
+        assert!(state.last_truncated_attempts.is_empty());
+        state.record_round(11, "skipped_low_headroom", 0, "auto-approved");
+        assert!(state.history[1].truncated_attempts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verifier_xhigh_scales_to_32k_and_allows_third_stepdown_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 32768];
+            for expected_effort in ["xhigh", "high", "low"] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains(&format!("\"reasoning_effort\":\"{expected_effort}\"")),
+                    "expected reasoning_effort={expected_effort}, got: {req}"
+                );
+                assert!(req.contains("\"max_tokens\":32768"), "expected max_tokens=32768: {req}");
+                let body = if expected_effort == "low" {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"decision\\\":\\\"approve\\\",\\\"reason\\\":\\\"clean dusk reflections\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking...\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut cfg = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-swarm", ThinkingLevel::XHigh);
+        cfg.api_key = Some("test".into());
+        cfg.max_tokens = 65_536;
+        let client = AlexLlmClient::new(cfg).unwrap();
+        let mut state = VerifierState::new(VerifierConfig::for_visual_qc(true, false));
+        state.record_png("shot.png".into(), sample_png());
+
+        let verdict = run_visual_verifier_with_effort(&client, &mut state, "Regatta scene", "Done", ThinkingLevel::XHigh).await;
+        server.await.unwrap();
+        assert_eq!(
+            verdict,
+            VerifierDecision::Approve { reason: "clean dusk reflections".into() }
+        );
+        assert_eq!(state.calls, 3);
+        assert_eq!(state.status, "approved");
     }
 }
