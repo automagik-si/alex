@@ -198,6 +198,21 @@ export function App() {
   const jobsWriteGenRef = useRef<number>(0);
   const retryTimerRef = useRef<number | null>(null);
 
+  const refreshJobs = useCallback(async (): Promise<boolean> => {
+    const myJobsGen = ++jobsWriteGenRef.current;
+    const jRes = await fetchJobsList();
+    if (myJobsGen !== jobsWriteGenRef.current) return true;
+    if (jRes.status === 401) {
+      setAuthState('required');
+      return false;
+    }
+    if (jRes.ok && jRes.data) {
+      setJobs(jRes.data.jobs);
+      setReconciledOnBoot(jRes.data.reconciled_on_boot);
+    }
+    return true;
+  }, []);
+
   const loadPersonalState = useCallback(async () => {
     const myGen = ++loadGenRef.current;
     if (retryTimerRef.current !== null) {
@@ -227,26 +242,18 @@ export function App() {
     }
     setIdentitySnap(idRes.data);
 
-    const myJobsGen = ++jobsWriteGenRef.current;
-    const jRes = await fetchJobsList();
-    if (myGen !== loadGenRef.current) return;
-    if (jRes.status === 401) {
-      setAuthState('required');
-      return;
-    }
-    if (jRes.ok && jRes.data && myJobsGen === jobsWriteGenRef.current) {
-      setJobs(jRes.data.jobs);
-      setReconciledOnBoot(jRes.data.reconciled_on_boot);
-    }
+    const ok = await refreshJobs();
+    if (myGen !== loadGenRef.current || !ok) return;
     // Transition to 'ready' ONLY after initial snapshot + jobs fetch settle so a late HTTP jobs
     // response (including under React Strict Mode) can never overwrite a newer SSE snapshot/event.
     setAuthState('ready');
-  }, []);
+  }, [refreshJobs]);
 
   useEffect(() => {
     void loadPersonalState();
     return () => {
       loadGenRef.current += 1;
+      jobsWriteGenRef.current += 1;
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
@@ -625,9 +632,7 @@ export function App() {
           onJobQueued={() => {
             setIdentityOpen(false);
             setJobsOpen(true);
-            void fetchJobsList().then((r) => {
-              if (r.ok && r.data) setJobs(r.data.jobs);
-            });
+            void refreshJobs();
           }}
           onClose={() => {
             setPreviewIdentity(null);
@@ -643,12 +648,7 @@ export function App() {
         csrfToken={csrfToken}
         onClose={() => setJobsOpen(false)}
         onRefreshJobs={() => {
-          void fetchJobsList().then((r) => {
-            if (r.ok && r.data) {
-              setJobs(r.data.jobs);
-              setReconciledOnBoot(r.data.reconciled_on_boot);
-            }
-          });
+          void refreshJobs();
         }}
       />
       {authState === 'required' && (

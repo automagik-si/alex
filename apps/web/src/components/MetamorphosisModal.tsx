@@ -345,13 +345,13 @@ export function MetamorphosisModal({
         setErrorMsg('No audio samples were captured for this take; retry recording.');
         return;
       }
-      const validatedRate = Math.round(sampleRate);
-      if (!Number.isFinite(sampleRate) || validatedRate < 8000 || validatedRate > 192000) {
+      if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
         setErrorMsg(
           `Unsupported microphone sample rate (${sampleRate} Hz); expected 8000..192000 Hz.`,
         );
         return;
       }
+      const validatedRate = Math.round(sampleRate);
       // Compute duration strictly from the preserved WAV sample count & validated rate so
       // manifest and WAV header match 1:1.
       const durationSec = samplesSnapshot.length / validatedRate;
@@ -468,7 +468,7 @@ export function MetamorphosisModal({
       takes: passedTakes.map((t) => ({
         prompt_index: t.promptIndex,
         prompt_text: t.promptText,
-        duration_sec: Number(t.durationSec.toFixed(2)),
+        duration_sec: t.durationSec,
         sample_rate_hz: t.sampleRate,
         snr_db: t.snrDb,
         clip_pct: t.clipPct,
