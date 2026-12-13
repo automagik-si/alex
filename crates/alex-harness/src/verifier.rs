@@ -116,6 +116,7 @@ impl VerifierState {
         route: Option<String>,
     ) {
         self.last_reason = Some(reason.to_string());
+        let truncated_attempts = std::mem::take(&mut self.last_truncated_attempts);
         self.history.push(VerifierRound {
             turn,
             decision: decision.to_string(),
@@ -126,7 +127,7 @@ impl VerifierState {
             model,
             effort,
             route,
-            truncated_attempts: self.last_truncated_attempts.clone(),
+            truncated_attempts,
         });
     }
 
@@ -232,6 +233,7 @@ pub async fn run_visual_verifier_with_effort(
     agent_final_answer: &str,
     effort: ThinkingLevel,
 ) -> VerifierDecision {
+    state.last_truncated_attempts.clear();
     if !state.config.enabled || state.latest_fresh_pngs.is_empty() {
         return VerifierDecision::Approve {
             reason: "verifier skipped (disabled or no fresh PNGs)".to_string(),
@@ -275,7 +277,6 @@ pub async fn run_visual_verifier_with_effort(
         ChatMessage::System(sys.to_string()),
         ChatMessage::User { parts: user_parts },
     ];
-    state.last_truncated_attempts.clear();
     let mut cur_effort = effort;
     let mut cur_max_tokens = client.config.max_tokens.min(verifier_max_tokens_for_effort(effort));
     let mut last_err = String::new();
@@ -563,6 +564,14 @@ mod tests {
         assert_eq!(state.calls, 2);
         assert_eq!(state.last_truncated_attempts.len(), 1);
         assert_eq!(state.last_truncated_attempts[0].finish_reason, "length");
+
+        // Recording the round drains `last_truncated_attempts` into history so a subsequent
+        // zero-call round (e.g. skipped_low_headroom) NEVER inherits prior truncation diagnostics!
+        state.record_round(10, "reject", 800, "missing reflection");
+        assert_eq!(state.history[0].truncated_attempts.len(), 1);
+        assert!(state.last_truncated_attempts.is_empty());
+        state.record_round(11, "skipped_low_headroom", 0, "auto-approved");
+        assert!(state.history[1].truncated_attempts.is_empty());
     }
 
     #[tokio::test]

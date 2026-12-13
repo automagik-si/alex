@@ -1897,6 +1897,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 let cur_digest = compute_workspace_digest(&opts.workspace).digest;
                 let reason = "unverified: strict visual verifier requires fresh full-frame PNG checkpoints (zoom-only or empty evidence is insufficient)".to_string();
                 verifier.status = "unverified".to_string();
+                verifier.last_truncated_attempts.clear();
                 verifier.record_round_with_meta(
                     turn,
                     "unverified",
@@ -1913,6 +1914,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     verifier.rejects,
                     verifier.config.max_rejects,
                     &reason,
+                    &[],
                 );
                 log.write_record(&json!({
                     "type": "visual_verifier",
@@ -1923,6 +1925,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     "reason": reason,
                     "round_prefill_tokens": 0,
                     "prefill_tokens": verifier.prefill_tokens,
+                    "truncated_attempts": [],
                 }));
                 status = "unverified".to_string();
                 break;
@@ -1936,6 +1939,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                     );
                     verifier.rejects += 1;
                     verifier.status = "rejected".to_string();
+                    verifier.last_truncated_attempts.clear();
                     verifier.record_round_with_meta(
                         turn,
                         "reject",
@@ -1952,6 +1956,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         verifier.rejects,
                         verifier.config.max_rejects,
                         &reason,
+                        &[],
                     );
                     log.write_record(&json!({
                         "type": "visual_verifier",
@@ -1963,6 +1968,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "reason": reason,
                         "round_prefill_tokens": 0,
                         "prefill_tokens": verifier.prefill_tokens,
+                        "truncated_attempts": [],
                     }));
                     status = "verifier_rejected".to_string();
                     break;
@@ -1972,6 +1978,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "unverified: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
                         );
                         verifier.status = "unverified".to_string();
+                        verifier.last_truncated_attempts.clear();
                         verifier.record_round_with_meta(
                             turn,
                             "unverified",
@@ -1988,6 +1995,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             verifier.rejects,
                             verifier.config.max_rejects,
                             &reason,
+                            &[],
                         );
                         log.write_record(&json!({
                             "type": "visual_verifier",
@@ -2000,6 +2008,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             "reason": reason,
                             "round_prefill_tokens": 0,
                             "prefill_tokens": verifier.prefill_tokens,
+                            "truncated_attempts": [],
                         }));
                         status = "unverified".to_string();
                         break;
@@ -2008,6 +2017,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "auto-approved: {remaining_turns} turns remaining (< {MIN_VERIFIER_HEADROOM_TURNS} headroom required)"
                     );
                     verifier.status = "skipped_low_headroom".to_string();
+                    verifier.last_truncated_attempts.clear();
                     verifier.record_round_with_meta(
                         turn,
                         "skipped_low_headroom",
@@ -2024,6 +2034,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         verifier.rejects,
                         verifier.config.max_rejects,
                         &reason,
+                        &[],
                     );
                     log.write_record(&json!({
                         "type": "visual_verifier",
@@ -2036,6 +2047,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                         "reason": reason,
                         "round_prefill_tokens": 0,
                         "prefill_tokens": verifier.prefill_tokens,
+                        "truncated_attempts": [],
                     }));
                 } else {
                     let (v_client, v_effort, v_model, v_route) =
@@ -2044,6 +2056,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             Err(err) => {
                                 let reason = format!("verifier client init failed: {err:#}");
                                 verifier.status = "unverified".to_string();
+                                verifier.last_truncated_attempts.clear();
                                 verifier.record_round_with_meta(
                                     turn,
                                     "unverified",
@@ -2060,6 +2073,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     verifier.rejects,
                                     verifier.config.max_rejects,
                                     &reason,
+                                    &[],
                                 );
                                 log.write_record(&json!({
                                     "type": "visual_verifier",
@@ -2070,6 +2084,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     "reason": reason,
                                     "round_prefill_tokens": 0,
                                     "prefill_tokens": verifier.prefill_tokens,
+                                    "truncated_attempts": [],
                                 }));
                                 if opts.role_policy.strict_verifier_gate {
                                     status = "unverified".to_string();
@@ -2115,12 +2130,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     Some(v_effort_s.clone()),
                                     v_route.clone(),
                                 );
+                                let round_truncated = verifier
+                                    .history
+                                    .last()
+                                    .map(|r| r.truncated_attempts.as_slice())
+                                    .unwrap_or(&[]);
                                 opts.view.on_visual_verifier(
                                     turn,
                                     "unverified",
                                     verifier.rejects,
                                     verifier.config.max_rejects,
                                     &race_reason,
+                                    round_truncated,
                                 );
                                 log.write_record(&json!({
                                     "type": "visual_verifier",
@@ -2134,7 +2155,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     "reason": race_reason,
                                     "round_prefill_tokens": round_prefill,
                                     "prefill_tokens": verifier.prefill_tokens,
-                                    "truncated_attempts": verifier.last_truncated_attempts,
+                                    "truncated_attempts": round_truncated,
                                 }));
                                 if opts.role_policy.strict_verifier_gate {
                                     status = "unverified".to_string();
@@ -2151,12 +2172,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     Some(v_effort_s.clone()),
                                     v_route.clone(),
                                 );
+                                let round_truncated = verifier
+                                    .history
+                                    .last()
+                                    .map(|r| r.truncated_attempts.as_slice())
+                                    .unwrap_or(&[]);
                                 opts.view.on_visual_verifier(
                                     turn,
                                     "approve",
                                     verifier.rejects,
                                     verifier.config.max_rejects,
                                     &reason,
+                                    round_truncated,
                                 );
                                 log.write_record(&json!({
                                     "type": "visual_verifier",
@@ -2170,7 +2197,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     "reason": reason,
                                     "round_prefill_tokens": round_prefill,
                                     "prefill_tokens": verifier.prefill_tokens,
-                                    "truncated_attempts": verifier.last_truncated_attempts,
+                                    "truncated_attempts": round_truncated,
                                 }));
                             }
                         }
@@ -2185,12 +2212,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 Some(v_effort_s.clone()),
                                 v_route.clone(),
                             );
+                            let round_truncated = verifier
+                                .history
+                                .last()
+                                .map(|r| r.truncated_attempts.as_slice())
+                                .unwrap_or(&[]);
                             opts.view.on_visual_verifier(
                                 turn,
                                 "unverified",
                                 verifier.rejects,
                                 verifier.config.max_rejects,
                                 &reason,
+                                round_truncated,
                             );
                             log.write_record(&json!({
                                 "type": "visual_verifier",
@@ -2204,7 +2237,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
-                                "truncated_attempts": verifier.last_truncated_attempts,
+                                "truncated_attempts": round_truncated,
                             }));
                             if opts.role_policy.strict_verifier_gate {
                                 status = "unverified".to_string();
@@ -2222,12 +2255,18 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 Some(v_effort_s.clone()),
                                 v_route.clone(),
                             );
+                            let round_truncated = verifier
+                                .history
+                                .last()
+                                .map(|r| r.truncated_attempts.as_slice())
+                                .unwrap_or(&[]);
                             opts.view.on_visual_verifier(
                                 turn,
                                 "reject",
                                 verifier.rejects,
                                 verifier.config.max_rejects,
                                 &reason,
+                                round_truncated,
                             );
                             log.write_record(&json!({
                                 "type": "visual_verifier",
@@ -2242,7 +2281,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
-                                "truncated_attempts": verifier.last_truncated_attempts,
+                                "truncated_attempts": round_truncated,
                             }));
                             // Allow up to `max_rejects` polish rounds (default: 1 single high-leverage round).
                             if (verifier.rejects as u32) > verifier.config.max_rejects {
