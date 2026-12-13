@@ -1414,17 +1414,19 @@ async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str)
     false
 }
 
-/// Confirmed startup rollback when `jobs.update` fails after spawning a PTY (e.g. concurrent
-/// cancellation won the race). Retains ownership and schedules bounded background retries if
-/// immediate exit confirmation does not succeed.
+/// Confirmed startup/cancellation/boot rollback: tries immediate cleanup first and, if exit or
+/// removal cannot yet be confirmed, keeps retrying in the background with capped exponential
+/// backoff until `TerminalExitStatus::Missing` or `Finished` + `remove_terminal` succeeds.
 async fn rollback_spawned_terminal(mgr: Arc<CodingAgentManager>, terminal_id: String) {
     if !confirm_cancel_and_cleanup(&mgr, &terminal_id).await {
         tokio::spawn(async move {
-            for _ in 0..10u32 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut backoff_ms: u64 = 500;
+            loop {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 if confirm_cancel_and_cleanup(&mgr, &terminal_id).await {
                     break;
                 }
+                backoff_ms = backoff_ms.saturating_mul(2).min(10_000);
             }
         });
     }
@@ -1448,7 +1450,7 @@ fn spawn_terminal_job_watcher(
                 if let Some(c) = client.take() {
                     c.close().await;
                 }
-                confirm_cancel_and_cleanup(&mgr, &terminal_id).await;
+                rollback_spawned_terminal(Arc::clone(&mgr), terminal_id).await;
                 break;
             }
 
@@ -1464,7 +1466,7 @@ fn spawn_terminal_job_watcher(
                         if let Some(c) = client.take() {
                             c.close().await;
                         }
-                        confirm_cancel_and_cleanup(&mgr, &terminal_id).await;
+                        rollback_spawned_terminal(Arc::clone(&mgr), terminal_id).await;
                         break;
                     }
                 }
