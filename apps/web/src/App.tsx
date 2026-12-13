@@ -31,6 +31,7 @@ import {
   type IdentitySnapshot,
 } from './lib/identityApi';
 import { fetchOntologyState } from './lib/ontologyApi';
+import { createPersonalStateCoordinator, type PersonalAuthState } from './lib/personalState';
 import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import { VoiceFeedback, type Vote } from './components/VoiceFeedback';
@@ -184,7 +185,7 @@ export function App() {
   const [micCheck, setMicCheck] = useState(() => new URLSearchParams(window.location.search).get('voice') === 'mic');
   const [voiceOpen, setVoiceOpen] = useState(micCheck);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('speaking');
-  const [authState, setAuthState] = useState<'checking' | 'required' | 'ready'>('checking');
+  const [authState, setAuthState] = useState<PersonalAuthState>('checking');
   const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
   const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
@@ -194,94 +195,39 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [reconciledOnBoot, setReconciledOnBoot] = useState(0);
   const level = useRef(0);
-  const loadGenRef = useRef<number>(0);
-  const jobsWriteGenRef = useRef<number>(0);
-  const retryTimerRef = useRef<number | null>(null);
 
-  const refreshJobs = useCallback(async (): Promise<boolean> => {
-    const myJobsGen = ++jobsWriteGenRef.current;
-    const jRes = await fetchJobsList();
-    if (myJobsGen !== jobsWriteGenRef.current) return true;
-    if (jRes.status === 401) {
-      setAuthState('required');
-      return false;
-    }
-    if (jRes.ok && jRes.data) {
-      setJobs(jRes.data.jobs);
-      setReconciledOnBoot(jRes.data.reconciled_on_boot);
-    }
-    return true;
-  }, []);
-
-  const loadPersonalState = useCallback(async () => {
-    const myGen = ++loadGenRef.current;
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-    const sess = await fetchAuthSession();
-    if (myGen !== loadGenRef.current) return;
-    if (sess.ok && sess.data?.authenticated) {
-      setCsrfToken(sess.data.csrf_token);
-    }
-    const idRes = await fetchIdentitySnapshot();
-    if (myGen !== loadGenRef.current) return;
-    if (idRes.status === 401) {
-      setAuthState('required');
-      return;
-    }
-    if (!idRes.ok || !idRes.data) {
-      // Transient 5xx/network failure: retry automatically instead of stranding in 'checking'.
-      if (idRes.status === 0 || idRes.status >= 500) {
-        retryTimerRef.current = window.setTimeout(() => {
-          retryTimerRef.current = null;
-          if (myGen === loadGenRef.current) void loadPersonalState();
-        }, 4000);
-      }
-      return;
-    }
-    setIdentitySnap(idRes.data);
-
-    const ok = await refreshJobs();
-    if (myGen !== loadGenRef.current || !ok) return;
-    // Transition to 'ready' ONLY after initial snapshot + jobs fetch settle so a late HTTP jobs
-    // response (including under React Strict Mode) can never overwrite a newer SSE snapshot/event.
-    setAuthState('ready');
-  }, [refreshJobs]);
+  const personalCoord = useMemo(
+    () =>
+      createPersonalStateCoordinator({
+        fetchAuthSession,
+        fetchIdentitySnapshot,
+        fetchJobsList,
+        setAuthState,
+        setCsrfToken,
+        setIdentitySnap,
+        setJobs,
+        setReconciledOnBoot,
+        scheduleRetry: (fn, delayMs) => window.setTimeout(fn, delayMs),
+        clearRetry: (handle) => window.clearTimeout(handle),
+      }),
+    [],
+  );
 
   useEffect(() => {
-    void loadPersonalState();
+    void personalCoord.loadPersonalState();
     return () => {
-      loadGenRef.current += 1;
-      jobsWriteGenRef.current += 1;
-      if (retryTimerRef.current !== null) {
-        window.clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
+      personalCoord.dispose();
     };
-  }, [loadPersonalState]);
+  }, [personalCoord]);
 
   useEffect(() => {
     if (authState !== 'ready') return;
     return subscribeJobEvents({
-      onSnapshot: (snap) => {
-        jobsWriteGenRef.current += 1;
-        setJobs(snap.jobs);
-        setReconciledOnBoot(snap.reconciled_on_boot);
-      },
-      onEvent: (ev) => {
-        jobsWriteGenRef.current += 1;
-        setJobs((prev) => {
-          const idx = prev.findIndex((j) => j.id === ev.job.id);
-          if (idx === -1) return [ev.job, ...prev];
-          const next = prev.slice();
-          next[idx] = ev.job;
-          return next;
-        });
-      },
+      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
+      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
       onStatus: setSseConnected,
     });
-  }, [authState]);
+  }, [authState, personalCoord]);
 
   const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
   const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
@@ -632,7 +578,7 @@ export function App() {
           onJobQueued={() => {
             setIdentityOpen(false);
             setJobsOpen(true);
-            void refreshJobs();
+            void personalCoord.refreshJobs();
           }}
           onClose={() => {
             setPreviewIdentity(null);
@@ -648,15 +594,13 @@ export function App() {
         csrfToken={csrfToken}
         onClose={() => setJobsOpen(false)}
         onRefreshJobs={() => {
-          void refreshJobs();
+          void personalCoord.refreshJobs();
         }}
       />
       {authState === 'required' && (
         <OwnerAuthGate
           onAuthenticated={(nextCsrf) => {
-            setCsrfToken(nextCsrf);
-            setAuthState('checking');
-            void loadPersonalState();
+            personalCoord.onAuthenticated(nextCsrf);
           }}
         />
       )}
