@@ -306,31 +306,40 @@ fn build_stt_multipart(wav_bytes: &[u8], model: &str, language: Option<&str>) ->
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+fn live_http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent("alex-live-voice/0.5")
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 async fn transcribe_utterance_stt(
     http: &reqwest::Client,
     stt_url: &str,
-    stt_model: &str,
+    cfg: &LiveVoiceConfig,
     samples_16k: &[i16],
     api_key: Option<&str>,
 ) -> Result<String, String> {
     let wav_bytes = encode_mono_wav_16bit(samples_16k, VAD_SAMPLE_RATE);
-    let (content_type, body) = build_stt_multipart(&wav_bytes, stt_model, None);
-    let mut req = http
-        .post(stt_url)
+    let (content_type, body) = build_stt_multipart(&wav_bytes, &cfg.stt_model, None);
+    let endpoint = studio::Endpoint::new(
+        stt_url,
+        &cfg.llm_base_url,
+        api_key,
+        "ALEX_LIVE_STT_API_KEY_ENV",
+        &studio::setting,
+    )
+    .ok_or_else(|| "Invalid STT endpoint configuration".to_string())?;
+    let resp = endpoint
+        .post(http)
         .header("content-type", content_type)
         .body(body)
-        .timeout(Duration::from_secs(20));
-    if let Some(k) = api_key {
-        req = req.bearer_auth(k);
-    }
-    let resp = req
+        .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("STT request failed: {}", describe_transport_error(&e)))?;
     if !resp.status().is_success() {
         let code = resp.status();
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("STT HTTP {code}: {}", truncate_utf8(&txt, 200)));
+        return Err(format!("STT HTTP {code}"));
     }
     let parsed: Value = resp
         .json()
@@ -963,10 +972,10 @@ pub async fn run_live_voice_session(
     let cfg = Arc::new(cfg);
     // Keep idle pool timeout strictly below uvicorn's 5s HTTP/1.1 keep-alive window
     // so paused turns never write POST /v1/audio/speech onto a closed socket.
-    let http = reqwest::Client::builder()
-        .pool_idle_timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let Ok(http) = live_http_builder().pool_idle_timeout(Duration::from_secs(3)).build() else {
+        let _ = out_tx.send(json!({"type":"error","code":"http_unavailable"}));
+        return;
+    };
 
     let api_key = resolve_api_key_with_source(None, cfg.api_key_env.as_deref())
         .map(|(k, _)| k)
@@ -991,7 +1000,7 @@ pub async fn run_live_voice_session(
             "session.update" => {
                 if frame.pointer("/session/mode").and_then(Value::as_str) == Some("studio.audio.v1") {
                     state.cancel_active_speech(&out_tx, false);
-                    studio::run(&cfg, in_rx, out_tx).await;
+                    studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
                     return;
                 }
                 if let Some(sess) = frame.get("session") {
@@ -1155,7 +1164,7 @@ pub async fn run_live_voice_session(
                     match transcribe_utterance_stt(
                         &http,
                         stt_url,
-                        &cfg.stt_model,
+                        &cfg,
                         &utt,
                         api_key.as_deref(),
                     )
@@ -1194,7 +1203,7 @@ pub async fn run_live_voice_session(
                     match transcribe_utterance_stt(
                         &http,
                         stt_url,
-                        &cfg.stt_model,
+                        &cfg,
                         &utt,
                         api_key.as_deref(),
                     )

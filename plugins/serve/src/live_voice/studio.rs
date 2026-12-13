@@ -1,26 +1,124 @@
 //! Negotiated audio I/O for Studio. The existing chat owns inference, history and tools.
-//! Never start a parallel voice brain or pass its credentials to audio services.
+//! Bind credentials to individual endpoints before sending any audio.
 use super::*;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use std::collections::VecDeque;
 use tokio::task::JoinSet;
 
 const RATE: u32 = 24_000;
 const HOP: usize = 400;
 
+// An invalid Unicode override must not look like an absent override.
+pub(super) fn setting(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.into_string().unwrap_or_default())
+}
+
+pub(super) struct Endpoint {
+    url: reqwest::Url,
+    auth: Option<HeaderValue>,
+}
+
+impl Endpoint {
+    pub(super) fn new(
+        raw: &str,
+        base: &str,
+        gateway_key: Option<&str>,
+        selector: &str,
+        read: &impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let url = reqwest::Url::parse(raw).ok()?;
+        let mut endpoint = Self { url, auth: None };
+        let url = &endpoint.url;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || !(url.scheme() == "https" || url.scheme() == "http" && endpoint.loopback())
+        {
+            return None;
+        }
+        let key = if let Some(name) = read(selector) {
+            let name = name.trim();
+            // Resolve only the named variable. The gateway resolver has fallback sources.
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return None;
+            }
+            read(name)?
+        } else if let Some(key) = gateway_key {
+            let gateway = reqwest::Url::parse(base).ok()?;
+            if !matches!(gateway.scheme(), "http" | "https")
+                || !gateway.username().is_empty()
+                || gateway.password().is_some()
+            {
+                return None;
+            }
+            if gateway.origin() != url.origin() {
+                return Some(endpoint);
+            }
+            key.to_owned()
+        } else {
+            return Some(endpoint);
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_graphic()) {
+            return None;
+        }
+        let mut header = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        header.set_sensitive(true);
+        endpoint.auth = Some(header);
+        Some(endpoint)
+    }
+
+    fn loopback(&self) -> bool {
+        matches!(
+            self.url.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        )
+    }
+
+    pub(super) fn post(&self, http: &reqwest::Client) -> reqwest::RequestBuilder {
+        let request = http.post(self.url.clone());
+        match &self.auth {
+            Some(header) => request.header(AUTHORIZATION, header.clone()),
+            None => request,
+        }
+    }
+}
+
 struct Profile {
-    stt: String,
-    tts: String,
+    stt: Endpoint,
+    tts: Endpoint,
     model: String,
     language: String,
+    tts_model: Option<String>,
+    voice: Option<String>,
     local: bool,
 }
 
 impl Profile {
-    fn configured(cfg: &LiveVoiceConfig) -> Option<Self> {
-        let stt = cfg.stt_url.clone()?;
-        let tts = cfg.tts_url.clone()?;
-        let model = env_non_empty("ALEX_LIVE_STT_MODEL")?;
-        let language = env_non_empty("ALEX_LIVE_LANGUAGE").unwrap_or_else(|| "pt".into());
+    fn configured(
+        cfg: &LiveVoiceConfig,
+        gateway_key: Option<&str>,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let endpoint = |url: &Option<String>, selector: &str| {
+            Endpoint::new(
+                url.as_deref()?,
+                &cfg.llm_base_url,
+                gateway_key,
+                selector,
+                &read,
+            )
+        };
+        let stt = endpoint(&cfg.stt_url, "ALEX_LIVE_STT_API_KEY_ENV")?;
+        let tts = endpoint(&cfg.tts_url, "ALEX_LIVE_TTS_API_KEY_ENV")?;
+        let nonempty = |name: &str| {
+            read(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let model = nonempty("ALEX_LIVE_STT_MODEL")?;
+        let language = nonempty("ALEX_LIVE_LANGUAGE").unwrap_or_else(|| "pt".into());
         if !language
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -28,22 +126,28 @@ impl Profile {
         {
             return None;
         }
-        let mut local = true;
-        for url in [&stt, &tts] {
-            let parsed = reqwest::Url::parse(url).ok()?;
-            let loopback = matches!(parsed.host_str()?, "localhost" | "127.0.0.1" | "[::1]");
-            if !(parsed.scheme() == "https" || loopback && parsed.scheme() == "http") {
-                return None;
-            }
-            local &= loopback;
-        }
+        let local = stt.loopback() && tts.loopback();
         Some(Self {
             stt,
             tts,
             model,
             language,
             local,
+            tts_model: nonempty("ALEX_LIVE_TTS_MODEL"),
+            voice: nonempty("ALEX_LIVE_TTS_VOICE"),
         })
+    }
+
+    fn speech_payload(&self, text: &str) -> Value {
+        let Some(model) = &self.tts_model else {
+            return json!({"text":text,"language":self.language,"format":"wav"});
+        };
+        let mut payload =
+            json!({"input":text,"model":model,"response_format":"wav","stream":false});
+        if let Some(voice) = &self.voice {
+            payload["voice"] = json!(voice);
+        }
+        payload
     }
 }
 
@@ -109,32 +213,32 @@ impl Capture {
 async fn recognize(http: &reqwest::Client, profile: &Profile, samples: &[i16]) -> Option<String> {
     let wav = encode_mono_wav_16bit(samples, VAD_SAMPLE_RATE);
     let (content_type, body) = build_stt_multipart(&wav, &profile.model, Some(&profile.language));
-    let response = http
-        .post(&profile.stt)
+    let response = profile
+        .stt
+        .post(http)
         .header("content-type", content_type)
         .body(body)
         .send()
         .await
-        .ok()?
-        .error_for_status()
         .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
     let parsed: Value = response.json().await.ok()?;
     Some(parsed["text"].as_str()?.trim().to_owned())
 }
 
 async fn speak(http: &reqwest::Client, p: &Profile, text: &str) -> Option<Vec<u8>> {
-    let mut payload = json!({"text":text,"language":p.language,"format":"wav"});
-    if let Some(model) = env_non_empty("ALEX_LIVE_TTS_MODEL") {
-        payload = json!({"input":text,"model":model,"response_format":"wav","stream":false});
-    }
-    let mut response = http
-        .post(&p.tts)
-        .json(&payload)
+    let mut response = p
+        .tts
+        .post(http)
+        .json(&p.speech_payload(text))
         .send()
         .await
-        .ok()?
-        .error_for_status()
         .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if data.len() + chunk.len() > 8_000_000 {
@@ -158,10 +262,11 @@ async fn speak(http: &reqwest::Client, p: &Profile, text: &str) -> Option<Vec<u8
 
 pub(super) async fn run(
     cfg: &LiveVoiceConfig,
+    gateway_key: Option<&str>,
     input: mpsc::UnboundedReceiver<Value>,
     out: mpsc::UnboundedSender<Value>,
 ) {
-    let Some(profile) = Profile::configured(cfg) else {
+    let Some(profile) = Profile::configured(cfg, gateway_key, setting) else {
         let _ = out.send(json!({"type":"error","code":"audio_unconfigured"}));
         return;
     };
@@ -175,11 +280,8 @@ async fn serve(
 ) {
     ensure_rustls_provider();
     let profile = Arc::new(profile);
-    let Ok(http) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(25))
-        .build()
-    else {
+    let Ok(http) = live_http_builder().timeout(Duration::from_secs(25)).build() else {
+        let _ = out.send(json!({"type":"error","code":"http_unavailable"}));
         return;
     };
     let _ = out.send(json!({"type":"studio.ready","local":profile.local,"sample_rate":RATE}));
@@ -305,8 +407,12 @@ mod transport {
         })
         .await;
         let p = Profile {
-            stt: format!("{origin}/asr"),
-            tts: format!("{origin}/say"),
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None)
+                .unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None)
+                .unwrap(),
+            voice: None,
+            tts_model: None,
             model: "fixture".into(),
             language: "pt".into(),
             local: false,
@@ -349,5 +455,163 @@ mod transport {
         })
         .await
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::super::tests::spawn_mock_http_server;
+    use super::*;
+
+    fn config(base: &str, stt: &str, tts: &str) -> LiveVoiceConfig {
+        LiveVoiceConfig {
+            llm_base_url: format!("{base}/v1"),
+            llm_model: "fixture".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: Some(format!("{tts}/speech")),
+            stt_url: Some(format!("{stt}/transcriptions")),
+            stt_model: "fixture".into(),
+            voice_dir: None,
+            output_sample_rate: RATE,
+        }
+    }
+
+    fn profile(cfg: &LiveVoiceConfig, env: &[(&str, &str)]) -> Option<Profile> {
+        Profile::configured(cfg, Some("gateway-test"), |name| {
+            if name == "ALEX_LIVE_STT_MODEL" {
+                return Some("fixture".into());
+            }
+            env.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn has_header(head: &str, name: &str, expected: &str) -> bool {
+        head.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(k, v)| k.eq_ignore_ascii_case(name) && v.trim() == expected)
+        })
+    }
+
+    async fn mock(expected: Option<&'static str>) -> String {
+        spawn_mock_http_server(move |head,body| {
+            assert!(has_header(&head,"user-agent","alex-live-voice/0.5"));
+            match expected {
+                Some(value)=>assert!(has_header(&head,"authorization",value)),
+                None=>assert!(!head.to_ascii_lowercase().contains("authorization:")),
+            }
+            if head.starts_with("POST /transcriptions ") {
+                return (200,"application/json",br#"{"text":"heard"}"#.to_vec());
+            }
+            assert!(head.starts_with("POST /speech "));
+            let payload:Value=serde_json::from_slice(&body).unwrap();
+            assert!(payload==json!({"input":"test","model":"speech","voice":"alto","response_format":"wav","stream":false}));
+            (200,"audio/wav",encode_mono_wav_16bit(&[250;400],RATE))
+        }).await
+    }
+
+    async fn check(http: &reqwest::Client, cfg: &LiveVoiceConfig, overrides: &[(&str, &str)]) {
+        let mut vars = vec![
+            ("ALEX_LIVE_TTS_MODEL", "speech"),
+            ("ALEX_LIVE_TTS_VOICE", "  alto "),
+        ];
+        vars.extend_from_slice(overrides);
+        let p = profile(cfg, &vars).unwrap();
+        assert!(recognize(http, &p, &[10; 100]).await.as_deref() == Some("heard"));
+        assert!(speak(http, &p, "test").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn audio_auth_is_scoped_per_request_and_voice_reaches_the_wire() {
+        ensure_rustls_provider();
+        let http = live_http_builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let gateway = mock(Some("Bearer gateway-test")).await;
+        let other = mock(None).await;
+        check(&http, &config(&gateway, &gateway, &other), &[]).await;
+        check(&http, &config(&gateway, &other, &gateway), &[]).await;
+        let stt = mock(Some("Bearer input-test")).await;
+        let tts = mock(Some("Bearer output-test")).await;
+        check(
+            &http,
+            &config(&gateway, &stt, &tts),
+            &[
+                ("ALEX_LIVE_STT_API_KEY_ENV", "INPUT_KEY"),
+                ("INPUT_KEY", "input-test"),
+                ("ALEX_LIVE_TTS_API_KEY_ENV", "OUTPUT_KEY"),
+                ("OUTPUT_KEY", "output-test"),
+            ],
+        )
+        .await;
+    }
+
+    #[test]
+    fn only_matching_scheme_host_and_effective_port_inherit_authorization() {
+        let endpoint = |url| {
+            Endpoint::new(
+                url,
+                "https://localhost/v1",
+                Some("fixture"),
+                "unused",
+                &|_| None,
+            )
+        };
+        assert!(
+            endpoint("https://LOCALHOST:443/audio")
+                .unwrap()
+                .auth
+                .unwrap()
+                .is_sensitive()
+        );
+        for url in [
+            "http://localhost/audio",
+            "https://127.0.0.1/audio",
+            "https://localhost:8443/audio",
+        ] {
+            assert!(endpoint(url).unwrap().auth.is_none());
+        }
+        assert!(endpoint("https://user@localhost/audio").is_none());
+    }
+
+    #[test]
+    fn invalid_explicit_key_cannot_fall_back_to_gateway_or_anonymous_access() {
+        let base = "https://localhost";
+        let cfg = config(base, base, base);
+        for selector in ["ALEX_LIVE_STT_API_KEY_ENV", "ALEX_LIVE_TTS_API_KEY_ENV"] {
+            assert!(profile(&cfg, &[(selector, "")]).is_none());
+            assert!(profile(&cfg, &[(selector, "missing")]).is_none());
+            assert!(
+                profile(
+                    &cfg,
+                    &[(selector, "invalid name"), ("invalid name", "test")]
+                )
+                .is_none()
+            );
+            assert!(profile(&cfg, &[(selector, "KEY"), ("KEY", "  ")]).is_none());
+            assert!(profile(&cfg, &[(selector, "KEY"), ("KEY", "bad\nvalue")]).is_none());
+        }
+    }
+
+    #[test]
+    fn missing_voice_is_omitted_and_native_payload_stays_unchanged() {
+        let base = "https://localhost";
+        let cfg = config(base, base, base);
+        for voice in [None, Some("   ")] {
+            let mut env = vec![("ALEX_LIVE_TTS_MODEL", "speech")];
+            if let Some(value) = voice {
+                env.push(("ALEX_LIVE_TTS_VOICE", value));
+            }
+            let payload = profile(&cfg, &env).unwrap().speech_payload("test");
+            assert!(payload.get("voice").is_none());
+        }
+        let native = profile(&cfg, &[("ALEX_LIVE_TTS_VOICE", "alto")]).unwrap();
+        assert_eq!(
+            native.speech_payload("test"),
+            json!({"text":"test","language":"pt","format":"wav"})
+        );
     }
 }

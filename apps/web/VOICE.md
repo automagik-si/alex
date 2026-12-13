@@ -16,13 +16,23 @@ Run the matching `alex-serve app-server` with a private runtime directory. Set t
 
 | Setting | Purpose |
 | --- | --- |
+| `ALEX_LIVE_LLM_URL` | Optional voice gateway base URL. Defaults to the configured model base URL |
 | `ALEX_LIVE_STT_URL` | Full multipart transcription URL accepting a mono 16 kHz WAV, model and language, returning JSON with text |
 | `ALEX_LIVE_STT_MODEL` | Required transcription model |
+| `ALEX_LIVE_STT_API_KEY_ENV` | Optional name of the server environment variable containing the transcription key |
 | `ALEX_LIVE_TTS_URL` | Full synthesis URL accepting text, language and WAV format. Speech endpoints must be explicitly configured, including for older clients |
 | `ALEX_LIVE_TTS_MODEL` | Optional. Selects the OpenAI-compatible input, model, response_format and stream fields |
+| `ALEX_LIVE_TTS_VOICE` | Optional voice ID for the OpenAI-compatible synthesis model. Whitespace is trimmed. Empty values omit the voice field |
+| `ALEX_LIVE_TTS_API_KEY_ENV` | Optional name of the server environment variable containing the synthesis key |
 | `ALEX_LIVE_LANGUAGE` | Language code, default pt |
 
-Studio accepts loopback HTTP or HTTPS endpoints. Loopback describes the next hop only. A tunnel may forward audio to a remote service. Redirects are disabled. Audio endpoints receive no model gateway bearer. Use a trusted adapter if credentials are required.
+For a shared gateway, set the full audio URLs by appending `/audio/transcriptions` and `/audio/speech` to the model base path. Studio accepts HTTPS or loopback HTTP. Loopback describes the next hop only. A tunnel may forward audio to a remote service. The client sends `alex-live-voice/0.5` as its User-Agent and refuses redirects.
+
+Studio selects authorization separately for each endpoint before capture.
+
+- An explicit key selector takes precedence. Set the selector to a variable name such as `VOICE_INPUT_KEY`. Keep its value in the server's secret store. A blank or invalid selector, missing variable or unusable key prevents session startup. There is no fallback for a broken override.
+- With no selector, Studio reuses the resolved gateway bearer only when scheme, hostname and effective port match the model base URL. Paths may differ. Other origins receive no authorization header. Configure a dedicated key selector if another origin requires authentication.
+- Legacy live transcription uses the same endpoint and authorization rules. Use HTTPS for any non-loopback transcription service. The optional voice ID applies only to Studio synthesis when `ALEX_LIVE_TTS_MODEL` is set. The native speech payload stays unchanged.
 
 Point Vite's `ALEX_RUNTIME_URL` at the local daemon HTTP origin and `ALEX_TOKEN_FILE` at its token file. Use the same runtime directory for the chat bridge via `ALEX_LIVE_RUNTIME_DIR`. Open **Conversa por voz** in chat and start explicitly. Remote profiles require opt-in. Failure leaves retry and text available. The existing chat handles each accepted transcript, its history, tools and streamed reply. Standard chat persistence applies to transcripts. There is no device synthesis fallback.
 
