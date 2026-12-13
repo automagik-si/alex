@@ -54,6 +54,21 @@ test('a complete sentence is submitted once and code is never read aloud', () =>
   expect(reading('https://example.com')).toBe(false);
 });
 
+test('Studio filters standalone arrays and structured rows without blocking the next sentence', () => {
+  for (const text of ['[]', ' [1, 2, 3] \n', '[\n[1], [2]\n]', '\u0085[]', 'A | B\r\n1 | 2', '   ']) {
+    expect(reading(text)).toBe(false);
+  }
+  expect(reading('O item [2] está disponível.')).toBe(true);
+  expect(reading('A | B | C')).toBe(true);
+  expect(reading('Tudo certo.')).toBe(true);
+});
+
+test('Studio counts Unicode characters after trimming just like the server', () => {
+  expect(reading(' ' + '🙂'.repeat(1200) + '\n')).toBe(true);
+  expect(reading('🙂'.repeat(1201))).toBe(false);
+  expect(reading('\ufeff' + 'a'.repeat(1200))).toBe(false);
+});
+
 test('feedback guard rejects playback, permits a correction, and releases after the tail', () => {
   const f = feedbackFence();
   f.schedule({ text: 'Tudo certo para continuar?', start: 1, end: 4 });

@@ -46,9 +46,14 @@ export class AudioSequence {
 }
 
 export function reading(text: string) {
-  return (
-    text.trim().length > 0 && text.length <= 1200 && !/[`{}]|https?:\/\/|^\s*\||\[[^\]]+\]\(/m.test(text)
-  );
+  // Match Studio's trimmed char limit and looks_unspeakable_raw_output before queuing a cue.
+  // Rust trim uses Unicode White_Space, which differs from JavaScript trim for NEL and BOM.
+  const cue = text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+  if (!cue || Array.from(cue).length > 1200) return false;
+  if (cue.startsWith('[') && cue.endsWith(']')) return false;
+  if (cue.split('\n').filter((line) => line.includes(' | ')).length >= 2) return false;
+  // Studio also skips inline code, links and pipe-prefixed table rows.
+  return !/[`{}]|https?:\/\/|^\s*\||\[[^\]]+\]\(/m.test(cue);
 }
 
 function rms(pcm: Int16Array) {
