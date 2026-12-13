@@ -306,6 +306,79 @@ export function contrastRatio(hexA: string, hexB: string): number | null {
   return (hi + 0.05) / (lo + 0.05);
 }
 
+const DARK_BUTTON_INK = '#171209';
+const LIGHT_BUTTON_INK = '#f8f1e3';
+
+/** Choose dark or light button ink for highest WCAG contrast against `accentHex`. */
+export function bestButtonInk(accentHex: string): string {
+  const dark = contrastRatio(DARK_BUTTON_INK, accentHex) ?? 0;
+  const light = contrastRatio(LIGHT_BUTTON_INK, accentHex) ?? 0;
+  return dark >= light ? DARK_BUTTON_INK : LIGHT_BUTTON_INK;
+}
+
+/** Contrast ratio of the rendered primary button label (`--accent-ink`) on `accentHex`. */
+export function bestButtonInkContrast(accentHex: string): number {
+  const ink = bestButtonInk(accentHex);
+  return contrastRatio(ink, accentHex) ?? 0;
+}
+
+/** Encode mono Float32 PCM samples (`-1..1`) into a standard 16-bit PCM WAV Blob. */
+export function encodeMonoPcm16Wav(samples: ArrayLike<number>, sampleRate: number): Blob {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, Math.max(8000, Math.round(sampleRate)), true);
+  view.setUint32(28, Math.max(8000, Math.round(sampleRate)) * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+  let offset = 44;
+  for (let i = 0; i < numSamples; i += 1) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+/**
+ * Extract `{ port, path, state }` from either:
+ * 1) an OAuth authorization URL whose `redirect_uri` points to `http://127.0.0.1:<port><path>` / `localhost`
+ *    and includes `state=...`, OR
+ * 2) a direct loopback callback URL (`http://127.0.0.1:<port><path>?...&state=...`).
+ */
+export function parseLoopbackOAuthParams(
+  rawUrl: string,
+): { port: number; path: string; state: string } | null {
+  try {
+    const outer = new URL(rawUrl.trim());
+    const state = outer.searchParams.get('state')?.trim() ?? '';
+    const redirectParam = outer.searchParams.get('redirect_uri')?.trim();
+    const target = redirectParam ? new URL(redirectParam) : outer;
+    if (target.protocol !== 'http:') return null;
+    const host = target.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost') return null;
+    const port = Number(target.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
+    const path = target.pathname || '/';
+    if (!path.startsWith('/') || !state) return null;
+    return { port, path, state };
+  } catch {
+    return null;
+  }
+}
+
 /** Apply the active `alex.identity.v1` palette dynamically onto CSS tokens so web + orb stay unified. */
 export function applyIdentityToDocument(identity: IdentityManifest, theme: 'night' | 'day'): void {
   const root = document.documentElement;
@@ -318,6 +391,7 @@ export function applyIdentityToDocument(identity: IdentityManifest, theme: 'nigh
   root.style.setProperty('--text', seed.fg);
   root.style.setProperty('--gold', seed.accent);
   root.style.setProperty('--gold-ink', seed.accent);
+  root.style.setProperty('--accent-ink', bestButtonInk(seed.accent));
   root.style.setProperty('--orb-gold', identity.orb[0]);
   root.style.setProperty('--orb-rose', identity.orb[1]);
 
@@ -440,6 +514,16 @@ export const delegateCodingTask = (
     body: payload,
     csrfToken,
   });
+
+export const registerAgentOAuthRelay = (
+  agent: CodingAgentId,
+  payload: { port: number; path: string; state: string; job_id?: string },
+  csrfToken?: string,
+) =>
+  apiJson<{ relay_id: string; expires_at_ms: number }>(
+    `/_alex/agents/${agent}/oauth-relay/register`,
+    { method: 'POST', body: payload, csrfToken },
+  );
 
 export const completeAgentOAuthRelay = (
   agent: CodingAgentId,

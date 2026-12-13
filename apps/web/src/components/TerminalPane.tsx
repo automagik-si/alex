@@ -4,6 +4,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import {
   completeAgentOAuthRelay,
+  parseLoopbackOAuthParams,
+  registerAgentOAuthRelay,
   type CodingAgentId,
 } from '../lib/identityApi';
 import { CloseIcon } from './icons';
@@ -38,12 +40,28 @@ export function TerminalPane({
   const [observe, setObserve] = useState<boolean>(true);
   const [isAuthMode, setIsAuthMode] = useState<boolean>(authMode);
   const [statusNote, setStatusNote] = useState<string>('Attaching in read-only observe mode…');
+  const [authUrlInput, setAuthUrlInput] = useState<string>('');
   const [relayId, setRelayId] = useState<string>('');
+  const [relayExpiresAt, setRelayExpiresAt] = useState<number | null>(null);
   const [redirectUrl, setRedirectUrl] = useState<string>('');
   const [relayNote, setRelayNote] = useState<string>('');
   const [relayBusy, setRelayBusy] = useState<boolean>(false);
 
   observeRef.current = observe;
+
+  // Reset UI & relay state cleanly whenever the inspected terminal/job target changes.
+  useEffect(() => {
+    setConnState('connecting');
+    setObserve(true);
+    setIsAuthMode(authMode);
+    setStatusNote('Attaching in read-only observe mode…');
+    setAuthUrlInput('');
+    setRelayId('');
+    setRelayExpiresAt(null);
+    setRedirectUrl('');
+    setRelayNote('');
+    setRelayBusy(false);
+  }, [targetId, authMode]);
 
   useEffect(() => {
     const container = hostRef.current;
@@ -183,6 +201,40 @@ export function TerminalPane({
     }
   }, [observe]);
 
+  const registerOAuthListener = async () => {
+    if (!agentId || !authUrlInput.trim()) return;
+    const parsed = parseLoopbackOAuthParams(authUrlInput);
+    if (!parsed) {
+      setRelayNote(
+        'Paste the CLI OAuth URL containing a loopback http://127.0.0.1:<port>/... redirect_uri and state.',
+      );
+      return;
+    }
+    setRelayBusy(true);
+    setRelayNote('');
+    const res = await registerAgentOAuthRelay(
+      agentId,
+      {
+        port: parsed.port,
+        path: parsed.path,
+        state: parsed.state,
+        job_id: targetId,
+      },
+      csrfToken,
+    );
+    setRelayBusy(false);
+    setAuthUrlInput('');
+    if (res.ok && res.data?.relay_id) {
+      setRelayId(res.data.relay_id);
+      setRelayExpiresAt(res.data.expires_at_ms);
+      setRelayNote(
+        `Registered single-use loopback slot for 127.0.0.1:${parsed.port}${parsed.path}. Now paste the browser's final callback URL below.`,
+      );
+    } else {
+      setRelayNote(res.error ?? 'Could not register loopback OAuth listener.');
+    }
+  };
+
   const submitOAuthRelay = async (e: FormEvent) => {
     e.preventDefault();
     if (!agentId || !relayId.trim() || !redirectUrl.trim()) return;
@@ -196,7 +248,9 @@ export function TerminalPane({
     setRelayBusy(false);
     setRedirectUrl('');
     if (res.ok) {
-      setRelayNote(`Callback relayed cleanly (HTTP ${res.data?.upstream_status ?? 200}).`);
+      setRelayId('');
+      setRelayExpiresAt(null);
+      setRelayNote(`Callback relayed cleanly (HTTP ${res.data?.upstream_status ?? 200}). Single-use slot consumed.`);
     } else {
       setRelayNote(res.error ?? 'Relay rejected.');
     }
@@ -243,29 +297,64 @@ export function TerminalPane({
       {isAuthMode && agentId && (
         <form className="rfc7-oauth-relay" onSubmit={submitOAuthRelay}>
           <div className="rfc7-oauth-label">
-            Loopback OAuth callback relay (single-use · never logged or persisted)
+            Loopback OAuth callback relay (2-step single-use · never logged or persisted)
           </div>
-          <div className="rfc7-oauth-row">
-            <input
-              type="text"
-              value={relayId}
-              onChange={(e) => setRelayId(e.target.value)}
-              placeholder="Relay ID (oauth-...)"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <input
-              type="password"
-              value={redirectUrl}
-              onChange={(e) => setRedirectUrl(e.target.value)}
-              placeholder="Paste final http://127.0.0.1:.../callback?code=... URL"
-              autoComplete="off"
-              spellCheck={false}
-            />
-            <button type="submit" className="rfc7-btn-gold" disabled={relayBusy || !relayId.trim() || !redirectUrl.trim()}>
-              {relayBusy ? 'Relaying…' : 'Relay once'}
-            </button>
-          </div>
+          {!relayId ? (
+            <div className="rfc7-oauth-row">
+              <input
+                type="password"
+                value={authUrlInput}
+                onChange={(e) => setAuthUrlInput(e.target.value)}
+                placeholder="1. Paste CLI OAuth URL (with loopback redirect_uri & state)"
+                autoComplete="off"
+                spellCheck={false}
+                style={{ gridColumn: '1 / 3' }}
+              />
+              <button
+                type="button"
+                className="rfc7-btn-gold"
+                disabled={relayBusy || !authUrlInput.trim()}
+                onClick={() => void registerOAuthListener()}
+              >
+                {relayBusy ? 'Registering…' : 'Register listener'}
+              </button>
+            </div>
+          ) : (
+            <div className="rfc7-oauth-row">
+              <input
+                type="password"
+                value={redirectUrl}
+                onChange={(e) => setRedirectUrl(e.target.value)}
+                placeholder="2. Paste final http://127.0.0.1:.../callback?code=...&state=... URL"
+                autoComplete="off"
+                spellCheck={false}
+                style={{ gridColumn: '1 / 3' }}
+              />
+              <button
+                type="submit"
+                className="rfc7-btn-gold"
+                disabled={relayBusy || !redirectUrl.trim()}
+              >
+                {relayBusy ? 'Relaying…' : 'Relay once'}
+              </button>
+            </div>
+          )}
+          {relayId && relayExpiresAt && (
+            <p className="rfc7-oauth-note">
+              Slot active (bound to this sign-in session · expires in{' '}
+              {Math.max(1, Math.round((relayExpiresAt - Date.now()) / 1000))}s).{' '}
+              <button
+                type="button"
+                className="rfc7-btn-ghost"
+                onClick={() => {
+                  setRelayId('');
+                  setRelayExpiresAt(null);
+                }}
+              >
+                Reset
+              </button>
+            </p>
+          )}
           {relayNote && <p className="rfc7-oauth-note">{relayNote}</p>}
         </form>
       )}

@@ -64,11 +64,32 @@ export function JobsDrawer({
     }
   }, []);
 
+  // Detach any live terminal inspector immediately when the drawer closes so reopening always
+  // starts fresh in read-only observe mode.
+  useEffect(() => {
+    if (!open) setWatching(null);
+  }, [open]);
+
+  // Refresh coding-agent install/sign-in status automatically when an agent.install job finishes.
+  const succeededAgentJobs = jobs.filter(
+    (j) => j.kind === 'agent.install' && j.status === 'succeeded',
+  ).length;
+  useEffect(() => {
+    if (open && succeededAgentJobs > 0) {
+      void loadAgents();
+    }
+  }, [open, succeededAgentJobs, loadAgents]);
+
   useEffect(() => {
     if (!open) return;
     void loadAgents();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape') return;
+      // Preserve Escape for interactive CLI apps inside xterm.js!
+      if (e.target instanceof Element && e.target.closest('.rfc7-xterm-host')) {
+        return;
+      }
+      onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -176,16 +197,16 @@ export function JobsDrawer({
         onClick={onClose}
       />
       <aside
-        id="alex-jobs-drawer"
+        id="rfc-jobs-drawer"
         className={open ? 'rfc7-drawer is-open' : 'rfc7-drawer'}
-        data-wide={watching ? '1' : undefined}
+        data-wide={open && watching ? '1' : undefined}
         aria-label="Jobs and coding agent delegation"
         inert={!open}
       >
         <header className="rfc7-drawer-head">
           <div className="rfc7-drawer-title">
             <h2>Jobs &amp; Delegation</h2>
-            <span className="rfc7-sse-pill" data-live={sseConnected ? '1' : '0'}>
+            <span className="rfc7-sse-pill" data-live={sseConnected ? 'true' : 'false'}>
               {sseConnected ? 'SSE Live' : 'Polling'}
             </span>
           </div>
@@ -221,7 +242,7 @@ export function JobsDrawer({
 
         {notice && <div className="rfc7-notice" role="status">{notice}</div>}
 
-        <div className={watching ? 'rfc7-drawer-split' : 'rfc7-drawer-body'}>
+        <div className={open && watching ? 'rfc7-drawer-split' : 'rfc7-drawer-body'}>
           <div className="rfc7-drawer-col">
             {tab === 'jobs' ? (
               <div className="rfc7-jobs-list">
@@ -267,7 +288,7 @@ export function JobsDrawer({
                         )}
                         {job.error && <p className="rfc7-job-err">{job.error}</p>}
                         <div className="rfc7-job-actions">
-                          {job.terminal_id && (
+                          {active && job.terminal_id && (
                             <button
                               type="button"
                               className="rfc7-btn-gold"
@@ -449,9 +470,10 @@ export function JobsDrawer({
             )}
           </div>
 
-          {watching && (
+          {open && watching && (
             <div className="rfc7-drawer-term">
               <TerminalPane
+                key={watching.targetId}
                 targetId={watching.targetId}
                 title={watching.title}
                 authMode={watching.authMode}

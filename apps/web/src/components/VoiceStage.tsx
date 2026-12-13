@@ -39,6 +39,7 @@ export function VoiceStage(props: VoiceStageProps) {
   const [device, setDevice] = useState('');
   const [timeline, setTimeline] = useState<string[]>([]);
   const [answer, setAnswer] = useState<string | null>(null);
+  const voiceCredit = offline ? 'Microfone local' : 'Voz do motor Alex';
   const stage = useRef<HTMLDivElement>(null);
   const voice = useRef<LiveVoice | null>(null);
   const latest = useRef(props);
@@ -394,7 +395,7 @@ export function VoiceStage(props: VoiceStageProps) {
           <CloseIcon size={14} /> Voltar ao chat
         </button>
       </div>
-      <div className="bt-voice-credit">Voz openbmb/VoxCPM2 (Apache-2.0)</div>
+      <div className="bt-voice-credit">{voiceCredit}</div>
     </div>
   );
 }

@@ -5,8 +5,10 @@ import {
   CURATED_PETS,
   DEFAULT_VOICE_CONFIG,
   GUIDED_VOICE_PROMPTS,
+  bestButtonInkContrast,
   contrastRatio,
   createAlexJob,
+  encodeMonoPcm16Wav,
   revertIdentitySnapshot,
   updateIdentitySnapshot,
   type IdentityManifest,
@@ -27,14 +29,20 @@ interface MetamorphosisModalProps {
 
 interface RecordedTake {
   promptIndex: number;
+  promptText: string;
   durationSec: number;
+  sampleRate: number;
   snrDb: number;
   clipPct: number;
   passed: boolean;
+  wavBlob: Blob;
+  wavUrl: string;
 }
 
 const MIN_SNR_DB = 25;
 const MAX_CLIP_PCT = 0.1;
+const MIN_TRAINING_TAKES = 50;
+const MAX_TAKE_DURATION_SECS = 60;
 
 export function MetamorphosisModal({
   open,
@@ -73,16 +81,28 @@ export function MetamorphosisModal({
     processor: ScriptProcessorNode;
     samples: number[];
     clipped: number;
+    sampleRate: number;
     startedAt: number;
   } | null>(null);
+  const calibrationTimerRef = useRef<number | null>(null);
+  const captureGenRef = useRef<number>(0);
+  const wasOpenRef = useRef<boolean>(false);
+  const takesRef = useRef<Record<number, RecordedTake>>(takes);
+  takesRef.current = takes;
 
+  // Sync draft with committed snapshot when modal opens or snapshot changes; ONLY clear
+  // status/error banners on open transitioning `false -> true` so commit/revert receipts stay visible.
   useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) return;
     setDraft(snapshot.identity);
     setSoul(snapshot.soul);
     setVoice(snapshot.voice);
-    setErrorMsg('');
-    setStatusMsg('');
+    if (justOpened) {
+      setErrorMsg('');
+      setStatusMsg('');
+    }
   }, [open, snapshot]);
 
   useEffect(() => {
@@ -95,26 +115,54 @@ export function MetamorphosisModal({
   }, [open, onClose]);
 
   const stopAudioCapture = useCallback(() => {
+    captureGenRef.current += 1;
+    if (calibrationTimerRef.current !== null) {
+      window.clearTimeout(calibrationTimerRef.current);
+      calibrationTimerRef.current = null;
+    }
     const cap = mediaRef.current;
-    if (!cap) return;
-    cap.processor.disconnect();
-    cap.stream.getTracks().forEach((t) => t.stop());
-    void cap.ctx.close();
-    mediaRef.current = null;
+    if (cap) {
+      cap.processor.onaudioprocess = null;
+      cap.processor.disconnect();
+      cap.stream.getTracks().forEach((t) => t.stop());
+      void cap.ctx.close();
+      mediaRef.current = null;
+    }
+    setRecording(false);
+    setCalibrating(false);
   }, []);
 
-  useEffect(() => () => stopAudioCapture(), [stopAudioCapture]);
+  // Stop live microphone capture whenever the modal closes, user leaves Beat 3, or switches out of studio mode.
+  useEffect(() => {
+    if (!open || beat !== 3 || voiceMode !== 'studio') {
+      stopAudioCapture();
+    }
+  }, [open, beat, voiceMode, stopAudioCapture]);
+
+  // Clean up mic & object URLs strictly on unmount.
+  useEffect(() => {
+    return () => {
+      stopAudioCapture();
+      for (const take of Object.values(takesRef.current)) {
+        URL.revokeObjectURL(take.wavUrl);
+      }
+    };
+  }, [stopAudioCapture]);
 
   const nightTextRatio = contrastRatio(draft.night.fg, draft.night.bg);
   const nightAccentRatio = contrastRatio(draft.night.accent, draft.night.bg);
+  const nightBtnRatio = bestButtonInkContrast(draft.night.accent);
   const dayTextRatio = contrastRatio(draft.day.fg, draft.day.bg);
   const dayAccentRatio = contrastRatio(draft.day.accent, draft.day.bg);
+  const dayBtnRatio = bestButtonInkContrast(draft.day.accent);
 
   const wcagValid =
     (nightTextRatio ?? 0) >= 4.5 &&
     (nightAccentRatio ?? 0) >= 3.0 &&
+    nightBtnRatio >= 4.5 &&
     (dayTextRatio ?? 0) >= 4.5 &&
-    (dayAccentRatio ?? 0) >= 3.0;
+    (dayAccentRatio ?? 0) >= 3.0 &&
+    dayBtnRatio >= 4.5;
 
   const updateDraft = (next: IdentityManifest) => {
     setDraft(next);
@@ -163,24 +211,28 @@ export function MetamorphosisModal({
     setSaving(true);
     setErrorMsg('');
     const preset = CURATED_PETS.find((p) => p.id === selectedPetPreset);
-    const isCustom = customPetBrief.trim().length > 0;
+    const trimmedBrief = customPetBrief.trim();
+    const isCustom = trimmedBrief.length > 0;
+    const boundedBrief = trimmedBrief.slice(0, 500);
     const res = await createAlexJob(
       {
         kind: 'pet.studio',
-        title: isCustom ? 'Custom Pet Studio bake' : `Bake ${preset?.name ?? 'Alex Owl'}`,
-        stage: isCustom ? 'Concepting custom pet' : 'Composing spritesheet',
+        title: isCustom ? 'Custom Pet Studio request' : `Pet preset: ${preset?.name ?? 'Alex Owl'}`,
+        stage: 'Queued for headless Pet Studio runner',
         metadata: isCustom
-          ? { mode: 'custom', brief_chars: customPetBrief.trim().length }
+          ? { mode: 'custom', brief: boundedBrief, brief_chars: trimmedBrief.length }
           : { mode: 'preset', character: preset?.character ?? 'owl', ink: preset?.ink ?? 'gold' },
       },
       csrfToken,
     );
     setSaving(false);
     if (res.ok) {
-      setStatusMsg('Pet Studio job queued in Jobs drawer (zero-blocking).');
+      setStatusMsg(
+        'Pet Studio request saved in alex-jobs (queued for @automagik/pets/pet-studio worker).',
+      );
       onJobQueued();
     } else {
-      setErrorMsg(res.error ?? 'Could not queue Pet Studio job.');
+      setErrorMsg(res.error ?? 'Could not queue Pet Studio request.');
     }
   };
 
@@ -190,15 +242,31 @@ export function MetamorphosisModal({
       setErrorMsg('Microphone capture requires HTTPS or localhost.');
       return;
     }
+    stopAudioCapture();
+    const myGen = captureGenRef.current;
     setCalibrating(true);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (myGen !== captureGenRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const ctx = new AudioContext();
       const src = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(2048, 1, 1);
+      const cap = {
+        stream,
+        ctx,
+        processor: proc,
+        samples: [] as number[],
+        clipped: 0,
+        sampleRate: ctx.sampleRate,
+        startedAt: performance.now(),
+      };
       let sumSq = 0;
       let count = 0;
       proc.onaudioprocess = (ev) => {
+        if (myGen !== captureGenRef.current) return;
         const ch = ev.inputBuffer.getChannelData(0);
         for (let i = 0; i < ch.length; i += 1) {
           sumSq += ch[i] * ch[i];
@@ -207,18 +275,25 @@ export function MetamorphosisModal({
       };
       src.connect(proc);
       proc.connect(ctx.destination);
-      await new Promise((resolve) => window.setTimeout(resolve, 5000));
-      proc.disconnect();
-      stream.getTracks().forEach((t) => t.stop());
-      await ctx.close();
+      mediaRef.current = cap;
+
+      await new Promise<void>((resolve) => {
+        calibrationTimerRef.current = window.setTimeout(() => {
+          calibrationTimerRef.current = null;
+          resolve();
+        }, 5000);
+      });
+      if (myGen !== captureGenRef.current) return;
+      stopAudioCapture();
       const rms = count > 0 ? Math.sqrt(sumSq / count) : 1e-4;
       const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
       setNoiseFloorDbfs(Number(dbfs.toFixed(1)));
       setStatusMsg(`Room silence calibrated: ${dbfs.toFixed(1)} dBFS.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Microphone calibration failed.');
-    } finally {
-      setCalibrating(false);
+      if (myGen === captureGenRef.current) {
+        stopAudioCapture();
+        setErrorMsg(err instanceof Error ? err.message : 'Microphone calibration failed.');
+      }
     }
   };
 
@@ -226,83 +301,171 @@ export function MetamorphosisModal({
     setErrorMsg('');
     if (recording) {
       const cap = mediaRef.current;
-      setRecording(false);
-      if (!cap) return;
+      if (!cap) {
+        setRecording(false);
+        return;
+      }
+      if (noiseFloorDbfs === null) {
+        stopAudioCapture();
+        setErrorMsg('Calibrate 5s room silence first before scoring takes.');
+        return;
+      }
       const durationSec = Math.max(0.2, (performance.now() - cap.startedAt) / 1000);
-      const total = cap.samples.length || 1;
+      const samplesSnapshot = cap.samples.slice();
+      const sampleRate = cap.sampleRate;
+      const clippedCount = cap.clipped;
+      stopAudioCapture();
+
+      const total = samplesSnapshot.length || 1;
       let sumSq = 0;
-      for (let i = 0; i < cap.samples.length; i += 1) sumSq += cap.samples[i] * cap.samples[i];
+      for (let i = 0; i < samplesSnapshot.length; i += 1) {
+        sumSq += samplesSnapshot[i] * samplesSnapshot[i];
+      }
       const rms = Math.sqrt(sumSq / total);
       const speechDbfs = 20 * Math.log10(Math.max(rms, 1e-6));
-      const floor = noiseFloorDbfs ?? -55;
-      const snrDb = Number((speechDbfs - floor).toFixed(1));
-      const clipPct = Number(((cap.clipped / total) * 100).toFixed(3));
+      const snrDb = Number((speechDbfs - noiseFloorDbfs).toFixed(1));
+      const clipPct = Number(((clippedCount / total) * 100).toFixed(3));
       const passed = snrDb >= MIN_SNR_DB && clipPct < MAX_CLIP_PCT;
-      stopAudioCapture();
-      setTakes((prev) => ({
-        ...prev,
-        [promptIdx]: { promptIndex: promptIdx, durationSec, snrDb, clipPct, passed },
-      }));
+      const wavBlob = encodeMonoPcm16Wav(samplesSnapshot, sampleRate);
+      const wavUrl = URL.createObjectURL(wavBlob);
+      const promptText = GUIDED_VOICE_PROMPTS[promptIdx];
+
+      setTakes((prev) => {
+        const old = prev[promptIdx];
+        if (old) URL.revokeObjectURL(old.wavUrl);
+        return {
+          ...prev,
+          [promptIdx]: {
+            promptIndex: promptIdx,
+            promptText,
+            durationSec,
+            sampleRate,
+            snrDb,
+            clipPct,
+            passed,
+            wavBlob,
+            wavUrl,
+          },
+        };
+      });
       if (passed && promptIdx + 1 < GUIDED_VOICE_PROMPTS.length) {
         setPromptIdx((i) => i + 1);
       }
       return;
     }
 
+    if (noiseFloorDbfs === null) {
+      setErrorMsg('Run 5s room silence calibration first so SNR is measured accurately.');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setErrorMsg('Microphone capture requires HTTPS or localhost.');
       return;
     }
+    stopAudioCapture();
+    const myGen = captureGenRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (myGen !== captureGenRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const ctx = new AudioContext();
       const src = ctx.createMediaStreamSource(stream);
       const proc = ctx.createScriptProcessor(2048, 1, 1);
-      const buf: number[] = [];
-      let clipped = 0;
+      const maxSamples = Math.round(ctx.sampleRate * MAX_TAKE_DURATION_SECS);
+      const cap = {
+        stream,
+        ctx,
+        processor: proc,
+        samples: [] as number[],
+        clipped: 0,
+        sampleRate: ctx.sampleRate,
+        startedAt: performance.now(),
+      };
       proc.onaudioprocess = (ev) => {
+        if (myGen !== captureGenRef.current) return;
         const ch = ev.inputBuffer.getChannelData(0);
         for (let i = 0; i < ch.length; i += 1) {
+          if (cap.samples.length >= maxSamples) break;
           const s = ch[i];
-          if (Math.abs(s) >= 0.99) clipped += 1;
-          buf.push(s);
+          if (Math.abs(s) >= 0.99) cap.clipped += 1;
+          cap.samples.push(s);
         }
       };
       src.connect(proc);
       proc.connect(ctx.destination);
-      mediaRef.current = {
-        stream,
-        ctx,
-        processor: proc,
-        samples: buf,
-        clipped,
-        startedAt: performance.now(),
-      };
+      mediaRef.current = cap;
       setRecording(true);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not open microphone.');
+      if (myGen === captureGenRef.current) {
+        stopAudioCapture();
+        setErrorMsg(err instanceof Error ? err.message : 'Could not open microphone.');
+      }
     }
   };
 
-  const passedTakesCount = Object.values(takes).filter((t) => t.passed).length;
+  const passedTakes = Object.values(takes)
+    .filter((t) => t.passed)
+    .sort((a, b) => a.promptIndex - b.promptIndex);
+  const passedTakesCount = passedTakes.length;
+
+  const handleExportVoiceManifest = () => {
+    const manifest = {
+      schema: 'alex.voice.studio.v1',
+      provider: DEFAULT_VOICE_CONFIG.provider,
+      base_model_sha: DEFAULT_VOICE_CONFIG.base_model_sha,
+      consent_ref: consentRef.trim(),
+      noise_floor_dbfs: noiseFloorDbfs,
+      takes: passedTakes.map((t) => ({
+        prompt_index: t.promptIndex,
+        prompt_text: t.promptText,
+        duration_sec: Number(t.durationSec.toFixed(2)),
+        sample_rate_hz: t.sampleRate,
+        snr_db: t.snrDb,
+        clip_pct: t.clipPct,
+        wav_bytes: t.wavBlob.size,
+      })),
+    };
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `voxcpm2-studio-manifest-${passedTakesCount}-takes.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const handleQueueVoiceTraining = async () => {
     if (!consentChecked || !consentRef.trim()) {
-      setErrorMsg('Explicit voice-owner consent reference is required before training.');
+      setErrorMsg('Explicit voice-owner consent reference is required before queueing.');
+      return;
+    }
+    if (noiseFloorDbfs === null) {
+      setErrorMsg('5s room silence calibration is required.');
+      return;
+    }
+    if (passedTakesCount < MIN_TRAINING_TAKES) {
+      setErrorMsg(
+        `Record at least ${MIN_TRAINING_TAKES} passing takes (SNR >= ${MIN_SNR_DB} dB, clipping < ${MAX_CLIP_PCT}%) before queueing VoxCPM2 LoRA training.`,
+      );
       return;
     }
     setSaving(true);
     setErrorMsg('');
+    const totalWavBytes = passedTakes.reduce((acc, t) => acc + t.wavBlob.size, 0);
     const res = await createAlexJob(
       {
         kind: 'voice.train',
-        title: `Train openbmb/VoxCPM2 LoRA (${passedTakesCount} takes)`,
-        stage: 'Preparing 16kHz -> 48kHz dataset',
+        title: `VoxCPM2 LoRA request (${passedTakesCount} takes)`,
+        stage: 'Queued for VoxCPM2 LoRA trainer (export WAV takes for upload)',
         metadata: {
           provider: 'openbmb/VoxCPM2',
           base_model_sha: DEFAULT_VOICE_CONFIG.base_model_sha,
           consent_ref: consentRef.trim(),
+          noise_floor_dbfs: noiseFloorDbfs,
           takes_passed: passedTakesCount,
+          total_wav_bytes: totalWavBytes,
           sample_rate_hz: 48000,
         },
       },
@@ -310,7 +473,9 @@ export function MetamorphosisModal({
     );
     setSaving(false);
     if (res.ok) {
-      setStatusMsg('VoxCPM2 LoRA training job queued (mandatory GPU teardown on completion).');
+      setStatusMsg(
+        `VoxCPM2 LoRA job queued (${passedTakesCount} verified takes retained locally — export manifest/WAVs before closing).`,
+      );
       onJobQueued();
     } else {
       setErrorMsg(res.error ?? 'Could not queue voice training job.');
@@ -440,18 +605,18 @@ export function MetamorphosisModal({
                     <strong>Night AA Check</strong>
                     <span>
                       Text {nightTextRatio?.toFixed(1) ?? '—'}:1 · Accent{' '}
-                      {nightAccentRatio?.toFixed(1) ?? '—'}:1
+                      {nightAccentRatio?.toFixed(1) ?? '—'}:1 · Button {nightBtnRatio.toFixed(1)}:1
                     </span>
                   </div>
                   <div>
                     <strong>Day AA Check</strong>
                     <span>
                       Text {dayTextRatio?.toFixed(1) ?? '—'}:1 · Accent{' '}
-                      {dayAccentRatio?.toFixed(1) ?? '—'}:1
+                      {dayAccentRatio?.toFixed(1) ?? '—'}:1 · Button {dayBtnRatio.toFixed(1)}:1
                     </span>
                   </div>
                   <span className="rfc7-badge" data-mode={wcagValid ? 'control' : 'observe'}>
-                    {wcagValid ? 'WCAG 2.2 AA PASS' : 'Needs >=4.5 / >=3.0'}
+                    {wcagValid ? 'WCAG 2.2 AA PASS' : 'Needs Text/Btn >=4.5 · Accent >=3.0'}
                   </span>
                 </div>
 
@@ -550,7 +715,7 @@ export function MetamorphosisModal({
                   disabled={saving}
                   onClick={handleBakePet}
                 >
-                  {customPetBrief.trim() ? 'Generate Custom Pet (Job)' : 'Apply Selected Pet'}
+                  {customPetBrief.trim() ? 'Queue Custom Pet Job' : 'Queue Selected Pet Job'}
                 </button>
                 <button type="button" className="rfc7-btn-ghost" onClick={() => setBeat(3)}>
                   Skip to Voice →
@@ -646,20 +811,40 @@ export function MetamorphosisModal({
                     </div>
                     <blockquote>{GUIDED_VOICE_PROMPTS[promptIdx]}</blockquote>
                     {takes[promptIdx] && (
-                      <p className="rfc7-take-metrics">
-                        Take: {takes[promptIdx].durationSec.toFixed(1)}s · SNR{' '}
-                        {takes[promptIdx].snrDb} dB · Clipping {takes[promptIdx].clipPct}% ·{' '}
-                        <strong>{takes[promptIdx].passed ? 'PASS' : 'Retake suggested'}</strong>
-                      </p>
+                      <div className="rfc7-take-metrics">
+                        <span>
+                          Take: {takes[promptIdx].durationSec.toFixed(1)}s · SNR{' '}
+                          {takes[promptIdx].snrDb} dB · Clipping {takes[promptIdx].clipPct}% ·{' '}
+                          <strong>{takes[promptIdx].passed ? 'PASS' : 'Retake suggested'}</strong>
+                        </span>
+                        <audio controls preload="none" src={takes[promptIdx].wavUrl} />
+                        <a
+                          className="rfc7-btn-ghost"
+                          href={takes[promptIdx].wavUrl}
+                          download={`take-${String(promptIdx + 1).padStart(2, '0')}.wav`}
+                        >
+                          Save WAV
+                        </a>
+                      </div>
                     )}
                     <div className="rfc7-row-actions">
                       <button
                         type="button"
                         className={recording ? 'rfc7-btn-danger' : 'rfc7-btn-gold'}
-                        disabled={calibrating}
+                        disabled={calibrating || (!recording && noiseFloorDbfs === null)}
+                        title={
+                          noiseFloorDbfs === null
+                            ? 'Calibrate 5s room silence first'
+                            : 'Record current prompt'
+                        }
                         onClick={toggleRecordTake}
                       >
-                        <MicIcon size={14} /> {recording ? 'Stop & Score Take' : '2. Record Take'}
+                        <MicIcon size={14} />{' '}
+                        {recording
+                          ? 'Stop & Score Take'
+                          : noiseFloorDbfs === null
+                            ? '2. Calibrate Silence First'
+                            : '2. Record Take'}
                       </button>
                       <button
                         type="button"
@@ -686,12 +871,25 @@ export function MetamorphosisModal({
                     <button
                       type="button"
                       className="rfc7-btn-gold"
-                      disabled={saving || !consentChecked || passedTakesCount < 1}
+                      disabled={
+                        saving ||
+                        !consentChecked ||
+                        noiseFloorDbfs === null ||
+                        passedTakesCount < MIN_TRAINING_TAKES
+                      }
                       onClick={handleQueueVoiceTraining}
                     >
-                      Launch VoxCPM2 LoRA Training Job ({passedTakesCount} take
-                      {passedTakesCount === 1 ? '' : 's'})
+                      Queue VoxCPM2 LoRA Job ({passedTakesCount}/{MIN_TRAINING_TAKES} takes)
                     </button>
+                    {passedTakesCount > 0 && (
+                      <button
+                        type="button"
+                        className="rfc7-btn-ghost"
+                        onClick={handleExportVoiceManifest}
+                      >
+                        Export Studio Manifest ({passedTakesCount})
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

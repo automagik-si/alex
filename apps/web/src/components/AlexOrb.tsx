@@ -176,7 +176,16 @@ export function AlexOrb({ state, anchor, level, pulse = 0, customOrb }: AlexOrbP
 
       const theme = document.documentElement.dataset.theme === 'day' ? 'day' : 'night';
       if (still) {
-        const next = [cur.x.toFixed(1), cur.y.toFixed(1), cur.s.toFixed(1), p.state, theme, canvas.width].join('|');
+        const next = [
+          cur.x.toFixed(1),
+          cur.y.toFixed(1),
+          cur.s.toFixed(1),
+          p.state,
+          theme,
+          canvas.width,
+          p.customOrb?.[0] ?? '',
+          p.customOrb?.[1] ?? '',
+        ].join('|');
         if (next === signature) return;
         signature = next;
       }

@@ -184,7 +184,7 @@ export function App() {
   const [micCheck, setMicCheck] = useState(() => new URLSearchParams(window.location.search).get('voice') === 'mic');
   const [voiceOpen, setVoiceOpen] = useState(micCheck);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('speaking');
-  const [authRequired, setAuthRequired] = useState(false);
+  const [authState, setAuthState] = useState<'checking' | 'required' | 'ready'>('checking');
   const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
   const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
@@ -198,19 +198,22 @@ export function App() {
   const loadPersonalState = useCallback(async () => {
     const sess = await fetchAuthSession();
     if (sess.ok && sess.data?.authenticated) {
-      setAuthRequired(false);
       setCsrfToken(sess.data.csrf_token);
     }
     const idRes = await fetchIdentitySnapshot();
     if (idRes.status === 401) {
-      setAuthRequired(true);
+      setAuthState('required');
       return;
     }
-    setAuthRequired(false);
+    setAuthState('ready');
     if (idRes.ok && idRes.data) {
       setIdentitySnap(idRes.data);
     }
     const jRes = await fetchJobsList();
+    if (jRes.status === 401) {
+      setAuthState('required');
+      return;
+    }
     if (jRes.ok && jRes.data) {
       setJobs(jRes.data.jobs);
       setReconciledOnBoot(jRes.data.reconciled_on_boot);
@@ -222,7 +225,7 @@ export function App() {
   }, [loadPersonalState]);
 
   useEffect(() => {
-    if (authRequired) return;
+    if (authState !== 'ready') return;
     return subscribeJobEvents({
       onSnapshot: (snap) => {
         setJobs(snap.jobs);
@@ -239,7 +242,7 @@ export function App() {
       },
       onStatus: setSseConnected,
     });
-  }, [authRequired]);
+  }, [authState]);
 
   const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
   const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
@@ -616,11 +619,11 @@ export function App() {
           });
         }}
       />
-      {authRequired && (
+      {authState === 'required' && (
         <OwnerAuthGate
           onAuthenticated={(nextCsrf) => {
             setCsrfToken(nextCsrf);
-            setAuthRequired(false);
+            setAuthState('checking');
             void loadPersonalState();
           }}
         />
