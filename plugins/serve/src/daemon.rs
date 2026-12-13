@@ -1995,6 +1995,17 @@ where
     }
 
     if path == "/_alex/auth/logout" && req.method == "POST" {
+        if (req.origin.is_some() || req.sec_fetch_site.is_some())
+            && !check_safe_read_same_site(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                is_secure,
+            )
+        {
+            let _ = write_http_json(&mut stream, 403, &json!({ "error": "cross-origin logout refused" })).await;
+            return;
+        }
         if !bearer_ok && !api_key_ok {
             let verified_session = match cookie_token {
                 Some(raw_tok) => daemon.sessions.verify(raw_tok).await,
@@ -3155,6 +3166,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut authorization: Option<String> = None;
     let mut x_api_key: Option<String> = None;
     let mut person_key: Option<String> = None;
+    let mut seen_person_key = false;
     let mut cookie: Option<String> = None;
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
@@ -3193,11 +3205,14 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                     }
                     x_api_key = Some(val.to_string());
                 }
-                "x-alex-person-key" if !val.is_empty() => {
-                    if person_key.is_some() {
+                "x-alex-person-key" => {
+                    if seen_person_key {
                         return Err((400, "duplicate_header"));
                     }
-                    person_key = Some(val.to_string());
+                    seen_person_key = true;
+                    if !val.is_empty() {
+                        person_key = Some(val.to_string());
+                    }
                 }
                 "cookie" if !val.is_empty() => match cookie.as_mut() {
                     Some(existing) => {
