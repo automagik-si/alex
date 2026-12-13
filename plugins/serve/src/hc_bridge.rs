@@ -431,14 +431,14 @@ impl HcInstaller {
         #[cfg(not(unix))]
         {
             let tarball = download_and_verify_tarball(url, expected_sha256).await?;
-            let path = install_verified_tarball_bytes_portable(
+            let (path, bin_bytes) = install_verified_tarball_bytes_portable(
                 &tarball,
                 expected_sha256,
                 expected_bin_sha256,
                 tools_dir,
             )
             .await?;
-            Ok(VerifiedHcBinary { path })
+            VerifiedHcBinary::from_verified_bytes(path, &bin_bytes)
         }
     }
 
@@ -924,7 +924,7 @@ async fn install_verified_tarball_bytes_portable(
     archive_sha: &str,
     expected_bin_sha: Option<&str>,
     tools_dir: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<u8>)> {
     let bin_bytes = extract_binary_from_verified_tarball(tarball).await?;
     let bin_sha = sha256_hex(&bin_bytes);
     if let Some(exp_bin) = expected_bin_sha
@@ -948,7 +948,7 @@ async fn install_verified_tarball_bytes_portable(
     fs::rename(&extracted, &final_core)?;
     fs::rename(&hc_tmp, tools_dir.join("hc"))?;
     fs::rename(&marker_tmp, tools_dir.join(HC_DIGEST_MARKER))?;
-    Ok(final_core)
+    Ok((final_core, bin_bytes))
 }
 
 /// Terminal exit status returned by `HcFramedClient::terminal_status`.

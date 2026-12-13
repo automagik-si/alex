@@ -751,7 +751,7 @@ impl CodingAgentManager {
             let mgr = Arc::clone(self);
             tokio::spawn(async move {
                 for tid in retry_ids {
-                    confirm_cancel_and_cleanup(&mgr, &tid).await;
+                    rollback_spawned_terminal(Arc::clone(&mgr), tid).await;
                 }
             });
         }
@@ -1383,9 +1383,9 @@ fn bound_diagnostic(raw: &str, max_chars: usize) -> String {
     cleaned.trim().to_string()
 }
 
-/// Confirm terminal exit (retrying kill on cancellation) before releasing `managed_terminals`
-/// ownership and invalidating any pending OAuth relays bound to this terminal.
-/// Returns `true` iff exit was confirmed and ownership released.
+/// Confirm terminal exit AND removal (retrying kill/remove on cancellation) before releasing
+/// `managed_terminals` ownership and invalidating any pending OAuth relays bound to this terminal.
+/// Returns `true` iff the terminal is confirmed `Missing` or `Finished` + successfully removed.
 async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str) -> bool {
     mgr.oauth_relay.invalidate_for_login(terminal_id).await;
     for attempt in 0..5u32 {
@@ -1393,10 +1393,18 @@ async fn confirm_cancel_and_cleanup(mgr: &CodingAgentManager, terminal_id: &str)
         if let Ok(mut c) = mgr.hc.connect_framed().await {
             let st = c.terminal_status(terminal_id).await;
             c.close().await;
-            if matches!(st, Ok(TerminalExitStatus::Finished { .. } | TerminalExitStatus::Missing)) {
-                mgr.unregister_terminal(terminal_id).await;
-                let _ = mgr.hc.remove_terminal(terminal_id).await;
-                return true;
+            match st {
+                Ok(TerminalExitStatus::Missing) => {
+                    mgr.unregister_terminal(terminal_id).await;
+                    return true;
+                }
+                Ok(TerminalExitStatus::Finished { .. }) => {
+                    if mgr.hc.remove_terminal(terminal_id).await.is_ok() {
+                        mgr.unregister_terminal(terminal_id).await;
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
         if attempt < 4 {
