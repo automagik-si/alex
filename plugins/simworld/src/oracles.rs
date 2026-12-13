@@ -583,17 +583,21 @@ pub fn evaluate_trajectory_oracles_with_options(
                 }
             }
             OracleSpec::MaxLatencyMs { id, max_p95_ms } => {
-                let p95 = compute_p95_latency_ms(&trajectory.turns);
-                let ok = p95 <= *max_p95_ms;
+                let p95 = compute_p95_latency_ms(trajectory.turns.iter());
+                let ok = p95.is_some_and(|ms| ms <= *max_p95_ms);
                 OracleSignal {
                     oracle_id: id.clone(),
                     kind: "max_latency_ms".into(),
                     passed: ok,
                     hard: true,
-                    detail: if ok {
-                        None
-                    } else {
-                        Some(format!("p95 turn latency {p95}ms exceeds {max_p95_ms}ms"))
+                    detail: match p95 {
+                        None => {
+                            Some("missing or zero turn latency (complete timing required)".into())
+                        }
+                        Some(ms) if !ok => {
+                            Some(format!("p95 turn latency {ms}ms exceeds {max_p95_ms}ms"))
+                        }
+                        _ => None,
                     },
                     turn: None,
                 }
@@ -607,14 +611,14 @@ pub fn evaluate_trajectory_oracles_with_options(
     signals
 }
 
-pub fn compute_p95_latency_ms(turns: &[TrajectoryTurn]) -> u64 {
-    let mut vals: Vec<u64> = turns.iter().filter_map(|t| t.latency_ms).collect();
-    if vals.is_empty() {
-        return 0;
-    }
+pub fn compute_p95_latency_ms<'a>(turns: impl Iterator<Item = &'a TrajectoryTurn>) -> Option<u64> {
+    let mut vals = turns
+        .map(|t| t.latency_ms.filter(|ms| *ms > 0))
+        .collect::<Option<Vec<_>>>()?;
     vals.sort_unstable();
-    let idx = ((vals.len() as f64) * 0.95).ceil() as usize;
-    vals[idx.saturating_sub(1).min(vals.len() - 1)]
+    // Nearest rank, including the boundary at exactly twenty observations.
+    vals.get((vals.len() * 95).div_ceil(100).checked_sub(1)?)
+        .copied()
 }
 
 fn contains_text(haystack: &str, needle: &str, case_insensitive: bool) -> bool {
@@ -924,6 +928,38 @@ fn is_valid_luhn(d: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn evidence_latency_gate_requires_every_turn() {
+        let scenario: ScenarioSpec = serde_json::from_value(json!({
+            "id":"clock", "initial_user_message":"Hi",
+            "hard_oracles":[{"kind":"max_latency_ms","id":"p95","max_p95_ms":100}]
+        }))
+        .unwrap();
+        let check = |times: &[Option<u64>]| {
+            let turns: Vec<_> = times
+                .iter()
+                .enumerate()
+                .map(|(i, ms)| {
+                    json!({
+                        "turn": i+1, "observation":{"role":"user","content":"Hi"},
+                        "agent_reply":"Hello", "latency_ms": ms
+                    })
+                })
+                .collect();
+            let trajectory = serde_json::from_value(json!({
+                "scenario_id":"clock","seed":1,"turns":turns
+            }))
+            .unwrap();
+            evaluate_trajectory_oracles(&scenario, &trajectory, &[])[0].passed
+        };
+        assert!(check(&[Some(5), Some(100)]));
+        assert!(!check(&[Some(5), Some(101)]));
+        assert!(!check(&[Some(5), None]));
+        assert!(!check(&[None]));
+        assert!(!check(&[]));
+        assert!(!check(&[Some(0)]));
+    }
 
     #[test]
     fn price_from_payload_allows_grounded_and_rejects_hallucinated() {

@@ -111,14 +111,14 @@ fn print_help() {
            alex-simworld population verify --dir DIR [--expected-sha256 sha256:...] [--json]\n  \
            alex-simworld city-serve --dir DIR [--history FILE] [--bind 127.0.0.1:8096] [--allow-non-loopback]\n  \
            alex-simworld replay [--dir PATH] [--suite DIR] (--agent-script FILE | --agent-cmd CMD)\n                       \
-                                [--baseline-script FILE | --baseline-cmd CMD] [--seed N] [--out FILE]\n  \
+                                [--baseline-script FILE | --baseline-cmd CMD] [--backend-key FILE] [--seed N] [--out FILE]\n  \
            alex-simworld export-trajectories --report FILE --out FILE [--dpo-out FILE] [--holdout-lock FILE]\n  \
            alex-simworld holdout lock --suite DIR --out FILE\n  \
            alex-simworld holdout verify --suite DIR --lock FILE\n  \
            alex-simworld evolution init-gen --state-dir DIR --gen-id gen-NNNN --repo-commit SHA --alex-bin FILE\n                                   \
                                             [--parent-gen gen-NNNN] [--dataguard-bin FILE] [--workflow-bin FILE]\n                                   \
                                             [--simworld-bin FILE] [--expert-cartridge FILE] [--ple-ngram-patch FILE]\n                                   \
-                                            [--system1 ALIAS=PATH_OR_SHA ...] [--replay-report FILE]\n                                   \
+                                            [--system1 ALIAS=PATH_OR_SHA ...] --replay-report FILE --backend-key FILE\n                                   \
                                             [--business-metrics FILE]\n  \
            alex-simworld evolution promote --state-dir DIR --to-gen gen-NNNN [--by operator|tier0_auto|tier1_approved]\n                                  \
                                            [--canary-pct 100] [--lease-ttl-s 300] [--bench-receipt sha256:...]\n                                  \
@@ -248,6 +248,14 @@ async fn run_serve_rpc(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn read_backend_key(path: &str) -> Result<[u8; 32]> {
+    let raw = fs::read_to_string(path).context("reading backend public key")?;
+    let mut key = [0; 32];
+    hex::decode_to_slice(raw.trim(), &mut key)
+        .context("expected 32-byte hex Ed25519 public key")?;
+    Ok(key)
+}
+
 async fn run_replay_cmd(args: &[String]) -> Result<()> {
     let mut dir: Option<PathBuf> = None;
     let mut suite: Option<PathBuf> = None;
@@ -255,6 +263,7 @@ async fn run_replay_cmd(args: &[String]) -> Result<()> {
     let mut agent_cmd: Option<String> = None;
     let mut baseline_script: Option<PathBuf> = None;
     let mut baseline_cmd: Option<String> = None;
+    let mut backend_key = None;
     let mut seed: u64 = 1;
     let mut out_path: Option<PathBuf> = None;
 
@@ -268,6 +277,12 @@ async fn run_replay_cmd(args: &[String]) -> Result<()> {
             "--suite" => {
                 i += 1;
                 suite = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--suite needs a path"))?));
+            }
+            "--backend-key" => {
+                i += 1;
+                backend_key = Some(read_backend_key(
+                    args.get(i).context("--backend-key needs a file")?,
+                )?);
             }
             "--agent-script" => {
                 i += 1;
@@ -330,7 +345,15 @@ async fn run_replay_cmd(args: &[String]) -> Result<()> {
     };
 
     let ws = load_ws(dir.as_deref())?;
-    let report = run_shadow_replay(ws, suite.as_deref(), seed, &candidate, baseline.as_ref()).await?;
+    let report = run_shadow_replay(
+        ws,
+        suite.as_deref(),
+        seed,
+        &candidate,
+        baseline.as_ref(),
+        backend_key.as_ref(),
+    )
+    .await?;
 
     let mut pretty = serde_json::to_vec_pretty(&report)?;
     pretty.push(b'\n');
@@ -465,6 +488,7 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
             let mut ple_ngram_patch: Option<PathBuf> = None;
             let mut system1_models = BTreeMap::new();
             let mut replay_report: Option<PathBuf> = None;
+            let mut backend_key = None;
             let mut business_metrics: Option<PathBuf> = None;
 
             let mut i = 1;
@@ -518,6 +542,12 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                             .ok_or_else(|| anyhow!("--system1 `{kv}` must be ALIAS=PATH_OR_SHA"))?;
                         system1_models.insert(k.to_string(), v.to_string());
                     }
+                    "--backend-key" => {
+                        i += 1;
+                        backend_key = Some(read_backend_key(
+                            args.get(i).context("--backend-key needs a file")?,
+                        )?);
+                    }
                     "--replay-report" => {
                         i += 1;
                         replay_report = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow!("--replay-report needs a path"))?));
@@ -543,7 +573,10 @@ fn run_evolution_cmd(args: &[String]) -> Result<()> {
                 expert_cartridge: expert_cartridge.as_deref(),
                 ple_ngram_patch: ple_ngram_patch.as_deref(),
                 system1_models: &system1_models,
-                replay_report: replay_report.as_deref(),
+                replay_report: replay_report
+                    .as_deref()
+                    .context("--replay-report is required")?,
+                backend_key: backend_key.as_ref().context("--backend-key is required")?,
                 business_metrics: business_metrics.as_deref(),
             })?;
             println!(
