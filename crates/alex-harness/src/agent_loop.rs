@@ -2134,6 +2134,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     "reason": race_reason,
                                     "round_prefill_tokens": round_prefill,
                                     "prefill_tokens": verifier.prefill_tokens,
+                                    "truncated_attempts": verifier.last_truncated_attempts,
                                 }));
                                 if opts.role_policy.strict_verifier_gate {
                                     status = "unverified".to_string();
@@ -2169,6 +2170,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                     "reason": reason,
                                     "round_prefill_tokens": round_prefill,
                                     "prefill_tokens": verifier.prefill_tokens,
+                                    "truncated_attempts": verifier.last_truncated_attempts,
                                 }));
                             }
                         }
@@ -2202,6 +2204,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
+                                "truncated_attempts": verifier.last_truncated_attempts,
                             }));
                             if opts.role_policy.strict_verifier_gate {
                                 status = "unverified".to_string();
@@ -2239,6 +2242,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                                 "reason": reason,
                                 "round_prefill_tokens": round_prefill,
                                 "prefill_tokens": verifier.prefill_tokens,
+                                "truncated_attempts": verifier.last_truncated_attempts,
                             }));
                             // Allow up to `max_rejects` polish rounds (default: 1 single high-leverage round).
                             if (verifier.rejects as u32) > verifier.config.max_rejects {
