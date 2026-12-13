@@ -1893,7 +1893,7 @@ async fn economics_ledger_attributes_read_injection_kv_carriage_and_gateway_cost
 
 #[test]
 fn pending_png_dedupe_replaces_duplicate_live_sha256_with_text_backref() {
-    let mut live: HashMap<String, (u64, String)> = HashMap::new();
+    let mut live = LivePngHistory::default();
     let png_a = StoredPng {
         sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         width: 512,
@@ -3243,5 +3243,377 @@ async fn worker_window_exhausted_after_work_triggers_trimmed_zero_tool_handoff()
     assert_eq!(report.task_bench.len(), 1);
     assert_eq!(report.task_bench[0].exit_reason, "worker_window_exhausted");
     assert!(report.task_bench[0].mutated_workspace);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_dedup_fixed_point_prevents_orphan_backrefs_and_duplicate_eviction() {
+    let mk_png = |sha: &str, byte: u8| StoredPng {
+        sha256: sha.to_string(),
+        width: 512,
+        height: 512,
+        bytes: 1_000,
+        path: None,
+        raw_png: vec![byte; 750], // ~1000 base64 chars
+    };
+    let a = mk_png("000000000000000000000000000000000000000000000000000000000000000a", 1);
+    let b = mk_png("111111111111111111111111111111111111111111111111111111111111111b", 2);
+    let c = mk_png("222222222222222222222222222222222222222222222222222222222222222c", 3);
+    let d = mk_png("333333333333333333333333333333333333333333333333333333333333333d", 4);
+    let e = mk_png("444444444444444444444444444444444444444444444444444444444444444e", 5);
+
+    // Case 1: Turn 1 attaches [A, B, C, D] (A has lexicographically smallest SHA, oldest slot!).
+    // Turn 2 attaches [E, A]: A would be evicted if deduplicated, so A MUST be re-attached at tail!
+    let mut live1 = LivePngHistory::default();
+    let mut msgs1 = vec![build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &mut live1,
+    )];
+    let msg2 = build_pending_png_message(
+        vec![("e.png".into(), e.clone()), ("a_again.png".into(), a.clone())],
+        2,
+        "yes",
+        &mut live1,
+    );
+    let img_shas_msg2: Vec<&str> = match &msg2 {
+        ChatMessage::User { parts } => parts
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::ImagePng { sha256, .. } => Some(sha256.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => panic!("expected user msg"),
+    };
+    assert_eq!(
+        img_shas_msg2,
+        vec![e.sha256.as_str(), a.sha256.as_str()],
+        "A must be re-attached at tail instead of emitting an orphan back-ref"
+    );
+    msgs1.push(msg2);
+    // Prune to budget fitting 4 PNGs -> keeps {C, D, E, A(new)} and drops A(old) + B.
+    let rep1 = prune_oldest_media_for_budget(&mut msgs1, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep1.kept_images, 4);
+    live1.reconcile(&msgs1);
+    assert_eq!(
+        live1.order,
+        vec![c.sha256.clone(), d.sha256.clone(), e.sha256.clone(), a.sha256.clone()]
+    );
+
+    // Case 2: Turn 1 attaches [A, B, C, D], Turn 2 attaches [E, A, B] -> E, A, B ALL re-attached!
+    let mut live2 = LivePngHistory::default();
+    let _ = build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &mut live2,
+    );
+    let msg_eab = build_pending_png_message(
+        vec![
+            ("e.png".into(), e.clone()),
+            ("a2.png".into(), a.clone()),
+            ("b2.png".into(), b.clone()),
+        ],
+        2,
+        "yes",
+        &mut live2,
+    );
+    let img_count_eab = match &msg_eab {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(img_count_eab, 3, "E, A, and B must all be attached so B is never an orphan back-ref");
+
+    // Case 3: Turn 1 attaches [A, B, C, D], text-only Turn 2, Turn 3 re-views [D] ->
+    // D IS deduplicated (zero duplicate payload, A stays protected and un-evicted!).
+    let mut live3 = LivePngHistory::default();
+    let mut msgs3 = vec![build_pending_png_message(
+        vec![
+            ("a.png".into(), a.clone()),
+            ("b.png".into(), b.clone()),
+            ("c.png".into(), c.clone()),
+            ("d.png".into(), d.clone()),
+        ],
+        1,
+        "yes",
+        &mut live3,
+    )];
+    let msg_d = build_pending_png_message(vec![("d_recheck.png".into(), d.clone())], 3, "yes", &mut live3);
+    let img_count_d = match &msg_d {
+        ChatMessage::User { parts } => parts.iter().filter(|p| p.is_multimodal()).count(),
+        _ => 0,
+    };
+    assert_eq!(img_count_d, 0, "already-protected D after text turn must deduplicate cleanly");
+    msgs3.push(msg_d);
+    let rep3 = prune_oldest_media_for_budget(&mut msgs3, 4_500, MEDIA_BUDGET_KEEP_NEWEST_PNGS, "test");
+    assert_eq!(rep3.stubbed_count, 0, "A must NOT be evicted when D is deduplicated");
+    assert_eq!(rep3.kept_images, 4);
+}
+
+#[tokio::test]
+async fn worker_final_turn_oversized_png_handoff_prunes_media_and_coalesces_users() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-handoff-png-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Create a valid PNG whose base64 data URL easily exceeds our 512-byte test media cap.
+    let big_png = valid_png_bytes(128, 128);
+    assert!(big_png.len() > 512);
+    std::fs::write(ws.join("shot.png"), &big_png).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Orchestrator spawns worker with max_turns=1.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Inspect shot.png\\\",\\\"max_turns\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1 (final turn): calls view_image(shot.png), attaching an oversized PNG
+        //    as a trailing User message right before hitting max_turns_reached!
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s2).await;
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"v1\",\"type\":\"function\",\"function\":{\"name\":\"view_image\",\"arguments\":\"{\\\"path\\\":\\\"shot.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker handoff request MUST prune the oversized PNG (under 512-byte cap) AND
+        //    coalesce the trailing PNG User message with `<auto_handoff>` (zero consecutive Users).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (hdr3, b3) = read_request_headers_and_body(&mut s3).await;
+        assert!(
+            hdr3.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff header, got: {hdr3}"
+        );
+        let h_msgs = b3["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "handoff after final-turn PNG must never send consecutive User messages: {roles:?}"
+            );
+        }
+        let b3_str = serde_json::to_string(&b3).unwrap();
+        assert!(
+            !b3_str.contains("data:image/png;base64,"),
+            "oversized final-turn PNG must be pruned before dispatching worker_handoff"
+        );
+        assert!(
+            b3_str.contains("<auto_handoff"),
+            "coalesced final User message must retain <auto_handoff> prompt"
+        );
+        send_sse(
+            &mut s3,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Inspected shot.png; handoff clean.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":10}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 4. Orchestrator finishes.
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s4).await;
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-handoff-png-budget".into(),
+        prompt: "Delegate inspection.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: Some(512),
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench[0].exit_reason, "max_turns_reached");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worker_server_context_overflow_turn2_trims_and_coalesces_handoff() {
+    let dir = std::env::temp_dir().join(format!("alex-worker-server-ov-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // Bulk file read on turn 1 so trimming turn 1 recovers enough budget under server tokenizer drift.
+    std::fs::write(ws.join("big.txt"), "payload_line_with_substantial_context_tokens\n".repeat(400))
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. Orchestrator delegates a worker.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s1).await;
+        send_sse(
+            &mut s1,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"id\\\":\\\"w1\\\",\\\"objective\\\":\\\"Inspect big.txt and build module\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 2. Worker turn 1 succeeds by reading big.txt (adds large tool output to history).
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_body(&mut s2).await;
+        send_sse(
+            &mut s2,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":20}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        )
+        .await;
+
+        // 3. Worker turn 2 receives server HTTP 400 ContextOverflow reporting tokenizer drift
+        //    (max_context=12000, input_tokens=14500 even though local char estimate is ~5K!).
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let b3 = read_body(&mut s3).await;
+        let turn2_bytes = serde_json::to_string(&b3).unwrap().len();
+        let err_body = r#"{"error":{"message":"This model's maximum context length is 12000 tokens. However, your messages resulted in 14500 tokens. Please reduce the length of the messages."}}"#;
+        let resp3 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s3.write_all(resp3.as_bytes()).await.unwrap();
+
+        // 4. Worker auto-handoff MUST propagate ov.max_context/ov.input_tokens, trim history
+        //    strictly smaller than turn 2, and keep zero consecutive User messages!
+        let (mut s4, _) = listener.accept().await.unwrap();
+        let (hdr4, b4) = read_request_headers_and_body(&mut s4).await;
+        assert!(
+            hdr4.to_ascii_lowercase().contains("x-alex-turn-kind: worker_handoff"),
+            "expected worker_handoff after turn-2 ContextOverflow, got: {hdr4}"
+        );
+        let b4_str = serde_json::to_string(&b4).unwrap();
+        assert!(
+            b4_str.len() < turn2_bytes
+                && (b4_str.contains("trimmed") || b4["messages"].as_array().unwrap().len() <= 2),
+            "server overflow drift must trim handoff payload (got {} bytes vs turn2 {} bytes)",
+            b4_str.len(),
+            turn2_bytes
+        );
+        let h_msgs = b4["messages"].as_array().unwrap();
+        let roles: Vec<&str> = h_msgs.iter().filter_map(|m| m["role"].as_str()).collect();
+        for w in roles.windows(2) {
+            assert!(
+                !(w[0] == "user" && w[1] == "user"),
+                "server-overflow trimmed handoff must never contain consecutive User messages: {roles:?}"
+            );
+        }
+        send_sse(
+            &mut s4,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Read big.txt before server context overflow.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":12}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+
+        // 5. Parent receives recovered handoff and completes.
+        let (mut s5, _) = listener.accept().await.unwrap();
+        let b5 = read_body(&mut s5).await;
+        let tool_msg = b5["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let parsed_tool: Value = serde_json::from_str(tool_msg).unwrap();
+        let summary = parsed_tool["workers"][0]["summary"].as_str().unwrap();
+        assert!(summary.contains("Read big.txt before server context overflow."));
+        send_sse(
+            &mut s5,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let mut llm = AlexLlmConfig::new(format!("http://{addr}/v1"), "alex-eco", ThinkingLevel::High);
+    llm.api_key = Some("test-key".into());
+    let report = run_agent(RunConfig {
+        llm,
+        workspace: ws.clone(),
+        sessions_root: dir.join("sessions"),
+        run_id: "worker-server-ov-handoff".into(),
+        prompt: "Delegate module.".into(),
+        system_prompt: None,
+        enable_tools: true,
+        enable_subagents: true,
+        visual_qc: false,
+        visual_verifier: false,
+        verify_after_edit: false,
+        check_cmd: None,
+        in_realism_bench: false,
+        max_turns: 10,
+        max_parallel: 6,
+        fast: false,
+        delivery_attempt: 1,
+        view_mode: ViewMode::Quiet,
+        role_policy: Default::default(),
+        compact_at_tokens: None,
+        max_media_request_bytes: None,
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.task_bench[0].exit_reason, "worker_window_exhausted");
     let _ = std::fs::remove_dir_all(&dir);
 }

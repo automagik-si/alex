@@ -666,6 +666,7 @@ struct MediaSlot {
     part_idx: usize,
     bytes: usize,
     is_full_frame_png: bool,
+    sha256: Option<String>,
 }
 
 fn collect_media_slots(messages: &[ChatMessage]) -> Vec<MediaSlot> {
@@ -678,13 +679,17 @@ fn collect_media_slots(messages: &[ChatMessage]) -> Vec<MediaSlot> {
                 };
                 let is_zoom_label = part_idx > 0
                     && matches!(&parts[part_idx - 1], ContentPart::Text(t) if t.contains("#zoom("));
-                let is_full_frame_png =
-                    matches!(p, ContentPart::ImagePng { .. }) && !is_zoom_label;
+                let sha256 = match p {
+                    ContentPart::ImagePng { sha256, .. } => Some(sha256.clone()),
+                    _ => None,
+                };
+                let is_full_frame_png = sha256.is_some() && !is_zoom_label;
                 slots.push(MediaSlot {
                     msg_idx,
                     part_idx,
                     bytes,
                     is_full_frame_png,
+                    sha256,
                 });
             }
         }
@@ -692,8 +697,36 @@ fn collect_media_slots(messages: &[ChatMessage]) -> Vec<MediaSlot> {
     slots
 }
 
+/// Mark up to `keep_newest_full_frames` **distinct** newest full-frame PNGs as protected
+/// (so duplicate occurrences of the same SHA never consume multiple protection slots or evict
+/// unique frames). Falls back to newest non-full-frame media only if zero full-frame PNGs exist.
+fn mark_protected_slots(slots: &[MediaSlot], keep_newest_full_frames: usize) -> Vec<bool> {
+    let mut protected = vec![false; slots.len()];
+    if keep_newest_full_frames == 0 {
+        return protected;
+    }
+    let mut protected_shas = std::collections::HashSet::with_capacity(keep_newest_full_frames);
+    for (idx, slot) in slots.iter().enumerate().rev() {
+        if protected_shas.len() >= keep_newest_full_frames {
+            break;
+        }
+        if slot.is_full_frame_png
+            && let Some(sha) = &slot.sha256
+            && protected_shas.insert(sha.as_str())
+        {
+            protected[idx] = true;
+        }
+    }
+    if protected_shas.is_empty() {
+        for idx in (0..slots.len()).rev().take(keep_newest_full_frames) {
+            protected[idx] = true;
+        }
+    }
+    protected
+}
+
 /// Proactively prune oldest inline media when total media payload exceeds `max_media_bytes`,
-/// preserving up to `keep_newest_full_frames` newest full-frame PNGs (zero mutation when under cap).
+/// preserving up to `keep_newest_full_frames` distinct newest full-frame PNGs (zero mutation when under cap).
 pub fn prune_oldest_media_for_budget(
     messages: &mut [ChatMessage],
     max_media_bytes: usize,
@@ -712,24 +745,7 @@ pub fn prune_oldest_media_for_budget(
         };
     }
 
-    // Protect up to the newest `keep_newest_full_frames` full-frame PNGs first.
-    let mut protected = vec![false; slots.len()];
-    let mut protected_count = 0usize;
-    for (idx, slot) in slots.iter().enumerate().rev() {
-        if protected_count >= keep_newest_full_frames {
-            break;
-        }
-        if slot.is_full_frame_png {
-            protected[idx] = true;
-            protected_count += 1;
-        }
-    }
-    // If there are no full-frame PNGs at all (e.g. only zoom crops), protect the newest media items.
-    if protected_count == 0 && keep_newest_full_frames > 0 {
-        for idx in (0..slots.len()).rev().take(keep_newest_full_frames) {
-            protected[idx] = true;
-        }
-    }
+    let protected = mark_protected_slots(&slots, keep_newest_full_frames);
 
     let mut cur_bytes = bytes_before;
     let mut stubbed_flags = vec![false; slots.len()];
@@ -802,25 +818,7 @@ pub fn stub_oldest_images_keeping_newest(
         return PrunedMediaReport::default();
     }
 
-    let mut protected = vec![false; slots.len()];
-    let mut kept_target = 0usize;
-    if keep_newest_full_frames > 0 {
-        for (idx, slot) in slots.iter().enumerate().rev() {
-            if kept_target >= keep_newest_full_frames {
-                break;
-            }
-            if slot.is_full_frame_png {
-                protected[idx] = true;
-                kept_target += 1;
-            }
-        }
-        // Fallback: if fewer than target full-frame PNGs exist, protect newest remaining media.
-        if kept_target == 0 {
-            for idx in (0..slots.len()).rev().take(keep_newest_full_frames) {
-                protected[idx] = true;
-            }
-        }
-    }
+    let protected = mark_protected_slots(&slots, keep_newest_full_frames);
 
     let mut cur_bytes = bytes_before;
     let mut dropped_sha256s = Vec::new();
@@ -3826,6 +3824,60 @@ mod tests {
         let rep_pdf = prune_oldest_media_for_budget(&mut pdf_over, 10_000, 4, "budget");
         assert_eq!(rep_pdf.stubbed_count, 1);
         assert!(rep_pdf.bytes_after <= 10_000);
+
+        // Duplicate SHAs must NOT consume multiple protection slots or evict unique frames:
+        // [A, B, C, D(old), D(new)] with keep=4 keeps {A, B, C, D(new)} and drops only D(old).
+        let mut dup_msgs = vec![
+            mk_png_msg("a.png", "sha_a", 1_000),
+            mk_png_msg("b.png", "sha_b", 1_000),
+            mk_png_msg("c.png", "sha_c", 1_000),
+            mk_png_msg("d_old.png", "sha_d", 1_000),
+            mk_png_msg("d_new.png", "sha_d", 1_000),
+        ];
+        let rep_dup = prune_oldest_media_for_budget(&mut dup_msgs, 4_500, 4, "budget");
+        assert_eq!(rep_dup.stubbed_count, 1);
+        assert_eq!(rep_dup.kept_images, 4);
+        assert_eq!(rep_dup.dropped_sha256s, vec!["sha_d".to_string()]);
+        let surviving_dup: Vec<String> = dup_msgs
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User { parts } => parts.iter().find_map(|p| match p {
+                    ContentPart::ImagePng { sha256, .. } => Some(sha256.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            surviving_dup,
+            vec!["sha_a", "sha_b", "sha_c", "sha_d"],
+            "duplicate D must not evict unique frame A"
+        );
+
+        // [A(old), B, C, D, E, A(new)] with keep=4 keeps {C, D, E, A(new)} and drops A(old) + B.
+        let mut reattach_msgs = vec![
+            mk_png_msg("a_old.png", "sha_a", 1_000),
+            mk_png_msg("b.png", "sha_b", 1_000),
+            mk_png_msg("c.png", "sha_c", 1_000),
+            mk_png_msg("d.png", "sha_d", 1_000),
+            mk_png_msg("e.png", "sha_e", 1_000),
+            mk_png_msg("a_new.png", "sha_a", 1_000),
+        ];
+        let rep_re = prune_oldest_media_for_budget(&mut reattach_msgs, 4_500, 4, "budget");
+        assert_eq!(rep_re.stubbed_count, 2);
+        assert_eq!(rep_re.kept_images, 4);
+        assert_eq!(rep_re.dropped_sha256s, vec!["sha_a".to_string(), "sha_b".to_string()]);
+        let surviving_re: Vec<String> = reattach_msgs
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User { parts } => parts.iter().find_map(|p| match p {
+                    ContentPart::ImagePng { sha256, .. } => Some(sha256.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(surviving_re, vec!["sha_c", "sha_d", "sha_e", "sha_a"]);
 
         // HTTP 413 Payload Too Large with inline media classifies as MediaBadRequest.
         assert!(should_treat_as_media_bad_request(413, true, "Payload Too Large"));

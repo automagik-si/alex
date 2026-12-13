@@ -365,6 +365,32 @@ fn exceeds_tier_ceiling(orch_model: &str, target_model: &str) -> bool {
     }
 }
 
+fn validate_budget_bounds(
+    label: &str,
+    max_tokens: Option<u32>,
+    context_window: Option<u32>,
+) -> Result<()> {
+    if let Some(mt) = max_tokens
+        && !(1_024..=131_072).contains(&mt)
+    {
+        bail!("{label} max_tokens must be in 1024..=131072 (got {mt})");
+    }
+    if let Some(cw) = context_window
+        && !(8_192..=262_144).contains(&cw)
+    {
+        bail!("{label} context_window must be in 8192..=262144 (got {cw})");
+    }
+    if let (Some(mt), Some(cw)) = (max_tokens, context_window)
+        && cw < mt.saturating_add(4_096)
+    {
+        bail!(
+            "{label} context_window ({cw}) is too small for max_tokens ({mt}); need at least {}",
+            mt.saturating_add(4_096)
+        );
+    }
+    Ok(())
+}
+
 fn resolve_route_fields(
     role_name: &str,
     assignment: Option<&RoleAssignment>,
@@ -402,6 +428,11 @@ fn resolve_route_fields(
                 None
             };
             base_url = new_url;
+            validate_budget_bounds(
+                &format!("route `{rname}`"),
+                prof.max_tokens,
+                prof.context_window,
+            )?;
             max_tokens = prof.max_tokens;
             context_window = prof.context_window;
             supports_vision = prof.supports_vision;
@@ -422,17 +453,12 @@ fn resolve_route_fields(
             api_key_env = Some(validate_env_var_name(ev)?);
         }
         if let Some(mt) = a.max_tokens {
-            if !(1_024..=131_072).contains(&mt) {
-                bail!("role `{role_name}` max_tokens must be in 1024..=131072 (got {mt})");
-            }
             max_tokens = Some(mt);
         }
         if let Some(cw) = a.context_window {
-            if !(8_192..=262_144).contains(&cw) {
-                bail!("role `{role_name}` context_window must be in 8192..=262144 (got {cw})");
-            }
             context_window = Some(cw);
         }
+        validate_budget_bounds(&format!("role `{role_name}`"), max_tokens, context_window)?;
     }
     Ok((
         route_name,
@@ -450,6 +476,13 @@ impl RolePolicy {
     pub fn resolve(file: Option<&RolesFile>, cli: &RoleCliOverrides) -> Result<Self> {
         let empty = RolesFile::default();
         let rf = file.unwrap_or(&empty);
+        for (rname, prof) in &rf.routes {
+            validate_budget_bounds(
+                &format!("route `{rname}`"),
+                prof.max_tokens,
+                prof.context_window,
+            )?;
+        }
 
         // 1. Orchestrator target (CLI overrides file; file overrides env/default).
         let (mut orch_route, mut orch_base, mut orch_key_env, mut orch_mt, mut orch_cw, mut orch_vis) =
@@ -720,6 +753,11 @@ impl RolePolicy {
                         "allowed_worker_tuples entry for `{model}` references unknown route `{rname}`"
                     )
                 })?;
+                validate_budget_bounds(
+                    &format!("route `{rname}`"),
+                    prof.max_tokens,
+                    prof.context_window,
+                )?;
                 (
                     Some(rname.to_string()),
                     Some(validate_base_url(&prof.base_url)?),
@@ -852,14 +890,15 @@ impl RolePolicy {
                 route = Some(tr.clone());
                 if switched_route {
                     // Switching to another named route replaces route-scoped limits cleanly
-                    // (clearing old limits if the destination route omits them).
+                    // (preserving explicit CLI overrides above route defaults).
                     max_tokens = self.cli_worker_max_tokens.or(tuple.max_tokens);
                     context_window = self.cli_worker_context_window.or(tuple.context_window);
                 } else {
-                    if self.cli_worker_max_tokens.is_none() && tuple.max_tokens.is_some() {
+                    // Same-route tuple match: never overwrite explicit CLI or roles-file [worker] limits.
+                    if max_tokens.is_none() && tuple.max_tokens.is_some() {
                         max_tokens = tuple.max_tokens;
                     }
-                    if self.cli_worker_context_window.is_none() && tuple.context_window.is_some() {
+                    if context_window.is_none() && tuple.context_window.is_some() {
                         context_window = tuple.context_window;
                     }
                 }
@@ -926,38 +965,36 @@ impl RolePolicy {
         } else if origin_changed {
             wcfg.api_key = None;
         }
+        validate_budget_bounds("worker", target.max_tokens, target.context_window)?;
+        if target.context_window.is_none() && parent_cfg.context_window < 8_192 {
+            bail!(
+                "parent context_window ({}) is below minimum worker context window (8192)",
+                parent_cfg.context_window
+            );
+        }
         if let Some(explicit_mt) = target.max_tokens {
-            let bounded_mt = explicit_mt.clamp(1_024, 131_072);
             if let Some(explicit_cw) = target.context_window {
-                // Never inflate an explicitly configured context_window beyond its declared ceiling.
-                if explicit_cw < bounded_mt.saturating_add(4_096) {
-                    bail!(
-                        "worker context_window ({explicit_cw}) is too small for worker max_tokens ({bounded_mt}); need at least {}",
-                        bounded_mt.saturating_add(4_096)
-                    );
-                }
                 wcfg.context_window = explicit_cw;
-                wcfg.max_tokens = bounded_mt;
+                wcfg.max_tokens = explicit_mt;
             } else {
                 // Inferred context window: expand for large explicit output budgets ONLY within
                 // the parent's actual context ceiling; if parent is smaller, clamp max_tokens instead
                 // of inflating context_window past parent capacity.
-                let parent_cap = parent_cfg.context_window.max(8_192);
-                let inferred_cw = if bounded_mt > WORKER_DEFAULT_MAX_TOKENS {
+                let parent_cap = parent_cfg.context_window;
+                let inferred_cw = if explicit_mt > WORKER_DEFAULT_MAX_TOKENS {
                     WORKER_HARD_CONTEXT_WINDOW
-                        .saturating_add(bounded_mt)
+                        .saturating_add(explicit_mt)
                         .min(parent_cap)
                 } else {
                     WORKER_HARD_CONTEXT_WINDOW.min(parent_cap)
                 };
                 wcfg.context_window = inferred_cw;
-                wcfg.max_tokens = bounded_mt.min(inferred_cw.saturating_sub(4_096).max(1_024));
+                wcfg.max_tokens = explicit_mt.min(inferred_cw.saturating_sub(4_096).max(1_024));
             }
         } else {
-            let parent_cap = parent_cfg.context_window.max(8_192);
             wcfg.context_window = match target.context_window {
-                Some(explicit_cw) => explicit_cw.clamp(8_192, 262_144),
-                None => WORKER_HARD_CONTEXT_WINDOW.min(parent_cap),
+                Some(explicit_cw) => explicit_cw,
+                None => WORKER_HARD_CONTEXT_WINDOW.min(parent_cfg.context_window),
             };
             wcfg.max_tokens = parent_cfg
                 .max_tokens
@@ -1371,5 +1408,64 @@ mod tests {
             .resolve_worker_for_task(&parent_cfg, Some("swift-w"), Some(ThinkingLevel::High))
             .unwrap();
         assert_eq!(wt_cli.max_tokens, Some(32_768), "CLI --worker-max-tokens must beat tuple route default");
+
+        // 7. Parent window < 8192 fails closed instead of silently inflating past parent capacity.
+        let mut tiny_parent = parent_cfg.clone();
+        tiny_parent.context_window = 7_168;
+        assert!(
+            pol_default.build_worker_client(&tiny_parent, &wt_default).is_err(),
+            "parent context_window=7168 must fail closed instead of inflating to 8192"
+        );
+
+        // 8. Named routes with out-of-range context_window (4096 or 524288) fail closed.
+        for bad_cw in [4_096u32, 524_288u32] {
+            let rf_bad = RolesFile::parse_json(&format!(
+                r#"{{"routes":{{"r":{{"base_url":"http://127.0.0.1:8401/v1","max_tokens":1024,"context_window":{bad_cw}}}}},"worker":{{"route":"r","model":"w"}}}}"#
+            ))
+            .unwrap();
+            assert!(
+                RolePolicy::resolve(
+                    Some(&rf_bad),
+                    &RoleCliOverrides {
+                        orchestrator_model: "orch".into(),
+                        orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                        ..RoleCliOverrides::default()
+                    },
+                )
+                .is_err(),
+                "named route with context_window={bad_cw} must fail closed"
+            );
+        }
+
+        // 9. Same-route tuple match preserves explicit roles-file [worker].max_tokens!
+        let rf_file_worker = RolesFile::parse_json(
+            r#"{
+              "routes": {
+                "w": { "base_url": "http://127.0.0.1:8401/v1", "max_tokens": 12000, "context_window": 131072 }
+              },
+              "worker": { "route": "w", "model": "swift-w", "effort": "high", "max_tokens": 32768 },
+              "allowed_worker_tuples": [
+                { "route": "w", "model": "swift-w", "effort": "high" }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let pol_file_wins = RolePolicy::resolve(
+            Some(&rf_file_worker),
+            &RoleCliOverrides {
+                orchestrator_model: "orch".into(),
+                orchestrator_base_url: "http://127.0.0.1:8400/v1".into(),
+                ..RoleCliOverrides::default()
+            },
+        )
+        .unwrap();
+        let wt_file = pol_file_wins
+            .resolve_worker_for_task(&parent_cfg, Some("swift-w"), Some(ThinkingLevel::High))
+            .unwrap();
+        assert_eq!(
+            wt_file.max_tokens,
+            Some(32_768),
+            "roles-file [worker].max_tokens must survive same-route tuple matching"
+        );
     }
 }

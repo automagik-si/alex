@@ -731,26 +731,125 @@ fn compute_turn_kv_metrics(
     }
 }
 
-/// Build the append-only user message attaching `pending_pngs`, deduplicating any PNG whose
-/// `sha256` is already live in the active message history with a compact text back-reference
-/// (Lab Job 38 H-a: prevents redundant multimodal token bloat and image-namespace churn).
+/// Tracks currently surviving full-frame PNG attachments in `messages` so deduplication
+/// mirrors `alex_llm::mark_protected_slots` 1:1 (exact chronological latest-occurrence order).
+#[derive(Debug, Default)]
+struct LivePngHistory {
+    meta: HashMap<String, (u64, String)>,
+    order: Vec<String>,
+}
+
+impl LivePngHistory {
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.order.clear();
+    }
+
+    fn record_attached(&mut self, sha256: String, turn: u64, label: String) {
+        self.order.retain(|s| s != &sha256);
+        self.order.push(sha256.clone());
+        self.meta.insert(sha256, (turn, label));
+    }
+
+    /// Reconcile strictly against surviving full-frame `ContentPart::ImagePng` parts in `messages`,
+    /// preserving exact latest-occurrence chronological order matching `mark_protected_slots`.
+    fn reconcile(&mut self, messages: &[ChatMessage]) {
+        let mut new_order: Vec<String> = Vec::new();
+        for msg in messages {
+            if let ChatMessage::User { parts } = msg {
+                for (part_idx, part) in parts.iter().enumerate() {
+                    let is_zoom_label = part_idx > 0
+                        && matches!(&parts[part_idx - 1], ContentPart::Text(t) if t.contains("#zoom("));
+                    if !is_zoom_label
+                        && let ContentPart::ImagePng { sha256, .. } = part
+                    {
+                        new_order.retain(|s| s != sha256);
+                        new_order.push(sha256.clone());
+                    }
+                }
+            }
+        }
+        let surviving: HashSet<&str> = new_order.iter().map(String::as_str).collect();
+        self.meta.retain(|sha, _| surviving.contains(sha.as_str()));
+        self.order = new_order;
+    }
+}
+
+/// Build the append-only user message attaching `pending_pngs`, deduplicating any full-frame PNG
+/// whose `sha256` is guaranteed to remain inside the newest `MEDIA_BUDGET_KEEP_NEWEST_PNGS`
+/// distinct full-frame PNGs after this batch (matching `alex_llm::mark_protected_slots` 1:1).
 fn build_pending_png_message(
     pending_pngs: Vec<(String, StoredPng)>,
     turn: u64,
     after_last_edit: &str,
-    live_png_turns: &mut HashMap<String, (u64, String)>,
+    live_pngs: &mut LivePngHistory,
 ) -> ChatMessage {
+    // Fixed-point simulation of `mark_protected_slots` after appending this batch:
+    // any full-frame PNG that is novel OR would fall outside the newest
+    // `MEDIA_BUDGET_KEEP_NEWEST_PNGS` distinct full-frame SHAs MUST be attached verbatim so no
+    // back-reference can ever point at a pruned/evicted frame.
+    let mut will_attach_set: HashSet<&str> = HashSet::new();
+    for (label, png) in &pending_pngs {
+        if !label.contains("#zoom(") && !live_pngs.meta.contains_key(&png.sha256) {
+            will_attach_set.insert(png.sha256.as_str());
+        }
+    }
+    let protected_after: HashSet<String> = loop {
+        // Exact emission order of full-frame `ImagePng` parts that will be appended in this batch
+        // (each SHA in `will_attach_set` at its first non-zoom occurrence).
+        let mut attach_order: Vec<&str> = Vec::with_capacity(will_attach_set.len());
+        let mut seen_attach: HashSet<&str> = HashSet::with_capacity(will_attach_set.len());
+        for (label, png) in &pending_pngs {
+            if !label.contains("#zoom(")
+                && will_attach_set.contains(png.sha256.as_str())
+                && seen_attach.insert(png.sha256.as_str())
+            {
+                attach_order.push(png.sha256.as_str());
+            }
+        }
+        // Reverse distinct scan matching `alex_llm::mark_protected_slots`.
+        let mut protected: HashSet<&str> = HashSet::with_capacity(MEDIA_BUDGET_KEEP_NEWEST_PNGS);
+        for sha in attach_order.iter().rev() {
+            if protected.len() >= MEDIA_BUDGET_KEEP_NEWEST_PNGS {
+                break;
+            }
+            protected.insert(*sha);
+        }
+        for sha in live_pngs.order.iter().rev() {
+            if protected.len() >= MEDIA_BUDGET_KEEP_NEWEST_PNGS {
+                break;
+            }
+            protected.insert(sha.as_str());
+        }
+        let mut promoted = false;
+        for (label, png) in &pending_pngs {
+            if !label.contains("#zoom(")
+                && !protected.contains(png.sha256.as_str())
+                && will_attach_set.insert(png.sha256.as_str())
+            {
+                promoted = true;
+            }
+        }
+        if !promoted {
+            break protected.into_iter().map(str::to_string).collect();
+        }
+    };
+
+    let will_attach_owned: HashSet<String> =
+        will_attach_set.into_iter().map(str::to_string).collect();
     let mut parts: Vec<ContentPart> = Vec::with_capacity(pending_pngs.len() * 2 + 1);
     parts.push(ContentPart::Text(REATTACH_BOUNDARY.to_string()));
+    let mut attached_in_this_batch: HashSet<String> = HashSet::new();
     for (label, png) in pending_pngs {
+        let is_zoom = label.contains("#zoom(");
         let sha12 = &png.sha256[..png.sha256.len().min(12)];
-        // Only deduplicate against live images that are guaranteed to stay protected or were just
-        // attached in the previous turn; re-inspecting an older frame after 4+ newer frames re-attaches
-        // fresh bytes at the tail so proactive media pruning never leaves an orphan back-reference.
-        let can_dedup = live_png_turns.get(&png.sha256).filter(|(prev_turn, _)| {
-            live_png_turns.len() < MEDIA_BUDGET_KEEP_NEWEST_PNGS || turn.saturating_sub(*prev_turn) <= 1
-        });
-        if let Some((prev_turn, prev_label)) = can_dedup {
+        let dedup_allowed = !is_zoom
+            && protected_after.contains(&png.sha256)
+            && (attached_in_this_batch.contains(&png.sha256)
+                || !will_attach_owned.contains(&png.sha256));
+        if dedup_allowed
+            && let Some((prev_turn, prev_label)) = live_pngs.meta.get(&png.sha256)
+        {
             parts.push(ContentPart::Text(format!(
                 "Lossless PNG checkpoint `{label}` ({}x{}, turn={turn}, after_last_edit={after_last_edit}, sha256={sha12}) is byte-identical to previously attached image `{prev_label}` from turn={prev_turn}; duplicate image payload omitted.",
                 png.width, png.height
@@ -761,7 +860,10 @@ fn build_pending_png_message(
                 png.width, png.height
             )));
             parts.push(ContentPart::from_png(&png));
-            live_png_turns.insert(png.sha256.clone(), (turn, label));
+            if !is_zoom {
+                attached_in_this_batch.insert(png.sha256.clone());
+                live_pngs.record_attached(png.sha256.clone(), turn, label);
+            }
         }
     }
     ChatMessage::User { parts }
@@ -983,7 +1085,7 @@ pub(crate) fn run_loop_on_messages<'a>(
     let mut prev_prefix_fp: Option<PrefixFingerprint> = None;
     let mut prev_served_by: Option<String> = None;
     let mut prior_prompt_boundaries: Vec<u64> = Vec::new();
-    let mut live_png_turns: HashMap<String, (u64, String)> = HashMap::new();
+    let mut live_png_turns = LivePngHistory::default();
     let mut kv_thrash_turns: u64 = 0;
     let mut prev_prefix_tokens: Option<u64> = None;
     let mut peak_context_tokens: u64 = 0;
@@ -1193,9 +1295,7 @@ pub(crate) fn run_loop_on_messages<'a>(
             if let Some(h) = pending_prewarm.take() {
                 h.abort();
             }
-            for sha in &media_budget_report.dropped_sha256s {
-                live_png_turns.remove(sha);
-            }
+            live_png_turns.reconcile(messages);
             *known_input_tokens = estimate_messages_tokens(messages, &tools);
             compacted_before_turn = true;
             prev_prefix_tokens = None;
@@ -1493,9 +1593,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                             if rep.kept_images == 0 {
                                 live_png_turns.clear();
                             } else {
-                                for sha in &rep.dropped_sha256s {
-                                    live_png_turns.remove(sha);
-                                }
+                                live_png_turns.reconcile(messages);
                             }
                             *known_input_tokens = estimate_messages_tokens(messages, &tools);
                             log.write_record(&json!({
@@ -2818,7 +2916,31 @@ pub(crate) fn run_loop_on_messages<'a>(
         ));
         let handoff_msg_delta = estimate_messages_tokens(std::slice::from_ref(&handoff_user_msg), &[]);
         let mut handoff_msgs = messages.clone();
+        // Enforce the configured inline media byte budget on the handoff clone BEFORE dispatch
+        // (e.g. if the worker's final turn attached a large PNG right before exiting on max_turns).
+        let handoff_media_budget = opts
+            .max_media_request_bytes
+            .unwrap_or(DEFAULT_MAX_MEDIA_REQUEST_BYTES);
+        let handoff_media_rep = prune_oldest_media_for_budget(
+            &mut handoff_msgs,
+            handoff_media_budget,
+            MEDIA_BUDGET_KEEP_NEWEST_PNGS,
+            "worker handoff media byte budget",
+        );
+        if handoff_media_budget > 0 && handoff_media_rep.bytes_after > handoff_media_budget {
+            // Even the newest <=4 PNGs exceed the byte cap (e.g. a single oversized final-turn
+            // screenshot); drop remaining inline media for the text-only handoff so it cannot 400.
+            let _ = prune_oldest_media_for_budget(
+                &mut handoff_msgs,
+                handoff_media_budget,
+                0,
+                "worker handoff media byte budget",
+            );
+        }
         handoff_msgs.push(handoff_user_msg);
+        // Always coalesce adjacent User messages (e.g. final-turn PNG attachment or recovery nudge
+        // followed by `<auto_handoff>`) so every handoff path preserves strict role alternation.
+        coalesce_adjacent_user_messages(&mut handoff_msgs);
         let handoff_max_tokens = HANDOFF_MAX_TOKENS.min(client.config.max_tokens);
         let max_handoff_input = (handoff_window as u64)
             .saturating_sub(handoff_max_tokens as u64)
@@ -2840,6 +2962,7 @@ pub(crate) fn run_loop_on_messages<'a>(
                 max_handoff_input
             };
             trim_handoff_messages_to_fit(&mut handoff_msgs, local_target, true);
+            coalesce_adjacent_user_messages(&mut handoff_msgs);
             let local_after_trim = estimate_messages_tokens(&handoff_msgs, &[]);
             est_handoff_input = if drift_num > drift_den {
                 local_after_trim
@@ -3172,6 +3295,22 @@ fn strip_harness_context_prefixes(scrubbed: &str) -> String {
         }
     }
     rest.to_string()
+}
+
+fn coalesce_adjacent_user_messages(messages: &mut Vec<ChatMessage>) {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages.drain(..) {
+        match (out.last_mut(), msg) {
+            (Some(ChatMessage::User { parts: prev }), ChatMessage::User { parts: next }) => {
+                if !prev.is_empty() && !next.is_empty() {
+                    prev.push(ContentPart::Text("\n\n".to_string()));
+                }
+                prev.extend(next);
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    *messages = out;
 }
 
 fn prepend_user_text(msg: &mut ChatMessage, prefix: &str) {
