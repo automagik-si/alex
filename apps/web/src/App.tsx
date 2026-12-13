@@ -194,48 +194,76 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [reconciledOnBoot, setReconciledOnBoot] = useState(0);
   const level = useRef(0);
+  const loadGenRef = useRef<number>(0);
+  const jobsWriteGenRef = useRef<number>(0);
+  const retryTimerRef = useRef<number | null>(null);
 
   const loadPersonalState = useCallback(async () => {
+    const myGen = ++loadGenRef.current;
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     const sess = await fetchAuthSession();
+    if (myGen !== loadGenRef.current) return;
     if (sess.ok && sess.data?.authenticated) {
       setCsrfToken(sess.data.csrf_token);
     }
     const idRes = await fetchIdentitySnapshot();
+    if (myGen !== loadGenRef.current) return;
     if (idRes.status === 401) {
       setAuthState('required');
       return;
     }
     if (!idRes.ok || !idRes.data) {
+      // Transient 5xx/network failure: retry automatically instead of stranding in 'checking'.
+      if (idRes.status === 0 || idRes.status >= 500) {
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          if (myGen === loadGenRef.current) void loadPersonalState();
+        }, 4000);
+      }
       return;
     }
     setIdentitySnap(idRes.data);
 
+    const myJobsGen = ++jobsWriteGenRef.current;
     const jRes = await fetchJobsList();
+    if (myGen !== loadGenRef.current) return;
     if (jRes.status === 401) {
       setAuthState('required');
       return;
     }
-    if (jRes.ok && jRes.data) {
+    if (jRes.ok && jRes.data && myJobsGen === jobsWriteGenRef.current) {
       setJobs(jRes.data.jobs);
       setReconciledOnBoot(jRes.data.reconciled_on_boot);
     }
     // Transition to 'ready' ONLY after initial snapshot + jobs fetch settle so a late HTTP jobs
-    // response can never overwrite a newer SSE snapshot or event.
+    // response (including under React Strict Mode) can never overwrite a newer SSE snapshot/event.
     setAuthState('ready');
   }, []);
 
   useEffect(() => {
     void loadPersonalState();
+    return () => {
+      loadGenRef.current += 1;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
   }, [loadPersonalState]);
 
   useEffect(() => {
     if (authState !== 'ready') return;
     return subscribeJobEvents({
       onSnapshot: (snap) => {
+        jobsWriteGenRef.current += 1;
         setJobs(snap.jobs);
         setReconciledOnBoot(snap.reconciled_on_boot);
       },
       onEvent: (ev) => {
+        jobsWriteGenRef.current += 1;
         setJobs((prev) => {
           const idx = prev.findIndex((j) => j.id === ev.job.id);
           if (idx === -1) return [ev.job, ...prev];

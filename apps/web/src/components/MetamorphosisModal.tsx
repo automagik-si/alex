@@ -247,6 +247,8 @@ export function MetamorphosisModal({
 
   const runRoomSilenceCalibration = async () => {
     setErrorMsg('');
+    setStatusMsg('');
+    setNoiseFloorDbfs(null);
     if (!navigator.mediaDevices?.getUserMedia) {
       setErrorMsg('Microphone capture requires HTTPS or localhost.');
       return;
@@ -343,8 +345,16 @@ export function MetamorphosisModal({
         setErrorMsg('No audio samples were captured for this take; retry recording.');
         return;
       }
-      // Compute duration strictly from the preserved WAV sample count so manifest & WAV match 1:1.
-      const durationSec = samplesSnapshot.length / Math.max(8000, sampleRate);
+      const validatedRate = Math.round(sampleRate);
+      if (!Number.isFinite(sampleRate) || validatedRate < 8000 || validatedRate > 192000) {
+        setErrorMsg(
+          `Unsupported microphone sample rate (${sampleRate} Hz); expected 8000..192000 Hz.`,
+        );
+        return;
+      }
+      // Compute duration strictly from the preserved WAV sample count & validated rate so
+      // manifest and WAV header match 1:1.
+      const durationSec = samplesSnapshot.length / validatedRate;
       const total = samplesSnapshot.length;
       let sumSq = 0;
       for (let i = 0; i < total; i += 1) {
@@ -355,7 +365,7 @@ export function MetamorphosisModal({
       const snrDb = Number((speechDbfs - noiseFloorDbfs).toFixed(1));
       const clipPct = Number(((clippedCount / total) * 100).toFixed(3));
       const passed = snrDb >= MIN_SNR_DB && clipPct < MAX_CLIP_PCT;
-      const wavBlob = encodeMonoPcm16Wav(samplesSnapshot, sampleRate);
+      const wavBlob = encodeMonoPcm16Wav(samplesSnapshot, validatedRate);
       const wavUrl = URL.createObjectURL(wavBlob);
       const promptText = GUIDED_VOICE_PROMPTS[promptIdx];
 
@@ -368,7 +378,7 @@ export function MetamorphosisModal({
             promptIndex: promptIdx,
             promptText,
             durationSec,
-            sampleRate,
+            sampleRate: validatedRate,
             snrDb,
             clipPct,
             passed,

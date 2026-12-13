@@ -324,6 +324,10 @@ export function bestButtonInkContrast(accentHex: string): number {
 
 /** Encode mono Float32 PCM samples (`-1..1`) into a standard 16-bit PCM WAV Blob. */
 export function encodeMonoPcm16Wav(samples: ArrayLike<number>, sampleRate: number): Blob {
+  const validatedRate = Math.round(sampleRate);
+  if (!Number.isFinite(sampleRate) || validatedRate < 8000 || validatedRate > 192000) {
+    throw new RangeError(`Unsupported PCM WAV sample rate: ${sampleRate}`);
+  }
   const numSamples = samples.length;
   const buffer = new ArrayBuffer(44 + numSamples * 2);
   const view = new DataView(buffer);
@@ -337,8 +341,8 @@ export function encodeMonoPcm16Wav(samples: ArrayLike<number>, sampleRate: numbe
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true); // PCM
   view.setUint16(22, 1, true); // mono
-  view.setUint32(24, Math.max(8000, Math.round(sampleRate)), true);
-  view.setUint32(28, Math.max(8000, Math.round(sampleRate)) * 2, true);
+  view.setUint32(24, validatedRate, true);
+  view.setUint32(28, validatedRate * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   writeStr(36, 'data');

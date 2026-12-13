@@ -58,6 +58,7 @@ export function JobsDrawer({
   } | null>(null);
   const openRef = useRef<boolean>(open);
   openRef.current = open;
+  const openGenRef = useRef<number>(0);
 
   const loadAgents = useCallback(async () => {
     const res = await fetchCodingAgents();
@@ -66,10 +67,13 @@ export function JobsDrawer({
     }
   }, []);
 
-  // Detach any live terminal inspector immediately when the drawer closes so reopening always
-  // starts fresh in read-only observe mode.
+  // Detach any live terminal inspector immediately when the drawer closes and invalidate any
+  // in-flight login/delegation requests so reopening always starts fresh in read-only observe mode.
   useEffect(() => {
-    if (!open) setWatching(null);
+    if (!open) {
+      openGenRef.current += 1;
+      setWatching(null);
+    }
   }, [open]);
 
   // Refresh coding-agent install/sign-in status automatically when an agent.install job finishes.
@@ -125,12 +129,13 @@ export function JobsDrawer({
   };
 
   const handleLogin = async (agent: CodingAgentId) => {
+    const myGen = openGenRef.current;
     setBusyAction(`login:${agent}`);
     setNotice('');
     const res = await startCodingAgentLogin(agent, csrfToken);
     setBusyAction(null);
     if (res.ok && res.data) {
-      if (openRef.current) {
+      if (openRef.current && myGen === openGenRef.current) {
         setWatching({
           targetId: res.data.job.id,
           title: `Sign in · ${agent}`,
@@ -164,6 +169,7 @@ export function JobsDrawer({
   const handleDelegate = async (e: FormEvent) => {
     e.preventDefault();
     if (!delegationOn || !prompt.trim()) return;
+    const myGen = openGenRef.current;
     setBusyAction('delegate');
     setNotice('');
     const res = await delegateCodingTask(
@@ -178,7 +184,7 @@ export function JobsDrawer({
     setBusyAction(null);
     if (res.ok && res.data) {
       setPrompt('');
-      if (openRef.current) {
+      if (openRef.current && myGen === openGenRef.current) {
         setWatching({
           targetId: res.data.job.id,
           title: res.data.job.title,
