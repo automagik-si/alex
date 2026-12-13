@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,7 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, broadcast, watch};
 
-use crate::identity_repo::{ensure_dir_nofollow, open_regular_file_confined};
+#[cfg(unix)]
+use crate::identity_repo::{open_dir_fd_nofollow, open_regular_file_at_fd};
+use crate::identity_repo::ensure_dir_nofollow;
+#[cfg(not(unix))]
+use crate::identity_repo::open_regular_file_confined;
 
 pub const MAX_ACTIVE_JOBS: usize = 64;
 pub const MAX_RETAINED_JOBS: usize = 256;
@@ -213,6 +219,8 @@ struct JobLogRecord {
 
 struct JobStoreInner {
     jsonl_dir: PathBuf,
+    #[cfg(unix)]
+    jsonl_dir_fd: OwnedFd,
     jsonl_name: String,
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
@@ -243,6 +251,20 @@ impl JobStore {
             .to_string();
 
         ensure_dir_nofollow(&jsonl_dir, Some(0o700))?;
+        #[cfg(unix)]
+        let jsonl_dir_fd = open_dir_fd_nofollow(&jsonl_dir)?;
+        #[cfg(unix)]
+        let mut file = open_regular_file_at_fd(
+            jsonl_dir_fd.as_raw_fd(),
+            &jsonl_dir,
+            &jsonl_name,
+            true,
+            false,
+            true,
+            Some(0o600),
+        )
+        .with_context(|| format!("opening jobs log {}", jsonl_path.display()))?;
+        #[cfg(not(unix))]
         let mut file = open_regular_file_confined(&jsonl_dir, &jsonl_name, true, false, true, Some(0o600))
             .with_context(|| format!("opening jobs log {}", jsonl_path.display()))?;
 
@@ -311,6 +333,8 @@ impl JobStore {
                 job.updated_at_ms = now;
                 job.finished_at_ms = Some(now);
                 append_jsonl_record(
+                    #[cfg(unix)]
+                    jsonl_dir_fd.as_raw_fd(),
                     &jsonl_dir,
                     &jsonl_name,
                     &JobLogRecord {
@@ -328,6 +352,8 @@ impl JobStore {
         Ok(Arc::new(Self {
             inner: Mutex::new(JobStoreInner {
                 jsonl_dir,
+                #[cfg(unix)]
+                jsonl_dir_fd,
                 jsonl_name,
                 jobs,
                 order,
@@ -418,6 +444,8 @@ impl JobStore {
         };
 
         append_jsonl_record(
+            #[cfg(unix)]
+            g.jsonl_dir_fd.as_raw_fd(),
             &g.jsonl_dir,
             &g.jsonl_name,
             &JobLogRecord {
@@ -536,6 +564,8 @@ impl JobStore {
             JobStatus::Queued | JobStatus::Running => "job.updated",
         };
         append_jsonl_record(
+            #[cfg(unix)]
+            g.jsonl_dir_fd.as_raw_fd(),
             &g.jsonl_dir,
             &g.jsonl_name,
             &JobLogRecord {
@@ -590,13 +620,28 @@ fn list_from_inner(g: &JobStoreInner, kind: Option<JobKind>, status: Option<JobS
         .collect()
 }
 
-fn append_jsonl_record(dir: &Path, name: &str, rec: &JobLogRecord) -> Result<()> {
+fn append_jsonl_record(
+    #[cfg(unix)] dir_fd: std::os::unix::io::RawFd,
+    dir: &Path,
+    name: &str,
+    rec: &JobLogRecord,
+) -> Result<()> {
     let mut line = serde_json::to_string(rec)?;
     line.push('\n');
-    let mut f = open_regular_file_confined(dir, name, false, true, true, Some(0o600))
+    #[cfg(unix)]
+    let mut f = open_regular_file_at_fd(dir_fd, dir, name, true, true, true, Some(0o600))
         .with_context(|| format!("opening jobs jsonl `{name}` in {}", dir.display()))?;
-    f.write_all(line.as_bytes())?;
-    f.sync_data()?;
+    #[cfg(not(unix))]
+    let mut f = open_regular_file_confined(dir, name, true, true, true, Some(0o600))
+        .with_context(|| format!("opening jobs jsonl `{name}` in {}", dir.display()))?;
+    // Capture current file length so any short/interrupted write truncates cleanly back
+    // to a valid line boundary instead of corrupting subsequent appends.
+    let start_len = f.seek(SeekFrom::End(0))?;
+    if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
+        let _ = f.set_len(start_len);
+        let _ = f.sync_data();
+        return Err(e).with_context(|| format!("appending record to jobs jsonl `{name}`"));
+    }
     Ok(())
 }
 
@@ -674,7 +719,12 @@ const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
     "cookie",
     "authcode",
     "oauthcode",
+    "devicecode",
+    "usercode",
     "codeverifier",
+    "pkce",
+    "verificationuri",
+    "verificationurl",
     "redirecturl",
     "redirecturi",
     "callbackurl",
@@ -736,6 +786,10 @@ mod tests {
             "accessToken",
             "clientSecret",
             "oauth_code",
+            "device_code",
+            "deviceCode",
+            "user_code",
+            "userCode",
             "codeVerifier",
             "redirect_url",
             "callbackUrl",

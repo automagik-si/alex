@@ -33,6 +33,7 @@ pub const WCAG_AA_TEXT_RATIO: f64 = 4.5;
 pub const WCAG_AA_CONTROL_RATIO: f64 = 3.0;
 
 const MANAGED_IDENTITY_PATHS: &[&str] = &[".gitignore", "identity.json", "SOUL.md", "voice/voice.json"];
+const MANAGED_COMMIT_TRAILER: &str = "Alex-Managed-Identity: v1";
 
 /// Typed error for `/_alex/identity*` operations so HTTP handlers return exact status codes.
 #[derive(Debug, Clone)]
@@ -473,7 +474,11 @@ impl IdentityRepo {
 
         if head.is_none() || !changes.is_empty() {
             let _ = self
-                .commit_managed_transaction(&changes, "chore(identity): initialize alex.identity.v1")
+                .commit_managed_transaction(
+                    head.as_deref(),
+                    &changes,
+                    "chore(identity): initialize alex.identity.v1",
+                )
                 .map_err(|e| anyhow!("{e}"))?;
         }
         Ok(())
@@ -519,7 +524,8 @@ impl IdentityRepo {
         }
 
         let _guard = self.git_lock.lock().await;
-        self.commit_managed_transaction(&changes, &commit_msg)?;
+        let old_head = self.head_sha_sync();
+        self.commit_managed_transaction(old_head.as_deref(), &changes, &commit_msg)?;
         self.read_snapshot_sync()
     }
 
@@ -543,8 +549,16 @@ impl IdentityRepo {
         }
         let parent_sha = &parents[0];
 
-        // Verify HEAD touched ONLY managed identity files so an intervening owner commit
-        // (e.g. memory/ or workflows/) is never undone wholesale.
+        // Verify HEAD is an application-managed identity commit (trailer + managed paths only)
+        // so an owner commit editing SOUL.md or other files is never undone automatically.
+        let commit_body = self
+            .commit_message_body_sync(&head)
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        if !commit_body.lines().any(|l| l.trim() == MANAGED_COMMIT_TRAILER) {
+            return Err(IdentityError::Conflict(
+                "HEAD is not an application-managed identity commit; refusing automatic revert".into(),
+            ));
+        }
         let touched = self
             .commit_touched_paths_sync(&head)
             .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
@@ -620,7 +634,7 @@ impl IdentityRepo {
             .collect();
         let short_head = &head[..head.len().min(8)];
         let msg = format!("revert(identity): revert {short_head}");
-        self.commit_managed_transaction(&refs, &msg)?;
+        self.commit_managed_transaction(Some(&head), &refs, &msg)?;
         self.read_snapshot_sync()
     }
 
@@ -725,18 +739,19 @@ impl IdentityRepo {
     ///    (or `unlinkat`) the worktree files.
     fn commit_managed_transaction(
         &self,
+        expected_old_head: Option<&str>,
         changes: &[(&str, Option<Vec<u8>>)],
         message: &str,
     ) -> Result<bool, IdentityError> {
         // 1. Prepare FD-anchored worktree temp files BEFORE touching Git.
-        let mut staged_writes: Vec<StagedWrite> = Vec::new();
+        let mut staged_writes: Vec<(&str, StagedWrite)> = Vec::new();
         let mut removals: Vec<&str> = Vec::new();
         for (rel_path, opt_bytes) in changes {
             match opt_bytes {
                 Some(bytes) => {
                     let sw = StagedWrite::prepare(&self.layout.repo_dir, rel_path, bytes, 0o644)
                         .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
-                    staged_writes.push(sw);
+                    staged_writes.push((*rel_path, sw));
                 }
                 None => {
                     removals.push(rel_path);
@@ -753,17 +768,21 @@ impl IdentityRepo {
             .join(format!("git-index.{}.tmp", uuid::Uuid::new_v4()));
         let _tmp_index_guard = TempFileGuard(tmp_index_path.clone());
 
-        let old_head = self.head_sha_sync();
-        if let Some(ref head_sha) = old_head {
-            let out = run_git_with_index(&self.layout.repo_dir, &tmp_index_path, &["read-tree", head_sha])
-                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
-            if !out.status.success() {
-                return Err(IdentityError::Internal(format!(
-                    "git read-tree failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
+        let old_entries = match expected_old_head {
+            Some(head_sha) => {
+                let out = run_git_with_index(&self.layout.repo_dir, &tmp_index_path, &["read-tree", head_sha])
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                if !out.status.success() {
+                    return Err(IdentityError::Internal(format!(
+                        "git read-tree failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                self.read_tree_entries_sync(head_sha)
+                    .map_err(|e| IdentityError::Internal(format!("{e:#}")))?
             }
-        }
+            None => HashMap::new(),
+        };
 
         let mut blob_updates: Vec<(&str, Option<String>)> = Vec::with_capacity(changes.len());
         for (rel_path, opt_bytes) in changes {
@@ -815,15 +834,14 @@ impl IdentityRepo {
         }
         let new_tree = String::from_utf8_lossy(&wt_out.stdout).trim().to_string();
 
-        // Check if the new tree differs from HEAD^{tree}.
-        if let Some(ref head_sha) = old_head {
+        // Check if the new tree differs from expected HEAD^{tree}.
+        if let Some(head_sha) = expected_old_head {
             let head_tree_out = run_git(&self.layout.repo_dir, &["rev-parse", &format!("{head_sha}^{{tree}}")])
                 .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
             if head_tree_out.status.success()
                 && String::from_utf8_lossy(&head_tree_out.stdout).trim() == new_tree
             {
-                // Still sync worktree files in case worktree drifted from HEAD, without creating an empty commit.
-                for sw in staged_writes {
+                for (_, sw) in staged_writes {
                     sw.commit().map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
                 }
                 for rel_path in removals {
@@ -833,14 +851,16 @@ impl IdentityRepo {
             }
         }
 
-        // Create the commit object and atomically advance HEAD with CAS on old_head.
+        // Create the commit object with our application-managed trailer and atomically advance HEAD
+        // using explicit CAS old-OID (all-zero OID when HEAD is expected to be unborn).
+        let full_message = format!("{message}\n\n{MANAGED_COMMIT_TRAILER}");
         let mut ct_args = vec!["commit-tree", new_tree.as_str()];
-        if let Some(ref head_sha) = old_head {
+        if let Some(head_sha) = expected_old_head {
             ct_args.push("-p");
-            ct_args.push(head_sha.as_str());
+            ct_args.push(head_sha);
         }
         ct_args.push("-m");
-        ct_args.push(message);
+        ct_args.push(&full_message);
         let ct_out = run_git(&self.layout.repo_dir, &ct_args)
             .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
         if !ct_out.status.success() {
@@ -850,47 +870,143 @@ impl IdentityRepo {
             )));
         }
         let new_commit = String::from_utf8_lossy(&ct_out.stdout).trim().to_string();
+        let zero_oid = "0".repeat(new_commit.len());
+        let cas_old = expected_old_head.unwrap_or(zero_oid.as_str());
 
-        let mut ur_args = vec!["update-ref", "-m", message, "HEAD", new_commit.as_str()];
-        if let Some(ref head_sha) = old_head {
-            ur_args.push(head_sha.as_str());
-        }
-        let ur_out = run_git(&self.layout.repo_dir, &ur_args)
-            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        let ur_out = run_git(
+            &self.layout.repo_dir,
+            &["update-ref", "-m", message, "HEAD", new_commit.as_str(), cas_old],
+        )
+        .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
         if !ur_out.status.success() {
-            return Err(IdentityError::Conflict(format!(
-                "git update-ref failed (concurrent repository modification): {}",
-                String::from_utf8_lossy(&ur_out.stderr).trim()
+            let stderr = String::from_utf8_lossy(&ur_out.stderr).trim().to_string();
+            if stderr.contains("but expected") || stderr.contains("already exists") {
+                return Err(IdentityError::Conflict(format!(
+                    "git update-ref CAS conflict (concurrent repository modification): {stderr}"
+                )));
+            }
+            return Err(IdentityError::Internal(format!(
+                "git update-ref failed: {stderr}"
             )));
         }
 
-        // 3. Sync ONLY the committed managed paths into the default index (leaving unrelated
-        // user-staged files completely untouched) and atomically move worktree files into place.
-        for (rel_path, opt_oid) in &blob_updates {
-            let _ = match opt_oid {
-                Some(oid) => {
-                    let cacheinfo = format!("100644,{oid},{rel_path}");
-                    run_git(
+        // 3. Sync ONLY the committed managed paths into the default index and worktree.
+        // If either step fails, roll back HEAD, default index, and already-renamed worktree files
+        // so a 500 error never leaves the new identity visible to GET.
+        let mut updated_index_paths: Vec<&str> = Vec::new();
+        let mut committed_worktree_paths: Vec<&str> = Vec::new();
+        let publish_res: Result<()> = (|| {
+            for (rel_path, opt_oid) in &blob_updates {
+                let out = match opt_oid {
+                    Some(oid) => {
+                        let cacheinfo = format!("100644,{oid},{rel_path}");
+                        run_git(
+                            &self.layout.repo_dir,
+                            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                        )?
+                    }
+                    None => run_git(
                         &self.layout.repo_dir,
-                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
-                    )
+                        &["update-index", "--force-remove", "--", rel_path],
+                    )?,
+                };
+                if !out.status.success() {
+                    bail!(
+                        "default git index update failed for `{rel_path}`: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
                 }
-                None => run_git(
-                    &self.layout.repo_dir,
-                    &["update-index", "--force-remove", "--", rel_path],
-                ),
-            };
-        }
-        for sw in staged_writes {
-            sw.commit()
-                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
-        }
-        for rel_path in removals {
-            unlink_confined_if_exists(&self.layout.repo_dir, rel_path)
-                .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+                updated_index_paths.push(*rel_path);
+            }
+            for (rel_path, sw) in staged_writes {
+                sw.commit()?;
+                committed_worktree_paths.push(rel_path);
+            }
+            for rel_path in removals {
+                unlink_confined_if_exists(&self.layout.repo_dir, rel_path)?;
+                committed_worktree_paths.push(rel_path);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = publish_res {
+            self.rollback_post_ref_update(
+                expected_old_head,
+                &new_commit,
+                &old_entries,
+                &updated_index_paths,
+                &committed_worktree_paths,
+            );
+            return Err(IdentityError::Internal(format!("{err:#}")));
         }
 
         Ok(true)
+    }
+
+    fn rollback_post_ref_update(
+        &self,
+        expected_old_head: Option<&str>,
+        new_commit: &str,
+        old_entries: &HashMap<String, GitTreeEntry>,
+        updated_index_paths: &[&str],
+        committed_worktree_paths: &[&str],
+    ) {
+        match expected_old_head {
+            Some(old_sha) => {
+                let _ = run_git(
+                    &self.layout.repo_dir,
+                    &["update-ref", "-m", "rollback failed identity update", "HEAD", old_sha, new_commit],
+                );
+            }
+            None => {
+                let _ = run_git(
+                    &self.layout.repo_dir,
+                    &["update-ref", "-d", "HEAD", new_commit],
+                );
+            }
+        }
+        for rel_path in updated_index_paths {
+            match old_entries.get(*rel_path) {
+                Some(entry) => {
+                    let cacheinfo = format!("{},{},{rel_path}", entry.mode, entry.oid);
+                    let _ = run_git(
+                        &self.layout.repo_dir,
+                        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                    );
+                }
+                None => {
+                    let _ = run_git(
+                        &self.layout.repo_dir,
+                        &["update-index", "--force-remove", "--", rel_path],
+                    );
+                }
+            }
+        }
+        for rel_path in committed_worktree_paths {
+            match old_entries.get(*rel_path) {
+                Some(entry) => {
+                    if let Ok(bytes) = self.read_blob_sync(&entry.oid)
+                        && let Ok(sw) = StagedWrite::prepare(&self.layout.repo_dir, rel_path, &bytes, 0o644)
+                    {
+                        let _ = sw.commit();
+                    }
+                }
+                None => {
+                    let _ = unlink_confined_if_exists(&self.layout.repo_dir, rel_path);
+                }
+            }
+        }
+    }
+
+    fn commit_message_body_sync(&self, rev: &str) -> Result<String> {
+        let out = run_git(&self.layout.repo_dir, &["show", "-s", "--format=%B", rev])?;
+        if !out.status.success() {
+            bail!(
+                "git show commit message failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     fn hash_object_write_sync(&self, bytes: &[u8]) -> Result<String> {
@@ -1158,6 +1274,60 @@ pub(crate) fn ensure_confined_dir(root: &Path, rel_parts: &[&str], final_mode: O
     }
 }
 
+/// Open a regular file strictly inside an already-verified directory descriptor without
+/// following symlinks or blocking on FIFOs, verifying `S_IFREG` and enforcing exact Unix mode.
+#[cfg(unix)]
+pub(crate) fn open_regular_file_at_fd(
+    dir_fd: RawFd,
+    dir_label: &Path,
+    file_name: &str,
+    read_write: bool,
+    append: bool,
+    create: bool,
+    enforce_mode: Option<u32>,
+) -> Result<File> {
+    validate_path_component(file_name)?;
+    let c_name = cstring_from_str(file_name)?;
+    let mut flags = if read_write {
+        libc::O_RDWR
+    } else if append {
+        libc::O_WRONLY
+    } else {
+        libc::O_RDONLY
+    };
+    if append {
+        flags |= libc::O_APPEND;
+    }
+    if create {
+        flags |= libc::O_CREAT;
+    }
+    flags |= libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let create_mode = enforce_mode.unwrap_or(0o600) as libc::c_uint;
+    let raw_fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, create_mode) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("openat `{file_name}` in {}", dir_label.display()));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let st = fstat_fd(owned.as_raw_fd())?;
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        bail!(
+            "refusing non-regular file `{file_name}` in {}",
+            dir_label.display()
+        );
+    }
+    // Clear O_NONBLOCK now that we proved the target is a regular file.
+    let cur_fl = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if cur_fl >= 0 && (cur_fl & libc::O_NONBLOCK) != 0 {
+        let _ = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur_fl & !libc::O_NONBLOCK) };
+    }
+    if let Some(m) = enforce_mode {
+        enforce_fd_mode(owned.as_raw_fd(), m)
+            .with_context(|| format!("enforcing mode {m:04o} on `{file_name}` in {}", dir_label.display()))?;
+    }
+    Ok(File::from(owned))
+}
+
 /// Open a regular file strictly inside `dir` without following symlinks or blocking on FIFOs,
 /// verifying `S_IFREG` and optionally enforcing exact Unix permissions via `fchmod`.
 pub(crate) fn open_regular_file_confined(
@@ -1172,45 +1342,7 @@ pub(crate) fn open_regular_file_confined(
     #[cfg(unix)]
     {
         let dir_fd = open_dir_fd_nofollow(dir)?;
-        let c_name = cstring_from_str(file_name)?;
-        let mut flags = if read_write {
-            libc::O_RDWR
-        } else if append {
-            libc::O_WRONLY
-        } else {
-            libc::O_RDONLY
-        };
-        if append {
-            flags |= libc::O_APPEND;
-        }
-        if create {
-            flags |= libc::O_CREAT;
-        }
-        flags |= libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let create_mode = enforce_mode.unwrap_or(0o600) as libc::c_uint;
-        let raw_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c_name.as_ptr(), flags, create_mode) };
-        if raw_fd < 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("openat `{file_name}` in {}", dir.display()));
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let st = fstat_fd(owned.as_raw_fd())?;
-        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
-            bail!(
-                "refusing non-regular file `{file_name}` in {}",
-                dir.display()
-            );
-        }
-        // Clear O_NONBLOCK now that we proved the target is a regular file.
-        let cur_fl = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
-        if cur_fl >= 0 && (cur_fl & libc::O_NONBLOCK) != 0 {
-            let _ = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur_fl & !libc::O_NONBLOCK) };
-        }
-        if let Some(m) = enforce_mode {
-            enforce_fd_mode(owned.as_raw_fd(), m)
-                .with_context(|| format!("enforcing mode {m:04o} on `{file_name}` in {}", dir.display()))?;
-        }
-        Ok(File::from(owned))
+        open_regular_file_at_fd(dir_fd.as_raw_fd(), dir, file_name, read_write, append, create, enforce_mode)
     }
     #[cfg(not(unix))]
     {
@@ -1467,7 +1599,7 @@ fn cstring_from_str(s: &str) -> Result<std::ffi::CString> {
 }
 
 #[cfg(unix)]
-fn open_dir_fd_nofollow(path: &Path) -> Result<OwnedFd> {
+pub(crate) fn open_dir_fd_nofollow(path: &Path) -> Result<OwnedFd> {
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .context("directory path contains interior NUL")?;
     let raw = unsafe {
@@ -1739,6 +1871,35 @@ mod tests {
         assert!(commit_user.status.success());
         assert!(matches!(repo.revert_last().await, Err(IdentityError::Conflict(_))));
 
+        // If owner manually edits SOUL.md and commits directly (no Alex-Managed-Identity trailer),
+        // revert_last MUST refuse fail-closed even though SOUL.md is a managed path!
+        fs::write(layout.soul_md_path(), "# Owner manual edit\n").unwrap();
+        assert!(run_git(&layout.repo_dir, &["add", "SOUL.md"]).unwrap().status.success());
+        assert!(run_git(&layout.repo_dir, &["commit", "-m", "owner soul edit"]).unwrap().status.success());
+        assert!(matches!(repo.revert_last().await, Err(IdentityError::Conflict(_))));
+
+        // If default .git/index.lock blocks index update, PUT MUST roll back HEAD & return 500
+        // without making the new identity visible to GET!
+        let before_lock = repo.snapshot().await.expect("snapshot before index lock");
+        let index_lock = layout.repo_dir.join(".git/index.lock");
+        fs::write(&index_lock, b"locked").unwrap();
+        let mut blocked = before_lock.identity.clone();
+        blocked.name = "MustRollBack".into();
+        let err = repo
+            .update(IdentityUpdateRequest {
+                identity: blocked,
+                soul: None,
+                voice: None,
+                commit_message: None,
+            })
+            .await
+            .expect_err("PUT must fail when index.lock exists");
+        assert_eq!(err.http_status(), 500);
+        fs::remove_file(&index_lock).unwrap();
+        let after_lock = repo.snapshot().await.expect("snapshot rolled back");
+        assert_eq!(after_lock.head_sha, before_lock.head_sha);
+        assert_eq!(after_lock.identity.name, before_lock.identity.name);
+
         // Symlinked SOUL.md in worktree causes PUT to fail BEFORE advancing HEAD, and GET still serves committed Alex!
         #[cfg(unix)]
         {
@@ -1758,7 +1919,7 @@ mod tests {
             );
             let after_fail = repo.snapshot().await.expect("committed snapshot intact");
             assert_eq!(after_fail.identity.name, "Alex");
-            assert!(after_fail.soul.contains("# Alex"));
+            assert!(after_fail.soul.contains("# Owner manual edit"));
         }
 
         drop(lock1);

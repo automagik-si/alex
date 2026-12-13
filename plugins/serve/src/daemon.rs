@@ -1351,6 +1351,12 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         }
     }
 
+    // Acquire exclusive `/alex` volume lock BEFORE mutating any shared runtime sockets or observer files
+    // so a rejected duplicate daemon can never disconnect an already-running daemon.
+    let alex_layout = AlexVolumeLayout::new(cfg.alex_dir.clone());
+    let volume_lock = VolumeLock::acquire(&alex_layout)
+        .with_context(|| format!("acquiring exclusive /alex volume lock at {}", cfg.alex_dir.display()))?;
+
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating daemon data dir {}", cfg.data_dir.display()))?;
     let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
@@ -1502,9 +1508,6 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let producer = producer_name("guest");
     let binary_sha256 = compute_self_binary_sha256();
     let evolution_dir = resolve_evolution_dir(&cfg);
-    let alex_layout = AlexVolumeLayout::new(cfg.alex_dir.clone());
-    let volume_lock = VolumeLock::acquire(&alex_layout)
-        .with_context(|| format!("acquiring exclusive /alex volume lock at {}", cfg.alex_dir.display()))?;
     let identity_repo = Arc::new(
         IdentityRepo::open_or_init(alex_layout)
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
@@ -4022,14 +4025,22 @@ mod tests {
         let (c_empty_q, _) = tcp_http_raw(addr, "GET", "/_alex/jobs?kind=", &h.token, None).await;
         assert_eq!(c_empty_q, 400);
 
-        // Second daemon attempting to claim the same /alex volume MUST fail while first is running.
-        let mut cfg_dup = DaemonConfig::from_defaults(tmp.join("r2"), tmp.join("w"));
+        // Second daemon attempting to claim the same /alex volume AND runtime dir MUST fail
+        // BEFORE unlinking the running daemon's control socket or overwriting observer.addr!
+        let orig_observer = std::fs::read_to_string(rt.join("observer.addr")).unwrap();
+        let mut cfg_dup = DaemonConfig::from_defaults(rt.clone(), tmp.join("w"));
         cfg_dup.alex_dir = tmp.join("alex");
         cfg_dup.listen_addr = Some("127.0.0.1:0".parse().unwrap());
         cfg_dup.allow_unauthenticated = true;
         cfg_dup.enable_tools = false;
         let (_stx2, srx2) = watch::channel(false);
         assert!(start_daemon(cfg_dup, srx2).await.is_err(), "duplicate daemon on same /alex volume must fail");
+        assert!(rt.join("control.sock").exists(), "duplicate daemon must not unlink live control.sock");
+        assert_eq!(
+            std::fs::read_to_string(rt.join("observer.addr")).unwrap(),
+            orig_observer,
+            "duplicate daemon must not overwrite live observer.addr"
+        );
 
         let (cc, bc) = tcp_http_raw(
             addr,
