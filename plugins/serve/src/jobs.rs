@@ -230,6 +230,8 @@ struct JobStoreInner {
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
+    /// Jobs currently inside a non-cancellable external publication commit phase.
+    committing_jobs: std::collections::HashSet<String>,
     event_seq: u64,
 }
 
@@ -395,6 +397,7 @@ impl JobStore {
                 jobs,
                 order,
                 cancel_hooks: HashMap::new(),
+                committing_jobs: std::collections::HashSet::new(),
                 event_seq: 0,
             }),
             events,
@@ -556,6 +559,11 @@ impl JobStore {
         let mut next = existing.clone();
         let now = utc_ms();
         if let Some(st) = patch.status {
+            if st == JobStatus::Cancelled && g.committing_jobs.contains(id) {
+                return Err(JobError::Conflict(format!(
+                    "job `{id}` is already committing an external publication and cannot be cancelled"
+                )));
+            }
             if !existing.status.can_transition_to(st) {
                 return Err(JobError::Conflict(format!(
                     "invalid job transition `{}` -> `{}` for `{id}`",
@@ -639,10 +647,12 @@ impl JobStore {
         };
 
         if next.status == JobStatus::Cancelled {
+            g.committing_jobs.remove(id);
             if let Some(tx) = g.cancel_hooks.remove(id) {
                 let _ = tx.send(true);
             }
         } else if next.status.is_terminal() {
+            g.committing_jobs.remove(id);
             g.cancel_hooks.remove(id);
         }
         g.jobs.insert(id.to_string(), next.clone());
@@ -660,6 +670,27 @@ impl JobStore {
             },
         )
         .await
+    }
+
+    /// Atomically claim the non-cancellable external-publication commit phase for `id` under the
+    /// `JobStore` mutex. Returns `Ok(false)` if the job is already cancelled, terminal, or missing;
+    /// otherwise inserts `id` into `committing_jobs` so any concurrent `cancel(id)` returns
+    /// `409 Conflict` until `end_publish_commit(id)` or a terminal job update runs.
+    pub async fn begin_publish_commit(&self, id: &str) -> Result<bool, JobError> {
+        let mut g = self.inner.lock().await;
+        let Some(job) = g.jobs.get(id) else {
+            return Ok(false);
+        };
+        if job.status.is_terminal() {
+            return Ok(false);
+        }
+        g.committing_jobs.insert(id.to_string());
+        Ok(true)
+    }
+
+    /// Release the external-publication commit lock for `id` after an external write settles.
+    pub async fn end_publish_commit(&self, id: &str) {
+        self.inner.lock().await.committing_jobs.remove(id);
     }
 }
 
