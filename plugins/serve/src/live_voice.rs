@@ -748,7 +748,9 @@ struct LiveSessionState {
     speech_buf_16k: Vec<i16>,
     announced_missing_stt: bool,
     seen_completions: VecDeque<String>,
-    pending_completion: Option<(Option<String>, String)>,
+    turn_seq: u64,
+    delegation_turns: Arc<Mutex<VecDeque<(String, u64)>>>,
+    pending_completion: Option<(u64, Option<String>, String)>,
     active_cancel: Option<watch::Sender<bool>>,
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -774,10 +776,17 @@ impl LiveSessionState {
             speech_buf_16k: Vec::new(),
             announced_missing_stt: false,
             seen_completions: VecDeque::new(),
+            turn_seq: 0,
+            delegation_turns: Arc::new(Mutex::new(VecDeque::new())),
             pending_completion: None,
             active_cancel: None,
             active_task: None,
         }
+    }
+
+    async fn lookup_delegation_turn(&self, id: &str) -> Option<u64> {
+        let g = self.delegation_turns.lock().await;
+        g.iter().rev().find(|(did, _)| did == id).map(|(_, seq)| *seq)
     }
 
     fn has_seen_completion_id(&self, id: &str) -> bool {
@@ -806,7 +815,11 @@ impl LiveSessionState {
     }
 
     fn cancel_active_speech(&mut self, out_tx: &mpsc::UnboundedSender<Value>, emit_clear: bool) {
-        self.pending_completion = None;
+        self.turn_seq = self.turn_seq.wrapping_add(1);
+        if let Some((_, Some(cid), _)) = self.pending_completion.take() {
+            // Suppress replays of explicitly cancelled pending completions.
+            self.record_completion_id(&cid);
+        }
         if let Some(tx) = self.active_cancel.take() {
             let _ = tx.send(true);
         }
@@ -928,6 +941,8 @@ fn spawn_voice_brain_turn(
     let instructions = state.instructions.clone();
     let history_shared = Arc::clone(&state.history);
     let inertia_shared = Arc::clone(&state.expression_inertia);
+    let delegation_turns_shared = Arc::clone(&state.delegation_turns);
+    let origin_turn_seq = state.turn_seq;
     let allow_delegation = allow_delegation_override.unwrap_or(state.allow_delegation);
     let ack_filler = state.ack_filler;
     let voice_id = state.voice.clone();
@@ -990,6 +1005,13 @@ fn spawn_voice_brain_turn(
                 // Admit the delegated High Brain turn IMMEDIATELY before speaking the ack
                 // so deep work runs in parallel with Mouth speech instead of waiting behind TTS.
                 let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
+                {
+                    let mut g = delegation_turns_shared.lock().await;
+                    if g.len() >= 64 {
+                        g.pop_front();
+                    }
+                    g.push_back((del_id.clone(), origin_turn_seq));
+                }
                 let _ = out_tx.send(json!({
                     "type": "delegation.created",
                     "item": {
@@ -1077,9 +1099,18 @@ pub(crate) async fn run_live_voice_session_with_brain(
                 }
             }, if state.active_task.is_some() => {
                 state.active_task = None;
-                if let Some((cid_opt, pending_text)) = state.pending_completion.take() {
-                    if let Some(cid) = cid_opt.as_deref() {
-                        state.record_completion_id(cid);
+                if let Some((orig_seq, cid_opt, pending_text)) = state.pending_completion.take() {
+                    // Reject superseded or cancelled completions at drain time too!
+                    if orig_seq != state.turn_seq {
+                        if let Some(cid) = cid_opt.as_deref() {
+                            state.record_completion_id(cid);
+                        }
+                        continue;
+                    }
+                    if let Some(cid) = cid_opt.as_deref()
+                        && !state.record_completion_id(cid)
+                    {
+                        continue;
                     }
                     state
                         .push_history(
@@ -1235,11 +1266,27 @@ pub(crate) async fn run_live_voice_session_with_brain(
                     {
                         continue;
                     }
+                    // Bind delegation completions to their originating `turn_seq` so a superseded
+                    // or cancelled turn A can NEVER queue behind turn B or revive after cancel!
+                    let del_id_opt = frame
+                        .get("delegation_item_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(did) = del_id_opt
+                        && let Some(bound_seq) = state.lookup_delegation_turn(did).await
+                        && bound_seq != state.turn_seq
+                    {
+                        if let Some(cid) = cid_opt.as_deref() {
+                            state.record_completion_id(cid);
+                        }
+                        continue;
+                    }
                     // Queue ONE pending completion if speech (e.g., ack TTS) is currently playing,
                     // recording `completion_id` ONLY once accepted for speech (invalidated by any
                     // newer user turn or barge-in cancel!).
                     if state.is_speech_active() {
-                        state.pending_completion = Some((cid_opt, text));
+                        state.pending_completion = Some((state.turn_seq, cid_opt, text));
                     } else {
                         if let Some(cid) = cid_opt.as_deref() {
                             state.record_completion_id(cid);

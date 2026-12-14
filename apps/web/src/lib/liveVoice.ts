@@ -321,6 +321,8 @@ export class LiveVoice {
     } else if (event.type === 'output_audio.cleared') {
       if (typeof event.epoch === 'number' && event.epoch > this.epoch) {
         this.epoch = event.epoch;
+        this.clear();
+        this.hooks.playback(null);
       }
       return;
     } else if (event.type === 'brain.started') {
@@ -394,9 +396,12 @@ export class LiveVoice {
       this.hooks.event('Transcrição', this.captured);
       if (this.mode === 'studio.voice.v2') {
         const candidateId = typeof event.candidate_id === 'string' ? event.candidate_id : undefined;
-        // Local barge-in clears current Mouth audio without killing High Brain.
+        // Local barge-in clears playback locally without speculatively bumping epoch;
+        // `sendUtterance` sends `voice.utterance` at the server-matched candidate epoch and
+        // the server atomically runs `cancel_mouth` + emits `output_audio.cleared` (E -> E+1).
         if (this.active || this.sources.size > 0) {
-          this.cancel(false, false);
+          this.clear();
+          this.hooks.playback(null);
         }
         this.hooks.words(event.text);
         this.sendUtterance(event.text, candidateId);
@@ -555,16 +560,28 @@ export class LiveVoice {
 
   cancel(reset = false, cancelBrain = false, jobId?: string | null) {
     if (!this.active && !this.sources.size && !reset && !cancelBrain) return;
+    if (cancelBrain) {
+      // Explicit stop-work is gated by exact server `job_id` match: never speculatively
+      // bump `this.epoch` or clear local playback before the server confirms via
+      // `output_audio.cleared` (prevents client/server epoch desync if Brain already finished).
+      if (!jobId) return;
+      this.send({
+        type: 'response.cancel',
+        reset_input: reset,
+        cancel_brain: true,
+        job_id: jobId,
+      });
+      this.hooks.event('Parada solicitada', this.captured);
+      return;
+    }
     this.clear();
     if (reset) this.offset = this.lastEnd = 0;
     this.epoch++;
-    const payload: Record<string, unknown> = {
+    this.send({
       type: 'response.cancel',
       reset_input: reset,
-      cancel_brain: cancelBrain,
-    };
-    if (cancelBrain && jobId) payload.job_id = jobId;
-    this.send(payload);
+      cancel_brain: false,
+    });
     this.hooks.playback(null);
     this.hooks.event('Interrupção', this.captured);
   }

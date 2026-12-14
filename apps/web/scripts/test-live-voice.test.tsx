@@ -352,9 +352,41 @@ test('studio.voice.v2 handles server-pushed Mouth/Brain events and separates bar
   driver.receive({ type: 'brain.delta', job_id: 'j1', delta: 'Clean.' });
   driver.receive({ type: 'brain.done', job_id: 'j1', status: 'completed', content: 'Clean.' });
 
-  // Explicit stop-work sends `cancel_brain: true`
+  // Explicit stop-work without job_id MUST be ignored (no wildcard cancel, no epoch bump)
+  const sentBeforeBlankStop = sent.length;
   call.cancel(false, true);
-  expect(sent.at(-1)).toEqual({ type: 'response.cancel', reset_input: false, cancel_brain: true });
+  expect(sent.length).toBe(sentBeforeBlankStop);
+
+  // Explicit stop-work WITH job_id sends scoped `cancel_brain: true` WITHOUT speculative epoch bump
+  const epochBeforeStop = driver.epoch;
+  call.cancel(false, true, 'j1');
+  expect(sent.at(-1)).toEqual({ type: 'response.cancel', reset_input: false, cancel_brain: true, job_id: 'j1' });
+  expect(driver.epoch).toBe(epochBeforeStop);
+
+  // Server confirmation via `output_audio.cleared` advances client epoch cleanly
+  driver.receive({ type: 'output_audio.cleared', epoch: epochBeforeStop + 1, turn_id: 1 });
+  expect(driver.epoch).toBe(epochBeforeStop + 1);
+
+  // Barge-in on `input_transcript.added` during active playback sends `voice.utterance` at
+  // the server-matched candidate epoch (never pre-bumping epoch before sendUtterance!)
+  driver.receive({ type: 'turn.start', epoch: driver.epoch, turn_id: 2, text: 'Ainda falando.' });
+  const bargeEpoch = driver.epoch;
+  driver.receive({
+    type: 'input_transcript.added',
+    candidate_id: 'cand-barge-1',
+    text: 'Pode parar e olhar isso.',
+    epoch: bargeEpoch,
+    s_start: 0,
+    s_end: 24000,
+    overlap: false,
+  });
+  expect(sent.at(-1)).toEqual({
+    type: 'voice.utterance',
+    text: 'Pode parar e olhar isso.',
+    epoch: bargeEpoch,
+    candidate_id: 'cand-barge-1',
+    utterance_id: 'cand-barge-1',
+  });
   expect(mouthReplies).toEqual(['ack:Já estou olhando.']);
   expect(brainEvents).toEqual([
     'start:j1',
