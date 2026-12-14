@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   AuthMeResponse,
+  ChannelManifestEntry,
   ConversationMessage,
   ConversationSummary,
   InlineActivityPillData,
+  WorkflowUiEntry,
 } from '../../lib/supervisionApi';
 import { iconForChannel, WorkflowIcon } from '../icons/workflowIcons';
 import { InlineActivityPill } from './InlineActivityPill';
@@ -12,16 +14,22 @@ export interface SupervisionThreadViewProps {
   me: AuthMeResponse | null;
   conversation: ConversationSummary;
   messages: ConversationMessage[];
+  channels?: ChannelManifestEntry[];
+  workflows?: WorkflowUiEntry[];
   trainingXrayOn: boolean;
   busy?: boolean;
   actionError?: string | null;
+  /** Optional clock override (ms) for deterministic lease-expiry reconciliation in tests. */
+  nowMsOverride?: number;
   onTakeover: (convId: string) => void;
   onHandback: (convId: string) => void;
-  onSendMessage: (convId: string, text: string) => void;
+  /** Must resolve to `true` when the message was accepted by the server (`false` retains draft). */
+  onSendMessage: (convId: string, text: string) => Promise<boolean> | boolean;
+  /** Must resolve to `true` when feedback was persisted (`false` keeps UI unacknowledged). */
   onSubmitFeedback: (
     convId: string,
     payload: { message_id: string; verdict: 'good' | 'rewrite'; suggested_reply?: string },
-  ) => void;
+  ) => Promise<boolean> | boolean;
   onAskAlexAbout?: (conversation: ConversationSummary) => void;
   onInspectPill?: (pill: InlineActivityPillData) => void;
 }
@@ -38,9 +46,12 @@ export function SupervisionThreadView({
   me,
   conversation,
   messages,
+  channels = [],
+  workflows = [],
   trainingXrayOn,
   busy = false,
   actionError = null,
+  nowMsOverride,
   onTakeover,
   onHandback,
   onSendMessage,
@@ -52,10 +63,45 @@ export function SupervisionThreadView({
   const [rewriteMsgId, setRewriteMsgId] = useState<string | null>(null);
   const [rewriteText, setRewriteText] = useState('');
   const [feedbackSent, setFeedbackSent] = useState<Record<string, 'good' | 'rewrite'>>({});
+  const [sendingLocal, setSendingLocal] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => nowMsOverride ?? Date.now());
 
+  // Defense-in-depth alongside parent `key={conversation.id}`: NEVER leak unsent drafts,
+  // open rewrite boxes, or feedback receipts when switching between conversations!
+  useEffect(() => {
+    setDraft('');
+    setRewriteMsgId(null);
+    setRewriteText('');
+    setFeedbackSent({});
+    setSendingLocal(false);
+  }, [conversation.id]);
+
+  useEffect(() => {
+    if (typeof nowMsOverride === 'number') {
+      setNowMs(nowMsOverride);
+      return;
+    }
+    if (!conversation.lease) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, [conversation.lease, nowMsOverride]);
+
+  const channelEntry = useMemo(
+    () => channels.find((c) => c.id === conversation.channel_id) ?? null,
+    [channels, conversation.channel_id],
+  );
+  const workflowMap = useMemo(() => {
+    const m = new Map<string, WorkflowUiEntry>();
+    for (const wf of workflows) m.set(wf.kind, wf);
+    return m;
+  }, [workflows]);
+
+  const effectiveNow = typeof nowMsOverride === 'number' ? nowMsOverride : nowMs;
   const isPractice = conversation.bucket === 'practice';
   const isRealCustomer = conversation.bucket === 'needs_help' || conversation.bucket === 'active';
-  const activeLease = conversation.lease ?? null;
+  const rawLease = conversation.lease ?? null;
+  const activeLease = rawLease && rawLease.expires_at_ms > effectiveNow ? rawLease : null;
   const heldByMe = Boolean(
     activeLease && me?.principal_id && activeLease.holder_principal_id === me.principal_id,
   );
@@ -63,29 +109,42 @@ export function SupervisionThreadView({
   const canCompose = isPractice || conversation.bucket === 'mother' || heldByMe;
   const showXray = Boolean(me?.capabilities?.training_xray && trainingXrayOn);
 
-  const handleSend = () => {
+  const handleSend = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || !canCompose || busy) return;
-    onSendMessage(conversation.id, trimmed);
-    setDraft('');
+    if (!trimmed || !canCompose || busy || sendingLocal) return;
+    const targetConvId = conversation.id;
+    setSendingLocal(true);
+    try {
+      const ok = await onSendMessage(targetConvId, trimmed);
+      // Retain draft if the server rejected the send!
+      if (ok) {
+        setDraft('');
+      }
+    } finally {
+      setSendingLocal(false);
+    }
   };
 
-  const handleGood = (msgId: string) => {
-    setFeedbackSent((prev) => ({ ...prev, [msgId]: 'good' }));
-    onSubmitFeedback(conversation.id, { message_id: msgId, verdict: 'good' });
+  const handleGood = async (msgId: string) => {
+    const ok = await onSubmitFeedback(conversation.id, { message_id: msgId, verdict: 'good' });
+    if (ok) {
+      setFeedbackSent((prev) => ({ ...prev, [msgId]: 'good' }));
+    }
   };
 
-  const handleRewriteSubmit = (msgId: string) => {
+  const handleRewriteSubmit = async (msgId: string) => {
     const trimmed = rewriteText.trim();
     if (!trimmed) return;
-    setFeedbackSent((prev) => ({ ...prev, [msgId]: 'rewrite' }));
-    setRewriteMsgId(null);
-    setRewriteText('');
-    onSubmitFeedback(conversation.id, {
+    const ok = await onSubmitFeedback(conversation.id, {
       message_id: msgId,
       verdict: 'rewrite',
       suggested_reply: trimmed,
     });
+    if (ok) {
+      setFeedbackSent((prev) => ({ ...prev, [msgId]: 'rewrite' }));
+      setRewriteMsgId(null);
+      setRewriteText('');
+    }
   };
 
   return (
@@ -102,7 +161,11 @@ export function SupervisionThreadView({
 
       <header className="sup-thread-head">
         <div className="sup-thread-ident">
-          <WorkflowIcon name={iconForChannel(conversation.channel_id)} size={17} />
+          <WorkflowIcon
+            name={channelEntry?.icon ?? iconForChannel(conversation.channel_id)}
+            customUrl={channelEntry?.icon_url}
+            size={17}
+          />
           <div>
             <h2 className="sup-thread-title">{conversation.customer_label}</h2>
             <p className="sup-thread-sub">
@@ -164,6 +227,7 @@ export function SupervisionThreadView({
                       <InlineActivityPill
                         key={pill.job_id}
                         pill={pill}
+                        workflow={workflowMap.get(pill.kind) ?? null}
                         trainingXray={showXray}
                         onInspectTechnical={onInspectPill}
                       />
@@ -186,7 +250,7 @@ export function SupervisionThreadView({
                     <button
                       type="button"
                       className={`sup-coach-btn ${sentKind === 'good' ? 'is-selected' : ''}`}
-                      onClick={() => handleGood(msg.id)}
+                      onClick={() => void handleGood(msg.id)}
                     >
                       <WorkflowIcon name="check" size={13} />
                       <span>Good</span>
@@ -223,7 +287,7 @@ export function SupervisionThreadView({
                         type="button"
                         className="sup-btn-primary"
                         disabled={!rewriteText.trim()}
-                        onClick={() => handleRewriteSubmit(msg.id)}
+                        onClick={() => void handleRewriteSubmit(msg.id)}
                       >
                         Save suggestion
                       </button>
@@ -260,7 +324,7 @@ export function SupervisionThreadView({
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  handleSend();
+                  void handleSend();
                 }
               }}
               placeholder={
@@ -273,8 +337,8 @@ export function SupervisionThreadView({
             <button
               type="button"
               className="sup-btn-primary"
-              disabled={busy || !draft.trim()}
-              onClick={handleSend}
+              disabled={busy || sendingLocal || !draft.trim()}
+              onClick={() => void handleSend()}
             >
               Send
             </button>

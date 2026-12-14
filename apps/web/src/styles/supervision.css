@@ -612,6 +612,31 @@
   font-size: 12.5px;
 }
 
+.sup-search-input::placeholder,
+.sup-composer-input::placeholder,
+.sup-rewrite-input::placeholder {
+  color: color-mix(in srgb, var(--text) 78%, var(--ground));
+  opacity: 1;
+}
+
+.sup-load-more {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rfc7-job-card[data-focused-job="1"] {
+  outline: 2px solid var(--gold);
+  outline-offset: 1px;
+}
+
 @media (max-width: 760px) {
   .sup-rail {
     position: fixed;

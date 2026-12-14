@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   AuthMeResponse,
   ChannelManifestEntry,
@@ -16,6 +16,10 @@ export interface ConversationRailProps {
   practice: ConversationSummary[];
   selectedId: string;
   trainingXrayOn: boolean;
+  nextCursor?: string | null;
+  loadingMore?: boolean;
+  waitTickMs?: number;
+  onLoadMore?: () => void;
   onSelectConversation: (convId: string) => void;
   onStartPractice: (channelId: string, scenarioId?: string) => void;
   onToggleTrainingXray?: (enabled: boolean) => void;
@@ -48,6 +52,10 @@ export function ConversationRail({
   practice,
   selectedId,
   trainingXrayOn,
+  nextCursor = null,
+  loadingMore = false,
+  waitTickMs = 15_000,
+  onLoadMore,
   onSelectConversation,
   onStartPractice,
   onToggleTrainingXray,
@@ -57,7 +65,22 @@ export function ConversationRail({
   const [search, setSearch] = useState<string>('');
   const [practicePickerOpen, setPracticePickerOpen] = useState<boolean>(false);
   const [practiceChannel, setPracticeChannel] = useState<string>('whatsapp');
-  const [nowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  // Refresh elapsed wait badges and lease expiration indicators while the rail is open.
+  useEffect(() => {
+    if (!open || (needsHelp.length === 0 && !active.some((c) => c.lease))) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), Math.max(20, waitTickMs));
+    return () => window.clearInterval(id);
+  }, [open, needsHelp.length, active, waitTickMs]);
+
+  const handleSelect = (convId: string) => {
+    onSelectConversation(convId);
+    if (typeof window !== 'undefined' && window.innerWidth <= 900 && open) {
+      onToggleOpen();
+    }
+  };
 
   const channelMap = useMemo(() => {
     const map = new Map<string, ChannelManifestEntry>();
@@ -117,7 +140,7 @@ export function ConversationRail({
       <button
         type="button"
         className={`sup-conv-row sup-mother-row ${selectedId === 'mother' ? 'is-selected' : ''}`}
-        onClick={() => onSelectConversation('mother')}
+        onClick={() => handleSelect('mother')}
       >
         <WorkflowIcon name="feather" size={16} />
         <div className="sup-conv-main">
@@ -139,12 +162,14 @@ export function ConversationRail({
             {needsHelp.map((conv) => {
               const ch = channelMap.get(conv.channel_id);
               const wait = formatWait(conv.waiting_since_ms ?? conv.updated_at_ms, nowMs);
+              const activeLease =
+                conv.lease && conv.lease.expires_at_ms > nowMs ? conv.lease : null;
               return (
                 <button
                   key={conv.id}
                   type="button"
                   className={`sup-conv-row ${selectedId === conv.id ? 'is-selected' : ''}`}
-                  onClick={() => onSelectConversation(conv.id)}
+                  onClick={() => handleSelect(conv.id)}
                 >
                   <WorkflowIcon
                     name={ch?.icon ?? iconForChannel(conv.channel_id)}
@@ -157,8 +182,8 @@ export function ConversationRail({
                       {wait && <span className="sup-wait-badge">{wait}</span>}
                     </div>
                     <span className="sup-conv-sub">
-                      {conv.lease
-                        ? `Being handled by ${conv.lease.holder_display_name}`
+                      {activeLease
+                        ? `Being handled by ${activeLease.holder_display_name}`
                         : conv.needs_help_reason || 'Waiting for help'}
                     </span>
                   </div>
@@ -218,7 +243,7 @@ export function ConversationRail({
                   key={conv.id}
                   type="button"
                   className={`sup-conv-row ${selectedId === conv.id ? 'is-selected' : ''}`}
-                  onClick={() => onSelectConversation(conv.id)}
+                  onClick={() => handleSelect(conv.id)}
                 >
                   <WorkflowIcon
                     name={ch?.icon ?? iconForChannel(conv.channel_id)}
@@ -232,6 +257,16 @@ export function ConversationRail({
                 </button>
               );
             })}
+            {nextCursor && onLoadMore && (
+              <button
+                type="button"
+                className="sup-load-more"
+                disabled={loadingMore}
+                onClick={onLoadMore}
+              >
+                {loadingMore ? 'Loading...' : 'Load more'}
+              </button>
+            )}
           </div>
         )}
       </section>
@@ -299,7 +334,7 @@ export function ConversationRail({
                   key={conv.id}
                   type="button"
                   className={`sup-conv-row is-practice ${selectedId === conv.id ? 'is-selected' : ''}`}
-                  onClick={() => onSelectConversation(conv.id)}
+                  onClick={() => handleSelect(conv.id)}
                 >
                   <WorkflowIcon
                     name={ch?.icon ?? iconForChannel(conv.channel_id)}

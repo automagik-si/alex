@@ -41,6 +41,8 @@ import { fetchScorecardsDoc } from './lib/simworldApi';
 import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
 import {
+  applyDirectConversationUpdate,
+  applyDirectMessageAdded,
   applySupervisionEvent,
   applySupervisionSnapshot,
   clearSupervisionOnAuthRevoked,
@@ -48,16 +50,22 @@ import {
   fetchAuthMe,
   fetchChannelsAndWorkflows,
   fetchConversationMessages,
+  fetchConversations,
+  mergeActiveConversationsPage,
   postSupervisionMessage,
+  reconcileConversationHistory,
   requestHandback,
   requestTakeover,
   startPracticeConversation,
+  stripXrayFromSupervisionState,
   submitCurationFeedback,
   subscribeSupervisionEvents,
   type AuthMeResponse,
   type ChannelManifestEntry,
   type ConversationSummary,
+  type InlineActivityPillData,
   type SupervisionState,
+  type WorkflowUiEntry,
 } from './lib/supervisionApi';
 
 const THEME_KEY = 'alex.theme';
@@ -214,14 +222,19 @@ export function App() {
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
   const [identityOpen, setIdentityOpen] = useState(false);
   const [jobsOpen, setJobsOpen] = useState(false);
+  const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [supChannels, setSupChannels] = useState<ChannelManifestEntry[]>([]);
+  const [supWorkflows, setSupWorkflows] = useState<WorkflowUiEntry[]>([]);
   const [supState, setSupState] = useState<SupervisionState>(() => createSupervisionState());
   const [railOpen, setRailOpen] = useState(false);
   const [selectedConvId, setSelectedConvId] = useState<string>('mother');
   const [trainingXrayOn, setTrainingXrayOn] = useState(false);
   const [supBusy, setSupBusy] = useState(false);
+  const [loadingMoreConvs, setLoadingMoreConvs] = useState(false);
   const [supError, setSupError] = useState<string | null>(null);
+  const supEpochRef = useRef(0);
+  const historyFetchEpochRef = useRef(0);
   const [jobs, setJobs] = useState<AlexJob[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
   const [reconciledOnBoot, setReconciledOnBoot] = useState(0);
@@ -251,97 +264,157 @@ export function App() {
     };
   }, [personalCoord]);
 
+  const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
+  const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
+  const allowSupervise = Boolean(authMe?.capabilities?.supervise);
+  const allowTrainingXray = Boolean(authMe?.capabilities?.training_xray);
+  const allowDiagnose = Boolean(authMe?.capabilities?.diagnose);
+  const allowOwnerIdentity = !authMe || authMe.role === 'owner';
+  // RFC 0009 §6 Gate 1: Curators (no training_xray / no diagnose) see ZERO technical chrome
+  // (no JSON stream button/shortcut, no Jobs drawer/SSE, no Studio rooms).
+  const allowTechnicalChrome = !authMe || allowDiagnose || allowTrainingXray;
+
   useEffect(() => {
-    if (authState !== 'ready') return;
+    if (authState !== 'ready' || !allowTechnicalChrome) return;
     return subscribeJobEvents({
       onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
       onEvent: (ev) => personalCoord.onSseEvent(ev.job),
       onStatus: setSseConnected,
     });
-  }, [authState, personalCoord]);
+  }, [authState, allowTechnicalChrome, personalCoord]);
 
-  const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
-  const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
-  const allowSupervise = Boolean(authMe?.capabilities?.supervise);
-  const allowTrainingXray = Boolean(authMe?.capabilities?.training_xray);
+  const revokeSupervisionSession = useCallback(() => {
+    supEpochRef.current += 1;
+    historyFetchEpochRef.current += 1;
+    setAuthMe(null);
+    setSupChannels([]);
+    setSupWorkflows([]);
+    setTrainingXrayOn(false);
+    setJobsOpen(false);
+    setFocusedJobId(null);
+    setJobs([]);
+    setStreamOpen(false);
+    setSelectedConvId('mother');
+    setSupError(null);
+    setSupState(clearSupervisionOnAuthRevoked());
+  }, []);
+
+  const applyRevalidatedAuthMe = useCallback(
+    (nextMe: AuthMeResponse) => {
+      if (!nextMe.capabilities.supervise) {
+        revokeSupervisionSession();
+        return;
+      }
+      setAuthMe(nextMe);
+      if (!nextMe.capabilities.training_xray) {
+        setTrainingXrayOn(false);
+        setSupState((prev) => stripXrayFromSupervisionState(prev));
+      }
+      if (!nextMe.capabilities.diagnose && !nextMe.capabilities.training_xray) {
+        setJobsOpen(false);
+        setFocusedJobId(null);
+        setJobs([]);
+        setStreamOpen(false);
+        setMenuOpen(false);
+      }
+      if (nextMe.role !== 'owner') {
+        setIdentityOpen(false);
+        setPreviewIdentity(null);
+      }
+    },
+    [revokeSupervisionSession],
+  );
 
   useEffect(() => {
     if (authState !== 'ready') {
-      setAuthMe(null);
-      setTrainingXrayOn(false);
-      setSupState(clearSupervisionOnAuthRevoked());
-      setSelectedConvId('mother');
+      revokeSupervisionSession();
       return;
     }
     let cancelled = false;
     void fetchAuthMe().then((res) => {
       if (cancelled) return;
+      if (res.status === 401 || res.status === 403) {
+        revokeSupervisionSession();
+        return;
+      }
       if (res.ok && res.data) {
-        setAuthMe(res.data);
-        if (!res.data.capabilities.training_xray) {
-          setTrainingXrayOn(false);
-        }
+        applyRevalidatedAuthMe(res.data);
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [authState]);
+  }, [authState, applyRevalidatedAuthMe, revokeSupervisionSession]);
 
   useEffect(() => {
     if (!allowSupervise) return;
+    const epoch = supEpochRef.current;
     let cancelled = false;
     void fetchChannelsAndWorkflows().then((res) => {
-      if (!cancelled && res.ok && res.data) {
+      if (cancelled || epoch !== supEpochRef.current) return;
+      if (res.status === 401 || res.status === 403) {
+        revokeSupervisionSession();
+        return;
+      }
+      if (res.ok && res.data) {
         setSupChannels(res.data.channels);
+        setSupWorkflows(res.data.workflows);
       }
     });
     const unsub = subscribeSupervisionEvents({
       onSnapshot: (snap) => {
+        if (epoch !== supEpochRef.current) return;
         setSupState((prev) => applySupervisionSnapshot(prev, snap));
       },
       onEvent: (ev) => {
+        if (epoch !== supEpochRef.current) return;
         setSupState((prev) => applySupervisionEvent(prev, ev, allowTrainingXray));
       },
       onDisconnect: () => {
+        if (epoch !== supEpochRef.current) return;
         setSupState((prev) => ({ ...prev, connected: false }));
       },
       onAuthRevoked: () => {
-        setAuthMe(null);
-        setTrainingXrayOn(false);
-        setSelectedConvId('mother');
-        setSupState(clearSupervisionOnAuthRevoked());
+        revokeSupervisionSession();
+      },
+      onRevalidated: (nextMe) => {
+        if (epoch !== supEpochRef.current) return;
+        applyRevalidatedAuthMe(nextMe);
       },
     });
     return () => {
       cancelled = true;
       unsub();
     };
-  }, [allowSupervise, allowTrainingXray]);
+  }, [allowSupervise, allowTrainingXray, applyRevalidatedAuthMe, revokeSupervisionSession]);
 
+  // Fetch & reconcile conversation history whenever selection OR server `bootUtcMs` changes
+  // (prevents delayed GET from overwriting newer SSE messages AND recovers selected thread on reboot).
   useEffect(() => {
     if (!allowSupervise || selectedConvId === 'mother') return;
+    const reqEpoch = ++historyFetchEpochRef.current;
+    const sessionEpoch = supEpochRef.current;
     let cancelled = false;
     setSupError(null);
     void fetchConversationMessages(selectedConvId).then((res) => {
-      if (cancelled) return;
+      if (cancelled || reqEpoch !== historyFetchEpochRef.current || sessionEpoch !== supEpochRef.current) {
+        return;
+      }
+      if (res.status === 401 || res.status === 403) {
+        revokeSupervisionSession();
+        return;
+      }
       if (res.ok && res.data) {
         const { conversation, messages } = res.data;
-        setSupState((prev) => ({
-          ...prev,
-          messagesByConv: {
-            ...prev.messagesByConv,
-            [conversation.id]: messages,
-          },
-        }));
-      } else if (res.status === 401 || res.status === 403) {
-        setSelectedConvId('mother');
+        setSupState((prev) =>
+          reconcileConversationHistory(prev, conversation, messages, allowTrainingXray),
+        );
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [allowSupervise, selectedConvId]);
+  }, [allowSupervise, allowTrainingXray, selectedConvId, supState.bootUtcMs, revokeSupervisionSession]);
 
   const selectedSupervisionConv: ConversationSummary | null = useMemo(() => {
     if (selectedConvId === 'mother') return null;
@@ -353,64 +426,136 @@ export function App() {
     );
   }, [selectedConvId, supState.needsHelp, supState.active, supState.practice]);
 
+  const handleLoadMoreConversations = useCallback(async () => {
+    if (!supState.nextCursor || loadingMoreConvs) return;
+    const sessionEpoch = supEpochRef.current;
+    setLoadingMoreConvs(true);
+    const res = await fetchConversations(undefined, supState.nextCursor, 50);
+    setLoadingMoreConvs(false);
+    if (sessionEpoch !== supEpochRef.current) return;
+    if (res.status === 401 || res.status === 403) {
+      revokeSupervisionSession();
+      return;
+    }
+    if (res.ok && res.data) {
+      setSupState((prev) => mergeActiveConversationsPage(prev, res.data!));
+    }
+  }, [supState.nextCursor, loadingMoreConvs, revokeSupervisionSession]);
+
   const handleTakeover = useCallback(async (convId: string) => {
+    const sessionEpoch = supEpochRef.current;
     setSupBusy(true);
     setSupError(null);
     const res = await requestTakeover(convId, csrfToken);
     setSupBusy(false);
-    if (!res.ok) {
+    if (sessionEpoch !== supEpochRef.current) return;
+    if (res.status === 401 || res.status === 403) {
+      revokeSupervisionSession();
+      return;
+    }
+    if (res.ok && res.data?.conversation) {
+      setSupState((prev) => applyDirectConversationUpdate(prev, res.data!.conversation));
+    } else if (!res.ok) {
       setSupError(
         res.holderDisplayName
           ? `Being handled by ${res.holderDisplayName}`
           : (res.error ?? 'Could not take over this conversation.'),
       );
     }
-  }, [csrfToken]);
+  }, [csrfToken, revokeSupervisionSession]);
 
   const handleHandback = useCallback(async (convId: string) => {
+    const sessionEpoch = supEpochRef.current;
     setSupBusy(true);
     setSupError(null);
     const res = await requestHandback(convId, csrfToken);
     setSupBusy(false);
-    if (!res.ok) {
+    if (sessionEpoch !== supEpochRef.current) return;
+    if (res.status === 401 || res.status === 403) {
+      revokeSupervisionSession();
+      return;
+    }
+    if (res.ok && res.data?.conversation) {
+      setSupState((prev) => applyDirectConversationUpdate(prev, res.data!.conversation));
+    } else if (!res.ok) {
       setSupError(res.error ?? 'Could not hand back this conversation.');
     }
-  }, [csrfToken]);
+  }, [csrfToken, revokeSupervisionSession]);
 
-  const handleSendSupervisionMsg = useCallback(async (convId: string, text: string) => {
-    setSupBusy(true);
-    setSupError(null);
-    const res = await postSupervisionMessage(convId, text, csrfToken);
-    setSupBusy(false);
-    if (!res.ok) {
+  const handleSendSupervisionMsg = useCallback(
+    async (convId: string, text: string): Promise<boolean> => {
+      const sessionEpoch = supEpochRef.current;
+      setSupBusy(true);
+      setSupError(null);
+      const res = await postSupervisionMessage(convId, text, csrfToken);
+      setSupBusy(false);
+      if (sessionEpoch !== supEpochRef.current) return false;
+      if (res.status === 401 || res.status === 403) {
+        revokeSupervisionSession();
+        return false;
+      }
+      if (res.ok && res.data?.message) {
+        setSupState((prev) =>
+          applyDirectMessageAdded(prev, convId, res.data!.message, allowTrainingXray),
+        );
+        return true;
+      }
       setSupError(res.error ?? 'Could not send message.');
-    }
-  }, [csrfToken]);
+      return false;
+    },
+    [csrfToken, allowTrainingXray, revokeSupervisionSession],
+  );
 
   const handleSubmitCuration = useCallback(
     async (
       convId: string,
       payload: { message_id: string; verdict: 'good' | 'rewrite'; suggested_reply?: string },
-    ) => {
+    ): Promise<boolean> => {
+      const sessionEpoch = supEpochRef.current;
       const res = await submitCurationFeedback(convId, payload, csrfToken);
+      if (sessionEpoch !== supEpochRef.current) return false;
+      if (res.status === 401 || res.status === 403) {
+        revokeSupervisionSession();
+        return false;
+      }
       if (!res.ok) {
         setSupError(res.error ?? 'Could not save feedback.');
+        return false;
       }
+      return true;
     },
-    [csrfToken],
+    [csrfToken, revokeSupervisionSession],
   );
 
   const handleStartPractice = useCallback(async (channelId: string, scenarioId?: string) => {
+    const sessionEpoch = supEpochRef.current;
     setSupBusy(true);
     setSupError(null);
     const res = await startPracticeConversation(channelId, scenarioId, csrfToken);
     setSupBusy(false);
+    if (sessionEpoch !== supEpochRef.current) return;
+    if (res.status === 401 || res.status === 403) {
+      revokeSupervisionSession();
+      return;
+    }
     if (res.ok && res.data?.conversation_id) {
+      if (res.data.conversation) {
+        setSupState((prev) => applyDirectConversationUpdate(prev, res.data!.conversation));
+      }
       setSelectedConvId(res.data.conversation_id);
     } else {
       setSupError(res.error ?? 'Could not start practice session.');
     }
-  }, [csrfToken]);
+  }, [csrfToken, revokeSupervisionSession]);
+
+  const handleInspectPill = useCallback(
+    (pill: InlineActivityPillData) => {
+      if (!allowTrainingXray || !trainingXrayOn) return;
+      setFocusedJobId(pill.job_id);
+      setJobsOpen(true);
+    },
+    [allowTrainingXray, trainingXrayOn],
+  );
 
   const activeJobsCount = useMemo(
     () => jobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
@@ -575,11 +720,11 @@ export function App() {
       const el = e.target;
       const typing = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
       if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (inConversation && (e.key === 'j' || e.key === 'J')) toggleStream();
+      if (allowTechnicalChrome && inConversation && (e.key === 'j' || e.key === 'J')) toggleStream();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [inConversation, toggleStream, openVoice]);
+  }, [allowTechnicalChrome, inConversation, toggleStream, openVoice]);
 
   const orbState: OrbState = inlineVoice.open ? VOICE_ORB[inlineVoice.phase]
     : voiceOpen ? VOICE_ORB[voicePhase]
@@ -591,7 +736,7 @@ export function App() {
   const doing = dictating ? 'Ouvindo' : inlineVoice.open ? (inlineVoice.muted ? 'Voz pausada' : inlineVoice.spoken ? 'Falando' : 'Ouvindo') : alex.presence.label || connect.activity || '';
 
   return (
-    <div className="stage" data-stream={inConversation && streamOpen ? '' : undefined} data-room={activeRoom}>
+    <div className="stage" data-stream={allowTechnicalChrome && inConversation && streamOpen ? '' : undefined} data-room={activeRoom}>
       <div className="room" data-started={docked ? '' : undefined} inert={voiceOpen && micCheck}>
         <TopChrome
           runtime={runtime}
@@ -603,14 +748,15 @@ export function App() {
           menuOpen={menuOpen}
           onToggleMenu={toggleMenu}
           onSelectRoom={selectRoom}
-          streamOpen={streamOpen}
+          streamOpen={allowTechnicalChrome && streamOpen}
           onToggleStream={toggleStream}
           theme={theme}
           onToggleTheme={toggleTheme}
           activeJobsCount={activeJobsCount}
-          jobsOpen={jobsOpen}
-          onToggleJobs={() => setJobsOpen((v) => !v)}
-          onOpenIdentity={identitySnap ? () => setIdentityOpen(true) : undefined}
+          jobsOpen={allowTechnicalChrome && jobsOpen}
+          onToggleJobs={allowTechnicalChrome ? () => setJobsOpen((v) => !v) : undefined}
+          onOpenIdentity={allowOwnerIdentity && identitySnap ? () => setIdentityOpen(true) : undefined}
+          allowTechnicalChrome={allowTechnicalChrome}
         />
 
         {inConversation ? (
@@ -626,6 +772,9 @@ export function App() {
                 practice={supState.practice}
                 selectedId={selectedConvId}
                 trainingXrayOn={allowTrainingXray && trainingXrayOn}
+                nextCursor={supState.nextCursor}
+                loadingMore={loadingMoreConvs}
+                onLoadMore={() => void handleLoadMoreConversations()}
                 onSelectConversation={setSelectedConvId}
                 onStartPractice={(ch, sc) => void handleStartPractice(ch, sc)}
                 onToggleTrainingXray={allowTrainingXray ? setTrainingXrayOn : undefined}
@@ -634,21 +783,24 @@ export function App() {
             )}
             {selectedSupervisionConv ? (
               <SupervisionThreadView
+                key={selectedSupervisionConv.id}
                 me={authMe}
                 conversation={selectedSupervisionConv}
                 messages={supState.messagesByConv[selectedSupervisionConv.id] ?? []}
+                channels={supChannels}
+                workflows={supWorkflows}
                 trainingXrayOn={allowTrainingXray && trainingXrayOn}
                 busy={supBusy}
                 actionError={supError}
                 onTakeover={(id) => void handleTakeover(id)}
                 onHandback={(id) => void handleHandback(id)}
-                onSendMessage={(id, text) => void handleSendSupervisionMsg(id, text)}
-                onSubmitFeedback={(id, payload) => void handleSubmitCuration(id, payload)}
+                onSendMessage={handleSendSupervisionMsg}
+                onSubmitFeedback={handleSubmitCuration}
                 onAskAlexAbout={(conv) => {
                   setSelectedConvId('mother');
                   alex.send(`Help me review conversation "${conv.customer_label}" (${conv.id}).`);
                 }}
-                onInspectPill={allowTrainingXray && trainingXrayOn ? () => setJobsOpen(true) : undefined}
+                onInspectPill={allowTrainingXray && trainingXrayOn ? handleInspectPill : undefined}
               />
             ) : (
           <main className="alex" data-phase={alex.presence.phase} data-started={started ? '' : undefined}>
@@ -667,7 +819,7 @@ export function App() {
                     </span>{' '}
                     <em>Qual é o meu propósito?</em>
                   </p>
-                  {identitySnap && (
+                  {allowOwnerIdentity && identitySnap && (
                     <button
                       type="button"
                       className="rfc-arrival-shape wake"
@@ -726,7 +878,7 @@ export function App() {
               onDictating={setDictating}
               onStartCx={() => alex.choosePurpose('cx')}
               onOpenConnect={alex.openConnect}
-              onToggleStream={toggleStream}
+              onToggleStream={allowTechnicalChrome ? toggleStream : undefined}
               onReset={alex.startOver}
             />
           </main>
@@ -769,18 +921,20 @@ export function App() {
         )}
       </div>
 
-      <AlexandriaDrawer
-        open={menuOpen}
-        room={activeRoom}
-        datasetCount={datasetCount}
-        guardPendingCount={guardPendingCount}
-        activeVersion={scoreVersion}
-        vaultReady={Boolean(connect.state?.vault.initialized)}
-        onSelect={selectRoom}
-        onClose={closeMenu}
-      />
+      {allowTechnicalChrome && (
+        <AlexandriaDrawer
+          open={menuOpen}
+          room={activeRoom}
+          datasetCount={datasetCount}
+          guardPendingCount={guardPendingCount}
+          activeVersion={scoreVersion}
+          vaultReady={Boolean(connect.state?.vault.initialized)}
+          onSelect={selectRoom}
+          onClose={closeMenu}
+        />
+      )}
 
-      <PatchStream open={inConversation && streamOpen} wire={alex.wire} />
+      {allowTechnicalChrome && <PatchStream open={inConversation && streamOpen} wire={alex.wire} />}
       {voiceOpen && micCheck && (
         <VoiceStage
           initialCheck={micCheck}
@@ -804,7 +958,7 @@ export function App() {
           customOrb={activeIdentity?.orb}
         />
       )}
-      {identitySnap && (
+      {allowOwnerIdentity && identitySnap && (
         <MetamorphosisModal
           open={identityOpen}
           snapshot={identitySnap}
@@ -816,8 +970,10 @@ export function App() {
           }}
           onJobQueued={() => {
             setIdentityOpen(false);
-            setJobsOpen(true);
-            void personalCoord.refreshJobs();
+            if (allowTechnicalChrome) {
+              setJobsOpen(true);
+              void personalCoord.refreshJobs();
+            }
           }}
           onClose={() => {
             setPreviewIdentity(null);
@@ -825,17 +981,23 @@ export function App() {
           }}
         />
       )}
-      <JobsDrawer
-        open={jobsOpen}
-        jobs={jobs}
-        sseConnected={sseConnected}
-        reconciledOnBoot={reconciledOnBoot}
-        csrfToken={csrfToken}
-        onClose={() => setJobsOpen(false)}
-        onRefreshJobs={() => {
-          void personalCoord.refreshJobs();
-        }}
-      />
+      {allowTechnicalChrome && (
+        <JobsDrawer
+          open={jobsOpen}
+          jobs={jobs}
+          sseConnected={sseConnected}
+          reconciledOnBoot={reconciledOnBoot}
+          csrfToken={csrfToken}
+          focusedJobId={focusedJobId}
+          onClose={() => {
+            setJobsOpen(false);
+            setFocusedJobId(null);
+          }}
+          onRefreshJobs={() => {
+            void personalCoord.refreshJobs();
+          }}
+        />
+      )}
       {authState === 'required' && (
         <OwnerAuthGate
           onAuthenticated={(nextCsrf) => {

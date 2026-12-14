@@ -34,6 +34,8 @@ interface JobsDrawerProps {
   sseConnected: boolean;
   reconciledOnBoot: number;
   csrfToken?: string;
+  /** Optional job_id to focus & highlight when opened from a workflow activity pill. */
+  focusedJobId?: string | null;
   onClose: () => void;
   onRefreshJobs: () => void;
 }
@@ -105,6 +107,7 @@ export function JobsDrawer({
   sseConnected,
   reconciledOnBoot,
   csrfToken,
+  focusedJobId = null,
   onClose,
   onRefreshJobs,
 }: JobsDrawerProps) {
@@ -149,8 +152,10 @@ export function JobsDrawer({
       openGenRef.current += 1;
       setWatching(null);
       setDiagAuthorized(false);
+    } else if (focusedJobId) {
+      setTab('jobs');
     }
-  }, [open]);
+  }, [open, focusedJobId]);
 
   // Refresh coding-agent install/sign-in status automatically when an agent.install job finishes.
   const succeededAgentJobs = jobs.filter(
@@ -505,7 +510,12 @@ export function JobsDrawer({
                         ? agentRaw
                         : undefined;
                     return (
-                      <article key={job.id} className="rfc7-job-card" data-status={job.status}>
+                      <article
+                        key={job.id}
+                        className="rfc7-job-card"
+                        data-status={job.status}
+                        data-focused-job={focusedJobId === job.id ? '1' : undefined}
+                      >
                         <div className="rfc7-job-top">
                           <span className="rfc7-kind-pill">{KIND_LABELS[job.kind]}</span>
                           <span className="rfc7-status-pill" data-status={job.status}>

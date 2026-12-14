@@ -132,6 +132,7 @@ export interface SupervisionState {
   needsHelp: ConversationSummary[];
   active: ConversationSummary[];
   practice: ConversationSummary[];
+  nextCursor: string | null;
   messagesByConv: Record<string, ConversationMessage[]>;
 }
 
@@ -145,6 +146,7 @@ export function createSupervisionState(): SupervisionState {
     needsHelp: [],
     active: [],
     practice: [],
+    nextCursor: null,
     messagesByConv: {},
   };
 }
@@ -164,7 +166,119 @@ export function applySupervisionSnapshot(
     needsHelp: [...snap.needs_help],
     active: [...snap.active],
     practice: [...snap.practice],
+    nextCursor: snap.next_cursor ?? null,
     messagesByConv: rebooted ? {} : prev.messagesByConv,
+  };
+}
+
+export function mergeActiveConversationsPage(
+  prev: SupervisionState,
+  page: ConversationsSnapshot,
+): SupervisionState {
+  const seen = new Set(prev.active.map((c) => c.id));
+  const merged = [...prev.active];
+  for (const conv of page.active) {
+    if (!seen.has(conv.id)) {
+      seen.add(conv.id);
+      merged.push(conv);
+    }
+  }
+  merged.sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.id.localeCompare(b.id));
+  return {
+    ...prev,
+    active: merged,
+    nextCursor: page.next_cursor ?? null,
+  };
+}
+
+function updateLeaseAcrossBuckets(
+  prev: SupervisionState,
+  convId: string,
+  lease: TakeoverLease | null,
+  aiPaused: boolean,
+): Pick<SupervisionState, 'mother' | 'needsHelp' | 'active' | 'practice'> {
+  const patch = (c: ConversationSummary): ConversationSummary =>
+    c.id === convId ? { ...c, lease, ai_paused: aiPaused } : c;
+  return {
+    mother: prev.mother ? patch(prev.mother) : null,
+    needsHelp: prev.needsHelp.map(patch),
+    active: prev.active.map(patch),
+    practice: prev.practice.map(patch),
+  };
+}
+
+export function applyDirectConversationUpdate(
+  prev: SupervisionState,
+  conv: ConversationSummary,
+): SupervisionState {
+  return {
+    ...prev,
+    ...upsertSummaryInBuckets(prev, conv),
+  };
+}
+
+export function applyDirectMessageAdded(
+  prev: SupervisionState,
+  convId: string,
+  rawMsg: ConversationMessage,
+  allowXray: boolean,
+): SupervisionState {
+  const msg: ConversationMessage = allowXray ? rawMsg : { ...rawMsg, xray: null };
+  const existing = prev.messagesByConv[convId] ?? [];
+  if (existing.some((m) => m.id === msg.id)) {
+    return prev;
+  }
+  return {
+    ...prev,
+    messagesByConv: {
+      ...prev.messagesByConv,
+      [convId]: [...existing, msg].sort((a, b) => a.ts_ms - b.ts_ms),
+    },
+  };
+}
+
+/**
+ * Reconcile a fetched conversation history response against any newer SSE `message.added`
+ * messages already received for the same conversation (prevents delayed GET from dropping newer SSE).
+ */
+export function reconcileConversationHistory(
+  prev: SupervisionState,
+  conversation: ConversationSummary,
+  fetchedMessages: ConversationMessage[],
+  allowXray: boolean,
+): SupervisionState {
+  const existing = prev.messagesByConv[conversation.id] ?? [];
+  const byId = new Map<string, ConversationMessage>();
+  for (const m of fetchedMessages) {
+    byId.set(m.id, allowXray ? m : { ...m, xray: null });
+  }
+  for (const m of existing) {
+    if (!byId.has(m.id)) {
+      byId.set(m.id, allowXray ? m : { ...m, xray: null });
+    }
+  }
+  const merged = Array.from(byId.values()).sort((a, b) => a.ts_ms - b.ts_ms);
+  return {
+    ...prev,
+    ...upsertSummaryInBuckets(prev, conversation),
+    messagesByConv: {
+      ...prev.messagesByConv,
+      [conversation.id]: merged,
+    },
+  };
+}
+
+/**
+ * Strip all cached X-Ray telemetry from in-memory conversation messages (e.g. Trainer -> Curator downgrade).
+ */
+export function stripXrayFromSupervisionState(prev: SupervisionState): SupervisionState {
+  const nextMessages: Record<string, ConversationMessage[]> = {};
+  for (const [cid, list] of Object.entries(prev.messagesByConv)) {
+    nextMessages[cid] = list.map((m) => (m.xray ? { ...m, xray: null } : m));
+  }
+  return {
+    ...prev,
+    messagesByConv: nextMessages,
   };
 }
 
@@ -217,6 +331,11 @@ export function applySupervisionEvent(
   if (ev.event === 'conversation.updated' && ev.payload?.conversation) {
     const conv = ev.payload.conversation as ConversationSummary;
     next = { ...next, ...upsertSummaryInBuckets(next, conv) };
+  } else if (ev.event === 'lease.changed' && typeof ev.payload?.conversation_id === 'string') {
+    const cid = ev.payload.conversation_id;
+    const lease = (ev.payload.lease as TakeoverLease | null | undefined) ?? null;
+    const aiPaused = Boolean(ev.payload.ai_paused);
+    next = { ...next, ...updateLeaseAcrossBuckets(next, cid, lease, aiPaused) };
   } else if (ev.event === 'message.added' && ev.payload?.message && typeof ev.payload.conversation_id === 'string') {
     const cid = ev.payload.conversation_id;
     const rawMsg = ev.payload.message as ConversationMessage;
@@ -227,7 +346,7 @@ export function applySupervisionEvent(
         ...next,
         messagesByConv: {
           ...next.messagesByConv,
-          [cid]: [...existing, msg],
+          [cid]: [...existing, msg].sort((a, b) => a.ts_ms - b.ts_ms),
         },
       };
     }
@@ -290,9 +409,17 @@ export function fetchChannelsAndWorkflows(): Promise<ApiResult<ChannelsAndWorkfl
   return fetchJson<ChannelsAndWorkflowsResponse>('/_alex/channels');
 }
 
-export function fetchConversations(channel?: string): Promise<ApiResult<ConversationsSnapshot>> {
-  const qs = channel ? `?channel=${encodeURIComponent(channel)}` : '';
-  return fetchJson<ConversationsSnapshot>(`/_alex/conversations${qs}`);
+export function fetchConversations(
+  channel?: string,
+  cursor?: string,
+  limit?: number,
+): Promise<ApiResult<ConversationsSnapshot>> {
+  const qs = new URLSearchParams();
+  if (channel) qs.set('channel', channel);
+  if (cursor) qs.set('cursor', cursor);
+  if (typeof limit === 'number' && limit > 0) qs.set('limit', String(limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchJson<ConversationsSnapshot>(`/_alex/conversations${suffix}`);
 }
 
 export function fetchConversationMessages(
@@ -374,6 +501,7 @@ export function subscribeSupervisionEvents(handlers: {
   onEvent: (ev: SupervisionEvent) => void;
   onDisconnect: () => void;
   onAuthRevoked: () => void;
+  onRevalidated?: (me: AuthMeResponse) => void;
 }): () => void {
   if (typeof EventSource === 'undefined') {
     return () => {};
@@ -405,12 +533,15 @@ export function subscribeSupervisionEvents(handlers: {
     if (closed) return;
     handlers.onDisconnect();
     // Probe auth status; if cookie was revoked/expired (401/403), close stream & wipe client state!
+    // If role/capabilities changed (e.g. Trainer -> Curator downgrade), notify immediately!
     void fetchAuthMe().then((res) => {
       if (closed) return;
       if (res.status === 401 || res.status === 403 || (res.ok && res.data && !res.data.capabilities.supervise)) {
         closed = true;
         es.close();
         handlers.onAuthRevoked();
+      } else if (res.ok && res.data) {
+        handlers.onRevalidated?.(res.data);
       }
     });
   };

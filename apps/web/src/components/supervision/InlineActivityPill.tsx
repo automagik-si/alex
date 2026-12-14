@@ -1,9 +1,11 @@
 import { useState } from 'react';
-import type { InlineActivityPillData } from '../../lib/supervisionApi';
+import type { InlineActivityPillData, WorkflowUiEntry } from '../../lib/supervisionApi';
 import { iconForWorkflowKind, WorkflowIcon } from '../icons/workflowIcons';
 
 export interface InlineActivityPillProps {
   pill: InlineActivityPillData;
+  /** Optional workflow manifest entry resolved by `pill.kind` (supplies custom `icon_url` & label). */
+  workflow?: WorkflowUiEntry | null;
   /** Authoritative Training X-Ray active flag (MUST be false for Curator / everyday mode). */
   trainingXray?: boolean;
   onInspectTechnical?: (pill: InlineActivityPillData) => void;
@@ -32,11 +34,14 @@ function plainLabelForKind(kind: string): string {
  */
 export function InlineActivityPill({
   pill,
+  workflow = null,
   trainingXray = false,
   onInspectTechnical,
 }: InlineActivityPillProps) {
   const [expanded, setExpanded] = useState(false);
-  const iconName = pill.icon || iconForWorkflowKind(pill.kind);
+  const iconName = workflow?.icon || pill.icon || iconForWorkflowKind(pill.kind);
+  const resolvedIconUrl = pill.icon_url ?? workflow?.icon_url ?? null;
+  const resolvedLabel = workflow?.label || plainLabelForKind(pill.kind);
   const isRunning = pill.status === 'running' || pill.status === 'queued';
   const isAwaiting = pill.status === 'awaiting_approval';
   const isFailed = pill.status === 'failed' || pill.status === 'cancelled';
@@ -66,7 +71,7 @@ export function InlineActivityPill({
         aria-expanded={expanded}
         onClick={handleClick}
       >
-        <WorkflowIcon name={iconName} customUrl={pill.icon_url} size={15} />
+        <WorkflowIcon name={iconName} customUrl={resolvedIconUrl} size={15} />
         {isRunning ? (
           <span className="sup-pill-dots" aria-label="Working">
             <span className="sup-dot" />
@@ -87,7 +92,7 @@ export function InlineActivityPill({
 
       {expanded && (
         <div className="sup-pill-summary" role="region" aria-label="Activity summary">
-          <strong className="sup-pill-summary-title">{plainLabelForKind(pill.kind)}</strong>
+          <strong className="sup-pill-summary-title">{resolvedLabel}</strong>
           <p className="sup-pill-summary-body">
             {pill.summary ||
               (isRunning

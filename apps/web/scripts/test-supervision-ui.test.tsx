@@ -1,14 +1,21 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { WorkflowIcon, isSafeCustomIconUrl } from '../src/components/icons/workflowIcons';
+import { TopChrome } from '../src/components/TopChrome';
 import { ConversationRail } from '../src/components/supervision/ConversationRail';
 import { InlineActivityPill } from '../src/components/supervision/InlineActivityPill';
 import { SupervisionThreadView } from '../src/components/supervision/SupervisionThreadView';
+import { bestButtonInk } from '../src/lib/identityApi';
 import {
+  applyDirectConversationUpdate,
+  applyDirectMessageAdded,
   applySupervisionEvent,
   applySupervisionSnapshot,
   clearSupervisionOnAuthRevoked,
   createSupervisionState,
+  mergeActiveConversationsPage,
+  reconcileConversationHistory,
+  stripXrayFromSupervisionState,
   type AuthMeResponse,
   type ConversationMessage,
   type ConversationSummary,
@@ -124,8 +131,8 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         trainingXrayOn={true} // Even if accidentally true in state, Curator capability MUST gate it off!
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     const combined = `${railHtml}\n${threadHtml}`;
@@ -170,8 +177,8 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         trainingXrayOn={true}
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     expect(trainerThread).toContain('ttft_ms: 340');
@@ -187,8 +194,8 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         trainingXrayOn={false}
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     expect(readOnlyHtml).toContain('Take over');
@@ -211,10 +218,11 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         conversation={leasedByBob}
         messages={sampleMessages}
         trainingXrayOn={false}
+        nowMsOverride={1_765_000_100_000}
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     expect(conflictHtml).toContain('Being handled by Bob');
@@ -238,16 +246,34 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         conversation={leasedByAlice}
         messages={sampleMessages}
         trainingXrayOn={false}
+        nowMsOverride={1_765_000_100_000}
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     expect(activeHtml).toContain('Type your reply');
     expect(activeHtml).toContain('Hand back to Alex');
     expect(activeHtml).toContain('Good');
     expect(activeHtml).toContain('How I&#x27;d answer');
+
+    // 3b. Expired Alice lease (`nowMsOverride > expires_at_ms`) -> MUST revert to Read-only + Take over!
+    const expiredHtml = renderToStaticMarkup(
+      <SupervisionThreadView
+        me={curatorMe}
+        conversation={leasedByAlice}
+        messages={sampleMessages}
+        trainingXrayOn={false}
+        nowMsOverride={1_765_001_000_000}
+        onTakeover={() => {}}
+        onHandback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
+      />,
+    );
+    expect(expiredHtml).toContain('Take over');
+    expect(expiredHtml).not.toContain('Type your reply');
 
     // 4. Practice conversation -> unmistakable Practice ribbon & direct composer!
     const practiceConv: ConversationSummary = {
@@ -268,8 +294,8 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
         trainingXrayOn={false}
         onTakeover={() => {}}
         onHandback={() => {}}
-        onSendMessage={() => {}}
-        onSubmitFeedback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
       />,
     );
     expect(practiceHtml).toContain('Practice conversation');
@@ -366,7 +392,8 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
     expect(st.needsHelp).toEqual([]);
     expect(st.messagesByConv).toEqual({});
 
-    // 2. WCAG 2.2 AA relative-luminance contrast math (>= 4.5:1) on BOTH Night & Day tokens!
+    // 2. WCAG 2.2 AA relative-luminance contrast math (>= 4.5:1) across ALL 3 palettes:
+    //    Night (`tokens.css`), Day (`tokens.css` #b0882e), AND Server default Day identity (#faf7f0/#302820/#805814)!
     const hexToRgb = (hex: string): [number, number, number] => {
       const n = parseInt(hex.replace('#', ''), 16);
       return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
@@ -390,19 +417,255 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
     };
 
     for (const theme of [
-      { name: 'night', ground: '#0f0d0c', surface: '#181614', text: '#ebe6da', gold: '#d9b45a' },
-      { name: 'day', ground: '#efe6d5', surface: '#f8f1e3', text: '#221911', gold: '#b0882e' },
+      {
+        name: 'tokens-night',
+        ground: '#0f0d0c',
+        surface: '#181614',
+        text: '#ebe6da',
+        gold: '#d9b45a',
+        btnInk: '#171209',
+      },
+      {
+        name: 'tokens-day',
+        ground: '#efe6d5',
+        surface: '#f8f1e3',
+        text: '#221911',
+        gold: '#b0882e',
+        btnInk: '#171209',
+      },
+      {
+        name: 'server-default-day-identity',
+        ground: '#faf7f0',
+        surface: '#faf7f0',
+        text: '#302820',
+        gold: '#805814',
+        btnInk: bestButtonInk('#805814'),
+      },
     ]) {
       const ground = hexToRgb(theme.ground);
       const surface = hexToRgb(theme.surface);
       const text = hexToRgb(theme.text);
       const gold = hexToRgb(theme.gold);
       const muted86 = mix(text, 0.86, ground);
+      const placeholder78 = mix(text, 0.78, ground);
       const practiceRibbonBg = mix(surface, 0.92, text);
       expect(contrast(text, surface)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(muted86, surface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(placeholder78, ground)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(text, practiceRibbonBg)).toBeGreaterThanOrEqual(4.5);
-      expect(contrast(hexToRgb('#171209'), gold)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(hexToRgb(theme.btnInk), gold)).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  test('R2: lease.changed SSE, history GET vs newer SSE reconciliation, Trainer->Curator X-Ray purge, pagination, custom manifest icons, and zero-jargon TopChrome', () => {
+    // 1. `lease.changed` updates & clears lease in place.
+    let st = createSupervisionState();
+    st = applySupervisionSnapshot(st, {
+      boot_utc_ms: 2000,
+      seq: 1,
+      mother: motherConv,
+      needs_help: [liveNeedsHelp],
+      active: [],
+      practice: [],
+      next_cursor: '50',
+    });
+    expect(st.nextCursor).toBe('50');
+
+    st = applySupervisionEvent(
+      st,
+      {
+        boot_utc_ms: 2000,
+        seq: 2,
+        ts_ms: 2010,
+        event: 'lease.changed',
+        payload: {
+          conversation_id: 'conv-live-1',
+          ai_paused: true,
+          lease: {
+            holder_principal_id: 'cookie:alice',
+            holder_display_name: 'Alice',
+            acquired_at_ms: 2010,
+            expires_at_ms: 902010,
+          },
+        },
+      },
+      false,
+    );
+    expect(st.needsHelp[0]?.ai_paused).toBe(true);
+    expect(st.needsHelp[0]?.lease?.holder_display_name).toBe('Alice');
+
+    st = applySupervisionEvent(
+      st,
+      {
+        boot_utc_ms: 2000,
+        seq: 3,
+        ts_ms: 2020,
+        event: 'lease.changed',
+        payload: { conversation_id: 'conv-live-1', ai_paused: false, lease: null },
+      },
+      false,
+    );
+    expect(st.needsHelp[0]?.ai_paused).toBe(false);
+    expect(st.needsHelp[0]?.lease).toBeNull();
+
+    // 2. Delayed history GET MUST NOT drop a newer SSE `message.added` message!
+    const newerSseMsg: ConversationMessage = {
+      id: 'm-sse-new',
+      conversation_id: 'conv-live-1',
+      ts_ms: 1_765_000_050_000,
+      sender_role: 'customer',
+      sender_name: 'Customer #91',
+      text: 'Just arrived via SSE!',
+      xray: { ttft_ms: 111 },
+    };
+    st = applySupervisionEvent(
+      st,
+      {
+        boot_utc_ms: 2000,
+        seq: 4,
+        ts_ms: 2030,
+        event: 'message.added',
+        payload: { conversation_id: 'conv-live-1', message: newerSseMsg },
+      },
+      true,
+    );
+    st = reconcileConversationHistory(st, liveNeedsHelp, sampleMessages, true);
+    const mergedIds = (st.messagesByConv['conv-live-1'] ?? []).map((m) => m.id);
+    expect(mergedIds).toEqual(['m1', 'm2', 'm-sse-new']);
+
+    // 3. Trainer -> Curator downgrade immediately strips ALL cached xray telemetry!
+    expect(st.messagesByConv['conv-live-1']?.some((m) => m.xray != null)).toBe(true);
+    st = stripXrayFromSupervisionState(st);
+    expect(st.messagesByConv['conv-live-1']?.every((m) => m.xray == null)).toBe(true);
+
+    // 4. Direct HTTP update helpers & `next_cursor` pagination merge without duplicates!
+    st = applyDirectConversationUpdate(st, { ...liveNeedsHelp, ai_paused: true });
+    st = applyDirectMessageAdded(st, 'conv-live-1', {
+      id: 'm-http-direct',
+      conversation_id: 'conv-live-1',
+      ts_ms: 1_765_000_060_000,
+      sender_role: 'supervisor',
+      sender_name: 'Alice',
+      text: 'Direct reply',
+    }, false);
+    expect(st.messagesByConv['conv-live-1']?.some((m) => m.id === 'm-http-direct')).toBe(true);
+
+    const activePageConv: ConversationSummary = {
+      id: 'conv-page-2',
+      bucket: 'active',
+      channel_id: 'web',
+      customer_label: 'Customer #200',
+      updated_at_ms: 1_765_000_000_100,
+      ai_paused: false,
+      unread_count: 0,
+      last_preview: 'Older active chat',
+    };
+    st = mergeActiveConversationsPage(st, {
+      boot_utc_ms: 2000,
+      seq: 4,
+      mother: motherConv,
+      needs_help: [],
+      active: [activePageConv],
+      practice: [],
+      next_cursor: null,
+    });
+    expect(st.active.some((c) => c.id === 'conv-page-2')).toBe(true);
+    expect(st.nextCursor).toBeNull();
+
+    // 5. Custom workflow & channel `icon_url` resolved from catalog onto thread header & pill!
+    const pillWithoutIconUrl: ConversationMessage = {
+      id: 'm-wf',
+      conversation_id: 'conv-live-1',
+      ts_ms: 1_765_000_070_000,
+      sender_role: 'assistant',
+      sender_name: 'Alex',
+      text: 'Checking now.',
+      activity_pills: [
+        {
+          job_id: 'job-custom-77',
+          kind: 'custom.clean',
+          icon: 'activity',
+          status: 'done',
+          elapsed_s: 2,
+        },
+      ],
+    };
+    const customHtml = renderToStaticMarkup(
+      <SupervisionThreadView
+        me={curatorMe}
+        conversation={liveNeedsHelp}
+        messages={[pillWithoutIconUrl]}
+        channels={[
+          {
+            id: 'whatsapp',
+            label: 'WhatsApp',
+            icon: 'message-circle',
+            kind: 'chat',
+            icon_url: '/_alex/assets/icons/whatsapp',
+          },
+        ]}
+        workflows={[
+          {
+            kind: 'custom.clean',
+            icon: 'activity',
+            label: 'Clean Flow',
+            inspect: 'job',
+            icon_url: '/_alex/assets/icons/custom.clean',
+          },
+        ]}
+        trainingXrayOn={false}
+        onTakeover={() => {}}
+        onHandback={() => {}}
+        onSendMessage={() => true}
+        onSubmitFeedback={() => true}
+      />,
+    );
+    expect(customHtml).toContain('mask:url(&quot;/_alex/assets/icons/whatsapp&quot;)');
+    expect(customHtml).toContain('mask:url(&quot;/_alex/assets/icons/custom.clean&quot;)');
+
+    // 6. ConversationRail renders Load more button when `nextCursor` is set!
+    const railWithMore = renderToStaticMarkup(
+      <ConversationRail
+        open
+        me={curatorMe}
+        channels={[]}
+        mother={motherConv}
+        needsHelp={[]}
+        active={[activePageConv]}
+        practice={[]}
+        selectedId="mother"
+        trainingXrayOn={false}
+        nextCursor="50"
+        onLoadMore={() => {}}
+        onSelectConversation={() => {}}
+        onStartPractice={() => {}}
+        onToggleOpen={() => {}}
+      />,
+    );
+    expect(railWithMore).toContain('Load more');
+
+    // 7. Zero-jargon Curator TopChrome omits Fluxo JSON, Studio rooms menu, Jobs, and Identity!
+    const curatorChromeHtml = renderToStaticMarkup(
+      <TopChrome
+        runtime={{ state: 'connecting' }}
+        started={false}
+        doing=""
+        identityName="Alex"
+        room="conversation"
+        activeVersion={null}
+        menuOpen={false}
+        onToggleMenu={() => {}}
+        onSelectRoom={() => {}}
+        streamOpen={false}
+        onToggleStream={() => {}}
+        theme="night"
+        onToggleTheme={() => {}}
+        allowTechnicalChrome={false}
+      />,
+    );
+    expect(curatorChromeHtml).not.toContain('Fluxo JSON');
+    expect(curatorChromeHtml).not.toContain('alexandria-menu');
+    expect(curatorChromeHtml).not.toContain('rfc-jobs-pill');
+    expect(curatorChromeHtml).not.toContain('Identidade');
   });
 });
