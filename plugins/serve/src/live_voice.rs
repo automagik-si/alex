@@ -1266,27 +1266,30 @@ pub(crate) async fn run_live_voice_session_with_brain(
                     {
                         continue;
                     }
-                    // Bind delegation completions to their originating `turn_seq` so a superseded
-                    // or cancelled turn A can NEVER queue behind turn B or revive after cancel!
-                    let del_id_opt = frame
+                    // Bind delegation completions strictly to their server-issued originating `turn_seq`:
+                    // unknown, evicted, or mismatched `delegation_item_id` MUST fail closed (stay silent)!
+                    let Some(did) = frame
                         .get("delegation_item_id")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(did) = del_id_opt
-                        && let Some(bound_seq) = state.lookup_delegation_turn(did).await
-                        && bound_seq != state.turn_seq
-                    {
-                        if let Some(cid) = cid_opt.as_deref() {
-                            state.record_completion_id(cid);
-                        }
+                        .filter(|s| !s.is_empty())
+                    else {
                         continue;
-                    }
+                    };
+                    let origin_seq = match state.lookup_delegation_turn(did).await {
+                        Some(bound_seq) if bound_seq == state.turn_seq => bound_seq,
+                        _ => {
+                            if let Some(cid) = cid_opt.as_deref() {
+                                state.record_completion_id(cid);
+                            }
+                            continue;
+                        }
+                    };
                     // Queue ONE pending completion if speech (e.g., ack TTS) is currently playing,
                     // recording `completion_id` ONLY once accepted for speech (invalidated by any
                     // newer user turn or barge-in cancel!).
                     if state.is_speech_active() {
-                        state.pending_completion = Some((state.turn_seq, cid_opt, text));
+                        state.pending_completion = Some((origin_seq, cid_opt, text));
                     } else {
                         if let Some(cid) = cid_opt.as_deref() {
                             state.record_completion_id(cid);
