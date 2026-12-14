@@ -13,6 +13,7 @@ import { EventWindow } from '../src/window.js'
 import { computeMap, loadRegistry } from '../src/capmap.js'
 import { applyLoopbackBridge } from '../src/loopback-bridge.js'
 import { applySession } from '../src/session.js'
+import { projectionDefinition } from '../src/projection.js'
 import { createWatch } from '../src/bridge/watch.js'
 import { bundleClient } from '../scripts/build-client.mjs'
 
@@ -316,4 +317,18 @@ test('HostClient.mountsStatus reads redacted GET /v1/mounts/status and exposes n
     await new Promise((resolve) => srv.close(resolve))
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('projectionDefinition and package engines satisfy DSH 0.3.0-rc.1 contract', () => {
+  const pkg = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'package.json'), 'utf8'))
+  assert.equal(pkg.engines?.dsh, '>=0.3.0-rc.1 <0.4.0-0')
+
+  const def = projectionDefinition({ catalog: loadCatalog() })
+  assert.equal(typeof def.key, 'string')
+  assert.equal(Number.isSafeInteger(def.stateVersion) && def.stateVersion >= 0, true)
+  const initial = def.init()
+  assert.deepEqual(def.stateSchema.parse(initial), initial)
+  assert.deepEqual(def.wire.viewSchema.parse(def.wire.view(initial)), initial)
+  // Uninterested events must return the exact same state reference (DSH 0.3.0-rc.1 invariant).
+  assert.equal(def.apply(initial, { type: 'other/event', data: {} }), initial)
 })
