@@ -62,6 +62,11 @@ use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::live_voice::{LiveVoiceConfig, serve_live_voice_websocket};
+use crate::web_auth::{
+    OwnerSessionStore, SESSION_COOKIE_NAME, SpaAssetOutcome, build_clear_cookie_header,
+    build_set_cookie_header, check_safe_read_same_site, check_same_origin, extract_cookie,
+    has_query_token_param, is_api_path, is_secure_request, open_spa_asset,
+};
 use alex_harness::compaction::{
     RadixCompactOpts, RadixCompactionInput, compact_messages_radix_async,
     compact_messages_tiered_async, decide_radix_compaction,
@@ -105,6 +110,8 @@ pub struct DaemonConfig {
     pub data_dir: PathBuf,
     /// Persistent `/alex` volume root containing `repo/` (Git identity) and `runtime/` (RFC 0007).
     pub alex_dir: PathBuf,
+    /// Optional built single-origin SPA directory (`apps/web/dist`) served on non-API `GET`/`HEAD`.
+    pub web_dir: Option<PathBuf>,
     pub cwd: PathBuf,
     pub base_url: String,
     pub model: String,
@@ -159,6 +166,9 @@ impl DaemonConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| runtime_dir.join("alex"));
+        let web_dir = std::env::var_os("ALEX_WEB_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         Self {
             mode: ServerMode::AppServer,
             socket_path: runtime_dir.join("control.sock"),
@@ -167,6 +177,7 @@ impl DaemonConfig {
             observer_file: runtime_dir.join("observer.addr"),
             data_dir: runtime_dir,
             alex_dir,
+            web_dir,
             cwd,
             base_url,
             model,
@@ -279,6 +290,7 @@ struct Daemon {
     _volume_lock: VolumeLock,
     identity_repo: Arc<IdentityRepo>,
     jobs: Arc<JobStore>,
+    sessions: Arc<OwnerSessionStore>,
 }
 
 impl Daemon {
@@ -1574,6 +1586,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         _volume_lock: volume_lock,
         identity_repo,
         jobs,
+        sessions: Arc::new(OwnerSessionStore::new()),
     });
 
     daemon.stamp_and_publish(
@@ -1764,28 +1777,100 @@ where
     };
 
     let path = req.path.split('?').next().unwrap_or(req.path.as_str());
+    let is_ws_upgrade = req
+        .upgrade
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+        && req.sec_websocket_key.is_some();
+    let is_secure = is_secure_request(req.host.as_deref(), req.x_forwarded_proto.as_deref());
+    let cookie_token = req
+        .cookie
+        .as_deref()
+        .and_then(|c| extract_cookie(c, SESSION_COOKIE_NAME));
+
+    // Centrally reject URL query-parameter credentials across all WebSocket upgrades and API/auth paths
+    // (RFC 0007 §3.1: zero tokens in URL query strings).
+    if (is_ws_upgrade || is_api_path(path)) && has_query_token_param(&req.path) {
+        let _ = write_http_json_for_method(
+            &mut stream,
+            400,
+            &[],
+            &json!({ "refused": "query_token", "error": { "message": "Tokens in URL query parameters are forbidden" } }),
+            req.method == "HEAD",
+        )
+        .await;
+        return;
+    }
 
     // WebSocket upgrades:
     // - `/v1/live` -> Native FramelessBidi realtime voice engine (`live_voice.rs`)
     // - everything else -> Codex `app-server` JSON-RPC 2.0 (`codex --remote ws://...`)
-    if req.upgrade.as_deref().is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+    if is_ws_upgrade
         && let Some(ws_key) = req.sec_websocket_key.as_deref()
     {
-        if let Some(ws_tok) = daemon.cfg.ws_auth_token.as_deref() {
+        let has_browser_ws_headers = req.origin.is_some() || req.cookie.is_some() || req.sec_fetch_site.is_some();
+        let required_ws_token: Option<&str> = daemon.cfg.ws_auth_token.as_deref().or_else(|| {
+            // In single-origin SPA mode (`--web-dir`), browser WebSockets on loopback MUST also
+            // authenticate with a valid owner session cookie (or Bearer token), never anonymously.
+            if daemon.cfg.web_dir.is_some() && has_browser_ws_headers {
+                Some(daemon.token.as_str())
+            } else {
+                None
+            }
+        });
+        if let Some(ws_tok) = required_ws_token {
             let expected = format!("Bearer {ws_tok}");
-            let ok = req
+            let bearer_ok = req
                 .authorization
                 .as_deref()
                 .is_some_and(|a| constant_time_eq(a.as_bytes(), expected.as_bytes()));
-            if !ok {
-                let _ = write_http_json(
-                    &mut stream,
-                    401,
-                    &json!({ "refused": "token", "error": { "message": "Invalid WebSocket bearer token" } }),
-                )
-                .await;
-                return;
+            if !bearer_ok {
+                let session = match cookie_token {
+                    Some(raw) => daemon.sessions.verify(raw).await,
+                    None => None,
+                };
+                let Some(info) = session else {
+                    let _ = write_http_json(
+                        &mut stream,
+                        401,
+                        &json!({ "refused": "token", "error": { "message": "Invalid WebSocket authentication" } }),
+                    )
+                    .await;
+                    return;
+                };
+                if !check_same_origin(
+                    req.host.as_deref(),
+                    req.origin.as_deref(),
+                    req.sec_fetch_site.as_deref(),
+                    req.x_alex_csrf.as_deref(),
+                    Some(&info.csrf_token),
+                    true,
+                    is_secure,
+                ) {
+                    let _ = write_http_json(
+                        &mut stream,
+                        403,
+                        &json!({ "refused": "origin", "error": { "message": "Cross-origin WebSocket upgrade refused" } }),
+                    )
+                    .await;
+                    return;
+                }
             }
+        } else if has_browser_ws_headers
+            && !check_safe_read_same_site(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                is_secure,
+            )
+        {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({ "refused": "origin", "error": { "message": "Cross-origin WebSocket upgrade refused" } }),
+            )
+            .await;
+            return;
         }
         if path == "/v1/live" {
             let live_cfg = LiveVoiceConfig::from_env_with_base(
@@ -1841,14 +1926,260 @@ where
         .x_api_key
         .as_deref()
         .is_some_and(|k| constant_time_eq(k.as_bytes(), daemon.token.as_bytes()));
-    if !bearer_ok && !api_key_ok {
-        let _ = write_http_json(
+
+    // Owner-bound secure HttpOnly session endpoints (RFC 0007 §3.1).
+    if path == "/_alex/auth/login" && req.method == "POST" {
+        if has_query_token_param(&req.path) {
+            let _ = write_http_json(
+                &mut stream,
+                400,
+                &json!({ "error": "tokens in URL query parameters are forbidden" }),
+            )
+            .await;
+            return;
+        }
+        if (req.origin.is_some() || req.sec_fetch_site.is_some())
+            && !check_safe_read_same_site(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                is_secure,
+            )
+        {
+            let _ = write_http_json(&mut stream, 403, &json!({ "error": "cross-origin login refused" })).await;
+            return;
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LoginPayload {
+            token: String,
+        }
+        let body_token_ok = if !req.body.is_empty() {
+            match serde_json::from_slice::<LoginPayload>(&req.body) {
+                Ok(p) => constant_time_eq(p.token.trim().as_bytes(), daemon.token.as_bytes()),
+                Err(_) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid login payload" })).await;
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        if !bearer_ok && !api_key_ok && !body_token_ok {
+            let _ = write_http_json(
+                &mut stream,
+                401,
+                &json!({ "authenticated": false, "error": "invalid owner token" }),
+            )
+            .await;
+            return;
+        }
+        // Rotate any existing session cookie to prevent session fixation.
+        if let Some(old_tok) = cookie_token {
+            let _ = daemon.sessions.revoke(old_tok).await;
+        }
+        let (raw_cookie, info) = daemon.sessions.create().await;
+        let set_cookie = build_set_cookie_header(&raw_cookie, is_secure);
+        let _ = write_http_json_with_headers(
             &mut stream,
-            401,
-            &json!({ "refused": "token", "error": { "message": "Invalid bearer token", "type": "authentication_error", "code": "invalid_api_key" } }),
+            200,
+            &[("Set-Cookie", set_cookie.as_str())],
+            &json!({
+                "authenticated": true,
+                "csrf_token": info.csrf_token,
+                "expires_at_ms": info.expires_at_ms,
+            }),
         )
         .await;
         return;
+    }
+
+    if path == "/_alex/auth/logout" && req.method == "POST" {
+        if (req.origin.is_some() || req.sec_fetch_site.is_some())
+            && !check_safe_read_same_site(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                is_secure,
+            )
+        {
+            let _ = write_http_json(&mut stream, 403, &json!({ "error": "cross-origin logout refused" })).await;
+            return;
+        }
+        if !bearer_ok && !api_key_ok {
+            let verified_session = match cookie_token {
+                Some(raw_tok) => daemon.sessions.verify(raw_tok).await,
+                None => None,
+            };
+            // Always require same-origin (or matching CSRF token for active session) BEFORE revoking
+            // or emitting Set-Cookie: Max-Age=0 so cross-site top-level POSTs cannot clear the cookie.
+            if !check_same_origin(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                req.x_alex_csrf.as_deref(),
+                verified_session.as_ref().map(|s| s.csrf_token.as_str()),
+                false,
+                is_secure,
+            ) {
+                let _ = write_http_json(&mut stream, 403, &json!({ "error": "cross-origin logout refused" })).await;
+                return;
+            }
+            if let Some(raw_tok) = cookie_token {
+                let _ = daemon.sessions.revoke(raw_tok).await;
+            }
+        } else if let Some(raw_tok) = cookie_token {
+            let _ = daemon.sessions.revoke(raw_tok).await;
+        }
+        let clear_cookie = build_clear_cookie_header(is_secure);
+        let _ = write_http_json_with_headers(
+            &mut stream,
+            200,
+            &[("Set-Cookie", clear_cookie.as_str())],
+            &json!({ "authenticated": false }),
+        )
+        .await;
+        return;
+    }
+
+    if path == "/_alex/auth/session" && req.method == "GET" {
+        if !check_safe_read_same_site(
+            req.host.as_deref(),
+            req.origin.as_deref(),
+            req.sec_fetch_site.as_deref(),
+            is_secure,
+        ) {
+            let _ = write_http_json(&mut stream, 403, &json!({ "error": "cross-origin session check refused" })).await;
+            return;
+        }
+        if bearer_ok {
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                &json!({ "authenticated": true, "auth_method": "bearer" }),
+            )
+            .await;
+            return;
+        }
+        if api_key_ok {
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                &json!({ "authenticated": true, "auth_method": "api_key" }),
+            )
+            .await;
+            return;
+        }
+        if let Some(raw_tok) = cookie_token
+            && let Some(info) = daemon.sessions.verify(raw_tok).await
+        {
+            let _ = write_http_json(
+                &mut stream,
+                200,
+                &json!({
+                    "authenticated": true,
+                    "auth_method": "cookie",
+                    "csrf_token": info.csrf_token,
+                    "expires_at_ms": info.expires_at_ms,
+                }),
+            )
+            .await;
+            return;
+        }
+        let _ = write_http_json(
+            &mut stream,
+            200,
+            &json!({ "authenticated": false, "auth_method": "none" }),
+        )
+        .await;
+        return;
+    }
+
+    // Single-origin SPA asset & client-route serving (`apps/web/dist`) on non-API GET/HEAD requests.
+    if (req.method == "GET" || req.method == "HEAD")
+        && !is_api_path(path)
+        && let Some(ref web_dir) = daemon.cfg.web_dir
+    {
+        let head_only = req.method == "HEAD";
+        match open_spa_asset(web_dir, path) {
+            SpaAssetOutcome::Serve(asset) => {
+                let _ = write_http_static(
+                    &mut stream,
+                    &asset.bytes,
+                    asset.content_type,
+                    asset.cache_control,
+                    head_only,
+                )
+                .await;
+            }
+            SpaAssetOutcome::NotFound => {
+                let _ = write_http_json_for_method(
+                    &mut stream,
+                    404,
+                    &[],
+                    &json!({ "error": "asset not found" }),
+                    head_only,
+                )
+                .await;
+            }
+            SpaAssetOutcome::Forbidden => {
+                let _ = write_http_json_for_method(
+                    &mut stream,
+                    403,
+                    &[],
+                    &json!({ "error": "forbidden asset path" }),
+                    head_only,
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // Protected API authentication gate: accept Bearer, X-Api-Key, or verified owner session cookie
+    // (with strict same-origin / CSRF checks for cookie-authenticated requests).
+    if !bearer_ok && !api_key_ok {
+        let session = match cookie_token {
+            Some(raw) => daemon.sessions.verify(raw).await,
+            None => None,
+        };
+        let Some(info) = session else {
+            let _ = write_http_json(
+                &mut stream,
+                401,
+                &json!({ "refused": "token", "error": { "message": "Invalid bearer token", "type": "authentication_error", "code": "invalid_api_key" } }),
+            )
+            .await;
+            return;
+        };
+        let is_safe_method = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let csrf_ok = if is_safe_method {
+            check_safe_read_same_site(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                is_secure,
+            )
+        } else {
+            check_same_origin(
+                req.host.as_deref(),
+                req.origin.as_deref(),
+                req.sec_fetch_site.as_deref(),
+                req.x_alex_csrf.as_deref(),
+                Some(&info.csrf_token),
+                false,
+                is_secure,
+            )
+        };
+        if !csrf_ok {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({ "refused": "csrf", "error": { "message": "Cross-origin or missing CSRF proof refused" } }),
+            )
+            .await;
+            return;
+        }
     }
 
     // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
@@ -2791,6 +3122,12 @@ struct ParsedHttpRequest {
     authorization: Option<String>,
     x_api_key: Option<String>,
     person_key: Option<String>,
+    cookie: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    x_forwarded_proto: Option<String>,
+    sec_fetch_site: Option<String>,
+    x_alex_csrf: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     #[cfg(feature = "mounts")]
@@ -2825,11 +3162,17 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let method = parts.next().ok_or((400, "request"))?.to_string();
     let path = parts.next().ok_or((400, "request"))?.to_string();
 
-    let mut content_length: usize = 0;
-    let mut seen_content_length = false;
+    let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     let mut x_api_key: Option<String> = None;
     let mut person_key: Option<String> = None;
+    let mut seen_person_key = false;
+    let mut cookie: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut x_forwarded_proto: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut x_alex_csrf: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     #[cfg(feature = "mounts")]
@@ -2838,38 +3181,99 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == "transfer-encoding" {
-                // Reject chunked/ambiguous HTTP framing fail-closed (RFC 9112 §6.3).
-                return Err((400, "request"));
-            } else if key == "content-length" {
-                let parsed_len: usize = val.parse().map_err(|_| (400, "request"))?;
-                if seen_content_length && parsed_len != content_length {
-                    return Err((400, "request"));
+            match key.as_str() {
+                "transfer-encoding" => return Err((400, "transfer_encoding")),
+                "content-length" => {
+                    if content_length.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    let parsed: usize = val.parse().map_err(|_| (400, "request"))?;
+                    if parsed > MAX_HTTP_BODY_BYTES {
+                        return Err((400, "body"));
+                    }
+                    content_length = Some(parsed);
                 }
-                seen_content_length = true;
-                content_length = parsed_len;
-                if content_length > MAX_HTTP_BODY_BYTES {
-                    return Err((400, "body"));
+                "authorization" => {
+                    if authorization.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    authorization = Some(val.to_string());
                 }
-            } else if key == "authorization" {
-                authorization = Some(val.to_string());
-            } else if key == "x-api-key" {
-                x_api_key = Some(val.to_string());
-            } else if key == "x-alex-person-key" && !val.is_empty() {
-                person_key = Some(val.to_string());
-            } else if key == "upgrade" {
-                upgrade = Some(val.to_string());
-            } else if key == "sec-websocket-key" {
-                sec_websocket_key = Some(val.to_string());
-            } else {
-                #[cfg(feature = "mounts")]
-                if !key.is_empty() && key != "cookie" {
-                    headers.insert(key, val.to_string());
+                "x-api-key" => {
+                    if x_api_key.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_api_key = Some(val.to_string());
+                }
+                "x-alex-person-key" => {
+                    if seen_person_key {
+                        return Err((400, "duplicate_header"));
+                    }
+                    seen_person_key = true;
+                    if !val.is_empty() {
+                        person_key = Some(val.to_string());
+                    }
+                }
+                "cookie" if !val.is_empty() => match cookie.as_mut() {
+                    Some(existing) => {
+                        existing.push_str("; ");
+                        existing.push_str(val);
+                    }
+                    None => cookie = Some(val.to_string()),
+                },
+                "host" => {
+                    if host.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    host = Some(val.to_string());
+                }
+                "origin" => {
+                    if origin.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    origin = Some(val.to_string());
+                }
+                "x-forwarded-proto" => {
+                    if x_forwarded_proto.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_forwarded_proto = Some(val.to_string());
+                }
+                "sec-fetch-site" => {
+                    if sec_fetch_site.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    sec_fetch_site = Some(val.to_string());
+                }
+                "x-alex-csrf" => {
+                    if x_alex_csrf.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_csrf = Some(val.to_string());
+                }
+                "upgrade" => {
+                    if upgrade.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    upgrade = Some(val.to_string());
+                }
+                "sec-websocket-key" => {
+                    if sec_websocket_key.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    sec_websocket_key = Some(val.to_string());
+                }
+                _ => {
+                    #[cfg(feature = "mounts")]
+                    if !key.is_empty() {
+                        headers.insert(key, val.to_string());
+                    }
                 }
             }
         }
     }
 
+    let content_length = content_length.unwrap_or(0);
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
         let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
@@ -2892,6 +3296,12 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         authorization,
         x_api_key,
         person_key,
+        cookie,
+        host,
+        origin,
+        x_forwarded_proto,
+        sec_fetch_site,
+        x_alex_csrf,
         upgrade,
         sec_websocket_key,
         #[cfg(feature = "mounts")]
@@ -2909,7 +3319,9 @@ fn http_reason_phrase(code: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
+        429 => "Too Many Requests",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -2918,14 +3330,61 @@ fn http_reason_phrase(code: u16) -> &'static str {
 }
 
 async fn write_http_json<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &Value) -> Result<()> {
+    write_http_json_with_headers(stream, code, &[], body).await
+}
+
+async fn write_http_json_with_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    extra_headers: &[(&str, &str)],
+    body: &Value,
+) -> Result<()> {
+    write_http_json_for_method(stream, code, extra_headers, body, false).await
+}
+
+async fn write_http_json_for_method<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    extra_headers: &[(&str, &str)],
+    body: &Value,
+    head_only: bool,
+) -> Result<()> {
     let reason = http_reason_phrase(code);
     let payload = serde_json::to_vec(body)?;
-    let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n",
         payload.len()
     );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
     stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&payload).await?;
+    if !head_only {
+        stream.write_all(&payload).await?;
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn write_http_static<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    content_type: &str,
+    cache_control: &str,
+    head_only: bool,
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(bytes).await?;
+    }
     stream.shutdown().await?;
     Ok(())
 }
@@ -4066,6 +4525,387 @@ mod tests {
         assert_eq!(cl, 200);
         let listed: Value = serde_json::from_str(&bl).unwrap();
         assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn tcp_http_custom(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let bytes = body.unwrap_or(&[]);
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let has_host = extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+        if !has_host {
+            req.push_str(&format!("Host: {addr}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !bytes.is_empty() {
+            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", bytes.len()));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !bytes.is_empty() {
+            s.write_all(bytes).await.unwrap();
+        }
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn http_single_origin_spa_and_cookie_session_auth_e2e() {
+        let tmp = short_test_tmp("p2a");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        let web = tmp.join("web");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><div id='alex-app'></div>").unwrap();
+        std::fs::write(web.join("assets/main-abc.js"), "console.log('alex');").unwrap();
+        std::fs::write(web.join(".env"), "PRIVATE=1").unwrap();
+
+        let mut cfg = DaemonConfig::from_defaults(rt.clone(), ws);
+        cfg.alex_dir = tmp.join("alex");
+        cfg.web_dir = Some(web.clone());
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.ws_auth_token = Some("ws-fixed-owner-token-1234567890".into());
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        // 1. Single-origin SPA serves /, HEAD /, /assets/*, SPA fallback, 404 on missing ext, 403 on dotfile/traversal.
+        let (c_root, h_root, b_root) = tcp_http_custom(addr, "GET", "/", &[], None).await;
+        assert_eq!(c_root, 200);
+        assert!(h_root.contains("X-Content-Type-Options: nosniff"));
+        assert!(b_root.contains("alex-app"));
+
+        let (c_head, h_head, b_head) = tcp_http_custom(addr, "HEAD", "/", &[], None).await;
+        assert_eq!(c_head, 200);
+        assert!(h_head.contains("Content-Length:"));
+        assert!(b_head.is_empty());
+
+        let (c_js, h_js, b_js) = tcp_http_custom(addr, "GET", "/assets/main-abc.js", &[], None).await;
+        assert_eq!(c_js, 200);
+        assert!(h_js.contains("immutable"));
+        assert!(b_js.contains("console.log"));
+
+        let (c_spa, _, b_spa) = tcp_http_custom(addr, "GET", "/onboarding/beat-1", &[], None).await;
+        assert_eq!(c_spa, 200);
+        assert!(b_spa.contains("alex-app"));
+
+        let (c_miss, _, _) = tcp_http_custom(addr, "GET", "/assets/missing.js", &[], None).await;
+        assert_eq!(c_miss, 404);
+        let (c_head_miss, _, b_head_miss) = tcp_http_custom(addr, "HEAD", "/assets/missing.js", &[], None).await;
+        assert_eq!(c_head_miss, 404);
+        assert!(b_head_miss.is_empty(), "HEAD 404 must not emit body");
+        let (c_dot, _, _) = tcp_http_custom(addr, "GET", "/.env", &[], None).await;
+        assert_eq!(c_dot, 403);
+        let (c_head_dot, _, b_head_dot) = tcp_http_custom(addr, "HEAD", "/.env", &[], None).await;
+        assert_eq!(c_head_dot, 403);
+        assert!(b_head_dot.is_empty(), "HEAD 403 must not emit body");
+        let (c_trav, _, _) = tcp_http_custom(addr, "GET", "/../etc/passwd", &[], None).await;
+        assert_eq!(c_trav, 403);
+
+        // Percent-encoded query-string token MUST be rejected centrally across API paths (400).
+        let (c_enc_tok, _, _) = tcp_http_custom(addr, "GET", "/_alex/identity?%74oken=leak", &[], None).await;
+        assert_eq!(c_enc_tok, 400);
+
+        // 2. Protected API rejects unauthenticated; session check reports authenticated=false.
+        let (c_unauth, _, _) = tcp_http_custom(addr, "GET", "/_alex/identity", &[], None).await;
+        assert_eq!(c_unauth, 401);
+        let (c_sess0, _, b_sess0) = tcp_http_custom(addr, "GET", "/_alex/auth/session", &[], None).await;
+        assert_eq!(c_sess0, 200);
+        assert_eq!(serde_json::from_str::<Value>(&b_sess0).unwrap()["authenticated"], false);
+
+        // 3. Login rejects query token (400), cross-site origin (403), and wrong token (401).
+        let (c_qtok, _, _) = tcp_http_custom(addr, "POST", "/_alex/auth/login?token=abc", &[], None).await;
+        assert_eq!(c_qtok, 400);
+        let login_body = serde_json::to_vec(&json!({ "token": h.token })).unwrap();
+        let (c_xlogin, _, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/login",
+            &[("Host", "alex.example.test"), ("Origin", "https://evil.test"), ("X-Forwarded-Proto", "https")],
+            Some(&login_body),
+        )
+        .await;
+        assert_eq!(c_xlogin, 403);
+        let bad_login = serde_json::to_vec(&json!({ "token": "wrong-token" })).unwrap();
+        let (c_bad, _, _) = tcp_http_custom(addr, "POST", "/_alex/auth/login", &[], Some(&bad_login)).await;
+        assert_eq!(c_bad, 401);
+
+        // 4. Valid HTTPS login mints Secure HttpOnly SameSite=Lax cookie + csrf_token.
+        let (c_ok, h_ok, b_ok) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/login",
+            &[("Host", "alex.example.test"), ("Origin", "https://alex.example.test"), ("X-Forwarded-Proto", "https")],
+            Some(&login_body),
+        )
+        .await;
+        assert_eq!(c_ok, 200, "login failed: {b_ok}");
+        let set_cookie_line = h_ok
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("missing Set-Cookie header");
+        assert!(set_cookie_line.contains("HttpOnly"));
+        assert!(set_cookie_line.contains("SameSite=Lax"));
+        assert!(set_cookie_line.contains("Secure"));
+        let cookie_pair = set_cookie_line
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let login_json: Value = serde_json::from_str(&b_ok).unwrap();
+        let csrf_token = login_json["csrf_token"].as_str().unwrap().to_string();
+
+        // 5. Cookie authenticates GET /_alex/identity (same-origin) and blocks cross-site reads (403).
+        let (c_id_ok, _, b_id_ok) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/identity",
+            &[("Host", "alex.example.test"), ("Cookie", &cookie_pair), ("X-Forwarded-Proto", "https")],
+            None,
+        )
+        .await;
+        assert_eq!(c_id_ok, 200, "cookie GET /_alex/identity failed: {b_id_ok}");
+        let (c_id_xs, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/identity",
+            &[("Host", "alex.example.test"), ("Cookie", &cookie_pair), ("Sec-Fetch-Site", "cross-site")],
+            None,
+        )
+        .await;
+        assert_eq!(c_id_xs, 403);
+
+        // 6. Cookie-authenticated mutating POST blocks cross-site Origin & missing Origin/CSRF, accepts same-origin or X-Alex-Csrf.
+        let job_body = serde_json::to_vec(&json!({ "kind": "pet.studio", "title": "compose pet" })).unwrap();
+        let (c_csrf_miss, _, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/jobs",
+            &[("Host", "alex.example.test"), ("Cookie", &cookie_pair), ("X-Forwarded-Proto", "https")],
+            Some(&job_body),
+        )
+        .await;
+        assert_eq!(c_csrf_miss, 403);
+        let (c_csrf_evil, _, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/jobs",
+            &[
+                ("Host", "alex.example.test"),
+                ("Cookie", &cookie_pair),
+                ("Origin", "https://evil.test"),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            Some(&job_body),
+        )
+        .await;
+        assert_eq!(c_csrf_evil, 403);
+        let (c_csrf_ok, _, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/jobs",
+            &[
+                ("Host", "alex.example.test"),
+                ("Cookie", &cookie_pair),
+                ("X-Alex-Csrf", &csrf_token),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            Some(&job_body),
+        )
+        .await;
+        assert_eq!(c_csrf_ok, 201);
+
+        // 7. WebSocket upgrade blocks query token (400), missing Origin (403), cross-site Origin (403), and allows cookie + same-origin (101).
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let (c_ws_q, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/v1/live?token=leak",
+            &[("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Key", ws_key)],
+            None,
+        )
+        .await;
+        assert_eq!(c_ws_q, 400);
+        let (c_ws_no_orig, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/v1/live",
+            &[
+                ("Host", "alex.example.test"),
+                ("Cookie", &cookie_pair),
+                ("X-Forwarded-Proto", "https"),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", ws_key),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_ws_no_orig, 403);
+        let (c_ws_evil, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/v1/live",
+            &[
+                ("Host", "alex.example.test"),
+                ("Origin", "https://evil.test"),
+                ("Cookie", &cookie_pair),
+                ("X-Forwarded-Proto", "https"),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", ws_key),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_ws_evil, 403);
+
+        // Cookie + matching HTTPS Origin succeeds with 101 Switching Protocols!
+        let mut ws_sock = TcpStream::connect(addr).await.unwrap();
+        let ws_req = format!(
+            "GET /v1/live HTTP/1.1\r\nHost: alex.example.test\r\nOrigin: https://alex.example.test\r\nX-Forwarded-Proto: https\r\nCookie: {cookie_pair}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws_sock.write_all(ws_req.as_bytes()).await.unwrap();
+        let mut ws_buf = vec![0u8; 512];
+        let wn = tokio::time::timeout(Duration::from_secs(3), ws_sock.read(&mut ws_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let ws_resp = String::from_utf8_lossy(&ws_buf[..wn]);
+        assert!(ws_resp.starts_with("HTTP/1.1 101"), "expected 101 WS upgrade with cookie, got: {ws_resp}");
+        drop(ws_sock);
+
+        // 8. Cross-site cookie-less logout MUST be refused (403) WITHOUT emitting Set-Cookie!
+        let (c_xlogout_nocookie, h_xlogout_nocookie, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/logout",
+            &[
+                ("Host", "alex.example.test"),
+                ("Origin", "https://evil.test"),
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_xlogout_nocookie, 403);
+        assert!(
+            !h_xlogout_nocookie.to_ascii_lowercase().contains("set-cookie:"),
+            "cross-site logout refusal must never emit Set-Cookie"
+        );
+        // Untrusted X-Forwarded-Proto: http on non-loopback host MUST NOT strip Secure from login cookie!
+        let (c_proto_spoof, h_proto_spoof, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/login",
+            &[
+                ("Host", "alex.example.test"),
+                ("Origin", "https://alex.example.test"),
+                ("X-Forwarded-Proto", "http"),
+            ],
+            Some(&login_body),
+        )
+        .await;
+        assert_eq!(c_proto_spoof, 200);
+        assert!(
+            h_proto_spoof.contains("Secure"),
+            "X-Forwarded-Proto: http must not strip Secure on non-loopback host"
+        );
+
+        let (c_xlogout, _, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/logout",
+            &[
+                ("Host", "alex.example.test"),
+                ("Origin", "https://evil.test"),
+                ("Cookie", &cookie_pair),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_xlogout, 403);
+        let (c_logout, h_logout, _) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/logout",
+            &[
+                ("Host", "alex.example.test"),
+                ("Origin", "https://alex.example.test"),
+                ("Cookie", &cookie_pair),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_logout, 200);
+        assert!(h_logout.contains("Max-Age=0"));
+        let (c_revoked, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/identity",
+            &[("Host", "alex.example.test"), ("Cookie", &cookie_pair), ("X-Forwarded-Proto", "https")],
+            None,
+        )
+        .await;
+        assert_eq!(c_revoked, 401);
+
+        // 9. Loopback SPA mode with ws_auth_token=None MUST still require owner auth on browser WS upgrades!
+        let mut cfg_lb = DaemonConfig::from_defaults(tmp.join("r_lb"), tmp.join("w"));
+        cfg_lb.alex_dir = tmp.join("alex_lb");
+        cfg_lb.web_dir = Some(web.clone());
+        cfg_lb.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg_lb.ws_auth_token = None;
+        cfg_lb.allow_unauthenticated = true;
+        cfg_lb.enable_tools = false;
+        let (stx_lb, srx_lb) = watch::channel(false);
+        let h_lb = start_daemon(cfg_lb, srx_lb).await.unwrap();
+        let addr_lb = h_lb.listen_addr.unwrap();
+        let (c_lb_ws_unauth, _, _) = tcp_http_custom(
+            addr_lb,
+            "GET",
+            "/v1/live",
+            &[
+                ("Host", &addr_lb.to_string()),
+                ("Origin", &format!("http://{addr_lb}")),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", ws_key),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_lb_ws_unauth, 401, "loopback SPA browser WS without session must be 401");
+        let _ = stx_lb.send(true);
+        h_lb.wait().await;
 
         let _ = stx.send(true);
         h.wait().await;
