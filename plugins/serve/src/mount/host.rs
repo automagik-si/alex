@@ -15,9 +15,13 @@ use alex_mount_abi::{
 };
 use alex_organ::lifecycle::OrganHost;
 use alex_organ::manifest::{ExpertSliceSpec, OrganSubscription, VerifiedAssetSnapshot};
-use anyhow::{Result, anyhow, bail};
+#[cfg(target_os = "linux")]
+use anyhow::anyhow;
+use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(target_os = "linux")]
+use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 pub const MAX_MOUNT_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap

@@ -40,7 +40,9 @@ use alex_organ::manifest::generate_ed25519_keypair_files;
 use alex_serve::codex_rpc::{CodexRpcConfig, CodexRpcServer};
 use alex_serve::mount::attest::sign_native_tool_attestation;
 use alex_serve::mount::broker::{HostEgressBroker, LogicalDestinationTransport};
-use alex_serve::mount::host::{MountLaunchConfig, MountRpcClient, launch_verified_mount_binary};
+use alex_serve::mount::host::MountRpcClient;
+#[cfg(target_os = "linux")]
+use alex_serve::mount::host::{MountLaunchConfig, launch_verified_mount_binary};
 use alex_serve::mount::registry::{
     DualToolDispatcher, JsToolExecutor, MountHostConfig, MountRegistry, ToolGuardHook,
     WriteIntentLedger,
@@ -58,10 +60,12 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "alex-serve-mount-e2e-{tag}-{}-{n}",
-            std::process::id()
-        ));
+        // Keep Unix socket test paths short (< macOS 104-byte SUN_LEN; macOS TMPDIR is ~50 bytes).
+        #[cfg(unix)]
+        let base = std::path::PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+        let p = base.join(format!("am-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -1068,7 +1072,7 @@ async fn live_daemon_http_serves_redacted_mount_status_and_mounted_webhook_route
     use alex_serve::daemon::{DaemonConfig, ServerMode, start_daemon};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let tmp = TempDir::new("live-daemon-mounts");
+    let tmp = TempDir::new("dm");
     let pub_path = tmp.path().join("pub.json");
     let sec_path = tmp.path().join("sec.key");
     let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
