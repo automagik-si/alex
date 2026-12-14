@@ -455,19 +455,122 @@ impl Drop for TtsDispatchGuard {
     }
 }
 
+/// Epoch-gated sender guaranteeing:
+/// 1) ZERO stale `output_audio.delta` / `turn.start` / `turn.done` frames from a background TTS
+///    task can ever land in `out` AFTER `output_audio.cleared` advances the epoch;
+/// 2) First-frame TTFA claiming (`claim_turn_ttfa`) is committed atomically alongside successful
+///    delivery of the first non-empty PCM frame (never consumed if cancelled during WAV prep!).
+#[derive(Clone)]
+struct EpochOut {
+    out: mpsc::UnboundedSender<Value>,
+    gate: Arc<std::sync::Mutex<u64>>,
+}
+
+impl EpochOut {
+    fn new(out: mpsc::UnboundedSender<Value>) -> Self {
+        Self {
+            out,
+            gate: Arc::new(std::sync::Mutex::new(0)),
+        }
+    }
+
+    fn advance_and_clear(&self, epoch: &mut u64, last_cue: u64) {
+        let mut g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        *epoch += 1;
+        *g = *epoch;
+        let _ = self.out.send(json!({
+            "type": "output_audio.cleared",
+            "epoch": *epoch,
+            "turn_id": last_cue,
+        }));
+    }
+
+    fn send_if_epoch(&self, expected_epoch: u64, value: Value) -> bool {
+        let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != expected_epoch {
+            return false;
+        }
+        self.out.send(value).is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_first_pcm_frame(
+        &self,
+        expected_epoch: u64,
+        cue: u64,
+        text: &str,
+        streaming: bool,
+        ttfa_claim: &TtfaClaim,
+        is_first_sentence: bool,
+        first_chunk: &[u8],
+    ) -> Option<TtsDispatchGuard> {
+        let g = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != expected_epoch {
+            return None;
+        }
+        let delta_frame = json!({
+            "type": "output_audio.delta",
+            "epoch": expected_epoch,
+            "turn_id": cue,
+            "seq": 0,
+            "audio": B64.encode(first_chunk),
+            "sample_rate": RATE,
+        });
+        let start_frame = json!({
+            "type": "turn.start",
+            "epoch": expected_epoch,
+            "turn_id": cue,
+            "text": text,
+        });
+        if self.out.is_closed() {
+            return None;
+        }
+        let ttfa_ms = if is_first_sentence {
+            claim_turn_ttfa(ttfa_claim)
+        } else {
+            None
+        };
+        let mut guard = TtsDispatchGuard::emit_dispatch(
+            &self.out,
+            expected_epoch,
+            cue,
+            text,
+            ttfa_ms,
+            streaming,
+        );
+        if self.out.send(start_frame).is_err() {
+            guard.finish(true);
+            return None;
+        }
+        if self.out.send(delta_frame).is_err() {
+            guard.finish(true);
+            return None;
+        }
+        guard.record_samples(first_chunk.len() / 2);
+        Some(guard)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_pcm_buffer(
     pcm: &[u8],
     epoch: u64,
     cue: u64,
-    out: &mpsc::UnboundedSender<Value>,
+    text: &str,
+    ttfa_claim: &TtfaClaim,
+    is_first_sentence: bool,
+    out: &EpochOut,
     cancel_rx: &watch::Receiver<bool>,
-    mut guard: TtsDispatchGuard,
 ) -> bool {
     let tapered = taper_sentence_pcm_edges(pcm);
     let mut sent_samples = 0usize;
-    for (seq, chunk) in tapered.chunks(FRAME_BYTES).enumerate() {
+    let mut guard: Option<TtsDispatchGuard> = None;
+    let mut seq = 0usize;
+    for chunk in tapered.chunks(FRAME_BYTES) {
         if *cancel_rx.borrow() {
-            guard.finish(true);
+            if let Some(g) = guard.take() {
+                g.finish(true);
+            }
             return false;
         }
         // Always emit even byte count (i16 aligned).
@@ -475,35 +578,63 @@ fn emit_pcm_buffer(
         if usable == 0 {
             continue;
         }
-        if out
-            .send(json!({
+        let slice = &chunk[..usable];
+        if guard.is_none() {
+            let Some(g) = out.begin_first_pcm_frame(
+                epoch,
+                cue,
+                text,
+                false,
+                ttfa_claim,
+                is_first_sentence,
+                slice,
+            ) else {
+                return false;
+            };
+            guard = Some(g);
+            sent_samples += usable / 2;
+            seq = 1;
+            continue;
+        }
+        if !out.send_if_epoch(
+            epoch,
+            json!({
                 "type": "output_audio.delta",
                 "epoch": epoch,
                 "turn_id": cue,
                 "seq": seq,
-                "audio": B64.encode(&chunk[..usable]),
+                "audio": B64.encode(slice),
                 "sample_rate": RATE,
-            }))
-            .is_err()
-        {
-            guard.finish(true);
+            }),
+        ) {
+            if let Some(g) = guard.take() {
+                g.finish(true);
+            }
             return false;
         }
+        seq += 1;
         sent_samples += usable / 2;
-        guard.record_samples(usable / 2);
+        if let Some(g) = guard.as_mut() {
+            g.record_samples(usable / 2);
+        }
     }
+    let Some(g) = guard.take() else {
+        return false;
+    };
     if *cancel_rx.borrow() || sent_samples == 0 {
-        guard.finish(true);
+        g.finish(true);
         return false;
     }
-    guard.finish(false);
-    out.send(json!({
-        "type": "turn.done",
-        "epoch": epoch,
-        "turn_id": cue,
-        "samples": sent_samples,
-    }))
-    .is_ok()
+    g.finish(false);
+    out.send_if_epoch(
+        epoch,
+        json!({
+            "type": "turn.done",
+            "epoch": epoch,
+            "turn_id": cue,
+            "samples": sent_samples,
+        }),
+    )
 }
 
 /// Stream TTS incrementally using `response_format: "pcm", stream: true` when enabled,
@@ -518,7 +649,7 @@ async fn stream_cue_incremental(
     cue: u64,
     ttfa_claim: &TtfaClaim,
     is_first_sentence: bool,
-    out: &mpsc::UnboundedSender<Value>,
+    out: &EpochOut,
     cancel_rx: &watch::Receiver<bool>,
 ) -> bool {
     if *cancel_rx.borrow() {
@@ -610,39 +741,38 @@ async fn stream_cue_incremental(
                 }
 
                 while pcm_carry.len() >= FRAME_BYTES {
-                    if dispatch_guard.is_none() {
-                        let ttfa_ms = if is_first_sentence {
-                            claim_turn_ttfa(ttfa_claim)
-                        } else {
-                            None
-                        };
-                        dispatch_guard = Some(TtsDispatchGuard::emit_dispatch(
-                            out, epoch, cue, text, ttfa_ms, true,
-                        ));
-                        if out
-                            .send(json!({
-                                "type": "turn.start",
-                                "epoch": epoch,
-                                "turn_id": cue,
-                                "text": text,
-                            }))
-                            .is_err()
-                        {
-                            return false;
-                        }
-                    }
                     let frame: Vec<u8> = pcm_carry.drain(..FRAME_BYTES).collect();
-                    if out
-                        .send(json!({
+                    if dispatch_guard.is_none() {
+                        let Some(g) = out.begin_first_pcm_frame(
+                            epoch,
+                            cue,
+                            text,
+                            true,
+                            ttfa_claim,
+                            is_first_sentence,
+                            &frame,
+                        ) else {
+                            return false;
+                        };
+                        dispatch_guard = Some(g);
+                        seq = 1;
+                        total_samples += FRAME_BYTES / 2;
+                        continue;
+                    }
+                    if !out.send_if_epoch(
+                        epoch,
+                        json!({
                             "type": "output_audio.delta",
                             "epoch": epoch,
                             "turn_id": cue,
                             "seq": seq,
                             "audio": B64.encode(&frame),
                             "sample_rate": RATE,
-                        }))
-                        .is_err()
-                    {
+                        }),
+                    ) {
+                        if let Some(g) = dispatch_guard.take() {
+                            g.finish(true);
+                        }
                         return false;
                     }
                     seq += 1;
@@ -664,7 +794,7 @@ async fn stream_cue_incremental(
                 if let Some(g) = dispatch_guard.take() {
                     g.finish(true);
                 }
-                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
             if is_wav {
@@ -678,82 +808,77 @@ async fn stream_cue_incremental(
                         && pcm.len() <= RATE as usize * 45
                         && !pcm.iter().all(|s| *s == 0)
                     {
-                        let ttfa_ms = if is_first_sentence {
-                            claim_turn_ttfa(ttfa_claim)
-                        } else {
-                            None
-                        };
-                        let guard = TtsDispatchGuard::emit_dispatch(
-                            out, epoch, cue, text, ttfa_ms, false,
+                        return emit_pcm_buffer(
+                            &le_from_samples(&pcm),
+                            epoch,
+                            cue,
+                            text,
+                            ttfa_claim,
+                            is_first_sentence,
+                            out,
+                            cancel_rx,
                         );
-                        let _ = out.send(json!({
-                            "type": "turn.start",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "text": text,
-                        }));
-                        return emit_pcm_buffer(&le_from_samples(&pcm), epoch, cue, out, cancel_rx, guard);
                     }
                 }
-                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
             let tail_usable = pcm_carry.len() & !1;
             if tail_usable > 0 {
+                let tail_slice = &pcm_carry[..tail_usable];
                 if dispatch_guard.is_none() {
-                    let ttfa_ms = if is_first_sentence {
-                        claim_turn_ttfa(ttfa_claim)
-                    } else {
-                        None
+                    let Some(g) = out.begin_first_pcm_frame(
+                        epoch,
+                        cue,
+                        text,
+                        true,
+                        ttfa_claim,
+                        is_first_sentence,
+                        tail_slice,
+                    ) else {
+                        return false;
                     };
-                    dispatch_guard = Some(TtsDispatchGuard::emit_dispatch(
-                        out, epoch, cue, text, ttfa_ms, true,
-                    ));
-                    if out
-                        .send(json!({
-                            "type": "turn.start",
+                    dispatch_guard = Some(g);
+                    total_samples += tail_usable / 2;
+                } else {
+                    if !out.send_if_epoch(
+                        epoch,
+                        json!({
+                            "type": "output_audio.delta",
                             "epoch": epoch,
                             "turn_id": cue,
-                            "text": text,
-                        }))
-                        .is_err()
-                    {
+                            "seq": seq,
+                            "audio": B64.encode(tail_slice),
+                            "sample_rate": RATE,
+                        }),
+                    ) {
+                        if let Some(g) = dispatch_guard.take() {
+                            g.finish(true);
+                        }
                         return false;
                     }
-                }
-                if out
-                    .send(json!({
-                        "type": "output_audio.delta",
-                        "epoch": epoch,
-                        "turn_id": cue,
-                        "seq": seq,
-                        "audio": B64.encode(&pcm_carry[..tail_usable]),
-                        "sample_rate": RATE,
-                    }))
-                    .is_err()
-                {
-                    return false;
-                }
-                let n = tail_usable / 2;
-                total_samples += n;
-                if let Some(g) = dispatch_guard.as_mut() {
-                    g.record_samples(n);
+                    let n = tail_usable / 2;
+                    total_samples += n;
+                    if let Some(g) = dispatch_guard.as_mut() {
+                        g.record_samples(n);
+                    }
                 }
             }
             if let Some(g) = dispatch_guard.take() {
                 if total_samples > 0 {
                     g.finish(false);
-                    return out
-                        .send(json!({
+                    return out.send_if_epoch(
+                        epoch,
+                        json!({
                             "type": "turn.done",
                             "epoch": epoch,
                             "turn_id": cue,
                             "samples": total_samples,
-                        }))
-                        .is_ok();
+                        }),
+                    );
                 }
                 g.finish(true);
-                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+                let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
         }
@@ -761,30 +886,13 @@ async fn stream_cue_incremental(
 
     // Fallback / default WAV mode (reached ONLY when zero streaming PCM frames were emitted):
     let Some(pcm) = speak(http, profile, text).await else {
-        let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+        let _ = out.send_if_epoch(epoch, json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
         return false;
     };
     if *cancel_rx.borrow() {
         return false;
     }
-    let ttfa_ms = if is_first_sentence {
-        claim_turn_ttfa(ttfa_claim)
-    } else {
-        None
-    };
-    let guard = TtsDispatchGuard::emit_dispatch(out, epoch, cue, text, ttfa_ms, false);
-    if out
-        .send(json!({
-            "type": "turn.start",
-            "epoch": epoch,
-            "turn_id": cue,
-            "text": text,
-        }))
-        .is_err()
-    {
-        return false;
-    }
-    emit_pcm_buffer(&pcm, epoch, cue, out, cancel_rx, guard)
+    emit_pcm_buffer(&pcm, epoch, cue, text, ttfa_claim, is_first_sentence, out, cancel_rx)
 }
 
 /// Speak one or more sentences with 1-sentence lookahead prefetch (for WAV mode) or direct
@@ -797,7 +905,7 @@ async fn speak_sentences_v2(
     epoch: u64,
     first_cue: u64,
     ttfa_claim: TtfaClaim,
-    out: mpsc::UnboundedSender<Value>,
+    out: EpochOut,
     cancel_rx: watch::Receiver<bool>,
 ) {
     if sentences.is_empty() {
@@ -868,34 +976,14 @@ async fn speak_sentences_v2(
             break;
         }
         let Some(pcm) = pcm_res else {
-            let _ = out.send(json!({"type":"error","code":"tts_failed","epoch":epoch}));
+            let _ = out.send_if_epoch(epoch, json!({"type":"error","code":"tts_failed","epoch":epoch}));
             if let Some((_, _, h)) = prefetched.take() {
                 h.abort();
             }
             break;
         };
         let cue = first_cue + idx as u64;
-        let ttfa_ms = if idx == 0 {
-            claim_turn_ttfa(&ttfa_claim)
-        } else {
-            None
-        };
-        let guard = TtsDispatchGuard::emit_dispatch(&out, epoch, cue, &text, ttfa_ms, false);
-        if out
-            .send(json!({
-                "type": "turn.start",
-                "epoch": epoch,
-                "turn_id": cue,
-                "text": text,
-            }))
-            .is_err()
-        {
-            if let Some((_, _, h)) = prefetched.take() {
-                h.abort();
-            }
-            break;
-        }
-        if !emit_pcm_buffer(&pcm, epoch, cue, &out, &cancel_rx, guard) {
+        if !emit_pcm_buffer(&pcm, epoch, cue, &text, &ttfa_claim, idx == 0, &out, &cancel_rx) {
             if let Some((_, _, h)) = prefetched.take() {
                 h.abort();
             }
@@ -1095,14 +1183,14 @@ async fn serve_v2(
     // Queues at most ONE same-turn Brain completion summary when Brain finishes while its own
     // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
     let mut pending_summary: Option<(JobSummaryContext, String)> = None;
+    let epoch_out = EpochOut::new(out.clone());
 
     let cancel_mouth = |epoch: &mut u64,
                         mouth_cancel: &mut Option<watch::Sender<bool>>,
                         mouth_llm_task: &mut Option<tokio::task::JoinHandle<()>>,
                         tts_task: &mut Option<tokio::task::JoinHandle<()>>,
-                        out: &mpsc::UnboundedSender<Value>,
+                        epoch_out: &EpochOut,
                         last_cue: u64| {
-        *epoch += 1;
         if let Some(tx) = mouth_cancel.take() {
             let _ = tx.send(true);
         }
@@ -1112,11 +1200,9 @@ async fn serve_v2(
         if let Some(h) = tts_task.take() {
             h.abort();
         }
-        let _ = out.send(json!({
-            "type": "output_audio.cleared",
-            "epoch": *epoch,
-            "turn_id": last_cue,
-        }));
+        // Advance epoch gate & enqueue `output_audio.cleared` atomically under the same mutex
+        // so ZERO stale `output_audio.delta` frames can ever land after `output_audio.cleared`!
+        epoch_out.advance_and_clear(epoch, last_cue);
     };
 
     let spawn_tts = |text: String,
@@ -1127,13 +1213,13 @@ async fn serve_v2(
                      tts_task: &mut Option<tokio::task::JoinHandle<()>>,
                      http: &reqwest::Client,
                      profile: &Arc<Profile>,
-                     out: &mpsc::UnboundedSender<Value>| {
+                     epoch_out: &EpochOut| {
         let sentences = split_speakable_sentences(&text);
         if sentences.is_empty() {
             return;
         }
         // If replacing an active in-flight TTS stream, advance epoch + emit output_audio.cleared
-        // cleanly so the client never sees an unfinalized cue!
+        // atomically under `epoch_out` so no stale frames can interleave!
         if let Some(prev) = tts_task.take() {
             let was_running = !prev.is_finished();
             prev.abort();
@@ -1141,12 +1227,7 @@ async fn serve_v2(
                 if let Some(tx) = mouth_cancel.take() {
                     let _ = tx.send(true);
                 }
-                *epoch += 1;
-                let _ = out.send(json!({
-                    "type": "output_audio.cleared",
-                    "epoch": *epoch,
-                    "turn_id": next_cue.saturating_sub(1),
-                }));
+                epoch_out.advance_and_clear(epoch, next_cue.saturating_sub(1));
             }
         }
         let cancel_rx = match mouth_cancel.as_ref() {
@@ -1166,7 +1247,7 @@ async fn serve_v2(
             *epoch,
             first_cue,
             ttfa_claim,
-            out.clone(),
+            epoch_out.clone(),
             cancel_rx,
         )));
     };
@@ -1189,7 +1270,7 @@ async fn serve_v2(
                         if let Some(brain) = active_brain.take() {
                             brain.task.abort();
                         }
-                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                         break;
                     }
                     "response.cancel" if enabled => {
@@ -1210,7 +1291,7 @@ async fn serve_v2(
                                 continue;
                             }
                             pending_summary = None;
-                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
                                 capture_gen += 1;
                                 capture = Capture::new(0);
@@ -1238,7 +1319,7 @@ async fn serve_v2(
                                 false
                             };
                             pending_summary = None;
-                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
                                 capture_gen += 1;
                                 capture = Capture::new(0);
@@ -1366,7 +1447,7 @@ async fn serve_v2(
                         workspace_tool_count = 0;
                         summary_count = 0;
                         pending_summary = None;
-                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                         push_v2_history(&mut history, "user", text);
                         let (c_tx, _c_rx) = watch::channel(false);
                         mouth_cancel = Some(c_tx);
@@ -1398,7 +1479,7 @@ async fn serve_v2(
                         if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
                             let ttfa_claim = utterance_started_at
                                 .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
-                            spawn_tts(text, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                            spawn_tts(text, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &epoch_out);
                         }
                     }
                     _ => {}
@@ -1521,7 +1602,7 @@ async fn serve_v2(
                             "summary_count": emit_summaries,
                             "delegated_brain_survived": survived_flag,
                         }));
-                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &epoch_out);
                     }
                     Ok(VoiceBrainDecision::Delegate { prompt, ack }) => {
                         // 1. Check admission BEFORE mutating any active job or speaking a working ack!
@@ -1549,11 +1630,31 @@ async fn serve_v2(
                                 &mut tts_task,
                                 &http,
                                 &profile,
-                                &out,
+                                &epoch_out,
                             );
                             continue;
                         }
                         let Some(starter) = &brain_starter else {
+                            let fallback = ack
+                                .as_deref()
+                                .map(sanitize_spoken_prose_for_tts)
+                                .filter(|s| !s.is_empty());
+                            if let Some(clean_fb) = fallback {
+                                push_v2_history(&mut history, "assistant", clean_fb.clone());
+                                let _ = out.send(json!({
+                                    "type": "voice.mouth.reply",
+                                    "epoch": epoch,
+                                    "text": clean_fb,
+                                }));
+                                let ttfa_claim = utterance_started_at
+                                    .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
+                                spawn_tts(clean_fb, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &epoch_out);
+                            } else {
+                                let _ = out.send(json!({
+                                    "type": "voice.mouth.silence",
+                                    "epoch": epoch,
+                                }));
+                            }
                             continue;
                         };
                         let hist_pairs = history_as_pairs(&history);
@@ -1577,7 +1678,7 @@ async fn serve_v2(
                                     "brain_call_count": brain_call_count,
                                     "workspace_tool_count": workspace_tool_count,
                                     "summary_count": summary_count,
-                                    "delegated_brain_survived": true,
+                                    "delegated_brain_survived": false,
                                 }));
                                 let b_tx = brain_ev_tx.clone();
                                 let jid_c = job_id.clone();
@@ -1608,41 +1709,44 @@ async fn serve_v2(
                                     "content": "",
                                     "error": err,
                                 }));
+                                let _ = out.send(json!({
+                                    "type": "voice.mouth.silence",
+                                    "epoch": epoch,
+                                }));
                                 None
                             }
                         };
                         // 2. Speak working ack ONLY after verified Brain admission with valid job_id!
-                        if let Some(job_id) = admitted_job_id
-                            && let Some(raw_ack) = ack
+                        //    If the Mouth LLM omitted `ack` (or emitted unspeakable text), always
+                        //    synthesize a concise natural wait ack so callers never sit in silence!
+                        if let Some(job_id) = admitted_job_id {
+                            let clean_ack = ack
                                 .as_deref()
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty() && !looks_unspeakable_raw_output(t))
-                        {
-                            let clean_ack = sanitize_spoken_prose_for_tts(raw_ack);
-                            if !clean_ack.is_empty() {
-                                inertia.record_working(Expression::Focused);
-                                push_v2_history(&mut history, "assistant", clean_ack.clone());
-                                let _ = out.send(json!({
-                                    "type": "voice.mouth.ack",
-                                    "epoch": epoch,
-                                    "job_id": job_id,
-                                    "text": clean_ack,
-                                    "expression": Expression::Focused.as_str(),
-                                }));
-                                let ttfa_claim = utterance_started_at
-                                    .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
-                                spawn_tts(
-                                    clean_ack,
-                                    &mut epoch,
-                                    &mut next_cue,
-                                    ttfa_claim,
-                                    &mut mouth_cancel,
-                                    &mut tts_task,
-                                    &http,
-                                    &profile,
-                                    &out,
-                                );
-                            }
+                                .map(sanitize_spoken_prose_for_tts)
+                                .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
+                                .unwrap_or_else(|| "Um instante, estou verificando isso agora.".to_string());
+                            inertia.record_working(Expression::Focused);
+                            push_v2_history(&mut history, "assistant", clean_ack.clone());
+                            let _ = out.send(json!({
+                                "type": "voice.mouth.ack",
+                                "epoch": epoch,
+                                "job_id": job_id,
+                                "text": clean_ack,
+                                "expression": Expression::Focused.as_str(),
+                            }));
+                            let ttfa_claim = utterance_started_at
+                                .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
+                            spawn_tts(
+                                clean_ack,
+                                &mut epoch,
+                                &mut next_cue,
+                                ttfa_claim,
+                                &mut mouth_cancel,
+                                &mut tts_task,
+                                &http,
+                                &profile,
+                                &epoch_out,
+                            );
                         }
                     }
                     Err(err) => {
@@ -1773,6 +1877,11 @@ async fn serve_v2(
                         } else if let Some(err) = error.as_deref() {
                             format!("Não consegui concluir a tarefa: {err}")
                         } else {
+                            let _ = out.send(json!({
+                                "type": "voice.mouth.silence",
+                                "epoch": epoch,
+                                "job_id": job_id,
+                            }));
                             continue;
                         };
                         let jctx = JobSummaryContext {
@@ -3226,5 +3335,56 @@ mod gateway_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn r5_epoch_out_prevents_stale_audio_after_clear_and_preserves_ttfa_on_cancelled_wav_prep() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let eout = EpochOut::new(tx);
+        let mut epoch = 0u64;
+        let claim: TtfaClaim = Some((Instant::now(), Arc::new(AtomicBool::new(false))));
+        let (cancel_tx, cancel_rx) = watch::channel(true); // already cancelled before first frame!
+
+        // Cancelled WAV prep MUST NOT consume TTFA claim or emit any frame!
+        let fake_pcm = vec![1u8; FRAME_BYTES * 2];
+        let ok = emit_pcm_buffer(&fake_pcm, epoch, 1, "Oi", &claim, true, &eout, &cancel_rx);
+        assert!(!ok);
+        assert!(
+            !claim.as_ref().unwrap().1.load(Ordering::SeqCst),
+            "cancelled WAV prep before first PCM delivery must NOT consume TTFA claim"
+        );
+        assert!(rx.try_recv().is_err(), "cancelled WAV prep must emit 0 events");
+
+        // Now advance epoch & clear -> stale epoch=0 writes MUST be dropped atomically!
+        let _ = cancel_tx.send(false);
+        eout.advance_and_clear(&mut epoch, 1);
+        assert_eq!(epoch, 1);
+        assert!(
+            eout.begin_first_pcm_frame(0, 1, "stale", false, &claim, true, &fake_pcm[..FRAME_BYTES])
+                .is_none(),
+            "stale epoch=0 MUST NOT emit frames after output_audio.cleared(epoch=1)"
+        );
+        assert!(!eout.send_if_epoch(0, json!({"type": "output_audio.delta", "epoch": 0})));
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev["type"], "output_audio.cleared");
+        assert!(rx.try_recv().is_err(), "ZERO stale audio frames allowed after output_audio.cleared");
+
+        // Current epoch=1 commits TTFA claim strictly alongside first PCM frame delivery!
+        let ok2 = emit_pcm_buffer(&fake_pcm, epoch, 2, "Oi", &claim, true, &eout, &cancel_rx);
+        assert!(ok2);
+        assert!(claim.as_ref().unwrap().1.load(Ordering::SeqCst));
+        let mut saw_dispatch = false;
+        let mut saw_delta = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev["type"] == "voice.tap.tts_dispatch" {
+                assert!(ev["mouth_ttfa_ms"].is_u64());
+                saw_dispatch = true;
+            }
+            if ev["type"] == "output_audio.delta" {
+                assert_eq!(ev["epoch"], 1);
+                saw_delta = true;
+            }
+        }
+        assert!(saw_dispatch && saw_delta);
     }
 }

@@ -240,17 +240,11 @@ pub fn load_confined_voice_persona_prompt(
     }
 
     for cand in candidates {
-        let Ok(canon) = std::fs::canonicalize(&cand) else {
-            continue;
-        };
-        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
-            continue;
-        }
-        if runtime_canon.as_ref().is_some_and(|rt| canon.starts_with(rt)) {
-            continue;
-        }
-        // Single-handle open + fstat + bounded read (zero TOCTOU between check and read).
-        let Ok(file) = std::fs::File::open(&canon) else {
+        // Bind confinement strictly to the opened file descriptor (zero pathname TOCTOU):
+        // resolve which allowed root owns `cand` and walk every relative component from an
+        // `O_DIRECTORY | O_NOFOLLOW` root fd using `openat(..., O_NOFOLLOW | O_CLOEXEC)`.
+        let Some(file) = open_confined_persona_file(&cand, &allowed_roots, runtime_canon.as_deref())
+        else {
             continue;
         };
         let Ok(meta) = file.metadata() else {
@@ -273,6 +267,112 @@ pub fn load_confined_voice_persona_prompt(
         }
     }
     None
+}
+
+/// Open a persona prompt file strictly confined to one of `allowed_roots` by walking every
+/// relative path component from an `O_DIRECTORY | O_NOFOLLOW` root descriptor via `openat`
+/// (binding confinement directly to the opened file descriptor with zero symlink/TOCTOU gap).
+fn open_confined_persona_file(
+    cand: &Path,
+    allowed_roots: &[PathBuf],
+    runtime_canon: Option<&Path>,
+) -> Option<std::fs::File> {
+    use std::path::Component;
+
+    // Match `cand` cleanly against an allowed root without following symlinks in the leaf or
+    // intermediate components. If `cand` itself is already rooted under a canonical root (or
+    // shares a canonical parent root), extract the relative components strictly under `root`.
+    let matched: Option<(&PathBuf, PathBuf)> = allowed_roots.iter().find_map(|root| {
+        if let Ok(rel) = cand.strip_prefix(root) {
+            return Some((root, rel.to_path_buf()));
+        }
+        // Handle non-canonicalized prefix (e.g. `/var` -> `/private/var` on macOS) strictly for
+        // the workspace/repo root prefix, NOT the relative suffix under `.alex/` or `repo/`.
+        let comps: Vec<Component<'_>> = cand.components().collect();
+        for split in 1..comps.len() {
+            let prefix: PathBuf = comps[..split].iter().collect();
+            if let Ok(p_canon) = std::fs::canonicalize(&prefix)
+                && &p_canon == root
+            {
+                let rel: PathBuf = comps[split..].iter().collect();
+                return Some((root, rel));
+            }
+        }
+        None
+    });
+    let (root, rel) = matched?;
+    if runtime_canon.is_some_and(|rt| root.starts_with(rt)) {
+        return None;
+    }
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => normal_parts.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if normal_parts.is_empty() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let root_c = CString::new(root.as_os_str().as_bytes()).ok()?;
+        let root_raw = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return None;
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let (dirs, leaf) = normal_parts.split_at(normal_parts.len() - 1);
+        for dir_part in dirs {
+            let part_c = CString::new(dir_part.as_bytes()).ok()?;
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    part_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return None;
+            }
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let leaf_c = CString::new(leaf[0].as_bytes()).ok()?;
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if file_raw < 0 {
+            return None;
+        }
+        Some(unsafe { std::fs::File::from_raw_fd(file_raw) })
+    }
+    #[cfg(not(unix))]
+    {
+        let joined = root.join(&rel);
+        let meta = std::fs::symlink_metadata(&joined).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        std::fs::File::open(&joined).ok()
+    }
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -641,10 +741,12 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
 ///   at strict word boundaries while preserving capitalization, signed numbers (`-3,5 °C`),
 ///   and natural spoken prose.
 pub fn normalize_spoken_text_for_tts(text: &str) -> String {
-    // 1. Strip line-start fenced code blocks (CommonMark ``` / ~~~) FIRST, then strip all
-    //    CommonMark N-backtick inline code spans (handling escaped \` and 6-backtick runs!).
+    // 1. Strip line-start/container-prefixed fenced code blocks (CommonMark ``` / ~~~) FIRST,
+    //    then strip XML/tool-call wrappers (`<function_call>...</function_call>`, `function_call(...)`)
+    //    and CommonMark N-backtick inline code spans (with exact escaped-backslash parity `\\`!).
     let without_fences = strip_fenced_code_blocks(text);
-    let without_code = strip_inline_code_spans(&without_fences);
+    let without_tool_markup = strip_tool_call_markup(&without_fences);
+    let without_code = strip_inline_code_spans(&without_tool_markup);
 
     // 2. Replace Markdown links `[label](url)` with just `label`.
     let without_md_links = strip_markdown_links(&without_code);
@@ -739,24 +841,110 @@ pub fn normalize_spoken_text_for_tts(text: &str) -> String {
     cleaned
 }
 
+/// Strip leading CommonMark container prefixes (`> `, `- `, `* `, `+ `, `1. `) from a line
+/// before checking for fenced code block delimiters (` ``` ` / `~~~`).
+fn strip_container_prefix(line: &str) -> &str {
+    let mut s = line.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("+ ")) {
+            s = rest.trim_start();
+        } else {
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && digits <= 4
+                && let Some(after) = s[digits..].strip_prefix(". ").or_else(|| s[digits..].strip_prefix(") "))
+            {
+                s = after.trim_start();
+                continue;
+            }
+            break;
+        }
+    }
+    s
+}
+
+fn strip_tool_call_markup(input: &str) -> String {
+    let mut s = input.to_string();
+    for tag in ["function_call", "tool_call", "tool_response", "think"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        while let Some(start) = s.to_ascii_lowercase().find(&open_pat) {
+            let lower = s.to_ascii_lowercase();
+            if let Some(rel_end) = lower[start..].find(&close_pat) {
+                let end = start + rel_end + close_pat.len();
+                s.replace_range(start..end, " ");
+            } else if let Some(rel_gt) = lower[start..].find('>') {
+                s.replace_range(start..(start + rel_gt + 1), " ");
+            } else {
+                break;
+            }
+        }
+    }
+    // Strip raw inline `function_call(...)` or `call:name(...)` leaks if a model slips one into prose.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = lower
+            .find("function_call(")
+            .into_iter()
+            .chain(lower.find("tool_call("))
+            .min();
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(open_p) = after.find('(') {
+            let mut depth = 0i32;
+            let mut end_idx = after.len();
+            for (i, ch) in after[open_p..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = open_p + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                out.push(' ');
+            }
+            rest = &after[end_idx..];
+        } else {
+            out.push_str(after);
+            break;
+        }
+    }
+    out
+}
+
 fn strip_fenced_code_blocks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut active_fence: Option<(char, usize)> = None;
     for line in input.lines() {
-        let trimmed = line.trim_start();
+        let stripped = strip_container_prefix(line);
         if let Some((fence_ch, fence_len)) = active_fence {
-            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
-            if run >= fence_len && trimmed[run..].trim().is_empty() {
+            let run = stripped.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && stripped[run..].trim().is_empty() {
                 active_fence = None;
             }
             continue;
         }
-        let first = trimmed.chars().next();
+        let first = stripped.chars().next();
         if let Some(ch @ ('`' | '~')) = first {
-            let run = trimmed.chars().take_while(|&c| c == ch).count();
-            let rest = &trimmed[run..];
-            // Only open a line-start fenced block if backtick info string contains NO backticks
-            // (per CommonMark, ```` ``````cmd`````` ```` on one line is an inline code span, not a fence!).
+            let run = stripped.chars().take_while(|&c| c == ch).count();
+            let rest = &stripped[run..];
+            // Only open a line-start/container-prefixed fenced block if backtick info string
+            // contains NO backticks (per CommonMark, ```` ``````cmd`````` ```` on one line is
+            // an inline code span, not a fence!).
             if run >= 3 && (ch == '~' || !rest.contains('`')) {
                 active_fence = Some((ch, run));
                 continue;
@@ -775,10 +963,32 @@ fn strip_inline_code_spans(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        // CommonMark backslash-escaped backtick outside code spans (`\``) does NOT open a span!
-        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '`' {
-            i += 2;
-            continue;
+        // CommonMark backslash-escape parity: count consecutive backslashes before a backtick.
+        // Odd count (`\``, `\\\``) escapes the backtick (does NOT open a code span);
+        // even count (`\\`code``) emits literal backslashes and lets the backtick open a span!
+        if chars[i] == '\\' {
+            let mut bs = 0usize;
+            while i + bs < chars.len() && chars[i + bs] == '\\' {
+                bs += 1;
+            }
+            if i + bs < chars.len() && chars[i + bs] == '`' {
+                for _ in 0..(bs / 2) {
+                    out.push('\\');
+                }
+                if bs % 2 == 1 {
+                    // Odd backslash count: backtick is escaped -> drop escape+backtick without opening span.
+                    i += bs + 1;
+                    continue;
+                }
+                // Even backslash count: advance to the unescaped opening backtick!
+                i += bs;
+            } else {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                i += bs;
+                continue;
+            }
         }
         if chars[i] == '`' {
             // CommonMark inline code spans: count opening backtick run length `run_len`
@@ -1082,10 +1292,10 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
                         },
                         "ack": {
                             "type": "string",
-                            "description": "Optional brief spoken acknowledgment while the task starts."
+                            "description": "Required brief 1-sentence spoken acknowledgment in the caller's language while the delegated task runs (no markdown, emoji, or shorthand)."
                         }
                     },
-                    "required": ["prompt"],
+                    "required": ["prompt", "ack"],
                     "additionalProperties": false
                 }
             }
@@ -1292,10 +1502,11 @@ async fn decide_voice_action_detailed(
                     .get("intensity")
                     .and_then(Value::as_f64)
                     .map(|v| (v as f32).clamp(0.0, 1.0));
-                if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
+                let normalized = normalize_spoken_text_for_tts(&text);
+                if !normalized.is_empty() && !looks_unspeakable_raw_output(&normalized) {
                     return (
                         Ok(VoiceBrainDecision::Speak {
-                            text,
+                            text: normalized,
                             expression,
                             intensity,
                         }),
@@ -1308,20 +1519,24 @@ async fn decide_voice_action_detailed(
         }
     }
 
-    // Fallback: if a small voice model replied directly with short conversational prose
-    // (never code/JSON/markdown tables), accept it cleanly; otherwise stay silent.
+    // Fallback: normalize first so surrounding speakable prose survives when a fenced block or
+    // inline code span is stripped; stay silent only if nothing speakable remains!
     let plain = msg
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    if plain.is_empty() || looks_unspeakable_raw_output(&plain) {
+    if looks_unspeakable_raw_output(&plain) && !plain.contains("```") && !plain.contains("~~~") {
+        return (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries);
+    }
+    let normalized_plain = normalize_spoken_text_for_tts(&plain);
+    if normalized_plain.is_empty() || looks_unspeakable_raw_output(&normalized_plain) {
         (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries)
     } else {
         (
             Ok(VoiceBrainDecision::Speak {
-                text: plain,
+                text: normalized_plain,
                 expression: None,
                 intensity: None,
             }),
@@ -3458,5 +3673,56 @@ mod tests {
         assert_eq!(ev2.payload["incident"]["primary_code"], json!("playback_underruns"));
         in_tx2.send(json!({"type": "session.close"})).unwrap();
         task_on.await.unwrap();
+    }
+
+    #[test]
+    fn r5_commonmark_backslash_parity_container_tilde_fences_tool_call_and_fd_confinement() {
+        // 1. Escaped-backslash parity (`\\`code``): even backslashes cancel out, so `code` IS stripped!
+        let even_bs = normalize_spoken_text_for_tts(r#"Aqui \\`secret_fn()` pronto."#);
+        assert!(
+            !even_bs.contains("secret_fn"),
+            "even backslashes before backtick must open & strip inline code span: {even_bs}"
+        );
+        assert!(even_bs.contains("Aqui") && even_bs.contains("pronto."));
+
+        // Odd backslash (`\`not_code\``): escaped backtick does NOT eat surrounding prose!
+        let odd_bs = normalize_spoken_text_for_tts(r#"Use \`ola\` normalmente."#);
+        assert!(odd_bs.contains("ola") && odd_bs.contains("normalmente."), "got: {odd_bs}");
+
+        // 2. Container-prefixed tilde & backtick fences (`> ~~~`, `- ~~~`) must be stripped!
+        let quoted_tilde = "Oi, tudo bem?\n> ~~~rust\n> let secret = 42;\n> ~~~\nMe diga como ajudar.";
+        let cleaned_qt = normalize_spoken_text_for_tts(quoted_tilde);
+        assert!(!cleaned_qt.contains("secret") && !cleaned_qt.contains("42"), "got: {cleaned_qt}");
+        assert!(cleaned_qt.contains("Oi, tudo bem?") && cleaned_qt.contains("Me diga como ajudar."));
+
+        // 3. Raw `<function_call>` / `function_call(...)` tags stripped cleanly.
+        let fn_leak = "Vou verificar agora. <function_call>lookup_clinic(city='Recife')</function_call> function_call(a=1) Um momento.";
+        let cleaned_fn = normalize_spoken_text_for_tts(fn_leak);
+        assert!(!cleaned_fn.contains("function_call") && !cleaned_fn.contains("lookup_clinic"), "got: {cleaned_fn}");
+        assert!(cleaned_fn.contains("Vou verificar agora.") && cleaned_fn.contains("Um momento."));
+
+        // 4. FD-bound confinement rejects symlinked leaf and symlinked intermediate dir inside `.alex/`!
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("alex-lv-fd-{}", uuid::Uuid::new_v4().simple()));
+            let ws = tmp.join("ws");
+            let dot_alex = ws.join(".alex/prompts");
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&dot_alex).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.md"), "TOP SECRET").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.md"), dot_alex.join("voice-system.md")).unwrap();
+
+            let loaded = load_confined_voice_persona_prompt(&ws, None);
+            assert!(loaded.is_none(), "symlinked leaf inside .alex/prompts MUST be rejected by openat(O_NOFOLLOW)");
+
+            // Symlinked intermediate directory inside `.alex/` must also be rejected!
+            let _ = std::fs::remove_dir_all(&dot_alex);
+            std::os::unix::fs::symlink(&outside, ws.join(".alex/prompts")).unwrap();
+            std::fs::write(outside.join("voice-system.md"), "ESCAPE DIR").unwrap();
+            let loaded_dir = load_confined_voice_persona_prompt(&ws, None);
+            assert!(loaded_dir.is_none(), "symlinked intermediate dir inside .alex/ MUST be rejected by openat(O_NOFOLLOW)");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 }

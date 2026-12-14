@@ -816,3 +816,102 @@ test('stale pre-barge-in transcript at onset boundary does not consume hop-confi
   expect(driver.bargeInSample).toBeNull();
   call.close();
 });
+
+test('R5 regressions: 45% render coupling still triggers 20/20 -22dBFS barge-ins (0/20 echo-only), CONNECTING updateInstructions defers cleanly, and resync keeps feedback clock locked', () => {
+  // 1. HIGH 3: -22 dBFS caller with 45% render coupling MUST trigger 20/20 barge-ins AND 0/20 echo-only!
+  let highCouplingBargeIns = 0;
+  let highCouplingEchoFalse = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const guard1 = speakerGuard();
+    const dt1 = doubleTalkDetector();
+    let fired = false;
+    for (let h = 0; h < 24; h++) {
+      const ref = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.round(Math.sin((trial * 17 + h * 400 + j) * 0.11) * 11500),
+      );
+      const caller =
+        h >= 12
+          ? Int16Array.from({ length: 400 }, (_, j) =>
+              Math.round(
+                (Math.sin((h * 400 + j) * 0.043 + trial) + 0.5 * Math.cos((h * 400 + j) * 0.19)) * 2600,
+              ),
+            )
+          : new Int16Array(400);
+      const mic = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.max(-32768, Math.min(32767, Math.round(ref[j] * 0.45) + caller[j])),
+      );
+      const residual = mic.slice();
+      const estimate = guard1(residual, ref);
+      const dec = dt1.step({ residual, rendered: ref, estimate, playbackActive: true, nowMs: h * 16.67 });
+      if (h < 12 && dec.bargeIn) highCouplingEchoFalse++;
+      if (h >= 12 && dec.bargeIn) {
+        fired = true;
+        break;
+      }
+    }
+    if (fired) highCouplingBargeIns++;
+  }
+  expect(highCouplingEchoFalse).toBe(0);
+  expect(highCouplingBargeIns).toBe(20);
+
+  // 2. HIGH 4a: updateInstructions() during CONNECTING MUST queue & flush on studio.started without failing!
+  const failures: string[] = [];
+  const words: string[] = [];
+  const sent: Array<Record<string, unknown>> = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure: (m) => failures.push(m),
+      started() {},
+      playback() {},
+      words: (w) => words.push(w),
+      event() {},
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  (globalThis as any).WebSocket = { CONNECTING: 0, OPEN: 1 };
+  driver.offline = false;
+  driver.ws = {
+    readyState: 0, // CONNECTING
+    bufferedAmount: 0,
+    send(raw: string) {
+      sent.push(JSON.parse(raw));
+    },
+    close() {},
+  };
+  call.updateInstructions('Fale em português claro.');
+  expect(failures).toEqual([]);
+  expect(sent.length).toBe(0);
+
+  driver.ws.readyState = 1; // OPEN
+  driver.receive({ type: 'studio.started' });
+  expect(sent.some((m) => m.type === 'session.instructions' && m.instructions === 'Fale em português claro.')).toBe(true);
+
+  // 3. HIGH 4b: After capture resync, `this.origin` MUST anchor to `(end - 400) / rate` (server offset=0),
+  //    NOT subtract cumulative `this.captured`, so playback audio stays rejected by `this.fence`!
+  driver.ctx = { currentTime: 10.0, close() {} };
+  driver.captured = 10 * 24000; // 10 seconds previously captured!
+  driver.offset = 10 * 24000;
+  driver.lastEnd = 10 * 24000;
+  // Trigger a resync gap at AudioContext t=12s (end = 12 * 24000 + 400)
+  const silence = new Int16Array(400);
+  driver.hop({ mic: silence, ref: silence, end: 12 * 24000 + 400 });
+  expect(driver.offset).toBe(400);
+  expect(driver.origin).toBeCloseTo(12.0, 2);
+
+  // Playback cue scheduled at t=12.0..15.0s; server returns transcript spanning [0, 24000) (= t=12.0..13.0s)
+  driver.fence.schedule({ text: 'Vou verificar agora mesmo', start: 12.0, end: 15.0 });
+  driver.receive({
+    type: 'input_transcript.added',
+    candidate_id: 'cand-echo-post-resync',
+    text: 'Vou verificar agora mesmo',
+    epoch: driver.epoch,
+    s_start: 0,
+    s_end: 24000,
+    overlap: true,
+  });
+  expect(words).toEqual([]);
+  call.close();
+});

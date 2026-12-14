@@ -275,11 +275,16 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
+      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
+      const clearlyNearEnd = residualDb >= thresholdDb;
+
       // Strongly correlated hops (where FIR echo cancellation explained >=78% of mic energy or
-      // rho >= 0.72) are confirmed self-echo; calibrate the residual floor from them.
+      // rho >= 0.72) are confirmed self-echo ONLY when the post-cancellation residual does NOT
+      // carry strong near-end speech above the adaptive threshold! Evaluating residual speech
+      // independently prevents high render coupling (e.g. 45%) from masking a -22 dBFS caller.
       const stronglyCorrelated =
         !!input.estimate?.suppressed || (input.estimate?.correlation ?? 0) >= 0.72;
-      if (stronglyCorrelated) {
+      if (stronglyCorrelated && !clearlyNearEnd) {
         if (residualDb > -80) {
           residualEchoFloorDb = Math.max(-56, Math.min(-24, residualEchoFloorDb * 0.75 + residualDb * 0.25));
         }
@@ -292,9 +297,6 @@ export function doubleTalkDetector(opts?: {
           echoEstimateDb: residualEchoFloorDb,
         };
       }
-
-      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
-      const clearlyNearEnd = residualDb >= thresholdDb;
 
       if (clearlyNearEnd) {
         streak++;

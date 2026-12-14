@@ -126,6 +126,7 @@ export class LiveVoice {
   private playbackTailUntil = 0;
   private closed = false;
   private muted = false;
+  private pendingInstructions: string | null = null;
   private offset = 0;
   private origin = 0;
   private lastEnd = 0;
@@ -178,6 +179,13 @@ export class LiveVoice {
     if (this.offline || this.closed || this.mode !== 'studio.voice.v2') return;
     const trimmed = instructions?.trim();
     if (!trimmed) return;
+    // Queue updates while WebSocket is still CONNECTING or before `studio.started` so
+    // early instruction syncs never trigger `send()` failure and tear down the call!
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.studioStarted) {
+      this.pendingInstructions = trimmed;
+      return;
+    }
+    this.pendingInstructions = null;
     this.send({ type: 'session.instructions', instructions: trimmed });
   }
 
@@ -284,15 +292,22 @@ export class LiveVoice {
       this.guard = speakerGuard();
       this.doubleTalk.reset();
       this.bargeInSample = null;
-      this.origin = (end - 400) / rate - this.captured / rate;
       this.lastEnd = end;
       if (!this.offline) {
+        // Server resets its capture offset to 0 on `input_audio.resync`, so anchor `this.origin`
+        // directly to the current AudioContext time `(end - 400) / rate` (NOT minus cumulative
+        // `this.captured`!) so `this.origin + s_start/rate` stays locked to live playback spans!
         this.offset = 0;
+        this.origin = (end - 400) / rate;
         this.send({ type: 'input_audio.resync' });
+      } else {
+        this.origin = (end - 400) / rate - this.captured / rate;
       }
       this.hooks.event('Ressincronizado', this.captured);
     } else {
-      if (!this.lastEnd) this.origin = (end - 400) / rate - this.captured / rate;
+      if (!this.lastEnd) {
+        this.origin = (end - 400) / rate - (this.offline ? this.captured : this.offset) / rate;
+      }
       this.lastEnd = end;
     }
     const residual = mic.slice();
@@ -381,6 +396,16 @@ export class LiveVoice {
       this.hooks.ready(event.local);
     } else if (event.type === 'studio.started') {
       this.studioStarted = true;
+      if (
+        this.pendingInstructions &&
+        !this.offline &&
+        this.ws &&
+        this.ws.readyState === WebSocket.OPEN
+      ) {
+        const nextInst = this.pendingInstructions;
+        this.pendingInstructions = null;
+        this.send({ type: 'session.instructions', instructions: nextInst });
+      }
       if (this.mic) {
         window.clearTimeout(this.timer);
         this.work!.connect(this.ctx!.destination);
