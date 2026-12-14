@@ -1059,4 +1059,58 @@ test('R6 doubleTalkDetector catches -3 dB quiet near-end barge-in (<100ms) with 
     expect(echoFalseReal).toBe(0);
     expect(dtHitsReal).toBe(20);
   }
-});
+}, 20000);
+
+test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20 false triggers and 20/20 double-talk', () => {
+  let multipathEchoFalse = 0;
+  let multipathCallerHits = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const renderPeak = 11500 + trial * 1000;
+    const guard = speakerGuard();
+    const dt = doubleTalkDetector();
+    const delayRing = new Int16Array(48);
+    let echoTrig = false;
+    let callerTrig = false;
+    for (let h = 0; h < 45; h++) {
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = (h * 400 + i) / 24000;
+        const v =
+          0.5 * Math.sin(2 * Math.PI * 260 * t + trial) +
+          0.3 * Math.sin(2 * Math.PI * 590 * t) +
+          0.2 * Math.sin(2 * Math.PI * 1140 * t);
+        ref[i] = Math.max(-32768, Math.min(32767, Math.round(v * renderPeak)));
+      }
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const delayed = i < 48 ? delayRing[i] : ref[i - 48];
+        const near =
+          h >= 24
+            ? Math.round(
+                (0.55 * Math.sin(2 * Math.PI * 337 * ((h * 400 + i) / 24000) + trial) +
+                  0.45 * Math.sin(2 * Math.PI * 821 * ((h * 400 + i) / 24000))) *
+                  3200,
+              )
+            : 0;
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(ref[i] * 0.4 + delayed * 0.05 + near)));
+      }
+      delayRing.set(ref.subarray(400 - 48));
+      const est = guard(mic, ref);
+      const d = dt.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        if (h < 24) echoTrig = true;
+        else callerTrig = true;
+      }
+    }
+    if (echoTrig) multipathEchoFalse++;
+    if (callerTrig) multipathCallerHits++;
+  }
+  expect(multipathEchoFalse).toBe(0);
+  expect(multipathCallerHits).toBe(20);
+}, 20000);

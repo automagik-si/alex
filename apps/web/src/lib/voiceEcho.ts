@@ -277,6 +277,30 @@ export function doubleTalkDetector(opts?: {
 
       const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
       const rho = input.estimate?.correlation ?? 0;
+      // Ultra-high linear render correlation (`rho >= 0.985`, >97% of mic energy explained by
+      // playback) indicates pure single-path or multipath room echo (e.g. 40% direct + 5% delayed
+      // reflection): suppress immediately AND fast-seed `residualEchoFloorDb` so uncancelled
+      // reflection tails never trip barge-in while real callers (typically rho <= 0.975) still
+      // break through immediately!
+      const ultraPureEcho = !!input.estimate?.suppressed && rho >= 0.985;
+      if (ultraPureEcho) {
+        if (residualDb > -88) {
+          const seeded =
+            residualEchoFloorDb <= -58
+              ? residualDb
+              : residualEchoFloorDb * 0.7 + residualDb * 0.3;
+          residualEchoFloorDb = Math.max(-72, Math.min(-28, seeded));
+        }
+        streak = 0;
+        return {
+          suppressed: true,
+          bargeIn: false,
+          vadTriggerSource: 'self_echo',
+          residualDb,
+          echoEstimateDb: residualEchoFloorDb,
+        };
+      }
+
       const clearlyNearEnd = residualDb >= thresholdDb;
 
       // Only adapt the residual echo floor from high-confidence echo hops (`rho >= 0.92` and

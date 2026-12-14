@@ -205,7 +205,9 @@ impl Capture {
         Self {
             vad: Vad::new(VadConfig {
                 sample_rate: RATE,
-                hang_frames: 28,
+                // 45 VAD frames * 20 ms = 900 ms silence hold: avoids chopping natural PT-BR/EN
+                // mid-sentence listing pauses (previously 28 frames = 560 ms).
+                hang_frames: 45,
                 ..Default::default()
             }),
             pre: VecDeque::new(),
@@ -1202,6 +1204,7 @@ async fn serve_v2(
     // Queues at most ONE same-turn Brain completion summary when Brain finishes while its own
     // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
     let mut pending_summary: Option<(JobSummaryContext, String)> = None;
+    let mut pending_clause_buffer: Option<(String, Instant)> = None;
     let epoch_out = EpochOut::new(out.clone());
 
     let cancel_mouth = |epoch: &mut u64,
@@ -1316,6 +1319,7 @@ async fn serve_v2(
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
                                 pending_candidates.clear();
+                                pending_clause_buffer = None;
                             }
                             if let Some(brain) = active_brain.take() {
                                 let _ = brain.cancel_tx.send(true);
@@ -1344,6 +1348,7 @@ async fn serve_v2(
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
                                 pending_candidates.clear();
+                                pending_clause_buffer = None;
                             }
                             // Only emit `voice.tap.barge_in` on genuine barge-in events (not mute!).
                             if event["barge_in"] == true {
@@ -1457,6 +1462,30 @@ async fn serve_v2(
                         }
                         accepted_utterances.push_back(uid.to_string());
 
+                        // Semantic turn-taking / incomplete-clause hold (Felipe 20:02 BRT catch):
+                        // If a previous incomplete fragment was held within 8s, combine it with this
+                        // continuation turn; if the combined utterance still ends on an incomplete
+                        // clause ("Eu tenho.", "43 anos e", trailing connector), hold silently (0 TTS!)
+                        // and wait for the caller to finish their thought!
+                        let combined_text = if let Some((prev_frag, held_at)) = pending_clause_buffer.take() {
+                            if held_at.elapsed() <= Duration::from_secs(8) {
+                                format!("{prev_frag} {text}")
+                            } else {
+                                text
+                            }
+                        } else {
+                            text
+                        };
+                        if super::is_incomplete_spoken_clause(&combined_text) {
+                            pending_clause_buffer = Some((combined_text, Instant::now()));
+                            let _ = out.send(json!({
+                                "type": "voice.mouth.silence",
+                                "epoch": epoch,
+                                "reason": "incomplete_clause_hold",
+                            }));
+                            continue;
+                        }
+
                         // New caller utterance advances turn_seq, resets per-turn counters,
                         // invalidates any pending summary, and cancels stale Mouth speech — NEVER Brain!
                         turn_seq += 1;
@@ -1467,7 +1496,7 @@ async fn serve_v2(
                         summary_count = 0;
                         pending_summary = None;
                         cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
-                        push_v2_history(&mut history, "user", text);
+                        push_v2_history(&mut history, "user", combined_text);
                         let (c_tx, _c_rx) = watch::channel(false);
                         mouth_cancel = Some(c_tx);
                         let cur_epoch = epoch;
@@ -1494,7 +1523,8 @@ async fn serve_v2(
                         }));
                     }
                     "studio.speak" if enabled && event["epoch"] == epoch => {
-                        let text = event["text"].as_str().unwrap_or("").trim().to_owned();
+                        let raw_text = event["text"].as_str().unwrap_or("").trim().to_owned();
+                        let text = sanitize_spoken_prose_for_tts(&raw_text);
                         if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
                             let ttfa_claim = utterance_started_at
                                 .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
@@ -2081,12 +2111,8 @@ async fn serve(
                     "studio.speak" if enabled && event["epoch"]==epoch=>{
                         let raw_text=event["text"].as_str().unwrap_or("").trim().to_owned();
                         let cue=event["turn_id"].as_u64().unwrap_or(0);
-                        if !tts.is_empty() || cue<=last_cue || looks_unspeakable_raw_output(&raw_text) || raw_text.chars().count()>1200 {
-                            let _=out.send(json!({"type":"error","code":"invalid_cue","epoch":epoch}));
-                            continue;
-                        }
                         let text = sanitize_spoken_prose_for_tts(&raw_text);
-                        if text.is_empty() {
+                        if !tts.is_empty() || cue<=last_cue || text.is_empty() || looks_unspeakable_raw_output(&text) || raw_text.chars().count()>1200 {
                             let _=out.send(json!({"type":"error","code":"invalid_cue","epoch":epoch}));
                             continue;
                         }
@@ -2154,7 +2180,7 @@ mod tests {
         for _ in 0..9 {
             assert!(capture.append(&[2000; HOP], false, true).is_none());
         }
-        let (start, end, overlap, pcm) = (0..50)
+        let (start, end, overlap, pcm) = (0..70)
             .find_map(|_| capture.append(&[0; HOP], false, false))
             .unwrap();
         assert!(start < 18 * HOP as u64 && end > 27 * HOP as u64 && overlap);
@@ -2170,7 +2196,7 @@ mod tests {
             assert!(capture.append(&[4500; HOP], false, true).is_none());
         }
         assert!(capture.vad.speaking(), "near-end double-talk must open VAD during playback");
-        let (start, end, overlap, pcm) = (0..50)
+        let (start, end, overlap, pcm) = (0..70)
             .find_map(|_| capture.append(&[0; HOP], false, false))
             .expect("double-talk turn must close cleanly");
         assert!(overlap && end > start && !pcm.is_empty());
@@ -2218,7 +2244,7 @@ mod transport {
             tx.send(json!({"type":"studio.start","allow_remote":true}))
                 .unwrap();
             assert_eq!(events.recv().await.unwrap()["type"], "studio.started");
-            for i in 0..60 {
+            for i in 0..80 {
                 let audio = le_from_samples(&[if i < 18 { 1000 } else { 0 }; HOP]);
                 tx.send(
                     json!({"type":"input_audio.append","offset":i*HOP,"audio":B64.encode(audio)}),
@@ -2546,7 +2572,7 @@ mod gateway_tests {
             tx.send(json!({"type": "input_audio.resync"})).unwrap();
             let audio = le_from_samples(&[1200; HOP]);
             tx.send(json!({"type": "input_audio.append", "offset": 4000, "audio": B64.encode(&audio)})).unwrap();
-            for i in 1..60u64 {
+            for i in 1..80u64 {
                 let frame = le_from_samples(&[if i < 18 { 1200 } else { 0 }; HOP]);
                 tx.send(json!({
                     "type": "input_audio.append",
@@ -3341,7 +3367,7 @@ mod gateway_tests {
                 tx.send(json!({"type": "input_audio.append", "audio": loud_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
                 off += HOP as u64;
             }
-            for _ in 0..45 {
+            for _ in 0..65 {
                 tx.send(json!({"type": "input_audio.append", "audio": quiet_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
                 off += HOP as u64;
             }
@@ -3440,5 +3466,184 @@ mod gateway_tests {
             }
         }
         assert!(saw_dispatch && saw_delta);
+    }
+
+    #[tokio::test]
+    async fn r8_incomplete_clause_hold_delegate_fallback_ack_and_studio_speak_normalize_first() {
+        use std::sync::Mutex as StdMutex;
+
+        // 1. Direct unit check on `is_incomplete_spoken_clause` (Felipe 20:02 BRT 4-person family pauses).
+        assert!(crate::live_voice::is_incomplete_spoken_clause("Eu tenho."));
+        assert!(crate::live_voice::is_incomplete_spoken_clause("Minha esposa tem."));
+        assert!(crate::live_voice::is_incomplete_spoken_clause("43 anos e"));
+        assert!(crate::live_voice::is_incomplete_spoken_clause("Quero cotar para..."));
+        assert!(!crate::live_voice::is_incomplete_spoken_clause("Oi!"));
+        assert!(!crate::live_voice::is_incomplete_spoken_clause("Quanto custa o plano?"));
+        assert!(!crate::live_voice::is_incomplete_spoken_clause(
+            "Eu tenho 43 anos, minha esposa tem 35 e dois filhos de 5 e 8 anos em Fortaleza."
+        ));
+
+        // 2. End-to-end run_v2 test:
+        //    (a) Incomplete clause fragments ("Eu tenho." -> "43 anos e") are held silently (0 TTS, 0 Mouth calls!)
+        //        and combined into the complete final utterance!
+        //    (b) Mouth returning Delegate { ack: None } still speaks fallback ack (non-zero PCM audio!)
+        //    (c) `studio.speak` with markdown ("**Oi**, tudo bem?") normalizes BEFORE filter & speaks!
+        let seen_user_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_prompts_srv = Arc::clone(&seen_user_prompts);
+        let tts_texts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let tts_texts_srv = Arc::clone(&tts_texts);
+
+        let origin = super::super::tests::spawn_mock_http_server(move |header, raw_body| {
+            let body: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+            if header.starts_with("POST /v1/chat/completions") {
+                let user_msg = body["messages"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .rev()
+                            .find(|m| m["role"].as_str() == Some("user"))
+                            .and_then(|m| m["content"].as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                seen_prompts_srv.lock().unwrap().push(user_msg);
+                // Return Delegate with `ack` OMITTED to prove fallback ack synthesis!
+                let reply = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "tc-del-r8",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate",
+                                    "arguments": "{\"prompt\":\"Cotar plano para 4 pessoas\"}"
+                                }
+                            }]
+                        }
+                    }]
+                });
+                return (200, "application/json", serde_json::to_vec(&reply).unwrap());
+            }
+            if header.starts_with("POST /say ") {
+                let txt = body["input"]
+                    .as_str()
+                    .or_else(|| body["text"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                tts_texts_srv.lock().unwrap().push(txt);
+                return (200, "audio/wav", encode_mono_wav_16bit(&[900; 480], RATE));
+            }
+            (200, "application/json", b"{}".to_vec())
+        })
+        .await;
+
+        let cfg = config(&origin, &format!("{origin}/asr"), &format!("{origin}/say"));
+        let prof = Profile {
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None).unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None).unwrap(),
+            model: "fixture".into(),
+            language: "pt".into(),
+            local: true,
+            tts_model: None,
+            voice: None,
+            stream_tts: false,
+            stream_pcm_rate: RATE,
+        };
+        let brain_starter: VoiceBrainStarter = Arc::new(|_prompt, _hist, _inst| {
+            Box::pin(async move {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                let (c_tx, _c_rx) = watch::channel(false);
+                Ok(("job-r8-1".to_string(), rx, c_tx))
+            })
+        });
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_v2(
+            cfg,
+            None,
+            prof,
+            Some(brain_starter),
+            None,
+            in_rx,
+            out_tx,
+        ));
+
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "studio.ready");
+        in_tx.send(json!({"type": "studio.start"})).unwrap();
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "studio.started");
+
+        // Fragment 1: "Eu tenho." -> MUST hold silently with `incomplete_clause_hold`, 0 Mouth calls!
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "f1", "epoch": 0, "text": "Eu tenho."}))
+            .unwrap();
+        let ev1 = out_rx.recv().await.unwrap();
+        assert_eq!(ev1["type"], "voice.mouth.silence");
+        assert_eq!(ev1["reason"], "incomplete_clause_hold");
+
+        // Fragment 2: "43 anos e" -> STILL incomplete, held silently!
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "f2", "epoch": 0, "text": "43 anos e"}))
+            .unwrap();
+        let ev2 = out_rx.recv().await.unwrap();
+        assert_eq!(ev2["type"], "voice.mouth.silence");
+        assert_eq!(ev2["reason"], "incomplete_clause_hold");
+        assert!(seen_user_prompts.lock().unwrap().is_empty(), "incomplete fragments must not invoke Mouth");
+
+        // Fragment 3: finishes the 4-person family list -> combines all 3 fragments & speaks fallback ack!
+        in_tx
+            .send(json!({
+                "type": "voice.utterance",
+                "utterance_id": "f3",
+                "epoch": 0,
+                "text": "minha esposa tem 35 e dois filhos de 5 e 8 anos em Fortaleza."
+            }))
+            .unwrap();
+        let mut saw_ack = false;
+        let mut saw_audio = false;
+        let mut cur_epoch = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (!saw_ack || !saw_audio) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "voice.mouth.ack" {
+                    assert!(!ev["text"].as_str().unwrap_or("").trim().is_empty());
+                    saw_ack = true;
+                }
+                if ev["type"] == "output_audio.delta" {
+                    saw_audio = true;
+                }
+            }
+        }
+        assert!(saw_ack && saw_audio, "Delegate with ack:None must synthesize fallback ack PCM");
+        let prompts = seen_user_prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("Eu tenho.") && prompts[0].contains("43 anos e") && prompts[0].contains("Fortaleza"),
+            "Mouth must receive full combined multi-pause utterance, got: {:?}",
+            prompts
+        );
+
+        // `studio.speak` with inline markdown ("**Oi**, tudo bem?") MUST normalize BEFORE filter & speak!
+        in_tx
+            .send(json!({"type": "studio.speak", "epoch": cur_epoch, "text": "**Oi**, tudo bem?"}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            tts_texts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.contains("Oi") && !t.contains("**")),
+            "studio.speak must normalize markdown before filtering: {:?}",
+            tts_texts.lock().unwrap()
+        );
+
+        in_tx.send(json!({"type": "session.close"})).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

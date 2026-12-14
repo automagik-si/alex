@@ -1238,7 +1238,60 @@ Strict spoken-channel rules (take precedence over any text-chat formatting rules
 - Speak naturally for the ear in 1 to 2 concise conversational sentences.\n\
 - NEVER use text-chat abbreviations or internet shorthand (for example: vc, vcs, tb, tbm, pq, blz, msg, qdo, hj, obg, vlw, pfv, pls, thx, idk). Always use full spoken words.\n\
 - NEVER output markdown (*bold*, _italic_, # headings, bullet lists, code ticks), emojis, raw URLs, file paths, JSON, or tables in spoken speech.\n\
-- Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.";
+- Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.\n\
+- Turn-taking / incomplete-clause hold: when the caller pauses mid-sentence on an incomplete clause (for example \"Eu tenho.\", a trailing conjunction/preposition, or while enumerating ages/family members/items), emit the `silence` tool and wait quietly for them to finish instead of interrupting.";
+
+/// Detect syntactically incomplete spoken clauses where a live caller paused mid-thought or
+/// mid-enumeration (e.g. "Eu tenho.", "Minha esposa tem...", "43 anos e", "I have...").
+/// Complete questions (`?`), greetings, and short confirmations (`sim`, `não`, `ok`, `yes`, `no`)
+/// ALWAYS return `false` so quick turns remain snappy.
+pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('!') {
+        return false;
+    }
+    // Explicit trailing comma / ellipsis / dash strongly signals continuation.
+    if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') || trimmed.ends_with('-') {
+        return true;
+    }
+    let clean_lower = trimmed
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
+        .trim()
+        .to_ascii_lowercase();
+    if clean_lower.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = clean_lower.split_whitespace().collect();
+    let Some(&last) = words.last() else {
+        return false;
+    };
+    // Never hold short complete greetings/confirmations/commands.
+    if words.len() <= 2
+        && matches!(
+            clean_lower.as_str(),
+            "oi" | "olá" | "ola" | "alô" | "alo" | "sim" | "não" | "nao" | "ok" | "tudo bem"
+                | "obrigado" | "obrigada" | "valeu" | "tchau" | "para" | "pare" | "espera"
+                | "hi" | "hello" | "yes" | "no" | "okay" | "thanks" | "bye" | "stop" | "wait"
+        )
+    {
+        return false;
+    }
+    // Trailing conjunction, preposition, possessive, or transitive starter verb without object
+    // (e.g. "Eu tenho.", "Minha esposa tem.", "Quero cotar para", "43 anos e").
+    let trailing_connector = matches!(
+        last,
+        "e" | "ou" | "mas" | "com" | "de" | "da" | "do" | "das" | "dos" | "para" | "pra" | "pro"
+            | "em" | "no" | "na" | "nos" | "nas" | "que" | "porque" | "então" | "entao" | "tipo"
+            | "aí" | "ai" | "meu" | "minha" | "meus" | "minhas" | "um" | "uma" | "uns" | "umas"
+            | "tenho" | "tem" | "estou" | "tô" | "quero" | "preciso" | "vou"
+            | "and" | "or" | "but" | "with" | "for" | "to" | "of" | "in" | "that" | "because"
+            | "my" | "our" | "have" | "has" | "want" | "need"
+    );
+    if trailing_connector && words.len() <= 14 {
+        return true;
+    }
+    false
+}
 
 /// Server-owned call-modality register prepended to the delegated High Brain when invoked
 /// from a live voice call (`channel="voice_call"`).
@@ -2235,10 +2288,19 @@ fn spawn_voice_brain_turn(
                             "content": [{ "type": "input_text", "text": prompt }],
                         }
                     }));
-                    if ack_filler
-                        && let Some(ack_text) = ack.as_deref()
-                        && !looks_unspeakable_raw_output(ack_text)
-                    {
+                    if ack_filler {
+                        let clean_ack = ack
+                            .as_deref()
+                            .map(studio::sanitize_spoken_prose_for_tts)
+                            .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
+                            .unwrap_or_else(|| {
+                                let looks_pt = prompt.chars().any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c));
+                                if looks_pt {
+                                    "Um instante, estou verificando isso agora.".to_string()
+                                } else {
+                                    "One moment while I check that for you.".to_string()
+                                }
+                            });
                         inertia_shared.lock().await.record_working(Expression::Focused);
                         let tts_start_rel = telemetry
                             .as_ref()
@@ -2247,7 +2309,7 @@ fn spawn_voice_brain_turn(
                             &http,
                             &cfg,
                             voice_ref.as_ref(),
-                            ack_text,
+                            &clean_ack,
                             Some(Expression::Focused),
                             Some(0.6),
                             out_rate,
@@ -2266,7 +2328,7 @@ fn spawn_voice_brain_turn(
                                 .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
                         }
                         if !*cancel_rx.borrow() {
-                            push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
+                            push_history_shared(&history_shared, "assistant", clean_ack).await;
                         }
                     }
                 }
@@ -3871,6 +3933,7 @@ mod tests {
 
     #[tokio::test]
     async fn r6_html_xml_tag_stripping_and_mouth_http_500_plain_spoken_retry() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
