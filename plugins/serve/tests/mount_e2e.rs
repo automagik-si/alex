@@ -2599,6 +2599,7 @@ export default async function run(args, _ctx) {
                     .await;
                 let mut line = String::new();
                 let mut inbox = String::new();
+                let mut sub_sid = String::new();
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -2607,7 +2608,10 @@ export default async function run(args, _ctx) {
                     if line.starts_with("PING") {
                         let _ = reader.get_mut().write_all(b"PONG\r\n").await;
                     } else if line.starts_with("SUB ") {
-                        inbox = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let mut toks = line.split_whitespace();
+                        let _ = toks.next();
+                        inbox = toks.next().unwrap_or("").to_string();
+                        sub_sid = toks.next().unwrap_or("").to_string();
                     } else if line.starts_with("UNSUB ") && line.split_whitespace().count() == 2 {
                         unsub_f.store(true, Ordering::SeqCst);
                     } else if line.starts_with("PUB $JS.API.CONSUMER.MSG.NEXT.") {
@@ -2620,7 +2624,7 @@ export default async function run(args, _ctx) {
                             let hdr1 = b"NATS/1.0\r\n\r\n";
                             let pay1 = br#"{"hello":"domain-jetstream"}"#;
                             let h1 = format!(
-                                "HMSG {inbox} s1 $JS.ACK.dom.acc.STIMULUS.sample-durable.1.77.1.0.0 {} {}\r\n",
+                                "HMSG {inbox} {sub_sid} $JS.ACK.dom.acc.STIMULUS.sample-durable.1.77.1.0.0 {} {}\r\n",
                                 hdr1.len(),
                                 hdr1.len() + pay1.len()
                             );
@@ -2632,7 +2636,7 @@ export default async function run(args, _ctx) {
                             let hdr2 = b"NATS/1.0\r\n\r\n";
                             let pay2 = br#"{"missing":"id"}"#;
                             let h2 = format!(
-                                "HMSG {inbox} s1 $JS.ACK.bad {} {}\r\n",
+                                "HMSG {inbox} {sub_sid} $JS.ACK.bad {} {}\r\n",
                                 hdr2.len(),
                                 hdr2.len() + pay2.len()
                             );
@@ -2643,7 +2647,7 @@ export default async function run(args, _ctx) {
 
                             let hdr408 = b"NATS/1.0 408 Request Timeout\r\n\r\n";
                             let h408 = format!(
-                                "HMSG {inbox} s1 {} {}\r\n",
+                                "HMSG {inbox} {sub_sid} {} {}\r\n",
                                 hdr408.len(),
                                 hdr408.len()
                             );

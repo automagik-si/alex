@@ -1026,16 +1026,19 @@ impl NatsJetStreamSource {
         Ok(reader)
     }
 
-    async fn ensure_connected<'a>(
+    /// Take ownership of the pooled connection (or establish a fresh handshake) so that if the
+    /// caller's future is cancelled, timed out, or errors mid-exchange, the socket is dropped and
+    /// never returned to the pool with a partial frame or dangling server-side SID.
+    async fn take_or_connect(
         addr: &str,
         auth_token: Option<&str>,
-        slot: &'a mut Option<BufReader<TcpStream>>,
-    ) -> Result<&'a mut BufReader<TcpStream>> {
-        if slot.is_none() {
-            let reader = Self::connect_handshake(addr, auth_token).await?;
-            *slot = Some(reader);
+        slot: &mut Option<BufReader<TcpStream>>,
+    ) -> Result<BufReader<TcpStream>> {
+        if let Some(reader) = slot.take() {
+            Ok(reader)
+        } else {
+            Self::connect_handshake(addr, auth_token).await
         }
-        Ok(slot.as_mut().expect("connected"))
     }
 
     async fn publish_ack_signal_on(
@@ -1048,7 +1051,7 @@ impl NatsJetStreamSource {
         validate_jetstream_ack_subject(reply_to)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let mut guard = ack_conn.lock().await;
-        let reader = Self::ensure_connected(addr, auth_token, &mut guard).await?;
+        let mut reader = Self::take_or_connect(addr, auth_token, &mut guard).await?;
         let payload = if ack { "+ACK" } else { "-NAK" };
         let frame = format!("PUB {reply_to} {}\r\n{payload}\r\n", payload.len());
         let write_res = tokio::time::timeout_at(deadline, async {
@@ -1057,15 +1060,12 @@ impl NatsJetStreamSource {
         })
         .await;
         match write_res {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                *guard = None;
-                Err(err.into())
+            Ok(Ok(())) => {
+                *guard = Some(reader);
+                Ok(())
             }
-            Err(_) => {
-                *guard = None;
-                bail!("timed out publishing NATS {payload} to `{reply_to}`")
-            }
+            Ok(Err(err)) => Err(err.into()),
+            Err(_) => bail!("timed out publishing NATS {payload} to `{reply_to}`"),
         }
     }
 }
@@ -1093,8 +1093,8 @@ impl StimulusSource for NatsJetStreamSource {
 
             let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
             let mut guard = self.poll_conn.lock().await;
-            let reader =
-                Self::ensure_connected(&self.addr, self.auth_token.as_deref(), &mut guard).await?;
+            let mut reader =
+                Self::take_or_connect(&self.addr, self.auth_token.as_deref(), &mut guard).await?;
 
             let sub_and_pub = format!(
                 "SUB {inbox} {sid}\r\nUNSUB {sid} {batch}\r\nPUB {next_subj} {inbox} {}\r\n{req_body}\r\n",
@@ -1107,14 +1107,8 @@ impl StimulusSource for NatsJetStreamSource {
             .await;
             match send_res {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    *guard = None;
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    *guard = None;
-                    bail!("timed out writing JetStream pull request");
-                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => bail!("timed out writing JetStream pull request"),
             }
 
             let mut results = Vec::new();
@@ -1129,10 +1123,9 @@ impl StimulusSource for NatsJetStreamSource {
                 let n = match read_res {
                     Ok(Ok(n)) => n,
                     Ok(Err(_)) | Err(_) => {
-                        // Interrupted/timed-out line read: discard connection if partially buffered.
-                        if !line.is_empty() {
-                            connection_broken = true;
-                        }
+                        // Any interrupted or timed-out line read discards the connection so
+                        // buffered/in-flight server frames or old SIDs can never desync reuse.
+                        connection_broken = true;
                         break;
                     }
                 };
@@ -1159,13 +1152,19 @@ impl StimulusSource for NatsJetStreamSource {
                     let parsed_meta = if is_hmsg {
                         match parts.len() {
                             5 => match (parts[3].parse::<usize>(), parts[4].parse::<usize>()) {
-                                (Ok(h), Ok(t)) => Some((parts[1].to_string(), None, h, t)),
+                                (Ok(h), Ok(t)) => {
+                                    Some((parts[1].to_string(), parts[2], None, h, t))
+                                }
                                 _ => None,
                             },
                             6 => match (parts[4].parse::<usize>(), parts[5].parse::<usize>()) {
-                                (Ok(h), Ok(t)) => {
-                                    Some((parts[1].to_string(), Some(parts[3].to_string()), h, t))
-                                }
+                                (Ok(h), Ok(t)) => Some((
+                                    parts[1].to_string(),
+                                    parts[2],
+                                    Some(parts[3].to_string()),
+                                    h,
+                                    t,
+                                )),
                                 _ => None,
                             },
                             _ => None,
@@ -1175,18 +1174,28 @@ impl StimulusSource for NatsJetStreamSource {
                             4 => parts[3]
                                 .parse::<usize>()
                                 .ok()
-                                .map(|t| (parts[1].to_string(), None, 0, t)),
-                            5 => parts[4]
-                                .parse::<usize>()
-                                .ok()
-                                .map(|t| (parts[1].to_string(), Some(parts[3].to_string()), 0, t)),
+                                .map(|t| (parts[1].to_string(), parts[2], None, 0, t)),
+                            5 => parts[4].parse::<usize>().ok().map(|t| {
+                                (
+                                    parts[1].to_string(),
+                                    parts[2],
+                                    Some(parts[3].to_string()),
+                                    0,
+                                    t,
+                                )
+                            }),
                             _ => None,
                         }
                     };
-                    let Some((msg_subj, reply_to, hdr_bytes, total_bytes)) = parsed_meta else {
+                    let Some((msg_subj, msg_sid, reply_to, hdr_bytes, total_bytes)) = parsed_meta
+                    else {
                         connection_broken = true;
                         break;
                     };
+                    if msg_sid != sid {
+                        connection_broken = true;
+                        break;
+                    }
                     if total_bytes > 1024 * 1024 || (is_hmsg && hdr_bytes > total_bytes) {
                         connection_broken = true;
                         break;
@@ -1294,19 +1303,21 @@ impl StimulusSource for NatsJetStreamSource {
                 }
             }
 
-            if connection_broken {
-                *guard = None;
-            } else if frames_consumed_on_sid < batch {
-                // Explicitly clean up the server-side subscription so partial batches / 404 / 408
-                // NEVER leak dangling SIDs on the NATS server!
-                let unsub = format!("UNSUB {sid}\r\n");
-                let unsub_res = tokio::time::timeout(Duration::from_millis(200), async {
-                    reader.get_mut().write_all(unsub.as_bytes()).await?;
-                    reader.get_mut().flush().await
-                })
-                .await;
-                if !matches!(unsub_res, Ok(Ok(()))) {
-                    *guard = None;
+            if !connection_broken {
+                if frames_consumed_on_sid < batch {
+                    // Explicitly clean up the server-side subscription so partial batches / 404 / 408
+                    // NEVER leak dangling SIDs on the NATS server!
+                    let unsub = format!("UNSUB {sid}\r\n");
+                    let unsub_res = tokio::time::timeout(Duration::from_millis(200), async {
+                        reader.get_mut().write_all(unsub.as_bytes()).await?;
+                        reader.get_mut().flush().await
+                    })
+                    .await;
+                    if matches!(unsub_res, Ok(Ok(()))) {
+                        *guard = Some(reader);
+                    }
+                } else {
+                    *guard = Some(reader);
                 }
             }
             drop(guard);

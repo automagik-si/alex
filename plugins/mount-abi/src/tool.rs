@@ -1343,7 +1343,6 @@ where
                 }
             };
 
-            cancels_c.lock().await.remove(&req_id);
             let resp_gen = gen_c.load(Ordering::SeqCst).max(frame_gen);
             let env = match outcome {
                 Ok(v) => RpcEnvelope::response_ok(req_id.clone(), resp_gen, v),
@@ -1353,7 +1352,7 @@ where
                 env
             } else {
                 RpcEnvelope::response_err(
-                    req_id,
+                    req_id.clone(),
                     resp_gen,
                     RpcError::new(
                         error_codes::INTERNAL_ERROR,
@@ -1362,6 +1361,9 @@ where
                 )
             };
             let _ = write_tx_c.send(env).await;
+            // Remove from in-flight ONLY AFTER the completed response is enqueued on `write_tx_c`
+            // so `shutdown` drain can never observe empty in-flight and stop the writer first!
+            cancels_c.lock().await.remove(&req_id);
         });
     }
 
