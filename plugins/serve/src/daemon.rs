@@ -2006,6 +2006,54 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         None,
     );
 
+    let d_auto = Arc::clone(&daemon);
+    let mut auto_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        let mut fr_rx = d_auto.flight_recorder.subscribe();
+        loop {
+            tokio::select! {
+                _ = wait_cancelled(&mut auto_shutdown) => break,
+                ev_res = fr_rx.recv() => {
+                    let Ok(ev) = ev_res else {
+                        if matches!(ev_res, Err(broadcast::error::RecvError::Closed)) {
+                            break;
+                        }
+                        continue;
+                    };
+                    if ev.event != "fault.detected" && ev.event != "fault.late" {
+                        continue;
+                    }
+                    if !d_auto.diagnose.get_policy().await.auto_trigger_workflow {
+                        continue;
+                    }
+                    if ev.principal_id.starts_with("end_user") {
+                        continue;
+                    }
+                    let scope = SessionScope {
+                        role: crate::flight_recorder::CallerRole::Owner,
+                        principal_id: ev.principal_id.clone(),
+                        session_id: ev.session_id.clone(),
+                    };
+                    let inc_id = ev.payload.get("incident_id").and_then(Value::as_str);
+                    if let Some(inc) = d_auto
+                        .flight_recorder
+                        .get_incident_for_scope(&scope, inc_id)
+                        .await
+                    {
+                        let _ = d_auto
+                            .diagnose
+                            .trigger_diagnose(DiagnoseTriggerRequest {
+                                incident: inc,
+                                provenance: SpanProvenance::UserTurn,
+                                scope,
+                            })
+                            .await;
+                    }
+                }
+            }
+        }
+    });
+
     let d_loop = Arc::clone(&daemon);
     let socket_cleanup = cfg.socket_path.clone();
     let observer_cleanup = cfg.observer_file.clone();
