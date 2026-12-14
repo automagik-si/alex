@@ -608,13 +608,26 @@ pub struct MountVerificationReport {
 }
 
 /// Offline verifier for `mounts.json` (`alex.mount.v1`), catalog digests, local JSON Schemas,
-/// and release artifact/policy/manifest digests.
+/// and release artifact/policy/manifest digests + Ed25519 organ signature.
 ///
-/// When `draft_mode == false` (strict release verification), `binary_path`, declared `policy_path`,
-/// and `alex-organ.toml` (`manifest_sha256`) MUST exist on disk and match their pinned SHA-256
-/// digests fail-closed. Pass `draft_mode == true` only for pre-build scaffold checks.
+/// When `draft_mode == false` (strict release verification), `alex-organ.toml` MUST be Ed25519
+/// signed and verified via `alex_organ::manifest::verify_organ_directory` (covering `SHA256SUMS`,
+/// `mounts.json`, `binary_path`, declared `policy_path`, and canonical unsigned `manifest_sha256`).
+/// Pass `draft_mode == true` only for pre-build scaffold checks.
 pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificationReport> {
+    verify_mount_dir_with_pubkey(dir, draft_mode, None)
+}
+
+/// Strict release verifier with optional pinned expected Ed25519 publisher public key hex.
+pub fn verify_mount_dir_with_pubkey(
+    dir: &Path,
+    draft_mode: bool,
+    trusted_pubkey_hex: Option<&str>,
+) -> Result<MountVerificationReport> {
     use alex_mount_abi::{MountsFile, compute_catalog_sha256, sha256_prefixed};
+    use alex_organ::manifest::{
+        OrganManifest, OrganVerificationPolicy, canonical_manifest_sha256, verify_organ_directory,
+    };
 
     let mounts_path = dir.join("mounts.json");
     let raw = std::fs::read_to_string(&mounts_path)
@@ -645,42 +658,77 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
 
     let mut digest_errors = Vec::new();
     let mut tool_count = 0usize;
-    let organ_toml_path = dir.join("alex-organ.toml");
-    let sums_path = dir.join("SHA256SUMS");
-    let mut sums_map: BTreeMap<String, String> = BTreeMap::new();
-    if sums_path.is_file() {
-        let raw_sums = std::fs::read_to_string(&sums_path)
-            .with_context(|| format!("reading {}", sums_path.display()))?;
-        for line in raw_sums.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((hex_dig, rel)) = trimmed.split_once(char::is_whitespace) {
-                sums_map.insert(rel.trim_start().to_string(), format!("sha256:{hex_dig}"));
-            }
-        }
-    }
+    let mut verified_unsigned_manifest_sha: Option<String> = None;
+    let mut verified_asset_digests: BTreeMap<String, String> = BTreeMap::new();
+
     if !draft_mode {
+        let organ_toml_path = dir.join("alex-organ.toml");
         if !organ_toml_path.is_file() {
             digest_errors.push(format!(
                 "missing required alex-organ.toml at {} in release verification mode",
                 organ_toml_path.display()
             ));
-        }
-        if !sums_path.is_file() {
-            digest_errors.push(format!(
-                "missing required SHA256SUMS at {} in release verification mode",
-                sums_path.display()
-            ));
         } else {
-            let mounts_actual = sha256_prefixed(raw.as_bytes());
-            match sums_map.get("mounts.json") {
-                Some(expected) if expected == &mounts_actual => {}
-                Some(expected) => digest_errors.push(format!(
-                    "SHA256SUMS mounts.json digest mismatch (expected {expected}, got {mounts_actual})"
-                )),
-                None => digest_errors.push("SHA256SUMS does not cover mounts.json".into()),
+            let organ_raw = std::fs::read_to_string(&organ_toml_path)
+                .with_context(|| format!("reading {}", organ_toml_path.display()))?;
+            match toml::from_str::<OrganManifest>(&organ_raw) {
+                Err(e) => digest_errors.push(format!("invalid alex-organ.toml: {e}")),
+                Ok(parsed_organ) => {
+                    let key_for_policy = match (
+                        trusted_pubkey_hex,
+                        parsed_organ.signature.as_ref().map(|s| s.publisher_pubkey_hex.as_str()),
+                    ) {
+                        (Some(pinned), _) => Some(pinned.to_string()),
+                        (None, Some(embedded)) => Some(embedded.to_string()),
+                        (None, None) => None,
+                    };
+                    match key_for_policy {
+                        None => digest_errors.push(
+                            "alex-organ.toml is unsigned; release verification requires Ed25519 organ signature"
+                                .into(),
+                        ),
+                        Some(pubkey_hex) => {
+                            let policy = OrganVerificationPolicy::pinned(vec![pubkey_hex]);
+                            match verify_organ_directory(dir, &policy) {
+                                Err(e) => digest_errors.push(format!(
+                                    "organ Ed25519 signature / SHA256SUMS verification failed: {e:#}"
+                                )),
+                                Ok((verified_manifest, _, _, snapshot)) => {
+                                    if verified_manifest.organ.id != parsed.organ_id {
+                                        digest_errors.push(format!(
+                                            "alex-organ.toml organ.id `{}` != mounts.json organ_id `{}`",
+                                            verified_manifest.organ.id, parsed.organ_id
+                                        ));
+                                    }
+                                    let mut unsigned = verified_manifest.clone();
+                                    unsigned.signature = None;
+                                    unsigned.provides.assets_sha256_digest = None;
+                                    match canonical_manifest_sha256(&unsigned) {
+                                        Ok((_, sha)) => verified_unsigned_manifest_sha = Some(sha),
+                                        Err(e) => digest_errors.push(format!(
+                                            "computing canonical unsigned manifest digest failed: {e:#}"
+                                        )),
+                                    }
+                                    for rel in snapshot.paths() {
+                                        if let Some(bytes) = snapshot.get(rel) {
+                                            verified_asset_digests
+                                                .insert(rel.to_string(), sha256_prefixed(bytes));
+                                        }
+                                    }
+                                    let mounts_actual = sha256_prefixed(raw.as_bytes());
+                                    if verified_asset_digests.get("mounts.json").map(String::as_str)
+                                        != Some(mounts_actual.as_str())
+                                    {
+                                        digest_errors.push(
+                                            "signed SHA256SUMS does not cover exact mounts.json bytes"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -694,6 +742,15 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
                 m.id, m.catalog_sha256
             ));
         }
+        if !draft_mode
+            && let Some(expected_manifest_sha) = verified_unsigned_manifest_sha.as_deref()
+            && m.manifest_sha256 != expected_manifest_sha
+        {
+            digest_errors.push(format!(
+                "{}: manifest_sha256 mismatch (declared {}, canonical unsigned alex-organ.toml is {expected_manifest_sha})",
+                m.id, m.manifest_sha256
+            ));
+        }
         let bin_path = dir.join(&m.binary_path);
         if bin_path.is_file() {
             let bytes = std::fs::read(&bin_path)
@@ -705,9 +762,14 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
                     m.id, m.binary_path, m.artifact_sha256
                 ));
             }
-            if !draft_mode && sums_map.get(&m.binary_path).map(String::as_str) != Some(actual.as_str()) {
+            if !draft_mode
+                && verified_asset_digests
+                    .get(&m.binary_path)
+                    .map(String::as_str)
+                    != Some(actual.as_str())
+            {
                 digest_errors.push(format!(
-                    "{}: SHA256SUMS missing or mismatched entry for binary `{}`",
+                    "{}: signed SHA256SUMS missing or mismatched entry for binary `{}`",
                     m.id, m.binary_path
                 ));
             }
@@ -727,6 +789,14 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
                     digest_errors.push(format!(
                         "{}: policy {pp} digest mismatch (expected {}, got {actual})",
                         m.id, m.policy_sha256
+                    ));
+                }
+                if !draft_mode
+                    && verified_asset_digests.get(pp).map(String::as_str) != Some(actual.as_str())
+                {
+                    digest_errors.push(format!(
+                        "{}: signed SHA256SUMS missing or mismatched entry for policy `{pp}`",
+                        m.id
                     ));
                 }
             } else if !draft_mode {
@@ -1008,6 +1078,106 @@ mod mount_verify_tests {
         std::fs::write(pkg_dir.join("policy.json"), b"{\"tampered\":true}").unwrap();
         let tampered = verify_mount_dir(&pkg_dir, true).unwrap();
         assert!(!tampered.passed, "tampered policy.json must fail verification");
+
+        // Full signed release organ verification (Ed25519 signature + canonical unsigned manifest_sha256 + SHA256SUMS)!
+        let rel_dir = tmp.join("signed-release");
+        std::fs::create_dir_all(rel_dir.join("workflows")).unwrap();
+        std::fs::create_dir_all(rel_dir.join("bin")).unwrap();
+        let wf_bytes = b"export default {};";
+        let bin_bytes = b"fake-static-elf";
+        std::fs::write(rel_dir.join("workflows/main.js"), wf_bytes).unwrap();
+        std::fs::write(rel_dir.join("bin/demo-bin"), bin_bytes).unwrap();
+        let manifest_toml = r#"schema = "alex.organ.manifest.v1"
+
+[organ]
+id = "demo-signed"
+version = "0.1.0"
+display_name = "Demo Signed Organ"
+description = "Release verification unit test organ"
+license = "Apache-2.0"
+data_tier = "LocalPrivate"
+substrate_model = "alex"
+substrate_revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+
+[requires]
+capabilities = ["router.fractal.v1"]
+
+[provides]
+workflows_dir = "workflows"
+assets_sha256 = "SHA256SUMS"
+
+[teardown]
+policy = "lifo_strict"
+drain_timeout_ms = 5000
+rollback_expert_on_detach = true
+"#;
+        std::fs::write(rel_dir.join("alex-organ.toml"), manifest_toml).unwrap();
+        let unsigned_org: alex_organ::manifest::OrganManifest =
+            toml::from_str(manifest_toml).unwrap();
+        let (_, unsigned_sha) =
+            alex_organ::manifest::canonical_manifest_sha256(&unsigned_org).unwrap();
+        let mf = alex_mount_abi::MountsFile {
+            schema: alex_mount_abi::MOUNT_ABI_VERSION.into(),
+            organ_id: "demo-signed".into(),
+            publisher: "demo-pub".into(),
+            release_sequence: 1,
+            mounts: vec![alex_mount_abi::MountSpec {
+                id: "demo-bin".into(),
+                binary_path: "bin/demo-bin".into(),
+                artifact_sha256: alex_mount_abi::sha256_prefixed(bin_bytes),
+                manifest_sha256: unsigned_sha,
+                policy_path: None,
+                policy_sha256: alex_mount_abi::sha256_prefixed(b"empty"),
+                catalog_sha256: alex_mount_abi::compute_catalog_sha256(&[]),
+                capabilities: vec![alex_mount_abi::MountCapability::EgressGuard],
+                grants: alex_mount_abi::MountGrants::default(),
+                routes: vec![],
+                subjects: vec![],
+                workers: vec![],
+                tools: vec![],
+                attestation_refs: BTreeMap::new(),
+            }],
+        };
+        let mounts_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+        std::fs::write(rel_dir.join("mounts.json"), &mounts_bytes).unwrap();
+        let hex = |b: &[u8]| {
+            alex_mount_abi::sha256_prefixed(b)
+                .trim_start_matches("sha256:")
+                .to_string()
+        };
+        let sums = format!(
+            "{}  workflows/main.js\n{}  mounts.json\n{}  bin/demo-bin\n",
+            hex(wf_bytes),
+            hex(&mounts_bytes),
+            hex(bin_bytes)
+        );
+        std::fs::write(rel_dir.join("SHA256SUMS"), sums).unwrap();
+
+        // Unsigned release MUST fail closed!
+        let unsigned_rep = verify_mount_dir(&rel_dir, false).unwrap();
+        assert!(!unsigned_rep.passed, "unsigned release organ MUST fail verification");
+
+        // Sign organ with Ed25519 -> release verification PASSES with pinned pubkey!
+        let pub_path = tmp.join("rel-pub.json");
+        let sec_path = tmp.join("rel-sec.key");
+        let pub_file =
+            alex_organ::manifest::generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+        let _ = alex_organ::manifest::sign_organ_directory(&rel_dir, &sec_path).unwrap();
+        let signed_ok =
+            verify_mount_dir_with_pubkey(&rel_dir, false, Some(&pub_file.publisher_pubkey_hex))
+                .unwrap();
+        assert!(
+            signed_ok.passed,
+            "signed release organ must pass verification: {signed_ok:?}"
+        );
+
+        // Wrong pinned pubkey MUST fail closed!
+        let wrong_key = "00".repeat(32);
+        let wrong_key_rep = verify_mount_dir_with_pubkey(&rel_dir, false, Some(&wrong_key)).unwrap();
+        assert!(
+            !wrong_key_rep.passed,
+            "mismatched pinned publisher key MUST fail release verification"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

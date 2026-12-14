@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use alex_mount_abi::{
@@ -126,13 +126,17 @@ impl TrustKeyStore {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RollbackState {
+    /// Durable monotonic active generation committed atomically with release state.
+    #[serde(default)]
+    durable_generation: u64,
     /// Highest accepted `release_sequence` per `publisher::organ_id`.
     last_sequence: BTreeMap<String, u64>,
     /// Previously seen manifest digests per `publisher::organ_id` (anti-replay).
     seen_manifest_digests: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Persistent anti-rollback and anti-replay guard scoped by `(publisher, organ_id)`.
+/// Persistent anti-rollback, anti-replay, and durable generation state scoped by
+/// `(publisher, organ_id)` and committed in a single atomic file rename.
 pub struct RollbackGuard {
     path: Option<PathBuf>,
     state: Mutex<RollbackState>,
@@ -149,9 +153,9 @@ impl RollbackGuard {
     pub fn load_or_create(path: PathBuf) -> Result<Self> {
         let state = if path.is_file() {
             let raw = fs::read_to_string(&path)
-                .with_context(|| format!("reading rollback state {}", path.display()))?;
+                .with_context(|| format!("reading mount state {}", path.display()))?;
             serde_json::from_str(&raw)
-                .with_context(|| format!("parsing rollback state {}", path.display()))?
+                .with_context(|| format!("parsing mount state {}", path.display()))?
         } else {
             RollbackState::default()
         };
@@ -159,6 +163,32 @@ impl RollbackGuard {
             path: Some(path),
             state: Mutex::new(state),
         })
+    }
+
+    pub fn durable_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("rollback guard lock")
+            .durable_generation
+    }
+
+    fn write_state_atomic(path: &Path, candidate: &RollbackState) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(candidate)?;
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &bytes)?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     /// Check without mutating whether `(publisher, organ_id, release_sequence, manifest_digest)`
@@ -194,10 +224,11 @@ impl RollbackGuard {
         Ok(())
     }
 
-    /// Commit an accepted release sequence + manifest digest transactionally:
-    /// writes and renames the durable file BEFORE mutating in-memory state.
-    pub fn commit_accepted(
+    /// Commit an accepted release sequence, manifest digest, and next durable generation
+    /// transactionally in ONE single atomic file write + fsync + rename BEFORE mutating memory.
+    pub fn commit_generation_and_release(
         &self,
+        next_generation: u64,
         publisher: &str,
         organ_id: &str,
         release_sequence: u64,
@@ -205,6 +236,12 @@ impl RollbackGuard {
     ) -> Result<()> {
         let scope = format!("{publisher}::{organ_id}");
         let mut guard = self.state.lock().expect("rollback guard lock");
+        if next_generation <= guard.durable_generation {
+            bail!(
+                "non-monotonic mount generation commit rejected: {next_generation} <= {}",
+                guard.durable_generation
+            );
+        }
         if let Some(&prev) = guard.last_sequence.get(&scope)
             && release_sequence <= prev
         {
@@ -222,6 +259,7 @@ impl RollbackGuard {
             );
         }
         let mut candidate = guard.clone();
+        candidate.durable_generation = next_generation;
         candidate.last_sequence.insert(scope.clone(), release_sequence);
         candidate
             .seen_manifest_digests
@@ -229,21 +267,48 @@ impl RollbackGuard {
             .or_default()
             .insert(manifest_digest.to_string());
         if let Some(path) = &self.path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let tmp = path.with_extension("json.tmp");
-            let bytes = serde_json::to_vec_pretty(&candidate)?;
-            fs::write(&tmp, &bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            }
-            fs::rename(&tmp, path)?;
+            Self::write_state_atomic(path, &candidate)?;
         }
         *guard = candidate;
         Ok(())
+    }
+
+    /// Commit a monotonic durable generation transition (e.g. crash recovery or unmount)
+    /// in the same single atomic state file.
+    pub fn commit_generation(&self, next_generation: u64) -> Result<()> {
+        let mut guard = self.state.lock().expect("rollback guard lock");
+        if next_generation < guard.durable_generation {
+            bail!(
+                "non-monotonic mount generation commit rejected: {next_generation} < {}",
+                guard.durable_generation
+            );
+        }
+        let mut candidate = guard.clone();
+        candidate.durable_generation = next_generation;
+        if let Some(path) = &self.path {
+            Self::write_state_atomic(path, &candidate)?;
+        }
+        *guard = candidate;
+        Ok(())
+    }
+
+    /// Commit an accepted release sequence + manifest digest transactionally:
+    /// writes and renames the durable file BEFORE mutating in-memory state.
+    pub fn commit_accepted(
+        &self,
+        publisher: &str,
+        organ_id: &str,
+        release_sequence: u64,
+        manifest_digest: &str,
+    ) -> Result<()> {
+        let next = self.durable_generation().saturating_add(1);
+        self.commit_generation_and_release(
+            next,
+            publisher,
+            organ_id,
+            release_sequence,
+            manifest_digest,
+        )
     }
 }
 
@@ -271,6 +336,72 @@ impl NativeAttestationVerifier {
             .expect("verifier keys lock")
             .insert(key_id.into(), raw.to_vec());
         Ok(())
+    }
+
+    /// Load independent trusted attestation verifier Ed25519 keys (and optional revocations)
+    /// from an external host-owned JSON file:
+    /// `{"signers": [{"key_id": "...", "pubkey_hex": "..."}], "revoked_signers": [...], "revoked_attestations": [...]}`
+    /// or a flat object `{"<key_id>": "<64-hex-pubkey>"}`.
+    pub fn load_signers_from_file(&self, path: &Path) -> Result<usize> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading native attestation signers {}", path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing native attestation signers {}", path.display()))?;
+        let obj = val.as_object().ok_or_else(|| {
+            anyhow!(
+                "attestation signers file {} must be a JSON object",
+                path.display()
+            )
+        })?;
+        let mut loaded = 0usize;
+        if let Some(signers) = obj.get("signers").and_then(serde_json::Value::as_array) {
+            for entry in signers {
+                let key_id = entry
+                    .get("key_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("attestation signer entry missing `key_id`"))?;
+                let pubkey_hex = entry
+                    .get("pubkey_hex")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("attestation signer entry missing `pubkey_hex`"))?;
+                self.add_trusted_signer(key_id, pubkey_hex)?;
+                loaded += 1;
+            }
+            if let Some(revs) = obj
+                .get("revoked_signers")
+                .and_then(serde_json::Value::as_array)
+            {
+                for r in revs {
+                    let s = r
+                        .as_str()
+                        .ok_or_else(|| anyhow!("revoked_signers entry must be string"))?;
+                    self.revoke_signer(s);
+                }
+            }
+            if let Some(revs) = obj
+                .get("revoked_attestations")
+                .and_then(serde_json::Value::as_array)
+            {
+                for r in revs {
+                    let s = r
+                        .as_str()
+                        .ok_or_else(|| anyhow!("revoked_attestations entry must be string"))?;
+                    self.revoke_attestation(s);
+                }
+            }
+        } else {
+            for (key_id, pub_val) in obj {
+                let pubkey_hex = pub_val.as_str().ok_or_else(|| {
+                    anyhow!(
+                        "attestation signer `{key_id}` in {} must map to a hex pubkey string",
+                        path.display()
+                    )
+                })?;
+                self.add_trusted_signer(key_id, pubkey_hex)?;
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
     }
 
     pub fn revoke_signer(&self, key_id: &str) {

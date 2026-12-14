@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use alex_mount_abi::MOUNT_ABI_VERSION;
 use alex_plugin_creator::draft::{CREATOR_PLAYBOOK_MD, draft_tool_source};
 use alex_plugin_creator::verify::{
-    VerifyOptions, scaffold_native_mount, verify_mount_dir, verify_tool_path, verify_tool_source,
+    VerifyOptions, scaffold_native_mount, verify_mount_dir_with_pubkey, verify_tool_path, verify_tool_source,
 };
 use alex_tools_js::contract::{
     AlexLockfile, LockedToolEntry, ToolAttestPayload, ToolAttestationRecord, parse_tool_source,
@@ -78,7 +78,7 @@ fn print_help() {
            alex-plugin-creator attest <TOOL_PATH> --tenant <8-base32> --service <slug> [--json]\n  \
            alex-plugin-creator load <TOOL_PATH> [--dir PATH] [--attestation FILE] [--dataguard-bin PATH] [--json]\n  \
            alex-plugin-creator scaffold-native <NAME> [--dir PATH] [--organ-id ID] [--publisher PUB] [--abi-path PATH] [--force] [--json]\n  \
-           alex-plugin-creator verify-mount <DIR> [--draft] [--json]",
+           alex-plugin-creator verify-mount <DIR> [--draft] [--pubkey <HEX>] [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -517,22 +517,30 @@ fn run_scaffold_native(args: &[String]) -> Result<()> {
 fn run_verify_mount(args: &[String]) -> Result<()> {
     let mut dir: Option<PathBuf> = None;
     let mut draft_mode = false;
+    let mut pubkey_hex: Option<String> = None;
     let mut json_out = false;
-    for arg in args {
-        if arg == "--json" {
-            json_out = true;
-        } else if arg == "--draft" {
-            draft_mode = true;
-        } else if arg.starts_with('-') {
-            bail!("unknown flag `{arg}`");
-        } else if dir.is_none() {
-            dir = Some(PathBuf::from(arg));
-        } else {
-            bail!("unexpected positional argument `{arg}`");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_out = true,
+            "--draft" => draft_mode = true,
+            "--pubkey" => {
+                i += 1;
+                pubkey_hex = Some(args.get(i).context("--pubkey requires 64-hex Ed25519 key")?.clone());
+            }
+            arg if arg.starts_with('-') => bail!("unknown flag `{arg}`"),
+            arg => {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(arg));
+                } else {
+                    bail!("unexpected positional argument `{arg}`");
+                }
+            }
         }
+        i += 1;
     }
     let dir = dir.context("verify-mount requires <DIR>")?;
-    let report = verify_mount_dir(&dir, draft_mode)?;
+    let report = verify_mount_dir_with_pubkey(&dir, draft_mode, pubkey_hex.as_deref())?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

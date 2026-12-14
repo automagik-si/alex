@@ -360,7 +360,17 @@ impl HostEgressBroker {
                 body_bytes.as_deref(),
             )
             .await?;
+        self.dispatch_authorized(canon, grants, headers, body_bytes)
+            .await
+    }
 
+    async fn dispatch_authorized(
+        &self,
+        canon: CanonicalEgressRequest,
+        grants: &MountGrants,
+        headers: &BTreeMap<String, Value>,
+        body_bytes: Option<Vec<u8>>,
+    ) -> Result<HttpResponseData> {
         // Logical destinations MUST NEVER be dispatched over the network client!
         if grants
             .logical_destinations
@@ -457,9 +467,10 @@ impl HostEgressBroker {
 
 /// Host `HttpTransport` adapter mapping signed logical internal destinations directly to local
 /// native plugin handlers over IPC (**zero sockets, zero DNS, zero intermediate HTTP servers**),
-/// while routing all external destinations through [`HostEgressBroker`] + inner `T`.
-pub struct LogicalDestinationTransport<T: HttpTransport> {
-    inner: T,
+/// while routing all external destinations strictly through [`HostEgressBroker`] (enforcing
+/// pre-TLS `egress.authorize`, `reqwest::redirect::Policy::none()` BEFORE dispatch, PQ TLS 1.3,
+/// blind secret injection, 2 MiB streaming cap, and response scrubbing).
+pub struct LogicalDestinationTransport {
     broker: Arc<HostEgressBroker>,
     generation: u64,
     grants: MountGrants,
@@ -467,9 +478,8 @@ pub struct LogicalDestinationTransport<T: HttpTransport> {
     logical_dispatch_count: Arc<AtomicU64>,
 }
 
-impl<T: HttpTransport> LogicalDestinationTransport<T> {
+impl LogicalDestinationTransport {
     pub fn new(
-        inner: T,
         broker: Arc<HostEgressBroker>,
         generation: u64,
         grants: MountGrants,
@@ -480,7 +490,6 @@ impl<T: HttpTransport> LogicalDestinationTransport<T> {
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
             .collect();
         Self {
-            inner,
             broker,
             generation,
             grants,
@@ -494,7 +503,7 @@ impl<T: HttpTransport> LogicalDestinationTransport<T> {
     }
 }
 
-impl<T: HttpTransport + 'static> HttpTransport for LogicalDestinationTransport<T> {
+impl HttpTransport for LogicalDestinationTransport {
     fn execute<'a>(&'a self, req: &'a HttpRequestSpec, meta: &'a ToolMeta) -> TransportFuture<'a> {
         Box::pin(async move {
             let body_bytes = req
@@ -517,7 +526,7 @@ impl<T: HttpTransport + 'static> HttpTransport for LogicalDestinationTransport<T
 
             // Signed logical internal destination -> direct local IPC handler (0 sockets!).
             // If a host is declared in `grants.logical_destinations`, it MUST have an active local
-            // handler and NEVER fall through to external `inner` transport (fail-closed!).
+            // handler and NEVER fall through to external network egress (fail-closed!).
             let declared_logical = self
                 .grants
                 .logical_destinations
@@ -555,19 +564,15 @@ impl<T: HttpTransport + 'static> HttpTransport for LogicalDestinationTransport<T
                 );
             }
 
-            // External destination -> delegate the exact verified canonical method/URL to inner
-            // HttpTransport and enforce `redirects = off` fail-closed on 3xx responses.
-            let mut canonical_req = req.clone();
-            canonical_req.method = canon.method;
-            canonical_req.url = canon.canonical_url;
-            let resp = self.inner.execute(&canonical_req, meta).await?;
-            if (300..400).contains(&resp.status) {
-                bail!(
-                    "EGRESS_DENIED: inner transport returned HTTP {} redirect and redirects are disabled (fail-closed)",
-                    resp.status
-                );
+            // External destination -> dispatch directly through HostEgressBroker's redirects=off,
+            // PQ-TLS reqwest client (never via an unconstrained inner transport).
+            let mut broker_headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                broker_headers.insert(k.clone(), Value::String(v.clone()));
             }
-            Ok(resp)
+            self.broker
+                .dispatch_authorized(canon, &self.grants, &broker_headers, body_bytes)
+                .await
         })
     }
 }

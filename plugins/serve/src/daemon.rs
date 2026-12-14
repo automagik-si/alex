@@ -1447,6 +1447,9 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         Some(r) => Arc::clone(r),
         None => crate::mount::MountRegistry::new(crate::mount::MountHostConfig {
             data_dir: cfg.data_dir.join("mounts"),
+            shadow_mode: std::env::var("ALEX_MOUNT_SHADOW_MODE")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ..Default::default()
         })?,
     };

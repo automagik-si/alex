@@ -19,7 +19,7 @@ pub mod tool;
 
 pub use frame::{
     BlobHandle, CancelParams, MAX_FRAME_BYTES, RpcEnvelope, RpcError, RpcId, RpcOrigin,
-    read_rpc_frame, write_rpc_frame,
+    encode_rpc_frame, read_rpc_frame, write_rpc_frame,
 };
 pub use manifest::{
     MOUNT_ABI_VERSION, MOUNT_TRANSPORT_STDIO_NDJSON, NATIVE_TOOL_ATTEST_DOMAIN,

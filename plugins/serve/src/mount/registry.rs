@@ -323,6 +323,10 @@ pub struct ActiveMountSnapshot {
     pub logical_destinations: BTreeMap<String, String>,
     /// Active egress guard mount id (if any mount declares `MountCapability::EgressGuard`).
     pub egress_guard_mount_id: Option<String>,
+    /// Live `AttachedOrgan` teardown handles owned by this snapshot (`organ_id -> handle`).
+    /// Published atomically with the snapshot and detached strictly during LIFO teardown.
+    pub(crate) attached_organs:
+        BTreeMap<String, Arc<StdMutex<Option<(AttachedOrgan, MountOrganHost)>>>>,
 }
 
 /// Redacted read-only status entry exposed to operators and `alex-harness-dsh` (ZERO secrets).
@@ -370,8 +374,6 @@ pub struct MountRegistry {
     nats_dedup: StdMutex<BTreeSet<String>>,
     /// Single-flight lock preventing concurrent NATS deliveries for the same `<subject>::<message_id>`.
     nats_in_flight: StdMutex<BTreeSet<String>>,
-    /// Retained live `AttachedOrgan` teardown handles keyed by `organ_id`.
-    attached_organs: StdMutex<HashMap<String, (AttachedOrgan, MountOrganHost)>>,
     /// Ordered LIFO lifecycle audit events for verification & observability.
     lifo_audit: StdMutex<Vec<String>>,
     /// Optional registered JS tool executor for duplicate-name checking & dual dispatch.
@@ -392,16 +394,6 @@ impl std::fmt::Debug for MountRegistry {
 impl MountRegistry {
     pub fn new(cfg: MountHostConfig) -> Result<Arc<Self>> {
         let _ = fs::create_dir_all(&cfg.data_dir);
-        let gen_file = cfg.data_dir.join("mount_generation.json");
-        let initial_gen = if gen_file.is_file() {
-            fs::read_to_string(&gen_file)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.get("generation").and_then(Value::as_u64))
-                .unwrap_or(0)
-        } else {
-            0
-        };
         let trust_path = std::env::var_os("ALEX_MOUNT_TRUST_KEYS")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -411,7 +403,17 @@ impl MountRegistry {
         } else {
             TrustKeyStore::new()
         };
-        let rollback = RollbackGuard::load_or_create(cfg.data_dir.join("mount_rollback.json"))?;
+        let attest_verifier = Arc::new(NativeAttestationVerifier::new());
+        let signers_path = std::env::var_os("ALEX_MOUNT_ATTEST_SIGNERS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.data_dir.join("attest_signers.json"));
+        if signers_path.is_file() {
+            attest_verifier.load_signers_from_file(&signers_path)?;
+        }
+        // Single atomic state file holding durable generation + anti-rollback/anti-replay state.
+        let rollback = RollbackGuard::load_or_create(cfg.data_dir.join("mount_state.json"))?;
+        let initial_gen = rollback.durable_generation();
         let write_intents =
             Arc::new(WriteIntentLedger::load_or_create(cfg.data_dir.join("mount_write_intents.json"))?);
         let dedup_path = cfg.data_dir.join("mount_nats_dedup.json");
@@ -427,7 +429,7 @@ impl MountRegistry {
             cfg,
             trust_keys: StdRwLock::new(trust_store),
             rollback,
-            attest_verifier: Arc::new(NativeAttestationVerifier::new()),
+            attest_verifier,
             write_intents,
             durable_generation: AtomicU64::new(initial_gen),
             snapshot: StdRwLock::new(Arc::new(ActiveMountSnapshot {
@@ -437,7 +439,6 @@ impl MountRegistry {
             effect_gate: AsyncRwLock::new(()),
             nats_dedup: StdMutex::new(nats_dedup_init),
             nats_in_flight: StdMutex::new(BTreeSet::new()),
-            attached_organs: StdMutex::new(HashMap::new()),
             lifo_audit: StdMutex::new(Vec::new()),
             js_executor: StdRwLock::new(None),
             tool_guard: StdRwLock::new(None),
@@ -485,14 +486,6 @@ impl MountRegistry {
             .lock()
             .expect("lifo audit lock")
             .push(event.into());
-    }
-
-    fn persist_generation(&self, generation: u64) -> Result<()> {
-        let path = self.cfg.data_dir.join("mount_generation.json");
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec(&json!({ "generation": generation }))?)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
     }
 
     /// Redacted read-only status view for operators and `alex-harness-dsh` (ZERO secrets/PII).
@@ -547,23 +540,62 @@ impl MountRegistry {
         clients_by_mount_id: HashMap<String, Arc<MountRpcClient>>,
         attestations_by_tool: BTreeMap<String, NativeToolAttestationRecord>,
     ) -> Result<u64> {
-        mounts_file.validate()?;
+        self.stage_and_activate_inner(
+            mounts_file,
+            publisher_pubkey_hex,
+            manifest_digest,
+            tenant,
+            service,
+            clients_by_mount_id,
+            attestations_by_tool,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_and_activate_inner(
+        &self,
+        mounts_file: MountsFile,
+        publisher_pubkey_hex: &str,
+        manifest_digest: &str,
+        tenant: &str,
+        service: &str,
+        clients_by_mount_id: HashMap<String, Arc<MountRpcClient>>,
+        attestations_by_tool: BTreeMap<String, NativeToolAttestationRecord>,
+        mut attached_organ: Option<(String, AttachedOrgan, MountOrganHost)>,
+    ) -> Result<u64> {
+        let cleanup_organ = |opt: &mut Option<(String, AttachedOrgan, MountOrganHost)>| {
+            if let Some((_, mut att, host)) = opt.take() {
+                let _ = OrganManager.detach(&mut att, &host);
+            }
+        };
+        if let Err(err) = mounts_file.validate() {
+            cleanup_organ(&mut attached_organ);
+            return Err(err);
+        }
 
         // 1. Verify external host-provisioned Ed25519 publisher scope + monotonic anti-rollback.
         {
             let tk = self.trust_keys.read().expect("trust keys read");
-            tk.verify_publisher_scope(
+            if let Err(err) = tk.verify_publisher_scope(
                 &mounts_file.publisher,
                 &mounts_file.organ_id,
                 publisher_pubkey_hex,
-            )?;
+            ) {
+                cleanup_organ(&mut attached_organ);
+                return Err(err);
+            }
         }
-        self.rollback.check_fresh(
+        if let Err(err) = self.rollback.check_fresh(
             &mounts_file.publisher,
             &mounts_file.organ_id,
             mounts_file.release_sequence,
             manifest_digest,
-        )?;
+        ) {
+            cleanup_organ(&mut attached_organ);
+            return Err(err);
+        }
 
         let prev_gen = self.active_generation();
         let next_gen = prev_gen.saturating_add(1);
@@ -809,6 +841,7 @@ impl MountRegistry {
                     c.shutdown_and_reap(Duration::from_millis(500)).await;
                 }
             }
+            cleanup_organ(&mut attached_organ);
             return Err(err);
         }
 
@@ -816,21 +849,36 @@ impl MountRegistry {
             let _gate = self.effect_gate.write().await;
             let live_gen = self.durable_generation.load(Ordering::SeqCst);
             if live_gen != prev_gen {
+                for spec in mounts_file.mounts.iter().rev() {
+                    if let Some(c) = clients_by_mount_id.get(&spec.id) {
+                        c.shutdown_and_reap(Duration::from_millis(500)).await;
+                    }
+                }
+                cleanup_organ(&mut attached_organ);
                 bail!(
                     "concurrent mount generation CAS conflict: expected {prev_gen}, saw {live_gen}"
                 );
             }
-            self.persist_generation(next_gen)?;
-            if let Err(rb_err) = self.rollback.commit_accepted(
+            if let Err(err) = self.rollback.commit_generation_and_release(
+                next_gen,
                 &mounts_file.publisher,
                 &mounts_file.organ_id,
                 mounts_file.release_sequence,
                 manifest_digest,
             ) {
-                let _ = self.persist_generation(prev_gen);
-                return Err(rb_err);
+                for spec in mounts_file.mounts.iter().rev() {
+                    if let Some(c) = clients_by_mount_id.get(&spec.id) {
+                        c.shutdown_and_reap(Duration::from_millis(500)).await;
+                    }
+                }
+                cleanup_organ(&mut attached_organ);
+                return Err(err);
             }
 
+            let mut next_attached = BTreeMap::new();
+            if let Some((oid, att, host)) = attached_organ.take() {
+                next_attached.insert(oid, Arc::new(StdMutex::new(Some((att, host)))));
+            }
             let new_snap = Arc::new(ActiveMountSnapshot {
                 generation: next_gen,
                 mount_order: staged_order,
@@ -840,13 +888,14 @@ impl MountRegistry {
                 nats_subjects: staged_subjects,
                 logical_destinations: staged_logical,
                 egress_guard_mount_id: staged_egress_guard,
+                attached_organs: next_attached,
             });
             self.durable_generation.store(next_gen, Ordering::SeqCst);
             let mut w = self.snapshot.write().expect("snapshot write");
             std::mem::replace(&mut *w, new_snap)
         };
 
-        // 4. Drain generation N (<= 5s), stop N workers, and execute LIFO teardown.
+        // 4. Drain generation N (<= 5s), stop N workers, and execute LIFO teardown + organ detach.
         self.teardown_snapshot_lifo(&prev_snapshot).await;
 
         Ok(next_gen)
@@ -871,19 +920,30 @@ impl MountRegistry {
             false,
         )?);
         let reg = Arc::clone(self);
-        Ok(Arc::new(move |_mount_id, req_gen, hreq| {
+        Ok(Arc::new(move |mount_id, req_gen, hreq| {
             let broker = Arc::clone(&broker);
-            let grants = grants.clone();
+            let _fallback_grants = grants.clone();
             let reg = Arc::clone(&reg);
             Box::pin(async move {
                 let snap = reg.snapshot();
-                let active_gen = reg.active_generation();
-                if req_gen != active_gen && !snap.mounts.values().any(|m| m.generation == req_gen) {
+                // Bind `req_gen` strictly to the originating `mount_id` so a stale generation of
+                // one mount can never borrow a live sibling mount's generation.
+                let Some(origin_mount) = snap.mounts.get(&mount_id) else {
                     return Err(alex_mount_abi::RpcError::new(
                         alex_mount_abi::frame::error_codes::STALE_GENERATION,
-                        format!("stale host.http.send generation {req_gen} (active {active_gen})"),
+                        format!("unknown or unmounted mount `{mount_id}` for host.http.send"),
+                    ));
+                };
+                if origin_mount.generation != req_gen {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!(
+                            "stale host.http.send generation {req_gen} for mount `{mount_id}` (active {})",
+                            origin_mount.generation
+                        ),
                     ));
                 }
+                let grants = origin_mount.spec.grants.clone();
                 let body_bytes = hreq.body.as_ref().map(|v| match v {
                     Value::String(s) => s.as_bytes().to_vec(),
                     other => serde_json::to_vec(other).unwrap_or_default(),
@@ -1053,7 +1113,19 @@ impl MountRegistry {
                 mounts_file.organ_id
             );
         }
+        let mut unsigned_manifest = verified.manifest().clone();
+        unsigned_manifest.signature = None;
+        unsigned_manifest.provides.assets_sha256_digest = None;
+        let (_, expected_unsigned_manifest_sha) =
+            alex_organ::manifest::canonical_manifest_sha256(&unsigned_manifest)?;
         for spec in &mounts_file.mounts {
+            if spec.manifest_sha256 != expected_unsigned_manifest_sha {
+                bail!(
+                    "mount `{}` manifest_sha256 `{}` != canonical unsigned alex-organ.toml digest `{expected_unsigned_manifest_sha}`",
+                    spec.id,
+                    spec.manifest_sha256
+                );
+            }
             // Verify signed SHA256SUMS covers the exact binary bytes matching `spec.artifact_sha256`
             // (binds `mounts.json` + binary together under the outer Ed25519 organ signature with
             // zero circular hash dependency on `alex-organ.toml`).
@@ -1130,34 +1202,17 @@ impl MountRegistry {
             }
         }
 
-        match self
-            .stage_and_activate(
-                mounts_file,
-                &pubkey_hex,
-                verified.manifest_sha256(),
-                tenant,
-                service,
-                launched_clients,
-                attestations_by_tool,
-            )
-            .await
-        {
-            Ok(active_gen) => {
-                if let Some((mut prev_att, prev_host)) = self
-                    .attached_organs
-                    .lock()
-                    .expect("attached organs lock")
-                    .insert(organ_id.to_string(), (attached, organ_host))
-                {
-                    let _ = OrganManager.detach(&mut prev_att, &prev_host);
-                }
-                Ok(active_gen)
-            }
-            Err(err) => {
-                let _ = OrganManager.detach(&mut attached, &organ_host);
-                Err(err)
-            }
-        }
+        self.stage_and_activate_inner(
+            mounts_file,
+            &pubkey_hex,
+            verified.manifest_sha256(),
+            tenant,
+            service,
+            launched_clients,
+            attestations_by_tool,
+            Some((organ_id.to_string(), attached, organ_host)),
+        )
+        .await
     }
 
     /// Execute strict LIFO teardown on a superseded or unmounted snapshot in exact reverse
@@ -1201,6 +1256,13 @@ impl MountRegistry {
             entry.client.shutdown_and_reap(drain).await;
             self.record_lifo(format!("reap:{id}:gen{}", entry.generation));
         }
+        // Detach any `AttachedOrgan` handles owned by this superseded/unmounted snapshot.
+        for (organ_id, cell) in &snap.attached_organs {
+            if let Some((mut attached, host)) = cell.lock().expect("attached organ cell").take() {
+                let _ = OrganManager.detach(&mut attached, &host);
+                self.record_lifo(format!("detach_organ:{organ_id}"));
+            }
+        }
     }
 
     /// Operator control: mark a mount draining (refuses new intake while draining in-flight).
@@ -1221,7 +1283,7 @@ impl MountRegistry {
 
     /// Operator control: unmount a mounted plugin with strict LIFO teardown.
     pub async fn unmount(&self, mount_id: &str) -> Result<()> {
-        let removed_entry = {
+        let (removed_entry, detached_organ) = {
             let _gate = self.effect_gate.write().await;
             let cur = self.snapshot();
             let Some(entry) = cur.mounts.get(mount_id).cloned() else {
@@ -1229,6 +1291,7 @@ impl MountRegistry {
             };
             let mut next = (*cur).clone();
             next.mounts.remove(mount_id);
+            next.mount_order.retain(|id| id != mount_id);
             next.native_tools.retain(|_, (mid, _)| mid != mount_id);
             next.webhook_routes.retain(|_, mid| mid != mount_id);
             next.nats_subjects.retain(|_, mid| mid != mount_id);
@@ -1236,8 +1299,16 @@ impl MountRegistry {
             if next.egress_guard_mount_id.as_deref() == Some(mount_id) {
                 next.egress_guard_mount_id = None;
             }
+            let organ_still_active = next.mounts.values().any(|m| m.organ_id == entry.organ_id);
+            let detached = if !organ_still_active {
+                next.attached_organs
+                    .remove(&entry.organ_id)
+                    .map(|cell| (entry.organ_id.clone(), cell))
+            } else {
+                None
+            };
             *self.snapshot.write().expect("snapshot write") = Arc::new(next);
-            entry
+            (entry, detached)
         };
 
         let mut single = ActiveMountSnapshot {
@@ -1245,24 +1316,11 @@ impl MountRegistry {
             mount_order: vec![mount_id.to_string()],
             ..ActiveMountSnapshot::default()
         };
-        let organ_id = removed_entry.organ_id.clone();
         single.mounts.insert(mount_id.to_string(), removed_entry);
-        self.teardown_snapshot_lifo(&single).await;
-
-        let organ_still_active = self
-            .snapshot()
-            .mounts
-            .values()
-            .any(|m| m.organ_id == organ_id);
-        if !organ_still_active
-            && let Some((mut attached, host)) = self
-                .attached_organs
-                .lock()
-                .expect("attached organs lock")
-                .remove(&organ_id)
-        {
-            let _ = OrganManager.detach(&mut attached, &host);
+        if let Some((oid, cell)) = detached_organ {
+            single.attached_organs.insert(oid, cell);
         }
+        self.teardown_snapshot_lifo(&single).await;
         Ok(())
     }
 
@@ -1333,7 +1391,7 @@ impl MountRegistry {
                 next_gen.saturating_sub(1)
             );
         }
-        self.persist_generation(next_gen)?;
+        self.rollback.commit_generation(next_gen)?;
         let mut next_snap = (*cur_snap).clone();
         next_snap.generation = next_gen;
         if let Some(m) = next_snap.mounts.get_mut(mount_id) {
@@ -1954,8 +2012,19 @@ impl DualToolDispatcher {
                 if let Err(err) = wg.commit(invoke_res.output.clone()) {
                     return fail_outcome(format!("WRITE_RECEIPT_PERSIST_FAILED: {err:#}"));
                 }
-            } else {
+            } else if invoke_res.error_code.as_deref() == Some("UNSTARTED_PRECONDITION") {
                 wg.release_unstarted();
+            } else {
+                // Once dispatched to the child, a generic `ok: false` does NOT prove side effects
+                // never started; keep the idempotency key fenced as uncertain until reconciled.
+                wg.mark_uncertain(format!(
+                    "native_tool_failed_after_dispatch({}): {}",
+                    invoke_res.error_code.as_deref().unwrap_or("NATIVE_TOOL_ERROR"),
+                    invoke_res
+                        .error_message
+                        .as_deref()
+                        .unwrap_or("tool execution failed")
+                ));
             }
         }
 
@@ -2054,7 +2123,8 @@ impl DualToolDispatcher {
                     return fail_outcome(format!("WRITE_RECEIPT_PERSIST_FAILED: {err:#}"));
                 }
             } else {
-                wg.release_unstarted();
+                // Post-dispatch JS failure does not prove side effects never started; fence fail-closed.
+                wg.mark_uncertain("js_tool_failed_after_dispatch");
             }
         }
 

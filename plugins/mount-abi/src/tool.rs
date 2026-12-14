@@ -523,7 +523,11 @@ fn validate_node(
         let matches_type = |t: &str| match t {
             "null" => instance.is_null(),
             "boolean" => instance.is_boolean(),
-            "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
+            "integer" => {
+                instance.as_i64().is_some()
+                    || instance.as_u64().is_some()
+                    || instance.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
             "number" => instance.is_number(),
             "string" => instance.is_string(),
             "array" => instance.is_array(),

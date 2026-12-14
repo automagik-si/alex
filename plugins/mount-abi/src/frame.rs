@@ -267,11 +267,8 @@ impl RpcEnvelope {
     }
 }
 
-/// Serialize and write one NDJSON frame, enforcing `MAX_FRAME_BYTES` (64 KiB) strictly.
-pub async fn write_rpc_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    envelope: &RpcEnvelope,
-) -> Result<()> {
+/// Validate and encode one NDJSON frame into bytes, enforcing `MAX_FRAME_BYTES` (64 KiB) strictly.
+pub fn encode_rpc_frame(envelope: &RpcEnvelope) -> Result<Vec<u8>> {
     envelope.validate()?;
     let mut line = serde_json::to_string(envelope)?;
     if line.len() + 1 > MAX_FRAME_BYTES {
@@ -281,7 +278,16 @@ pub async fn write_rpc_frame<W: AsyncWrite + Unpin>(
         );
     }
     line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
+    Ok(line.into_bytes())
+}
+
+/// Serialize and write one NDJSON frame, enforcing `MAX_FRAME_BYTES` (64 KiB) strictly.
+pub async fn write_rpc_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    envelope: &RpcEnvelope,
+) -> Result<()> {
+    let encoded = encode_rpc_frame(envelope)?;
+    writer.write_all(&encoded).await?;
     writer.flush().await?;
     Ok(())
 }

@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 alex-mount-abi = { path = "../mount-abi" }
+alex-organ = { path = "../organ" }
 alex-tools-js = { path = "../tools-js" }
 anyhow.workspace = true
 serde.workspace = true

@@ -2,8 +2,8 @@
 //! framed 64 KiB NDJSON JSON-RPC 2.0 client (`MountRpcClient`), and `OrganHost` implementation
 //! (`MountOrganHost`) integrating directly with `alex_organ::lifecycle::OrganManager`.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,13 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use alex_mount_abi::frame::error_codes;
 use alex_mount_abi::{
     CancelParams, HostHttpRequest, HostHttpResponse, RpcEnvelope, RpcError, RpcId, RpcOrigin,
-    read_rpc_frame, write_rpc_frame,
+    encode_rpc_frame, read_rpc_frame,
 };
 use alex_organ::lifecycle::OrganHost;
 use alex_organ::manifest::{ExpertSliceSpec, OrganSubscription, VerifiedAssetSnapshot};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 pub const MAX_MOUNT_BINARY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap
@@ -122,7 +122,12 @@ impl MountRpcClient {
         let writer_task = tokio::spawn(async move {
             let mut w = writer;
             while let Some(env) = write_rx.recv().await {
-                if write_rpc_frame(&mut w, &env).await.is_err() {
+                // Separate per-frame encoding/size errors from transport pipe I/O errors so a single
+                // malformed/oversized frame can never tear down unrelated in-flight calls.
+                let Ok(encoded) = encode_rpc_frame(&env) else {
+                    continue;
+                };
+                if w.write_all(&encoded).await.is_err() || w.flush().await.is_err() {
                     writer_alive.store(false, Ordering::SeqCst);
                     let mut map = writer_pending.lock().await;
                     for (_, tx) in map.drain() {
@@ -204,12 +209,28 @@ impl MountRpcClient {
                                     if let Some(cb) = &cb_opt {
                                         match serde_json::from_value::<HostHttpRequest>(params) {
                                             Ok(hreq) => match cb(mount_c, req_gen, hreq).await {
-                                                Ok(hresp) => RpcEnvelope::response_ok(
-                                                    req_id,
-                                                    generation,
-                                                    serde_json::to_value(hresp)
-                                                        .unwrap_or_else(|_| json!({})),
-                                                ),
+                                                Ok(hresp) => {
+                                                    let candidate = RpcEnvelope::response_ok(
+                                                        req_id.clone(),
+                                                        generation,
+                                                        serde_json::to_value(hresp)
+                                                            .unwrap_or_else(|_| json!({})),
+                                                    );
+                                                    // Enforce 64 KiB NDJSON RPC frame cap per call so an
+                                                    // oversized upstream response fails only this call.
+                                                    if encode_rpc_frame(&candidate).is_ok() {
+                                                        candidate
+                                                    } else {
+                                                        RpcEnvelope::response_err(
+                                                            req_id,
+                                                            generation,
+                                                            RpcError::new(
+                                                                error_codes::INVALID_PARAMS,
+                                                                "host.http.send response exceeds 64 KiB RPC frame cap",
+                                                            ),
+                                                        )
+                                                    }
+                                                }
                                                 Err(err) => RpcEnvelope::response_err(
                                                     req_id,
                                                     generation,
@@ -387,13 +408,14 @@ impl MountRpcClient {
         };
 
         let env = RpcEnvelope::request(rpc_id, generation_override, Some(deadline_ms), method, params);
-        // Validate frame length BEFORE enqueuing so callers get an immediate, deterministic error.
-        if let Err(err) = env.validate() {
+        // Validate both envelope structure AND serialized <= 64 KiB frame size BEFORE enqueuing
+        // so oversized payloads fail per-call without ever disrupting the shared IPC writer.
+        if let Err(err) = encode_rpc_frame(&env) {
             guard.completed = true;
             self.pending.lock().await.remove(&id_str);
             return Err(RpcError::new(
-                error_codes::INVALID_REQUEST,
-                format!("invalid RPC envelope: {err:#}"),
+                error_codes::INVALID_PARAMS,
+                format!("RPC frame rejected before send: {err:#}"),
             ));
         }
         let full_call = async {
@@ -936,11 +958,15 @@ pub fn launch_verified_mount_binary(
 }
 
 /// `OrganHost` implementation (`alex_organ::lifecycle::OrganHost`) bridging `OrganManager`
-/// verify/attach/LIFO-teardown directly into the `alex-serve` mount host.
+/// verify/attach/LIFO-teardown directly into stateful host registries inside `alex-serve`.
 #[derive(Debug, Default)]
 pub struct MountOrganHost {
     events: StdMutex<Vec<String>>,
-    active_organs: StdMutex<HashMap<String, Vec<String>>>,
+    expert_slices: StdMutex<BTreeMap<String, String>>,
+    workflows: StdMutex<BTreeMap<String, PathBuf>>,
+    prompts_and_tools: StdMutex<BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>>,
+    routes: StdMutex<BTreeMap<String, Vec<OrganSubscription>>>,
+    subscriptions: StdMutex<BTreeMap<String, Vec<String>>>,
 }
 
 impl MountOrganHost {
@@ -953,12 +979,37 @@ impl MountOrganHost {
     }
 
     pub fn active_organ_ids(&self) -> Vec<String> {
-        self.active_organs
+        self.workflows
             .lock()
-            .expect("active organs")
+            .expect("active workflows")
             .keys()
             .cloned()
             .collect()
+    }
+
+    pub fn active_workflow_dir(&self, organ_id: &str) -> Option<PathBuf> {
+        self.workflows
+            .lock()
+            .expect("active workflows")
+            .get(organ_id)
+            .cloned()
+    }
+
+    pub fn active_route_count(&self, organ_id: &str) -> usize {
+        self.routes
+            .lock()
+            .expect("active routes")
+            .get(organ_id)
+            .map_or(0, Vec::len)
+    }
+
+    pub fn active_subscription_ids(&self, organ_id: &str) -> Vec<String> {
+        self.subscriptions
+            .lock()
+            .expect("active subscriptions")
+            .get(organ_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn record(&self, event: impl Into<String>) {
@@ -973,6 +1024,11 @@ impl OrganHost for MountOrganHost {
         spec: &ExpertSliceSpec,
         _assets: &VerifiedAssetSnapshot,
     ) -> Result<()> {
+        let mut map = self.expert_slices.lock().expect("expert slices");
+        if map.contains_key(organ_id) {
+            bail!("expert slice already mounted for organ `{organ_id}`");
+        }
+        map.insert(organ_id.to_string(), spec.adapter.clone());
         self.record(format!("mount_expert_slice:{organ_id}:{}", spec.adapter));
         Ok(())
     }
@@ -983,6 +1039,14 @@ impl OrganHost for MountOrganHost {
         adapter: &str,
         _release_dir: &Path,
     ) -> Result<()> {
+        let mut map = self.expert_slices.lock().expect("expert slices");
+        if let Some(prev) = map.remove(organ_id)
+            && prev != adapter
+        {
+            bail!(
+                "expert slice rollback mismatch for `{organ_id}`: mounted `{prev}`, requested `{adapter}`"
+            );
+        }
         self.record(format!("rollback_expert_slice:{organ_id}:{adapter}"));
         Ok(())
     }
@@ -990,60 +1054,94 @@ impl OrganHost for MountOrganHost {
     fn register_workflows(
         &self,
         organ_id: &str,
-        _workflows_dir: &Path,
+        workflows_dir: &Path,
         _assets: &VerifiedAssetSnapshot,
     ) -> Result<()> {
+        let mut map = self.workflows.lock().expect("workflows");
+        if map.contains_key(organ_id) {
+            bail!("workflows already registered for organ `{organ_id}`");
+        }
+        map.insert(organ_id.to_string(), workflows_dir.to_path_buf());
         self.record(format!("register_workflows:{organ_id}"));
-        self.active_organs
-            .lock()
-            .expect("active organs")
-            .entry(organ_id.to_string())
-            .or_default()
-            .push("workflows".into());
         Ok(())
     }
 
     fn unregister_workflows(&self, organ_id: &str, _workflows_dir: &Path) -> Result<()> {
+        self.workflows.lock().expect("workflows").remove(organ_id);
         self.record(format!("unregister_workflows:{organ_id}"));
-        self.active_organs
-            .lock()
-            .expect("active organs")
-            .remove(organ_id);
         Ok(())
     }
 
     fn register_prompts_and_tools(
         &self,
         organ_id: &str,
-        _prompts_dir: Option<&Path>,
-        _tools_manifest: Option<&Path>,
+        prompts_dir: Option<&Path>,
+        tools_manifest: Option<&Path>,
         _assets: &VerifiedAssetSnapshot,
     ) -> Result<()> {
+        let mut map = self.prompts_and_tools.lock().expect("prompts_and_tools");
+        if map.contains_key(organ_id) {
+            bail!("prompts/tools already registered for organ `{organ_id}`");
+        }
+        map.insert(
+            organ_id.to_string(),
+            (
+                prompts_dir.map(Path::to_path_buf),
+                tools_manifest.map(Path::to_path_buf),
+            ),
+        );
         self.record(format!("register_prompts_and_tools:{organ_id}"));
         Ok(())
     }
 
     fn unregister_prompts_and_tools(&self, organ_id: &str) -> Result<()> {
+        self.prompts_and_tools
+            .lock()
+            .expect("prompts_and_tools")
+            .remove(organ_id);
         self.record(format!("unregister_prompts_and_tools:{organ_id}"));
         Ok(())
     }
 
     fn register_routes(&self, organ_id: &str, subscribes: &[OrganSubscription]) -> Result<()> {
+        let mut map = self.routes.lock().expect("routes");
+        if map.contains_key(organ_id) {
+            bail!("routes already registered for organ `{organ_id}`");
+        }
+        map.insert(organ_id.to_string(), subscribes.to_vec());
         self.record(format!("register_routes:{organ_id}:{}", subscribes.len()));
         Ok(())
     }
 
     fn unregister_routes(&self, organ_id: &str) -> Result<()> {
+        self.routes.lock().expect("routes").remove(organ_id);
         self.record(format!("unregister_routes:{organ_id}"));
         Ok(())
     }
 
     fn bind_subscriptions(&self, organ_id: &str, subscribes: &[OrganSubscription]) -> Result<()> {
+        let mut map = self.subscriptions.lock().expect("subscriptions");
+        if map.contains_key(organ_id) {
+            bail!("subscriptions already bound for organ `{organ_id}`");
+        }
+        let ids: Vec<String> = subscribes.iter().map(|s| s.id.clone()).collect();
+        map.insert(organ_id.to_string(), ids);
         self.record(format!("bind_subscriptions:{organ_id}:{}", subscribes.len()));
         Ok(())
     }
 
     fn unbind_subscriptions(&self, organ_id: &str, subscription_ids: &[String]) -> Result<()> {
+        let mut map = self.subscriptions.lock().expect("subscriptions");
+        if let Some(active) = map.get_mut(organ_id) {
+            if subscription_ids.is_empty() {
+                active.clear();
+            } else {
+                active.retain(|id| !subscription_ids.contains(id));
+            }
+            if active.is_empty() {
+                map.remove(organ_id);
+            }
+        }
         self.record(format!(
             "unbind_subscriptions:{organ_id}:{}",
             subscription_ids.len()

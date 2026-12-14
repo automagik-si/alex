@@ -47,7 +47,7 @@ use alex_serve::mount::registry::{
 };
 use alex_tools_js::contract::ToolMeta;
 use alex_tools_js::transport::{
-    HttpRequestSpec, HttpTransport, SecretResolver, ShadowNetworkPolicy, TransportFuture,
+    HttpRequestSpec, HttpTransport, SecretResolver, ShadowNetworkPolicy,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -428,15 +428,6 @@ impl ToolGuardHook for StubDataGuardHook {
     }
 }
 
-struct PanicTransport;
-impl HttpTransport for PanicTransport {
-    fn execute<'a>(&'a self, _req: &'a HttpRequestSpec, _meta: &'a ToolMeta) -> TransportFuture<'a> {
-        Box::pin(async {
-            panic!("inner network transport MUST NOT be called when blocked or routed logically");
-        })
-    }
-}
-
 #[tokio::test]
 async fn dual_dispatch_codex_rpc_prefix_parity_attestation_and_zero_fallback() {
     let tmp = TempDir::new("dual-dispatch");
@@ -745,7 +736,7 @@ async fn dual_dispatch_codex_rpc_prefix_parity_attestation_and_zero_fallback() {
     assert!(replayed.output.contains("native:gen1"));
     assert_eq!(native_invocations.load(Ordering::SeqCst), 1);
 
-    // Fresh call fails on native gen2 -> NEVER falls back to JS!
+    // Fresh call fails on native gen2 -> NEVER falls back to JS, and keeps `op-43` fenced as uncertain!
     let no_fallback = codex
         .execute_tool_call(
             &tool_ctx,
@@ -757,6 +748,11 @@ async fn dual_dispatch_codex_rpc_prefix_parity_attestation_and_zero_fallback() {
         .await;
     assert!(!no_fallback.ok);
     assert_eq!(js_calls.load(Ordering::SeqCst), 1, "MUST NOT auto-fallback to JS");
+    assert!(
+        reg.write_intents()
+            .is_uncertain(&WriteIntentLedger::op_key("native_write", "op-43")),
+        "post-dispatch mutating failure MUST stay fenced as uncertain"
+    );
 
     // 9. Revoking attestation immediately blocks subsequent native tool invocation!
     reg.attestation_verifier().revoke_attestation("att-001");
@@ -848,7 +844,6 @@ async fn pre_tls_egress_broker_zero_sockets_logical_adapter_nats_and_crash_recov
         .unwrap(),
     );
     let logical_transport = LogicalDestinationTransport::new(
-        PanicTransport,
         Arc::clone(&broker),
         1,
         MountGrants {
@@ -1280,7 +1275,7 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
     let retry_err = ledger.acquire_or_replay(&k).unwrap_err();
     assert!(format!("{retry_err:#}").contains("UNCERTAIN_WRITE_FENCED"));
 
-    // 4b. RFC 8785 §3.2.2.3 IEEE-754 binary64 number canonicalization vectors!
+    // 4b. RFC 8785 §3.2.2.3 & Appendix B IEEE-754 binary64 number canonicalization vectors!
     assert_eq!(
         alex_mount_abi::canonical_json_value(&json!(9223372036854775808u64)),
         "9223372036854776000"
@@ -1297,6 +1292,26 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
         "0.000001"
     );
     assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e-7)), "1e-7");
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(333333333.33333329_f64)),
+        "333333333.3333333"
+    );
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e30)), "1e+30");
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(4.50)), "4.5");
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(2e-3)), "0.002");
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(0.000000000000000000000000001)),
+        "1e-27"
+    );
+    // JSON Schema 2020-12: `1.0` (zero fractional part) satisfies `"type": "integer"`!
+    assert!(
+        alex_mount_abi::validate_json_against_schema(&json!({"type": "integer"}), &json!(1.0))
+            .is_ok()
+    );
+    assert!(
+        alex_mount_abi::validate_json_against_schema(&json!({"type": "integer"}), &json!(1.5))
+            .is_err()
+    );
 
     // 4c. Signer key replacement MUST invalidate prior verified approval on invocation recheck!
     let pk1 = verifier
@@ -1342,7 +1357,6 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
         .unwrap(),
     );
     let no_handler_transport = LogicalDestinationTransport::new(
-        PanicTransport,
         broker,
         1,
         MountGrants {
@@ -1378,6 +1392,56 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
         .await
         .unwrap_err();
     assert!(format!("{no_handler_err:#}").contains("no active local native handler"));
+
+    // 7. Standalone MountRegistry::new loads both trust_keys.json AND attest_signers.json!
+    let auto_dir = tmp.path().join("auto-provisioned");
+    std::fs::create_dir_all(&auto_dir).unwrap();
+    std::fs::write(
+        auto_dir.join("attest_signers.json"),
+        serde_json::to_vec_pretty(&json!({
+            "signers": [{ "key_id": "signer-1", "pubkey_hex": vpub }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let auto_reg = MountRegistry::new(MountHostConfig {
+        data_dir: auto_dir,
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    assert!(
+        auto_reg
+            .attestation_verifier()
+            .verify_at_activation(&rec, &payload, &rec.args_digest, now_unix_ms())
+            .is_ok(),
+        "standalone MountRegistry must auto-load independent attest_signers.json"
+    );
+
+    // 8. Oversized RPC request (> 64 KiB) fails per-call WITHOUT closing the shared IPC transport!
+    let p_frame = Arc::new(FixtureMountPlugin {
+        id: "frame-plugin".into(),
+        tools: vec![],
+        fail_tool: false,
+        allow_egress_writes: false,
+        commit_nats_dedup: true,
+        tool_invocations: Arc::new(AtomicU64::new(0)),
+        stimulus_invocations: Arc::new(AtomicU64::new(0)),
+        logical_invocations: Arc::new(AtomicU64::new(0)),
+    });
+    let frame_client = spawn_in_memory_plugin(p_frame, 1);
+    let huge = "A".repeat(70 * 1024);
+    let oversize_err = frame_client
+        .call("health", json!({ "pad": huge }), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(oversize_err.code, error_codes::INVALID_PARAMS);
+    assert!(frame_client.is_alive(), "oversized call must NOT kill transport");
+    let health_after = frame_client
+        .call("health", json!({}), Duration::from_secs(2))
+        .await
+        .expect("transport must stay healthy after rejecting oversized call");
+    assert_eq!(health_after["ok"], true);
 }
 
 #[cfg(target_os = "linux")]
@@ -1517,16 +1581,18 @@ drain_timeout_ms = 5000
 rollback_expert_on_detach = true
 "#;
     std::fs::write(organ_dir.join("alex-organ.toml"), manifest_toml).unwrap();
+    let hex_only = |b: &[u8]| sha256_prefixed(b).trim_start_matches("sha256:").to_string();
+    std::fs::write(
+        organ_dir.join("SHA256SUMS"),
+        format!("{}  workflows/main.js\n", hex_only(wf_bytes)),
+    )
+    .unwrap();
+    let (_, _, unsigned_manifest_sha, _) = alex_organ::manifest::verify_organ_directory(
+        &organ_dir,
+        &alex_organ::manifest::OrganVerificationPolicy::local_unsigned_dev(),
+    )
+    .unwrap();
 
-    // First sign with placeholder mounts.json to compute exact canonical manifest_sha256?
-    // Notice `sign_organ_directory` binds `assets_sha256_digest` into the canonical manifest,
-    // so compute `manifest_sha256` after building `mounts.json` + `SHA256SUMS`? Wait:
-    // `MountSpec.manifest_sha256` binds the unsigned/signed organ manifest — let's check:
-    // `verified.manifest_sha256()` is over the canonical manifest INCLUDING `assets_sha256_digest`,
-    // which depends on `SHA256SUMS` which depends on `mounts.json` (classic hash cycle if `mounts.json`
-    // puts `verified.manifest_sha256()` inside itself!).
-    // Let's make `MountRegistry::mount_verified_organ_dir` verify `spec.manifest_sha256` against the
-    // canonical manifest digest OR policy digest without circularity — wait: let's check!
     let pub_path = base.join("pub.json");
     let sec_path = base.join("sec.key");
     let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
@@ -1540,7 +1606,7 @@ rollback_expert_on_detach = true
             id: "mini-mount".into(),
             binary_path: "bin/mini-mount".into(),
             artifact_sha256: bin_sha.clone(),
-            manifest_sha256: sha256_prefixed(manifest_toml.as_bytes()),
+            manifest_sha256: unsigned_manifest_sha,
             policy_path: None,
             policy_sha256: sha256_prefixed(b"empty-policy"),
             catalog_sha256: empty_catalog,
@@ -1563,7 +1629,6 @@ rollback_expert_on_detach = true
     let mounts_bytes = serde_json::to_vec_pretty(&mf).unwrap();
     std::fs::write(organ_dir.join("mounts.json"), &mounts_bytes).unwrap();
 
-    let hex_only = |b: &[u8]| sha256_prefixed(b).trim_start_matches("sha256:").to_string();
     let sums = format!(
         "{}  workflows/main.js\n{}  mounts.json\n{}  bin/mini-mount\n",
         hex_only(wf_bytes),
@@ -1625,9 +1690,15 @@ rollback_expert_on_detach = true
         "expected seccomp EACCES for AF_INET, AF_UNIX & SYS_connect and 0 ambient env vars, got `{detail}`"
     );
 
-    // Clean unmount + reap!
+    // Clean unmount + reap + atomic AttachedOrgan detach!
     reg.unmount("mini-mount").await.unwrap();
     assert_eq!(reg.status_redacted().mount_count, 0);
+    assert!(
+        reg.lifo_audit_log()
+            .iter()
+            .any(|e| e == "detach_organ:live-sealed-organ"),
+        "unmount MUST detach AttachedOrgan handle during LIFO teardown"
+    );
 }
 
 #[tokio::test]
