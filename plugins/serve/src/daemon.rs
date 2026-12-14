@@ -152,6 +152,11 @@ pub struct DaemonConfig {
     /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
     /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
     pub ws_auth_token: Option<String>,
+    /// Optional outbound channel webhook URL (`ALEX_SUPERVISION_DELIVERY_URL`) for delivering
+    /// leased human supervisor replies via `HttpSupervisionDeliveryBridge` (RFC 0009).
+    pub supervision_delivery_url: Option<String>,
+    /// Optional Bearer token (`ALEX_SUPERVISION_DELIVERY_TOKEN`) for outbound supervision delivery.
+    pub supervision_delivery_token: Option<String>,
     /// Optional hot-mountable Rust plugin registry (`alex.mount.v1`, enabled via `--features mounts`).
     #[cfg(feature = "mounts")]
     pub mount_registry: Option<Arc<crate::mount::MountRegistry>>,
@@ -186,6 +191,14 @@ impl DaemonConfig {
         let web_dir = std::env::var_os("ALEX_WEB_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let supervision_delivery_url = std::env::var("ALEX_SUPERVISION_DELIVERY_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let supervision_delivery_token = std::env::var("ALEX_SUPERVISION_DELIVERY_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             mode: ServerMode::AppServer,
             socket_path: runtime_dir.join("control.sock"),
@@ -211,6 +224,8 @@ impl DaemonConfig {
             evolution_dir,
             fractal_cx: None,
             ws_auth_token: None,
+            supervision_delivery_url,
+            supervision_delivery_token,
             #[cfg(feature = "mounts")]
             mount_registry: None,
         }
@@ -952,6 +967,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn start_openai_turn(
         self: &Arc<Self>,
         model_override: Option<&str>,
@@ -960,6 +976,7 @@ impl Daemon {
         messages_override: Vec<ChatMessage>,
         persist_to_session: bool,
         scope: SessionScope,
+        external_cancel: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
     ) -> std::result::Result<(String, String, mpsc::UnboundedReceiver<LiveTurnEvent>, watch::Sender<bool>), (u16, &'static str)> {
         let (api_key, _) = self.resolve_auth();
         if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
@@ -1038,7 +1055,7 @@ impl Daemon {
             }
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = external_cancel.unwrap_or_else(|| watch::channel(false));
         if persist_to_session {
             *self.cancel_tx.lock().await = Some(cancel_tx.clone());
         }
@@ -2004,6 +2021,14 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         )
         .context("initializing RFC 0009 supervision store")?,
     );
+    if let Some(ref url) = cfg.supervision_delivery_url {
+        let bridge = crate::supervision::HttpSupervisionDeliveryBridge::new(
+            url.clone(),
+            cfg.supervision_delivery_token.clone(),
+        )
+        .context("initializing RFC 0009 supervision HTTP delivery bridge")?;
+        supervision.set_delivery_bridge(Some(Arc::new(bridge))).await;
+    }
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -2528,7 +2553,7 @@ where
                     }
                     msgs.push(ChatMessage::user_text(prompt));
                     let (turn_id, _resp_id, mut live_rx, cancel_tx) = daemon_c
-                        .start_openai_turn(None, Some("high"), None, msgs, false, scope_c)
+                        .start_openai_turn(None, Some("high"), None, msgs, false, scope_c, None)
                         .await
                         .map_err(|(_, msg)| msg.to_string())?;
                     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -2908,6 +2933,35 @@ where
     let (caller_scope, caller_display_name) =
         daemon.resolve_caller_scope_and_name(verified_cookie.as_ref(), &req);
 
+    // RFC 0009 runtime supervision ingress: runs BEFORE both FractalCx microVM dispatch and
+    // local inference handlers on customer chat/responses/messages routes!
+    // - When an active human takeover lease pauses AI, suspends immediately (HTTP 202 +
+    //   `X-Alex-Ai-Paused: true`, ZERO FractalCx or upstream LLM calls).
+    // - When supervision ingestion fails (e.g. store full or disk I/O error), fails closed with
+    //   retryable HTTP `503 Service Unavailable` (NEVER `202 Accepted`) so customer messages are
+    //   never silently lost.
+    let mut supervised_conv_id: Option<String> = None;
+    let mut supervised_want_stream = false;
+    if req.method == "POST"
+        && matches!(path, "/v1/chat/completions" | "/v1/responses" | "/v1/messages")
+    {
+        match evaluate_supervision_ingress(&daemon, &req).await {
+            SupervisionIngressOutcome::None => {}
+            SupervisionIngressOutcome::Proceed { conv_id, want_stream } => {
+                supervised_conv_id = Some(conv_id);
+                supervised_want_stream = want_stream;
+            }
+            SupervisionIngressOutcome::Paused { conv_id, want_stream } => {
+                write_supervision_paused_response(&mut stream, &conv_id, want_stream).await;
+                return;
+            }
+            SupervisionIngressOutcome::Unavailable => {
+                write_supervision_unavailable_response(&mut stream).await;
+                return;
+            }
+        }
+    }
+
     // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
     if let (Some(disp), Some(person_key)) = (&daemon.fractal_cx, req.person_key.as_deref())
         && matches!(
@@ -2927,8 +2981,53 @@ where
         } else {
             Some(req.body.as_slice())
         };
-        match disp.route_http(person_key, &req.method, path, body_opt).await {
+        let fcx_active_reg = if let Some(ref conv_id) = supervised_conv_id {
+            let (tx, rx) = watch::channel(false);
+            let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx).await else {
+                write_supervision_paused_response(&mut stream, conv_id, supervised_want_stream).await;
+                return;
+            };
+            Some((conv_id.clone(), reg_id, rx))
+        } else {
+            None
+        };
+        let route_outcome = match fcx_active_reg {
+            Some((conv_id, reg_id, mut cancel_rx)) => {
+                let res = tokio::select! {
+                    r = disp.route_http(person_key, &req.method, path, body_opt) => Some(r),
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                };
+                daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
+                match res {
+                    Some(r) => r,
+                    None => {
+                        write_supervision_paused_response(
+                            &mut stream,
+                            &conv_id,
+                            supervised_want_stream,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            None => disp.route_http(person_key, &req.method, path, body_opt).await,
+        };
+        match route_outcome {
             Ok(proxied) => {
+                if proxied.status == 200
+                    && let Some(ref conv_id) = supervised_conv_id
+                    && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
+                    && let Some(reply_text) = val
+                        .pointer("/choices/0/message/content")
+                        .and_then(Value::as_str)
+                    && !reply_text.trim().is_empty()
+                {
+                    let _ = daemon
+                        .supervision
+                        .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
+                        .await;
+                }
                 let reason = http_reason_phrase(proxied.status);
                 let header = format!(
                     "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nX-Alex-Vm-Id: {}\r\nX-Alex-Gen-Id: {}\r\nX-Alex-Person-Hmac: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4264,15 +4363,12 @@ where
             let _ = write_http_json(&mut stream, 200, &body).await;
         }
         ("POST", "/v1/chat/completions") => {
-            let sup_ctx = SupervisionTurnBridgeCtx {
-                conversation_id: req.x_alex_conversation_id.clone(),
-                channel_id: req.x_alex_channel_id.clone(),
-                customer_label: req.x_alex_customer_label.clone(),
-            };
-            handle_chat_completions(daemon, &req.body, caller_scope, sup_ctx, &mut stream).await;
+            handle_chat_completions(daemon, &req.body, caller_scope, supervised_conv_id, &mut stream)
+                .await;
         }
         ("POST", "/v1/responses") => {
-            handle_responses(daemon, &req.body, caller_scope, &mut stream).await;
+            handle_responses(daemon, &req.body, caller_scope, supervised_conv_id, &mut stream)
+                .await;
         }
         ("POST", "/v1/messages") => {
             let (model, thinking) = {
@@ -4287,7 +4383,29 @@ where
                 max_tokens: daemon.cfg.max_tokens,
                 context_window: daemon.cfg.context_window,
             };
-            handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream).await;
+            if let Some(ref conv_id) = supervised_conv_id {
+                let (tx, mut cancel_rx) = watch::channel(false);
+                let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx).await
+                else {
+                    write_supervision_paused_response(
+                        &mut stream,
+                        conv_id,
+                        supervised_want_stream,
+                    )
+                    .await;
+                    return;
+                };
+                let cancelled = tokio::select! {
+                    _ = handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream) => false,
+                    _ = wait_cancelled(&mut cancel_rx) => true,
+                };
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                if cancelled {
+                    let _ = stream.shutdown().await;
+                }
+            } else {
+                handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream).await;
+            }
         }
         ("POST", "/v1/messages/count_tokens") => {
             let thinking = daemon.session.lock().await.thinking;
@@ -4565,18 +4683,143 @@ fn decode_path_segment(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-#[derive(Debug, Default, Clone)]
-struct SupervisionTurnBridgeCtx {
-    conversation_id: Option<String>,
-    channel_id: Option<String>,
-    customer_label: Option<String>,
+enum SupervisionIngressOutcome {
+    None,
+    Proceed { conv_id: String, want_stream: bool },
+    Paused { conv_id: String, want_stream: bool },
+    Unavailable,
+}
+
+async fn evaluate_supervision_ingress(
+    daemon: &Arc<Daemon>,
+    req: &ParsedHttpRequest,
+) -> SupervisionIngressOutcome {
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return SupervisionIngressOutcome::None;
+    };
+    let supervised_conv_id: Option<String> = req
+        .x_alex_conversation_id
+        .clone()
+        .or_else(|| {
+            body.get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            body.pointer("/metadata/conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "mother" && crate::supervision::is_valid_conversation_id(s));
+
+    let Some(conv_id) = supervised_conv_id else {
+        return SupervisionIngressOutcome::None;
+    };
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let last_user_text = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .rev()
+                .find(|item| {
+                    item.get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        == "user"
+                })
+                .and_then(|item| item.get("content"))
+                .map(extract_openai_text)
+        })
+        .or_else(|| match body.get("input") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        == "user"
+                })
+                .and_then(|item| item.get("content"))
+                .map(extract_openai_text),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let ch = req
+        .x_alex_channel_id
+        .as_deref()
+        .or_else(|| body.pointer("/metadata/channel_id").and_then(Value::as_str))
+        .unwrap_or("web");
+    let label = req
+        .x_alex_customer_label
+        .as_deref()
+        .or_else(|| body.pointer("/metadata/customer_label").and_then(Value::as_str))
+        .unwrap_or(conv_id.as_str());
+
+    match daemon
+        .supervision
+        .record_customer_message(&conv_id, ch, label, &last_user_text)
+        .await
+    {
+        Ok((_summary, true)) => SupervisionIngressOutcome::Paused { conv_id, want_stream },
+        Ok((_summary, false)) => SupervisionIngressOutcome::Proceed { conv_id, want_stream },
+        Err(_) => SupervisionIngressOutcome::Unavailable,
+    }
+}
+
+async fn write_supervision_paused_response<S>(stream: &mut S, conv_id: &str, want_stream: bool)
+where
+    S: AsyncWrite + Unpin,
+{
+    let created = utc_ms() / 1000;
+    let paused_id = format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple());
+    if want_stream {
+        let headers = "HTTP/1.1 202 Accepted\r\nContent-Type: text/event-stream\r\nX-Alex-Ai-Paused: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers.as_bytes()).await;
+        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    } else {
+        let out = json!({
+            "id": paused_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": "paused",
+            "ai_paused": true,
+            "conversation_id": conv_id,
+            "choices": [],
+        });
+        let _ = write_http_json_with_headers(stream, 202, &[("X-Alex-Ai-Paused", "true")], &out).await;
+    }
+}
+
+async fn write_supervision_unavailable_response<S>(stream: &mut S)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_http_json_with_headers(
+        stream,
+        503,
+        &[("Retry-After", "1")],
+        &json!({
+            "error": {
+                "message": "Supervision message ingestion is temporarily unavailable; please retry.",
+                "type": "service_unavailable",
+                "code": "supervision_ingestion_unavailable",
+            }
+        }),
+    )
+    .await;
 }
 
 async fn handle_chat_completions<S>(
     daemon: Arc<Daemon>,
     raw_body: &[u8],
     caller_scope: SessionScope,
-    sup_ctx: SupervisionTurnBridgeCtx,
+    supervised_conv_id: Option<String>,
     stream: &mut S,
 )
 where
@@ -4613,114 +4856,21 @@ where
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
-    // RFC 0009 runtime supervision bridge: if the caller identifies a supervised conversation
-    // (via `X-Alex-Conversation-Id` header or `conversation_id` / `metadata.conversation_id`),
-    // record the incoming customer message and SUSPEND AI inference whenever a human holds an
-    // active takeover lease!
-    let supervised_conv_id: Option<String> = sup_ctx
-        .conversation_id
-        .or_else(|| {
-            body.get("conversation_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            body.pointer("/metadata/conversation_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "mother" && crate::supervision::is_valid_conversation_id(s));
+    // Atomically register our cancellation handle BEFORE spawning `run_turn_loop` so any
+    // concurrent or mid-generation human takeover immediately cancels this turn!
+    let (active_turn_reg, external_cancel) = if let Some(ref conv_id) = supervised_conv_id {
+        let (tx, rx) = watch::channel(false);
+        let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx.clone()).await
+        else {
+            write_supervision_paused_response(stream, conv_id, want_stream).await;
+            return;
+        };
+        (Some((conv_id.clone(), reg_id)), Some((tx, rx)))
+    } else {
+        (None, None)
+    };
 
-    if let Some(ref conv_id) = supervised_conv_id {
-        let last_user_text = body
-            .get("messages")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .rev()
-                    .find(|item| {
-                        item.get("role")
-                            .and_then(Value::as_str)
-                            .unwrap_or("user")
-                            == "user"
-                    })
-                    .and_then(|item| item.get("content"))
-                    .map(extract_openai_text)
-            })
-            .unwrap_or_default();
-        let ch = sup_ctx
-            .channel_id
-            .as_deref()
-            .or_else(|| body.pointer("/metadata/channel_id").and_then(Value::as_str))
-            .unwrap_or("web");
-        let label = sup_ctx
-            .customer_label
-            .as_deref()
-            .or_else(|| body.pointer("/metadata/customer_label").and_then(Value::as_str))
-            .unwrap_or(conv_id.as_str());
-        match daemon
-            .supervision
-            .record_customer_message(conv_id, ch, label, &last_user_text)
-            .await
-        {
-            Ok((_summary, true)) => {
-                // Active human takeover lease: suspend AI auto-reply completely (0 LLM calls)!
-                let created = utc_ms() / 1000;
-                let paused_id = format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple());
-                if want_stream {
-                    let headers = "HTTP/1.1 202 Accepted\r\nContent-Type: text/event-stream\r\nX-Alex-Ai-Paused: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(headers.as_bytes()).await;
-                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
-                    let _ = stream.flush().await;
-                    let _ = stream.shutdown().await;
-                } else {
-                    let out = json!({
-                        "id": paused_id,
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": "paused",
-                        "ai_paused": true,
-                        "conversation_id": conv_id,
-                        "choices": [],
-                    });
-                    let _ = write_http_json_with_headers(
-                        stream,
-                        202,
-                        &[("X-Alex-Ai-Paused", "true")],
-                        &out,
-                    )
-                    .await;
-                }
-                return;
-            }
-            Ok((_summary, false)) => {}
-            Err(_) => {
-                // Fail-safe: if conversation store is at capacity, still check pause status before running AI.
-                if daemon.supervision.is_ai_paused(conv_id).await {
-                    let out = json!({
-                        "id": format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple()),
-                        "object": "chat.completion",
-                        "created": utc_ms() / 1000,
-                        "model": "paused",
-                        "ai_paused": true,
-                        "conversation_id": conv_id,
-                        "choices": [],
-                    });
-                    let _ = write_http_json_with_headers(
-                        stream,
-                        202,
-                        &[("X-Alex-Ai-Paused", "true")],
-                        &out,
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-    }
-
-    let (response_id, model, mut live_rx, cancel_tx) = match daemon
+    let turn_start = daemon
         .start_openai_turn(
             model_override,
             effort_override,
@@ -4728,11 +4878,16 @@ where
             messages,
             persist,
             caller_scope,
+            external_cancel,
         )
-        .await
-    {
+        .await;
+
+    let (response_id, model, mut live_rx, cancel_tx) = match turn_start {
         Ok(x) => x,
         Err((code, reason)) => {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             let _ = write_http_json(
                 stream,
                 code,
@@ -4750,6 +4905,9 @@ where
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(headers.as_bytes()).await.is_err() {
             let _ = cancel_tx.send(true);
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
         let mut sent_role = false;
@@ -4771,7 +4929,7 @@ where
                     });
                     if write_sse_data(stream, &chunk).await.is_err() {
                         let _ = cancel_tx.send(true);
-                        return;
+                        break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
@@ -4790,7 +4948,7 @@ where
                     });
                     if write_sse_data(stream, &chunk).await.is_err() {
                         let _ = cancel_tx.send(true);
-                        return;
+                        break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
@@ -4821,9 +4979,12 @@ where
                     let _ = stream.write_all(b"data: [DONE]\n\n").await;
                     let _ = stream.flush().await;
                     let _ = stream.shutdown().await;
-                    return;
+                    break;
                 }
             }
+        }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg {
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
         }
         return;
     }
@@ -4838,7 +4999,7 @@ where
                     &json!({ "error": { "message": error.unwrap_or_else(|| "turn failed".into()), "type": "api_error", "code": "turn_failed" } }),
                 )
                 .await;
-                return;
+                break;
             }
             if status == ResponseStatus::Completed
                 && let Some(ref conv_id) = supervised_conv_id
@@ -4863,8 +5024,11 @@ where
                 "usage": openai_usage_json(&usage),
             });
             let _ = write_http_json(stream, 200, &out).await;
-            return;
+            break;
         }
+    }
+    if let Some((ref conv_id, reg_id)) = active_turn_reg {
+        daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
     }
 }
 
@@ -4872,6 +5036,7 @@ async fn handle_responses<S>(
     daemon: Arc<Daemon>,
     raw_body: &[u8],
     caller_scope: SessionScope,
+    supervised_conv_id: Option<String>,
     stream: &mut S,
 )
 where
@@ -4926,6 +5091,18 @@ where
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
+    let (active_turn_reg, external_cancel) = if let Some(ref conv_id) = supervised_conv_id {
+        let (tx, rx) = watch::channel(false);
+        let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx.clone()).await
+        else {
+            write_supervision_paused_response(stream, conv_id, want_stream).await;
+            return;
+        };
+        (Some((conv_id.clone(), reg_id)), Some((tx, rx)))
+    } else {
+        (None, None)
+    };
+
     let (response_id, model, mut live_rx, cancel_tx) = match daemon
         .start_openai_turn(
             model_override,
@@ -4934,11 +5111,15 @@ where
             messages,
             persist,
             caller_scope,
+            external_cancel,
         )
         .await
     {
         Ok(x) => x,
         Err((code, reason)) => {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             let _ = write_http_json(
                 stream,
                 code,
@@ -4957,6 +5138,9 @@ where
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(headers.as_bytes()).await.is_err() {
             let _ = cancel_tx.send(true);
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
         let created_ev = json!({
@@ -4965,6 +5149,9 @@ where
         });
         if write_sse_event(stream, "response.created", &created_ev).await.is_err() {
             let _ = cancel_tx.send(true);
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
         while let Some(ev) = live_rx.recv().await {
@@ -4973,18 +5160,27 @@ where
                     let ev_json = json!({ "type": "response.reasoning_summary_text.delta", "item_id": item_id, "delta": rc });
                     if write_sse_event(stream, "response.reasoning_summary_text.delta", &ev_json).await.is_err() {
                         let _ = cancel_tx.send(true);
-                        return;
+                        break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
                     let ev_json = json!({ "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": text });
                     if write_sse_event(stream, "response.output_text.delta", &ev_json).await.is_err() {
                         let _ = cancel_tx.send(true);
-                        return;
+                        break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
+                    if status == ResponseStatus::Completed
+                        && let Some(ref conv_id) = supervised_conv_id
+                        && !content.trim().is_empty()
+                    {
+                        let _ = daemon
+                            .supervision
+                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                            .await;
+                    }
                     let status_str = match status {
                         ResponseStatus::Completed => "completed",
                         ResponseStatus::Cancelled => "cancelled",
@@ -4997,15 +5193,27 @@ where
                     let _ = stream.write_all(b"data: [DONE]\n\n").await;
                     let _ = stream.flush().await;
                     let _ = stream.shutdown().await;
-                    return;
+                    break;
                 }
             }
+        }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg {
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
         }
         return;
     }
 
     while let Some(ev) = live_rx.recv().await {
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
+            if status == ResponseStatus::Completed
+                && let Some(ref conv_id) = supervised_conv_id
+                && !content.trim().is_empty()
+            {
+                let _ = daemon
+                    .supervision
+                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                    .await;
+            }
             let status_str = match status {
                 ResponseStatus::Completed => "completed",
                 ResponseStatus::Cancelled => "cancelled",
@@ -5014,8 +5222,11 @@ where
             let code = if status == ResponseStatus::Failed { 502 } else { 200 };
             let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
             let _ = write_http_json(stream, code, &resp_obj).await;
-            return;
+            break;
         }
+    }
+    if let Some((ref conv_id, reg_id)) = active_turn_reg {
+        daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
     }
 }
 
@@ -8119,6 +8330,302 @@ mod tests {
         );
 
         llm_task.abort();
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_rfc0009_r3_mid_generation_cancel_pre_fractal_cx_503_and_http_delivery_bridge() {
+        use tokio::sync::Notify;
+
+        // Use a short `/tmp/as9-*` root so UDS `control.sock` stays well under macOS 104-byte SUN_LEN.
+        let tmp = PathBuf::from(format!(
+            "/tmp/as9-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let cwd = tmp.join("workspace");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Barrier-held mock OpenAI upstream server so we can deterministically fire takeover
+        //    WHILE an AI generation turn is mid-flight!
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_entered = Arc::new(Notify::new());
+        let llm_release = Arc::new(Notify::new());
+        let llm_entered_srv = Arc::clone(&llm_entered);
+        let llm_release_srv = Arc::clone(&llm_release);
+        let llm_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = llm_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                llm_entered_srv.notify_one();
+                // Hold the upstream LLM response open until released (or timeout) so takeover
+                // must actively cancel the in-flight turn rather than racing completion!
+                let _ = tokio::time::timeout(Duration::from_secs(5), llm_release_srv.notified())
+                    .await;
+                let sse = "data: {\"id\":\"cmpl-late\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Late reply that must never land.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // 2. Mock external outbound delivery webhook (starts in 500 failure mode, then flips to 200 OK).
+        let webhook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_addr = webhook_listener.local_addr().unwrap();
+        let webhook_status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let webhook_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_srv = Arc::clone(&webhook_status);
+        let wr_srv = Arc::clone(&webhook_requests);
+        let webhook_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = webhook_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                wr_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let code = ws_srv.load(std::sync::atomic::Ordering::SeqCst);
+                let reason = if code == 200 { "OK" } else { "Internal Server Error" };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), cwd);
+        cfg.alex_dir = alex_dir.clone();
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+        cfg.enable_journal = false;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.supervision_delivery_url = Some(format!("http://{webhook_addr}/deliver"));
+        cfg.supervision_delivery_token = Some("test-delivery-auth".into());
+        // Wire an unreachable FractalCx endpoint so any request that reaches FractalCx would fail
+        // with 502 `fractal_cx_error` — proving supervision pause runs BEFORE FractalCx dispatch!
+        cfg.fractal_cx = Some(FractalCxConfig {
+            arca_endpoint: format!("unix://{}", tmp.join("nonexistent-arca.sock").display()),
+            arca_token: "test-arca-auth".into(),
+            tenant_id: "tenant-test".into(),
+            pool: None,
+            rootfs_ref: "ghcr.io/example/alex@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            evolution_dir: tmp.join("evo"),
+            fallback_gen_id: "gen-0000".into(),
+            fallback_gen_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            hmac_pepper: b"test-pepper-bytes".to_vec(),
+            resources: alex_protocol::fractal_cx::MicroVmResources::default(),
+            network_policy: alex_protocol::fractal_cx::MicroVmNetworkPolicy::default(),
+            secret_names: Vec::new(),
+            request_timeout: Duration::from_secs(2),
+        });
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+        let bearer_tok = h.token.clone();
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+
+        async fn cookie_post(
+            addr: SocketAddr,
+            path: &str,
+            cookie: &str,
+            csrf: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={cookie}\r\nOrigin: http://127.0.0.1\r\nX-Alex-Csrf: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (_, b) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+            (status, b.to_string())
+        }
+
+        // A. Mid-generation takeover cancellation E2E!
+        let inflight_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Help me with my invoice" }]
+        })
+        .to_string();
+        let inflight_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:inflight-1\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inflight_body}",
+            inflight_body.len()
+        );
+        let inflight_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(inflight_raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).to_string()
+        });
+
+        // Wait until the upstream LLM call is genuinely in-flight, then take over!
+        tokio::time::timeout(Duration::from_secs(3), llm_entered.notified())
+            .await
+            .expect("upstream LLM must be entered before takeover");
+        let (st_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Ainflight-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_tk, 200);
+
+        // In-flight HTTP turn MUST finish promptly (well under the 5s server hold) as cancelled!
+        let inflight_resp = tokio::time::timeout(Duration::from_secs(2), inflight_task)
+            .await
+            .expect("takeover MUST promptly cancel in-flight chat completion")
+            .unwrap();
+        let (_, inflight_json_str) = inflight_resp.split_once("\r\n\r\n").unwrap();
+        let inflight_json: Value = serde_json::from_str(inflight_json_str).unwrap();
+        assert_eq!(
+            inflight_json["choices"][0]["finish_reason"],
+            json!("cancelled"),
+            "cancelled turn must report finish_reason=cancelled: {inflight_json}"
+        );
+        // Zero assistant message may land in wa:inflight-1!
+        let (_, inflight_msgs) = h.supervision.get_messages("wa:inflight-1", false).await.unwrap();
+        assert_eq!(inflight_msgs.len(), 1);
+        assert_eq!(inflight_msgs[0].sender_role, "customer");
+        llm_release.notify_waiters();
+
+        // B. Pre-FractalCx takeover pause E2E!
+        //    Seed & lease `wa:fcx-1`, then send `/v1/chat/completions` with BOTH `X-Alex-Person-Key`
+        //    and `X-Alex-Conversation-Id: wa:fcx-1`. If FractalCx ran first, it would return 502!
+        h.supervision
+            .upsert_conversation(
+                "wa:fcx-1",
+                crate::supervision::ConversationBucket::NeedsHelp,
+                "whatsapp",
+                "Fractal Customer",
+                Some("Needs human".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let (st_fcx_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_fcx_tk, 200);
+
+        let fcx_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Hello via FractalCx" }]
+        })
+        .to_string();
+        let fcx_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Person-Key: person-fcx-1\r\nX-Alex-Conversation-Id: wa:fcx-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fcx_body}",
+            fcx_body.len()
+        );
+        let mut s_fcx = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s_fcx.write_all(fcx_raw.as_bytes()).await.unwrap();
+        let mut fcx_resp = Vec::new();
+        s_fcx.read_to_end(&mut fcx_resp).await.unwrap();
+        let fcx_text = String::from_utf8_lossy(&fcx_resp);
+        assert!(
+            fcx_text.starts_with("HTTP/1.1 202 Accepted"),
+            "leased FractalCx request MUST pause with 202 BEFORE FractalCx dispatch, got: {fcx_text}"
+        );
+        assert!(fcx_text.contains("X-Alex-Ai-Paused: true"));
+
+        // C. Ingestion failure while paused MUST return retryable 503 Service Unavailable (NEVER 202)!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sup_dir = alex_dir.join("runtime/supervision");
+            std::fs::set_permissions(&sup_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let mut s_503 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s_503.write_all(fcx_raw.as_bytes()).await.unwrap();
+            let mut resp_503 = Vec::new();
+            s_503.read_to_end(&mut resp_503).await.unwrap();
+            // Always restore permissions immediately before asserting!
+            std::fs::set_permissions(&sup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let text_503 = String::from_utf8_lossy(&resp_503);
+            assert!(
+                text_503.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "supervision ingestion failure while paused MUST return retryable 503 (never 202), got: {text_503}"
+            );
+            assert!(text_503.contains("Retry-After: 1"));
+            assert!(text_503.contains("supervision_ingestion_unavailable"));
+        }
+
+        // D. Daemon-wired `HttpSupervisionDeliveryBridge` (`supervision_delivery_url`):
+        //    500 webhook -> 502 Bad Gateway, ZERO persisted message, ZERO false delivery receipt!
+        let (st_fail, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/messages",
+            &alice_tok,
+            &alice_info.csrf_token,
+            r#"{"text":"Attempt while webhook down"}"#,
+        )
+        .await;
+        assert_eq!(st_fail, 502, "failed outbound HTTP delivery MUST return 502 Bad Gateway");
+        assert!(
+            h.supervision.outbound_deliveries().await.is_empty(),
+            "failed outbound HTTP delivery MUST NOT record a false OutboundDeliveryReceipt"
+        );
+        let (_, fcx_msgs_after_fail) = h.supervision.get_messages("wa:fcx-1", false).await.unwrap();
+        assert!(
+            !fcx_msgs_after_fail
+                .iter()
+                .any(|m| m.text.contains("Attempt while webhook down")),
+            "failed delivery MUST NOT persist phantom supervisor message"
+        );
+
+        //    Flip webhook to 200 OK -> 201 Created, Bearer auth received, persisted + receipt recorded!
+        webhook_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        let (st_ok, ok_body) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/messages",
+            &alice_tok,
+            &alice_info.csrf_token,
+            r#"{"text":"Delivered via real HTTP bridge!"}"#,
+        )
+        .await;
+        assert_eq!(st_ok, 201, "healthy HTTP delivery bridge must return 201: {ok_body}");
+        let receipts = h.supervision.outbound_deliveries().await;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].conversation_id, "wa:fcx-1");
+        assert!(receipts[0].text.contains("Delivered via real HTTP bridge!"));
+        let reqs = webhook_requests.lock().await;
+        assert!(reqs.len() >= 2);
+        assert!(
+            reqs.last()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-delivery-auth")
+        );
+
+        llm_task.abort();
+        webhook_task.abort();
         let _ = stx.send(true);
         h.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);

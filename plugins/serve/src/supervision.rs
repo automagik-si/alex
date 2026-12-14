@@ -27,12 +27,13 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use alex_protocol::utc_ms;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 
 pub const CURATION_EXAMPLE_SCHEMA_V1: &str = "alex.curation_example.v1";
 pub const MAX_ICON_SVG_BYTES: usize = 4 * 1024;
@@ -142,6 +143,64 @@ pub trait SupervisionDeliveryBridge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
+/// Production HTTP delivery bridge that POSTs leased supervisor replies as JSON
+/// `OutboundDeliveryReceipt` to an external channel webhook (`ALEX_SUPERVISION_DELIVERY_URL`).
+/// Fails closed (returns `Err`) on transport errors or non-2xx HTTP status without leaking
+/// upstream response bodies or credentials.
+pub struct HttpSupervisionDeliveryBridge {
+    client: reqwest::Client,
+    endpoint_url: String,
+    bearer_token: Option<String>,
+}
+
+impl HttpSupervisionDeliveryBridge {
+    pub fn new(endpoint_url: String, bearer_token: Option<String>) -> Result<Self> {
+        let trimmed = endpoint_url.trim().to_string();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            bail!("supervision delivery URL must start with http:// or https://");
+        }
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building supervision delivery HTTP client")?;
+        let token = bearer_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Ok(Self {
+            client,
+            endpoint_url: trimmed,
+            bearer_token: token,
+        })
+    }
+}
+
+impl SupervisionDeliveryBridge for HttpSupervisionDeliveryBridge {
+    fn deliver_supervisor_message<'a>(
+        &'a self,
+        receipt: OutboundDeliveryReceipt,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut req = self.client.post(&self.endpoint_url).json(&receipt);
+            if let Some(ref tok) = self.bearer_token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|_| anyhow!("outbound channel delivery transport error"))?;
+            if !resp.status().is_success() {
+                bail!(
+                    "outbound channel delivery returned HTTP {}",
+                    resp.status().as_u16()
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub id: String,
@@ -244,6 +303,7 @@ pub enum SupervisionError {
         holder_display_name: Option<String>,
         expires_at_ms: Option<u64>,
     },
+    BadGateway(String),
     Internal(String),
 }
 
@@ -254,13 +314,18 @@ impl SupervisionError {
             Self::BadRequest(_) => 400,
             Self::Forbidden(_) => 403,
             Self::Conflict { .. } => 409,
+            Self::BadGateway(_) => 502,
             Self::Internal(_) => 500,
         }
     }
 
     pub fn to_json(&self) -> Value {
         match self {
-            Self::NotFound(m) | Self::BadRequest(m) | Self::Forbidden(m) | Self::Internal(m) => {
+            Self::NotFound(m)
+            | Self::BadRequest(m)
+            | Self::Forbidden(m)
+            | Self::BadGateway(m)
+            | Self::Internal(m) => {
                 json!({ "error": m })
             }
             Self::Conflict {
@@ -933,6 +998,10 @@ pub struct SupervisionStore {
     curation: Mutex<CurationLedgerIndex>,
     outbound_deliveries: Mutex<VecDeque<OutboundDeliveryReceipt>>,
     delivery_bridge: Mutex<Option<Arc<dyn SupervisionDeliveryBridge>>>,
+    /// In-flight AI turn cancellation handles keyed by `conversation_id`.
+    /// Lock ordering invariant: ALWAYS acquire `self.state` BEFORE `self.active_turns` when taking both.
+    active_turns: Mutex<HashMap<String, Vec<(u64, watch::Sender<bool>)>>>,
+    turn_reg_seq: AtomicU64,
     events: broadcast::Sender<SupervisionEvent>,
     #[cfg(test)]
     clock_override_ms: Mutex<Option<u64>>,
@@ -1039,6 +1108,8 @@ impl SupervisionStore {
             curation: Mutex::new(curation_idx),
             outbound_deliveries: Mutex::new(VecDeque::new()),
             delivery_bridge: Mutex::new(None),
+            active_turns: Mutex::new(HashMap::new()),
+            turn_reg_seq: AtomicU64::new(0),
             events,
             #[cfg(test)]
             clock_override_ms: Mutex::new(None),
@@ -1084,6 +1155,78 @@ impl SupervisionStore {
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Atomically check pause state and register an in-flight AI turn cancellation handle for
+    /// `conv_id`. Returns `None` (and fires `cancel_tx.send(true)`) if a human already holds an
+    /// active takeover lease on `conv_id`.
+    ///
+    /// Lock ordering: acquires `self.state` BEFORE `self.active_turns` (matching `takeover`),
+    /// eliminating any race window where a turn starts right as a human acquires a lease.
+    pub async fn register_active_turn(
+        &self,
+        conv_id: &str,
+        cancel_tx: watch::Sender<bool>,
+    ) -> Option<u64> {
+        if !is_valid_conversation_id(conv_id) {
+            return None;
+        }
+        let now = self.now_ms().await;
+        let mut st = self.state.lock().await;
+        let lease_expired = st
+            .conversations
+            .get(conv_id)
+            .and_then(|c| c.summary.lease.as_ref())
+            .is_some_and(|l| l.expires_at_ms <= now);
+        if lease_expired {
+            let mut staged = st.clone();
+            if let Some(c) = staged.conversations.get_mut(conv_id)
+                && Self::clear_expired_lease(&mut c.summary, now)
+            {
+                let summary = c.summary.clone();
+                if self.persist_state_locked(&staged).is_ok() {
+                    *st = staged;
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "lease.changed",
+                        json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+                    );
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "conversation.updated",
+                        json!({ "conversation": summary }),
+                    );
+                }
+            }
+        }
+        if st
+            .conversations
+            .get(conv_id)
+            .is_some_and(|c| c.summary.ai_paused)
+        {
+            let _ = cancel_tx.send(true);
+            return None;
+        }
+        let reg_id = self.turn_reg_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut active = self.active_turns.lock().await;
+        active
+            .entry(conv_id.to_string())
+            .or_default()
+            .push((reg_id, cancel_tx));
+        Some(reg_id)
+    }
+
+    /// Unregister an in-flight AI turn cancellation handle once the turn finishes or cancels.
+    pub async fn unregister_active_turn(&self, conv_id: &str, reg_id: u64) {
+        let mut active = self.active_turns.lock().await;
+        if let Some(list) = active.get_mut(conv_id) {
+            list.retain(|(id, _)| *id != reg_id);
+            if list.is_empty() {
+                active.remove(conv_id);
+            }
+        }
     }
 
     pub fn boot_utc_ms(&self) -> u64 {
@@ -1301,6 +1444,18 @@ impl SupervisionStore {
                 "conversation `{conv_id}` not found"
             )));
         };
+        let lease_expired = Self::clear_expired_lease(&mut entry.summary, now);
+        if entry.summary.ai_paused {
+            return Err(SupervisionError::Conflict {
+                message: "AI auto-reply is paused by an active human takeover lease".into(),
+                holder_display_name: entry
+                    .summary
+                    .lease
+                    .as_ref()
+                    .map(|l| l.holder_display_name.clone()),
+                expires_at_ms: entry.summary.lease.as_ref().map(|l| l.expires_at_ms),
+            });
+        }
         let safe_text: String = text.trim().chars().take(MAX_MESSAGE_BYTES).collect();
         let msg = ConversationMessage {
             id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
@@ -1323,6 +1478,14 @@ impl SupervisionStore {
         self.persist_state_locked(&staged)?;
         *st = staged;
 
+        if lease_expired {
+            self.emit_locked(
+                &st,
+                now,
+                "lease.changed",
+                json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+            );
+        }
         self.emit_locked(
             &st,
             now,
@@ -1623,6 +1786,17 @@ impl SupervisionStore {
         self.persist_state_locked(&staged)?;
         *st = staged;
 
+        // Immediately cancel any in-flight AI turns on this conversation while still holding
+        // `self.state` so no concurrent `register_active_turn` can slip past the lease commit!
+        {
+            let mut active = self.active_turns.lock().await;
+            if let Some(turns) = active.remove(conv_id) {
+                for (_, tx) in turns {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
         self.emit_locked(
             &st,
             now,
@@ -1697,16 +1871,44 @@ impl SupervisionStore {
             ));
         }
         let now = self.now_ms().await;
-        let (msg, delivery_receipt) = {
+        // Phase A (under `self.state` lock): validate conversation, clear any expired lease,
+        // verify lease ownership, and construct the candidate message + outbound delivery receipt.
+        let (requires_lease, msg, delivery_receipt) = {
             let mut st = self.state.lock().await;
-            let mut staged = st.clone();
-            let Some(conv) = staged.conversations.get_mut(conv_id) else {
+            let Some(existing) = st.conversations.get(conv_id) else {
                 return Err(SupervisionError::NotFound(format!(
                     "conversation `{conv_id}` not found"
                 )));
             };
-            Self::clear_expired_lease(&mut conv.summary, now);
-
+            let lease_expired = existing
+                .summary
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.expires_at_ms <= now);
+            if lease_expired {
+                let mut staged_exp = st.clone();
+                if let Some(c) = staged_exp.conversations.get_mut(conv_id)
+                    && Self::clear_expired_lease(&mut c.summary, now)
+                {
+                    let summary = c.summary.clone();
+                    if self.persist_state_locked(&staged_exp).is_ok() {
+                        *st = staged_exp;
+                        self.emit_locked(
+                            &st,
+                            now,
+                            "lease.changed",
+                            json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+                        );
+                        self.emit_locked(
+                            &st,
+                            now,
+                            "conversation.updated",
+                            json!({ "conversation": summary }),
+                        );
+                    }
+                }
+            }
+            let conv = st.conversations.get(conv_id).unwrap();
             let requires_lease = matches!(
                 conv.summary.bucket,
                 ConversationBucket::NeedsHelp | ConversationBucket::Active
@@ -1732,7 +1934,6 @@ impl SupervisionStore {
                     }
                 }
             }
-
             let msg = ConversationMessage {
                 id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
                 conversation_id: conv_id.to_string(),
@@ -1743,28 +1944,10 @@ impl SupervisionStore {
                 activity_pills: Vec::new(),
                 xray: None,
             };
-            conv.messages.push(msg.clone());
-            if conv.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
-                let excess = conv.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
-                conv.messages.drain(0..excess);
-            }
-            conv.summary.updated_at_ms = now;
-            conv.summary.last_preview = trimmed.chars().take(120).collect();
-            let summary = conv.summary.clone();
-            self.persist_state_locked(&staged)?;
-            *st = staged;
-
-            self.emit_locked(
-                &st,
-                now,
-                "message.added",
-                json!({ "conversation_id": conv_id, "message": msg }),
-            );
-            self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
             let receipt = if requires_lease {
                 Some(OutboundDeliveryReceipt {
                     conversation_id: conv_id.to_string(),
-                    channel_id: summary.channel_id,
+                    channel_id: conv.summary.channel_id.clone(),
                     message_id: msg.id.clone(),
                     sender_name: display_name.to_string(),
                     text: trimmed.to_string(),
@@ -1773,14 +1956,85 @@ impl SupervisionStore {
             } else {
                 None
             };
-            (msg, receipt)
+            (requires_lease, msg, receipt)
         };
 
-        if let Some(receipt) = delivery_receipt {
+        // Phase B (unlocked): when a real external delivery bridge is configured, dispatch the
+        // supervisor reply FIRST and fail closed with `502 Bad Gateway` on delivery error —
+        // producing ZERO persisted phantom message, ZERO SSE broadcast, and ZERO false receipt!
+        let mut bridge_dispatched = false;
+        if let Some(ref receipt) = delivery_receipt {
             let bridge = self.delivery_bridge.lock().await.clone();
             if let Some(b) = bridge {
-                let _ = b.deliver_supervisor_message(receipt.clone()).await;
+                if b.deliver_supervisor_message(receipt.clone()).await.is_err() {
+                    return Err(SupervisionError::BadGateway(
+                        "outbound channel delivery failed".into(),
+                    ));
+                }
+                bridge_dispatched = true;
             }
+        }
+
+        // Phase C (re-acquire `self.state` lock): re-verify lease (unless external delivery
+        // already succeeded under Phase A's verified lease), stage & atomically persist,
+        // emit commit-ordered SSE events, and record the confirmed delivery receipt.
+        let commit_now = self.now_ms().await;
+        {
+            let mut st = self.state.lock().await;
+            let mut staged = st.clone();
+            let Some(conv) = staged.conversations.get_mut(conv_id) else {
+                return Err(SupervisionError::NotFound(format!(
+                    "conversation `{conv_id}` not found"
+                )));
+            };
+            Self::clear_expired_lease(&mut conv.summary, commit_now);
+            if requires_lease && !bridge_dispatched {
+                match &conv.summary.lease {
+                    Some(l) if l.holder_principal_id == principal_id => {}
+                    Some(l) => {
+                        return Err(SupervisionError::Conflict {
+                            message: format!("Being handled by {}", l.holder_display_name),
+                            holder_display_name: Some(l.holder_display_name.clone()),
+                            expires_at_ms: Some(l.expires_at_ms),
+                        });
+                    }
+                    None => {
+                        return Err(SupervisionError::Conflict {
+                            message:
+                                "Take over the conversation before replying to a live customer"
+                                    .into(),
+                            holder_display_name: None,
+                            expires_at_ms: None,
+                        });
+                    }
+                }
+            }
+            conv.messages.push(msg.clone());
+            if conv.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+                let excess = conv.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
+                conv.messages.drain(0..excess);
+            }
+            conv.summary.updated_at_ms = commit_now;
+            conv.summary.last_preview = trimmed.chars().take(120).collect();
+            let summary = conv.summary.clone();
+            self.persist_state_locked(&staged)?;
+            *st = staged;
+
+            self.emit_locked(
+                &st,
+                commit_now,
+                "message.added",
+                json!({ "conversation_id": conv_id, "message": msg }),
+            );
+            self.emit_locked(
+                &st,
+                commit_now,
+                "conversation.updated",
+                json!({ "conversation": summary }),
+            );
+        }
+
+        if let Some(receipt) = delivery_receipt {
             let mut q = self.outbound_deliveries.lock().await;
             q.push_back(receipt);
             while q.len() > MAX_OUTBOUND_DELIVERY_RECEIPTS {
@@ -2287,6 +2541,142 @@ mod tests {
             "corrupt conversations.json MUST remain untouched on disk"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn http_delivery_bridge_fail_closed_and_active_turn_takeover_cancellation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "alex-supervision-r3-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let runtime_dir = base.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let store = Arc::new(SupervisionStore::open(runtime_dir.clone(), vec![]).unwrap());
+        store
+            .upsert_conversation(
+                "wa:bridge-1",
+                ConversationBucket::Active,
+                "whatsapp",
+                "Customer Bridge",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Register in-flight turn -> takeover fires cancel_tx immediately & blocks late AI reply!
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let reg_id = store
+            .register_active_turn("wa:bridge-1", cancel_tx)
+            .await
+            .expect("unpaused conversation must accept turn registration");
+        assert!(!*cancel_rx.borrow());
+
+        store
+            .takeover("wa:bridge-1", "curator:alice", "Alice", Some(60_000))
+            .await
+            .unwrap();
+        assert!(
+            *cancel_rx.borrow(),
+            "takeover MUST immediately cancel in-flight AI turns"
+        );
+        // Any late registration after takeover immediately cancels and returns None.
+        let (late_tx, late_rx) = watch::channel(false);
+        assert!(
+            store.register_active_turn("wa:bridge-1", late_tx).await.is_none(),
+            "paused conversation MUST refuse new active turn registration"
+        );
+        assert!(*late_rx.borrow());
+        // Late AI reply while paused MUST be rejected with 409 Conflict!
+        let late_ai_err = store
+            .record_assistant_reply("wa:bridge-1", "stale AI reply", Vec::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(late_ai_err.status_code(), 409);
+        store.unregister_active_turn("wa:bridge-1", reg_id).await;
+        // Also ensure cancel_rx stays used cleanly.
+        let _ = cancel_rx.borrow_and_update();
+
+        // 2. Real HttpSupervisionDeliveryBridge: 500 failure -> 502 Bad Gateway, ZERO persisted
+        //    phantom message, ZERO SSE event, ZERO false delivery receipt!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_mode = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let received_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let status_mode_srv = Arc::clone(&status_mode);
+        let received_srv = Arc::clone(&received_bodies);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                received_srv.lock().await.push(req_text);
+                let code = status_mode_srv.load(Ordering::SeqCst);
+                let reason = if code == 200 { "OK" } else { "Internal Server Error" };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let bridge = HttpSupervisionDeliveryBridge::new(
+            format!("http://{addr}/deliver"),
+            Some("test-bridge-auth".into()),
+        )
+        .unwrap();
+        store.set_delivery_bridge(Some(Arc::new(bridge))).await;
+
+        let mut sse_rx = store.subscribe_events();
+        let fail_err = store
+            .post_message("wa:bridge-1", "curator:alice", "Alice", "Should fail delivery")
+            .await
+            .unwrap_err();
+        assert_eq!(fail_err.status_code(), 502, "failed delivery bridge MUST return 502");
+        assert!(
+            store.outbound_deliveries().await.is_empty(),
+            "failed delivery MUST NOT record a false OutboundDeliveryReceipt"
+        );
+        let (_, msgs_after_fail) = store.get_messages("wa:bridge-1", false).await.unwrap();
+        assert!(
+            msgs_after_fail.is_empty(),
+            "failed delivery MUST NOT persist a phantom supervisor message"
+        );
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "failed delivery MUST NOT broadcast SSE message.added"
+        );
+
+        // 3. Flip webhook to 200 OK -> post_message succeeds, persists message, broadcasts SSE,
+        //    and records verified OutboundDeliveryReceipt!
+        status_mode.store(200, Ordering::SeqCst);
+        let ok_msg = store
+            .post_message("wa:bridge-1", "curator:alice", "Alice", "Delivered cleanly!")
+            .await
+            .unwrap();
+        assert_eq!(ok_msg.text, "Delivered cleanly!");
+        let receipts = store.outbound_deliveries().await;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].conversation_id, "wa:bridge-1");
+        assert_eq!(receipts[0].message_id, ok_msg.id);
+        let (_, msgs_after_ok) = store.get_messages("wa:bridge-1", false).await.unwrap();
+        assert_eq!(msgs_after_ok.len(), 1);
+        assert_eq!(msgs_after_ok[0].text, "Delivered cleanly!");
+        let reqs = received_bodies.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-bridge-auth")
+        );
+        assert!(reqs[1].contains("Delivered cleanly!"));
+
+        srv_task.abort();
         let _ = fs::remove_dir_all(&base);
     }
 }
