@@ -495,7 +495,8 @@ async fn run_extract_block_chunked(
         validate_images(images)?;
     }
 
-    let total_chars = text.chars().count();
+    let full_chars: Vec<char> = text.chars().collect();
+    let total_chars = full_chars.len();
     let sem = Arc::new(Semaphore::new(MAX_EXTRACT_CHUNK_CONCURRENCY));
     let mut join_set = JoinSet::new();
     let num_windows = windows.len();
@@ -628,8 +629,30 @@ async fn run_extract_block_chunked(
             .then(a.label.cmp(&b.label))
     });
 
+    // Coalesce partially or fully overlapping detections across chunk boundaries into their full
+    // union `[min_start..max_end]` so downstream `combine()` can never discard a trailing suffix
+    // of a split PII span.
+    let mut coalesced: Vec<Detection> = Vec::with_capacity(merged_dets.len());
+    for det in merged_dets {
+        if let Some(last) = coalesced.last_mut()
+            && det.start < last.end
+        {
+            let prev_len = last.end - last.start;
+            let cur_len = det.end - det.start;
+            if det.end > last.end {
+                last.end = det.end;
+                last.text = full_chars[last.start..last.end].iter().collect();
+                if cur_len > prev_len {
+                    last.label = det.label;
+                }
+            }
+            continue;
+        }
+        coalesced.push(det);
+    }
+
     Ok(BlockOutcome::Extract {
-        detections: merged_dets,
+        detections: coalesced,
         action: merged_action,
         violation_code: merged_violation_code,
         reason: merged_reason,
@@ -2926,34 +2949,74 @@ mod tests {
         use tokio::net::TcpListener;
 
         // Build a ~100 KB accented JSON catalog (> 32K tokens on 32K context models) with:
-        // 1. A semantic PII person name placed RIGHT across the 12 KiB chunk boundary
-        // 2. A second PII person name near the ~95 KB tail
-        let mut items: Vec<String> = Vec::new();
-        let mut approx_len = 0usize;
-        let mut idx = 0usize;
-        let boundary_name = "Mariana Albuquerques";
+        // 1. `overlap_name` sitting INSIDE the overlap zone of window 0 AND window 1 (tests duplicate-overlap dedup)
+        // 2. `partial_full` (`"Carlos Eduardo Mendes"`) inside the overlap zone where window 0 reports prefix
+        //    `"Carlos Eduardo"` and window 1 reports overlapping suffix `"Eduardo Mendes"` (tests union coalescing)
+        // 3. `straddling_name` literally straddling window 0's raw byte_end (cut in window 0, intact in window 1)
+        // 4. `tail_name` near the ~100 KB tail
+        let overlap_name = "Mariana Albuquerques";
+        let partial_prefix = "Carlos Eduardo";
+        let partial_suffix = "Eduardo Mendes";
+        let partial_full = "Carlos Eduardo Mendes";
+        let straddling_name = "Rafael Nogueira Costa";
         let tail_name = "Sebastião Figueiredo";
-        let mut placed_boundary = false;
-        while approx_len < 102_000 {
-            let entry = if !placed_boundary && approx_len >= DEFAULT_EXTRACT_CHUNK_BYTES - 120 {
-                placed_boundary = true;
-                format!(
-                    r#"{{"id":{idx},"city":"São José dos Campos","region":"Sudeste","contact":"{boundary_name}"}}"#
-                )
-            } else {
-                format!(
-                    r#"{{"id":{idx},"city":"Município Número {idx} — Belém / Goiânia / Florianópolis","code":"BR-{idx:04}"}}"#
-                )
-            };
-            approx_len += entry.len() + 1;
-            items.push(entry);
+
+        let mut catalog_prefix = String::from("[");
+        let mut idx = 0usize;
+        while catalog_prefix.len() < DEFAULT_EXTRACT_CHUNK_BYTES - 360 {
+            if idx > 0 {
+                catalog_prefix.push(',');
+            }
+            catalog_prefix.push_str(&format!(
+                r#"{{"id":{idx},"city":"Município Número {idx} — Belém / Goiânia / Florianópolis","code":"BR-{idx:04}"}}"#
+            ));
             idx += 1;
         }
-        items.push(format!(
-            r#"{{"id":{idx},"city":"João Pessoa","contact":"{tail_name}"}}"#
+        // Place both overlap fixtures well inside `[window1.byte_start .. window0.byte_end]`!
+        catalog_prefix.push_str(&format!(
+            r#",{{"id":{idx},"city":"São José dos Campos","contact":"{overlap_name}","alt":"{partial_full}"}}"#
         ));
-        let big_catalog = format!("[{}]", items.join(","));
+        idx += 1;
+        // Pad cleanly without spaces/commas right up to DEFAULT_EXTRACT_CHUNK_BYTES - 8 so
+        // `straddling_name` literally straddles byte DEFAULT_EXTRACT_CHUNK_BYTES across window 0 -> window 1!
+        catalog_prefix.push_str(&format!(r#",{{"id":{idx},"pad":""#));
+        while catalog_prefix.len() + 10 < DEFAULT_EXTRACT_CHUNK_BYTES {
+            catalog_prefix.push('x');
+        }
+        catalog_prefix.push_str(straddling_name);
+        catalog_prefix.push_str(r#""}"#);
+        idx += 1;
+
+        while catalog_prefix.len() < 102_000 {
+            catalog_prefix.push_str(&format!(
+                r#",{{"id":{idx},"city":"Município Número {idx} — Belém / Goiânia / Florianópolis","code":"BR-{idx:04}"}}"#
+            ));
+            idx += 1;
+        }
+        catalog_prefix.push_str(&format!(
+            r#",{{"id":{idx},"city":"João Pessoa","contact":"{tail_name}"}}]"#
+        ));
+        let big_catalog = catalog_prefix;
         assert!(big_catalog.len() > 100_000);
+
+        // Verify fixture geometry explicitly against `split_extract_windows`:
+        let fixture_windows =
+            split_extract_windows(&big_catalog, DEFAULT_EXTRACT_CHUNK_BYTES, DEFAULT_EXTRACT_OVERLAP_BYTES);
+        assert!(
+            fixture_windows[0].slice.contains(overlap_name)
+                && fixture_windows[1].slice.contains(overlap_name),
+            "overlap_name MUST appear verbatim in BOTH window 0 and window 1"
+        );
+        assert!(
+            fixture_windows[0].slice.contains(partial_full)
+                && fixture_windows[1].slice.contains(partial_full),
+            "partial_full MUST appear verbatim in BOTH window 0 and window 1"
+        );
+        assert!(
+            !fixture_windows[0].slice.contains(straddling_name)
+                && fixture_windows[1].slice.contains(straddling_name),
+            "straddling_name MUST be sliced by window 0's end and appear intact in window 1"
+        );
 
         let req_count = Arc::new(AtomicUsize::new(0));
         let max_seen_body = Arc::new(AtomicUsize::new(0));
@@ -3045,8 +3108,20 @@ mod tests {
                         .to_string()
                     } else {
                         let mut spans = Vec::new();
-                        if user_msg.contains(boundary_name) {
-                            spans.push(json!({"type": "person_name", "text": boundary_name}));
+                        if user_msg.contains(overlap_name) {
+                            spans.push(json!({"type": "person_name", "text": overlap_name}));
+                        }
+                        if user_msg.contains(partial_full) {
+                            // Window 0 (contains `"id":0,`) returns partial prefix; window 1 returns
+                            // overlapping suffix -> chunk merger MUST coalesce into full union!
+                            if user_msg.contains(r#""id":0,"#) {
+                                spans.push(json!({"type": "person_name", "text": partial_prefix}));
+                            } else {
+                                spans.push(json!({"type": "person_name", "text": partial_suffix}));
+                            }
+                        }
+                        if user_msg.contains(straddling_name) {
+                            spans.push(json!({"type": "person_name", "text": straddling_name}));
                         }
                         if user_msg.contains(tail_name) {
                             spans.push(json!({"type": "person_name", "text": tail_name}));
@@ -3141,8 +3216,8 @@ mod tests {
                 assert_eq!(action, InboundAction::Allow);
                 assert_eq!(
                     detections.len(),
-                    2,
-                    "both PII spans must be extracted once each (deduplicated across overlap): {detections:?}"
+                    4,
+                    "all 4 PII spans (deduped overlap, coalesced partial overlap, boundary-straddling, tail) must appear exactly once: {detections:?}"
                 );
                 for d in &detections {
                     let exact: String = chars[d.start..d.end].iter().collect();
@@ -3151,7 +3226,12 @@ mod tests {
                         "shifted Unicode char_offset must index exact verbatim span in full 100 KB text"
                     );
                 }
-                assert!(detections.iter().any(|d| d.text == boundary_name));
+                assert!(detections.iter().any(|d| d.text == overlap_name));
+                assert!(
+                    detections.iter().any(|d| d.text == partial_full),
+                    "partially overlapping chunk detections MUST coalesce into full union `{partial_full}`: {detections:?}"
+                );
+                assert!(detections.iter().any(|d| d.text == straddling_name));
                 assert!(detections.iter().any(|d| d.text == tail_name));
             }
             other => panic!("expected Extract outcome, got {other:?}"),
