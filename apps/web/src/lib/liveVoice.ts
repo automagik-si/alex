@@ -655,11 +655,10 @@ export class LiveVoice {
   cancel(reset = false, cancelBrain = false, jobId?: string | null) {
     if (!this.active && !this.sources.size && !this.playbackTailUntil && !reset && !cancelBrain) return;
     if (cancelBrain) {
-      // Explicit stop-work is gated by exact server `job_id` match: never speculatively
-      // bump `this.epoch` or clear local playback before the server confirms via
-      // `output_audio.cleared` (prevents client/server epoch desync if Brain already finished).
+      // Explicit stop-work is gated by exact server `job_id` match AND Studio readiness:
+      // never speculatively bump `this.epoch` or send cancel before `studio.started`.
       if (!jobId) return;
-      if (!this.offline && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
+      if (!this.offline && (!this.ws || (this.studioStarted && this.ws.readyState === WebSocket.OPEN))) {
         this.send({
           type: 'response.cancel',
           reset_input: reset,

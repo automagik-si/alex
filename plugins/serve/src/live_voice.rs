@@ -175,19 +175,42 @@ const MAX_VOICE_PERSONA_BYTES: usize = 32 * 1024;
 /// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
 /// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
 /// strictly confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/` (regular file, <= 32 KiB).
-/// Never allows reading arbitrary files from `<alex_dir>/runtime/` or outside those two prompt subtrees.
+/// Validates BOTH roots against their intended parents (rejecting symlinked `.alex` / `repo` roots
+/// or aliases resolving into `<alex_dir>/runtime/`), and checks/reads through a single bounded handle.
 pub fn load_confined_voice_persona_prompt(
     workspace_root: &Path,
     alex_dir: Option<&Path>,
 ) -> Option<String> {
+    use std::io::Read;
+
+    let runtime_canon = alex_dir.and_then(|ad| std::fs::canonicalize(ad.join("runtime")).ok());
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(c) = std::fs::canonicalize(workspace_root.join(".alex")) {
-        allowed_roots.push(c);
+
+    if let Ok(ws_canon) = std::fs::canonicalize(workspace_root) {
+        let dot_alex = workspace_root.join(".alex");
+        if let Ok(lmeta) = std::fs::symlink_metadata(&dot_alex)
+            && !lmeta.file_type().is_symlink()
+            && lmeta.is_dir()
+            && let Ok(c) = std::fs::canonicalize(&dot_alex)
+            && c.starts_with(&ws_canon)
+            && !runtime_canon.as_ref().is_some_and(|rt| c.starts_with(rt))
+        {
+            allowed_roots.push(c);
+        }
     }
     if let Some(ad) = alex_dir
-        && let Ok(c) = std::fs::canonicalize(ad.join("repo"))
+        && let Ok(ad_canon) = std::fs::canonicalize(ad)
     {
-        allowed_roots.push(c);
+        let repo_dir = ad.join("repo");
+        if let Ok(lmeta) = std::fs::symlink_metadata(&repo_dir)
+            && !lmeta.file_type().is_symlink()
+            && lmeta.is_dir()
+            && let Ok(c) = std::fs::canonicalize(&repo_dir)
+            && c.starts_with(&ad_canon)
+            && !runtime_canon.as_ref().is_some_and(|rt| c.starts_with(rt))
+        {
+            allowed_roots.push(c);
+        }
     }
     if allowed_roots.is_empty() {
         return None;
@@ -223,14 +246,27 @@ pub fn load_confined_voice_persona_prompt(
         if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&canon) else {
+        if runtime_canon.as_ref().is_some_and(|rt| canon.starts_with(rt)) {
+            continue;
+        }
+        // Single-handle open + fstat + bounded read (zero TOCTOU between check and read).
+        let Ok(file) = std::fs::File::open(&canon) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
             continue;
         };
         if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_VOICE_PERSONA_BYTES {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(&canon) {
-            let trimmed = text.trim();
+        let mut buf = String::new();
+        if file
+            .take((MAX_VOICE_PERSONA_BYTES + 1) as u64)
+            .read_to_string(&mut buf)
+            .is_ok()
+            && buf.len() <= MAX_VOICE_PERSONA_BYTES
+        {
+            let trimmed = buf.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
             }
@@ -605,16 +641,9 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
 ///   at strict word boundaries while preserving capitalization, signed numbers (`-3,5 °C`),
 ///   and natural spoken prose.
 pub fn normalize_spoken_text_for_tts(text: &str) -> String {
-    // 1. Strip any fenced code blocks and inline code spans (`...`) cleanly so code is never spoken.
-    let mut without_fences = String::with_capacity(text.len());
-    let mut in_fence = false;
-    for seg in text.split("```") {
-        if !in_fence {
-            without_fences.push_str(seg);
-            without_fences.push(' ');
-        }
-        in_fence = !in_fence;
-    }
+    // 1. Strip line-start fenced code blocks (CommonMark ``` / ~~~) FIRST, then strip all
+    //    CommonMark N-backtick inline code spans (handling escaped \` and 6-backtick runs!).
+    let without_fences = strip_fenced_code_blocks(text);
     let without_code = strip_inline_code_spans(&without_fences);
 
     // 2. Replace Markdown links `[label](url)` with just `label`.
@@ -710,15 +739,51 @@ pub fn normalize_spoken_text_for_tts(text: &str) -> String {
     cleaned
 }
 
+fn strip_fenced_code_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in input.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let run = trimmed.chars().take_while(|&c| c == ch).count();
+            let rest = &trimmed[run..];
+            // Only open a line-start fenced block if backtick info string contains NO backticks
+            // (per CommonMark, ```` ``````cmd`````` ```` on one line is an inline code span, not a fence!).
+            if run >= 3 && (ch == '~' || !rest.contains('`')) {
+                active_fence = Some((ch, run));
+                continue;
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn strip_inline_code_spans(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
+        // CommonMark backslash-escaped backtick outside code spans (`\``) does NOT open a span!
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '`' {
+            i += 2;
+            continue;
+        }
         if chars[i] == '`' {
             // CommonMark inline code spans: count opening backtick run length `run_len`
             // and drop up to the matching closing run of EXACT length `run_len`
-            // (handles single `` `x` ``, double `` ``npm test`` ``, etc.).
+            // (handles single `` `x` ``, double `` ``npm test`` ``, 6-backtick runs, etc.).
             let mut run_len = 1usize;
             while i + run_len < chars.len() && chars[i + run_len] == '`' {
                 run_len += 1;
@@ -2792,22 +2857,33 @@ mod tests {
                 None,
                 "symlink targeting alex_dir/runtime must be rejected (only workspace/.alex and alex_dir/repo allowed)"
             );
+            // Root-level symlink (workspace/.alex -> alex_dir/runtime) MUST ALSO be rejected!
+            let root_sym_ws = std::env::temp_dir().join(format!("alv-rootsym-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&root_sym_ws).unwrap();
+            std::fs::write(alex_dir.join("runtime/voice-persona.md"), "ROOT_SYMLINK_LEAK").unwrap();
+            std::os::unix::fs::symlink(alex_dir.join("runtime"), root_sym_ws.join(".alex")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&root_sym_ws, Some(&alex_dir)),
+                None,
+                "symlinked .alex root resolving into alex_dir/runtime MUST be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&root_sym_ws);
             let _ = std::fs::remove_dir_all(&escape_ws);
             let _ = std::fs::remove_dir_all(&alex_dir);
             let _ = std::fs::remove_file(&outside);
         }
         let _ = std::fs::remove_dir_all(&tmp);
 
-        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips single AND
-        // double-backtick inline code spans, adjacent URLs (`Link:https://...`), code fences,
-        // markdown & emojis, and preserves units (`1 TB`)!
+        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips single, double,
+        // 6-backtick & post-escaped-backtick inline code spans, adjacent URLs, fences, markdown & emojis!
         let normalized = normalize_spoken_text_for_tts(
             "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou Link:https://example.org/x.\n\
-             Rode `npm test` ou ``cargo test`` no disco de 1 TB (ou 2 tb).\n\
+             Veja \\` e `npm test` ou ``cargo test`` ou ``````secret_cmd`````` no disco de 1 TB (ou 2 tb).\n\
              Temperatura -3,5 °C, fila +3, ticket #123, >5 min.\n\
-             Olá😊mundo! ```json\n{\"secret\":1}\n``` thx pls!",
+             Olá😊mundo!\n```json\n{\"secret\":1}\n```\nthx pls!",
         );
         assert!(!normalized.contains("cargo test"), "double-backtick inline code must be stripped: {normalized}");
+        assert!(!normalized.contains("secret_cmd"), "6-backtick inline code must be stripped: {normalized}");
         assert!(normalized.contains("você"), "vc must expand: {normalized}");
         assert!(normalized.contains("também"), "tb must expand: {normalized}");
         assert!(normalized.contains("porque"), "pq must expand: {normalized}");
@@ -3273,6 +3349,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();

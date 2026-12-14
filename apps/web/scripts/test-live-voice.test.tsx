@@ -666,10 +666,11 @@ test('LiveVoice close() on CONNECTING WebSocket defers close cleanly without err
   expect(driver.epoch).toBe(0);
   expect(sentFrames.length).toBe(0);
 
-  // 2) OPEN before `studio.started` MUST ALSO NOT advance client epoch or send response.cancel!
+  // 2) OPEN before `studio.started` MUST ALSO NOT advance client epoch or send response.cancel (incl. stop-work)!
   call.mute(false);
   fakeWs.readyState = 1; // WebSocket.OPEN (before studio.started)
   call.mute(true);
+  call.cancel(false, true, 'j-early');
   expect(driver.epoch).toBe(0);
   expect(sentFrames.some((f) => f.type === 'response.cancel')).toBe(false);
   expect(sentFrames.some((f) => f.type === 'input_audio.resync')).toBe(false);

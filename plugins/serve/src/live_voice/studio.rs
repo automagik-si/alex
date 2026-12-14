@@ -3,8 +3,24 @@
 use super::*;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::task::JoinSet;
+
+/// Atomically claim the single caller-turn TTFA sample strictly at first PCM audio dispatch.
+/// If an earlier acknowledgment synthesis fails before dispatching PCM, the flag stays `false`
+/// so the subsequent same-turn Brain summary still reports the true caller-turn TTFA once!
+type TtfaClaim = Option<(Instant, Arc<AtomicBool>)>;
+
+fn claim_turn_ttfa(claim: &TtfaClaim) -> Option<u64> {
+    claim.as_ref().and_then(|(started, claimed)| {
+        if !claimed.swap(true, Ordering::SeqCst) {
+            Some(started.elapsed().as_millis() as u64)
+        } else {
+            None
+        }
+    })
+}
 
 const RATE: u32 = 24_000;
 const HOP: usize = 400;
@@ -500,7 +516,7 @@ async fn stream_cue_incremental(
     text: &str,
     epoch: u64,
     cue: u64,
-    utterance_started_at: Option<Instant>,
+    ttfa_claim: &TtfaClaim,
     is_first_sentence: bool,
     out: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
@@ -596,7 +612,7 @@ async fn stream_cue_incremental(
                 while pcm_carry.len() >= FRAME_BYTES {
                     if dispatch_guard.is_none() {
                         let ttfa_ms = if is_first_sentence {
-                            utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
+                            claim_turn_ttfa(ttfa_claim)
                         } else {
                             None
                         };
@@ -663,7 +679,7 @@ async fn stream_cue_incremental(
                         && !pcm.iter().all(|s| *s == 0)
                     {
                         let ttfa_ms = if is_first_sentence {
-                            utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
+                            claim_turn_ttfa(ttfa_claim)
                         } else {
                             None
                         };
@@ -686,7 +702,7 @@ async fn stream_cue_incremental(
             if tail_usable > 0 {
                 if dispatch_guard.is_none() {
                     let ttfa_ms = if is_first_sentence {
-                        utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
+                        claim_turn_ttfa(ttfa_claim)
                     } else {
                         None
                     };
@@ -752,7 +768,7 @@ async fn stream_cue_incremental(
         return false;
     }
     let ttfa_ms = if is_first_sentence {
-        utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
+        claim_turn_ttfa(ttfa_claim)
     } else {
         None
     };
@@ -780,7 +796,7 @@ async fn speak_sentences_v2(
     sentences: Vec<String>,
     epoch: u64,
     first_cue: u64,
-    utterance_started_at: Option<Instant>,
+    ttfa_claim: TtfaClaim,
     out: mpsc::UnboundedSender<Value>,
     cancel_rx: watch::Receiver<bool>,
 ) {
@@ -801,7 +817,7 @@ async fn speak_sentences_v2(
                 &sentence,
                 epoch,
                 cue,
-                utterance_started_at,
+                &ttfa_claim,
                 idx == 0,
                 &out,
                 &cancel_rx,
@@ -860,7 +876,7 @@ async fn speak_sentences_v2(
         };
         let cue = first_cue + idx as u64;
         let ttfa_ms = if idx == 0 {
-            utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
+            claim_turn_ttfa(&ttfa_claim)
         } else {
             None
         };
@@ -1045,12 +1061,13 @@ async fn serve_v2(
 
     let mut enabled = false;
     let mut capture = Capture::new(0);
+    let mut capture_gen = 0u64;
     let mut epoch = 0u64;
     let mut turn_seq = 0u64;
     let mut next_cue = 1u64;
     let mut next_candidate_seq = 0u64;
     let mut utterance_started_at: Option<Instant> = None;
-    let mut utterance_ttfa_emitted = false;
+    let mut utterance_ttfa_claimed = Arc::new(AtomicBool::new(false));
     let mut brain_call_count = 0u64;
     let mut workspace_tool_count = 0u64;
     let mut summary_count = 0u64;
@@ -1062,7 +1079,7 @@ async fn serve_v2(
     const CANDIDATE_TTL: Duration = Duration::from_secs(30);
     let mut pending_candidates: VecDeque<PendingCandidate> = VecDeque::new();
     let mut accepted_utterances: VecDeque<String> = VecDeque::new();
-    let mut asr: JoinSet<(u64, u64, bool, Option<String>)> = JoinSet::new();
+    let mut asr: JoinSet<(u64, u64, u64, bool, Option<String>)> = JoinSet::new();
 
     let (mouth_tx, mut mouth_rx) = mpsc::unbounded_channel::<(
         u64,
@@ -1105,7 +1122,7 @@ async fn serve_v2(
     let spawn_tts = |text: String,
                      epoch: &mut u64,
                      next_cue: &mut u64,
-                     utterance_started_at: Option<Instant>,
+                     ttfa_claim: TtfaClaim,
                      mouth_cancel: &mut Option<watch::Sender<bool>>,
                      tts_task: &mut Option<tokio::task::JoinHandle<()>>,
                      http: &reqwest::Client,
@@ -1148,7 +1165,7 @@ async fn serve_v2(
             sentences,
             *epoch,
             first_cue,
-            utterance_started_at,
+            ttfa_claim,
             out.clone(),
             cancel_rx,
         )));
@@ -1195,8 +1212,10 @@ async fn serve_v2(
                             pending_summary = None;
                             cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
+                                capture_gen += 1;
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
+                                pending_candidates.clear();
                             }
                             if let Some(brain) = active_brain.take() {
                                 let _ = brain.cancel_tx.send(true);
@@ -1221,8 +1240,10 @@ async fn serve_v2(
                             pending_summary = None;
                             cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
+                                capture_gen += 1;
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
+                                pending_candidates.clear();
                             }
                             // Only emit `voice.tap.barge_in` on genuine barge-in events (not mute!).
                             if event["barge_in"] == true {
@@ -1247,7 +1268,10 @@ async fn serve_v2(
                         }));
                     }
                     "input_audio.resync" if enabled => {
+                        capture_gen += 1;
                         capture = Capture::new(0);
+                        asr = JoinSet::new();
+                        pending_candidates.clear();
                     }
                     "input_audio.append" if enabled => {
                         let data = event["audio"]
@@ -1260,8 +1284,11 @@ async fn serve_v2(
                         let offset = event["offset"].as_u64().unwrap_or(capture.next);
                         if offset != capture.next {
                             // Never fatally tear down a live call on transient AudioWorklet jitter
-                            // or mute/unmute resync — cleanly re-anchor capture instead!
+                            // or mute/unmute resync — cleanly re-anchor capture & discard pre-resync ASR!
+                            capture_gen += 1;
                             capture = Capture::new(offset);
+                            asr = JoinSet::new();
+                            pending_candidates.clear();
                         }
                         if let Some((start, end, overlap, pcm)) = capture.append(
                             &samples_from_le(&data),
@@ -1274,7 +1301,8 @@ async fn serve_v2(
                                 asr.abort_all();
                             }
                             let (p, h) = (Arc::clone(&profile), http.clone());
-                            asr.spawn(async move { (start, end, overlap, recognize(&h, &p, &pcm).await) });
+                            let cap_gen = capture_gen;
+                            asr.spawn(async move { (cap_gen, start, end, overlap, recognize(&h, &p, &pcm).await) });
                         }
                     }
                     "voice.utterance" if enabled => {
@@ -1333,7 +1361,7 @@ async fn serve_v2(
                         // invalidates any pending summary, and cancels stale Mouth speech — NEVER Brain!
                         turn_seq += 1;
                         utterance_started_at = Some(Instant::now());
-                        utterance_ttfa_emitted = false;
+                        utterance_ttfa_claimed = Arc::new(AtomicBool::new(false));
                         brain_call_count = 0;
                         workspace_tool_count = 0;
                         summary_count = 0;
@@ -1368,13 +1396,9 @@ async fn serve_v2(
                     "studio.speak" if enabled && event["epoch"] == epoch => {
                         let text = event["text"].as_str().unwrap_or("").trim().to_owned();
                         if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
-                            let ttfa_origin = if !utterance_ttfa_emitted {
-                                utterance_ttfa_emitted = true;
-                                utterance_started_at
-                            } else {
-                                None
-                            };
-                            spawn_tts(text, &mut epoch, &mut next_cue, ttfa_origin, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                            let ttfa_claim = utterance_started_at
+                                .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
+                            spawn_tts(text, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                         }
                     }
                     _ => {}
@@ -1382,7 +1406,10 @@ async fn serve_v2(
             }
             Some(result) = asr.join_next(), if !asr.is_empty() => {
                 match result {
-                    Ok((start, end, overlap, Some(text))) if !text.trim().is_empty() => {
+                    Ok((res_gen, _, _, _, _)) if res_gen != capture_gen => {
+                        // Discard stale pre-resync ASR result so it can never consume a fresh barge-in!
+                    }
+                    Ok((_, start, end, overlap, Some(text))) if !text.trim().is_empty() => {
                         next_candidate_seq += 1;
                         let cid = format!("cand-{next_candidate_seq}");
                         if pending_candidates.len() >= 16 {
@@ -1403,7 +1430,7 @@ async fn serve_v2(
                             "overlap": overlap,
                         }));
                     }
-                    Ok((_, _, _, Some(_))) => {}
+                    Ok((_, _, _, _, Some(_))) => {}
                     Err(e) if e.is_cancelled() => {}
                     _ => {
                         let _ = out.send(json!({"type": "error", "code": "asr_failed", "epoch": epoch}));
@@ -1437,14 +1464,14 @@ async fn serve_v2(
                         // Scope turn metrics strictly to the originating turn / Brain job so an
                         // overlapping Turn 2 never inherits Turn 1's `delegated_brain_survived`
                         // or overwrites Turn 1's Brain counters!
-                        let (emit_brain_calls, emit_tools, emit_summaries, survived_flag, ttfa_origin) =
+                        let (emit_brain_calls, emit_tools, emit_summaries, survived_flag, ttfa_claim) =
                             if let Some(ref jctx) = for_job {
                                 if jctx.origin_turn_seq == turn_seq {
                                     summary_count += 1;
                                 }
-                                let ttfa = if !utterance_ttfa_emitted && jctx.origin_turn_seq == turn_seq {
-                                    utterance_ttfa_emitted = true;
+                                let claim = if jctx.origin_turn_seq == turn_seq {
                                     utterance_started_at
+                                        .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)))
                                 } else {
                                     None
                                 };
@@ -1453,15 +1480,11 @@ async fn serve_v2(
                                     jctx.workspace_tool_count,
                                     1u64,
                                     jctx.survived_barge_in,
-                                    ttfa,
+                                    claim,
                                 )
                             } else {
-                                let ttfa = if !utterance_ttfa_emitted {
-                                    utterance_ttfa_emitted = true;
-                                    utterance_started_at
-                                } else {
-                                    None
-                                };
+                                let claim = utterance_started_at
+                                    .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
                                 let same_turn_survived = active_brain
                                     .as_ref()
                                     .is_some_and(|b| b.origin_turn_seq == turn_seq && b.survived_barge_in);
@@ -1470,7 +1493,7 @@ async fn serve_v2(
                                     workspace_tool_count,
                                     summary_count,
                                     same_turn_survived,
-                                    ttfa,
+                                    claim,
                                 )
                             };
                         if let Some(expr) = expression {
@@ -1498,7 +1521,7 @@ async fn serve_v2(
                             "summary_count": emit_summaries,
                             "delegated_brain_survived": survived_flag,
                         }));
-                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, ttfa_origin, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, ttfa_claim, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                     }
                     Ok(VoiceBrainDecision::Delegate { prompt, ack }) => {
                         // 1. Check admission BEFORE mutating any active job or speaking a working ack!
@@ -1515,17 +1538,13 @@ async fn serve_v2(
                                 "epoch": epoch,
                                 "text": busy_msg,
                             }));
-                            let ttfa_origin = if !utterance_ttfa_emitted {
-                                utterance_ttfa_emitted = true;
-                                utterance_started_at
-                            } else {
-                                None
-                            };
+                            let ttfa_claim = utterance_started_at
+                                .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
                             spawn_tts(
                                 busy_msg.to_string(),
                                 &mut epoch,
                                 &mut next_cue,
-                                ttfa_origin,
+                                ttfa_claim,
                                 &mut mouth_cancel,
                                 &mut tts_task,
                                 &http,
@@ -1610,17 +1629,13 @@ async fn serve_v2(
                                     "text": clean_ack,
                                     "expression": Expression::Focused.as_str(),
                                 }));
-                                let ttfa_origin = if !utterance_ttfa_emitted {
-                                    utterance_ttfa_emitted = true;
-                                    utterance_started_at
-                                } else {
-                                    None
-                                };
+                                let ttfa_claim = utterance_started_at
+                                    .map(|t| (t, Arc::clone(&utterance_ttfa_claimed)));
                                 spawn_tts(
                                     clean_ack,
                                     &mut epoch,
                                     &mut next_cue,
-                                    ttfa_origin,
+                                    ttfa_claim,
                                     &mut mouth_cancel,
                                     &mut tts_task,
                                     &http,
@@ -3036,6 +3051,172 @@ mod gateway_tests {
                     assert_eq!(ev["brain_call_count"], 1);
                     assert_eq!(ev["workspace_tool_count"], 1);
                     assert_eq!(ev["delegated_brain_survived"], true);
+                    break;
+                }
+            }
+
+            tx.send(json!({"type": "session.close"})).unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn voice_v2_failed_ack_preserves_summary_ttfa_and_resync_aborts_stale_asr() {
+        let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_calls_c = Arc::clone(&llm_calls);
+        let tts_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tts_calls_c = Arc::clone(&tts_calls);
+        let asr_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asr_calls_c = Arc::clone(&asr_calls);
+
+        let origin = super::super::tests::spawn_mock_http_server(move |header, _body| {
+            if header.starts_with("POST /v1/chat/completions") {
+                let n = llm_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = if n == 0 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_r4_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "delegate",
+                                        "arguments": "{\"prompt\":\"check\",\"ack\":\"Verificando.\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_r4_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "speak",
+                                        "arguments": "{\"text\":\"Tudo pronto agora.\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                };
+                return (200, "application/json", resp.to_string().into_bytes());
+            }
+            if header.starts_with("POST /say ") {
+                let n = tts_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // First synthesis (ack) fails with HTTP 500 -> MUST NOT consume caller-turn TTFA!
+                    return (500, "text/plain", b"tts backend error".to_vec());
+                }
+                return (200, "audio/wav", encode_mono_wav_16bit(&[700; 480], RATE));
+            }
+            if header.starts_with("POST /asr ") {
+                let n = asr_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    // Slow pre-resync ASR that would normally return after resync!
+                    std::thread::sleep(Duration::from_millis(250));
+                    return (200, "application/json", br#"{"text":"STALE_PRE_RESYNC"}"#.to_vec());
+                }
+                return (200, "application/json", br#"{"text":"FRESH_POST_RESYNC"}"#.to_vec());
+            }
+            (404, "text/plain", b"not found".to_vec())
+        })
+        .await;
+
+        let cfg = config(&origin, &format!("{origin}/asr"), &format!("{origin}/say"));
+        let prof = Profile {
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None).unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None).unwrap(),
+            voice: None,
+            tts_model: None,
+            model: "fixture".into(),
+            language: "pt".into(),
+            local: true,
+            stream_tts: false,
+            stream_pcm_rate: RATE,
+        };
+
+        let (brain_ev_tx_slot, brain_ev_tx_rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(brain_ev_tx_slot)));
+        let brain_starter: VoiceBrainStarter = Arc::new(move |_prompt, _hist, _sys| {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move {
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                let (c_tx, _c_rx) = watch::channel(false);
+                if let Some(s) = slot.lock().await.take() {
+                    let _ = s.send(ev_tx);
+                }
+                Ok(("job-r4-1".to_string(), ev_rx, c_tx))
+            })
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_v2(cfg, None, prof, Some(brain_starter), None, rx, out));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(events.recv().await.unwrap()["type"], "studio.ready");
+            tx.send(json!({"type": "studio.start"})).unwrap();
+            assert_eq!(events.recv().await.unwrap()["type"], "studio.started");
+
+            // 1. Trigger a pre-resync utterance through capture (loud voiced hops + trailing silence),
+            //    immediately send `input_audio.resync` while slow ASR is in flight, and confirm
+            //    STALE_PRE_RESYNC is NEVER emitted!
+            let loud_pcm = B64.encode(le_from_samples(&vec![4000i16; HOP]));
+            let quiet_pcm = B64.encode(le_from_samples(&vec![0i16; HOP]));
+            let mut off = 0u64;
+            for _ in 0..16 {
+                tx.send(json!({"type": "input_audio.append", "audio": loud_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
+                off += HOP as u64;
+            }
+            for _ in 0..45 {
+                tx.send(json!({"type": "input_audio.append", "audio": quiet_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
+                off += HOP as u64;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            tx.send(json!({"type": "input_audio.resync"})).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while let Ok(ev) = events.try_recv() {
+                assert_ne!(
+                    ev["text"].as_str(),
+                    Some("STALE_PRE_RESYNC"),
+                    "pre-resync ASR result must be aborted/dropped on input_audio.resync"
+                );
+            }
+
+            // 2. Caller turn whose ack TTS fails HTTP 500 -> Brain summary MUST still claim & emit
+            //    numeric `mouth_ttfa_ms` on first PCM dispatch!
+            tx.send(json!({"type": "voice.utterance", "utterance_id": "r4-ttfa-1", "epoch": 0, "text": "Verifica"})).unwrap();
+            let brain_tx = brain_ev_tx_rx.await.unwrap();
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "error" && ev["code"] == "tts_failed" {
+                    break;
+                }
+            }
+            brain_tx.send(VoiceBrainEvent::Finished {
+                ok: true,
+                cancelled: false,
+                content: "Concluído.".into(),
+                error: None,
+            }).unwrap();
+
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "voice.tap.tts_dispatch" {
+                    assert!(
+                        ev["mouth_ttfa_ms"].is_u64(),
+                        "summary after failed ack MUST emit numeric mouth_ttfa_ms, got {ev}"
+                    );
                     break;
                 }
             }
