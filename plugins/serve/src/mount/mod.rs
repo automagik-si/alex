@@ -26,6 +26,7 @@ pub use registry::{
     MountStatusEntry, MountStatusView, ToolGuardHook, WriteIntentLedger,
 };
 pub use runtime::{
-    NatsJetStreamSource, StimulusDelivery, StimulusEnvelope, StimulusSource, ToolsJsExecutor,
-    spawn_stimulus_supervisor, spawn_worker_supervisor,
+    NatsJetStreamSource, RegistryDynamicHttpTransport, StimulusDelivery, StimulusEnvelope,
+    StimulusSource, ToolsJsExecutor, parse_jetstream_ack_stream_seq, spawn_stimulus_supervisor,
+    spawn_worker_supervisor,
 };

@@ -663,9 +663,19 @@ impl HostEgressBroker {
                             "EGRESS_DENIED: secret `{secret_name}` is not bound to header `{header_lower}`"
                         );
                     }
+                    let prefix_opt = match obj.get("prefix") {
+                        None => None,
+                        Some(Value::String(p)) => Some(p.as_str()),
+                        Some(_) => {
+                            self.denied_count.fetch_add(1, Ordering::Relaxed);
+                            bail!(
+                                "EGRESS_DENIED: header `{k}` secret_ref `prefix` must be a string (fail-closed)"
+                            );
+                        }
+                    };
                     let val = self.resolver.resolve(secret_name)?;
                     resolved_secrets.push(val.clone());
-                    if let Some(prefix) = obj.get("prefix").and_then(Value::as_str) {
+                    if let Some(prefix) = prefix_opt {
                         format!("{prefix}{val}")
                     } else {
                         val
@@ -804,12 +814,16 @@ impl HostEgressBroker {
             );
         }
 
-        // Resolve DNS and fail closed if empty OR if ANY address is non-public (SSRF/IMDS guard).
-        let addrs: Vec<std::net::SocketAddr> =
-            tokio::net::lookup_host((canon.host.as_str(), canon.port))
-                .await
-                .with_context(|| format!("DNS lookup failed for `{}`", canon.host))?
-                .collect();
+        // Resolve DNS under a bounded timeout and fail closed if empty OR if ANY address is
+        // non-public (SSRF/IMDS guard).
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((canon.host.as_str(), canon.port)),
+        )
+        .await
+        .map_err(|_| anyhow!("DNS lookup timed out for `{}`", canon.host))?
+        .with_context(|| format!("DNS lookup failed for `{}`", canon.host))?
+        .collect();
         if addrs.is_empty() {
             self.denied_count.fetch_add(1, Ordering::Relaxed);
             bail!(
@@ -827,7 +841,6 @@ impl HostEgressBroker {
                 );
             }
         }
-        let pinned_addr = addrs[0];
 
         // Resolve destination+header-bound `__alex_secret_ref` strictly AFTER pre-TLS + DNS checks.
         let (req_headers, resolved_secrets) =
@@ -841,7 +854,7 @@ impl HostEgressBroker {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(timeout)
-            .resolve(&canon.host, pinned_addr)
+            .resolve_to_addrs(&canon.host, &addrs)
             .build()
             .context("building pinned-dial HTTPS media fetch client")?;
 
@@ -864,7 +877,7 @@ impl HostEgressBroker {
             bail!("host.media.fetch upstream returned HTTP {status}");
         }
 
-        let mime = resp
+        let header_mime = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -886,7 +899,33 @@ impl HostEgressBroker {
             bytes.extend_from_slice(&chunk);
         }
 
+        let mime = if header_mime == "application/octet-stream" {
+            sniff_media_mime(&bytes).unwrap_or(&header_mime).to_string()
+        } else {
+            header_mime
+        };
+
         blob_store.put(mount_id, generation, mime, bytes, DEFAULT_BLOB_TTL)
+    }
+}
+
+fn sniff_media_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"%PDF-") {
+        Some("application/pdf")
+    } else if bytes.starts_with(b"OggS") {
+        Some("audio/ogg")
+    } else if bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0) {
+        Some("audio/mpeg")
+    } else {
+        None
     }
 }
 

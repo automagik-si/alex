@@ -1135,9 +1135,46 @@ where
     handler.bind_host_client(host_client);
 
     let mut read_buf = Vec::new();
+    // Non-blocking drain state: `(shutdown_req_id, drain_deadline)` so the sole stdin reader
+    // continues routing methodless `p:` replies and `rpc.cancel` while in-flight handlers finish!
+    let mut drain_state: Option<(String, tokio::time::Instant)> = None;
 
     loop {
-        let frame = match read_rpc_frame(&mut reader, &mut read_buf).await {
+        if let Some((shutdown_id, deadline)) = drain_state.as_ref() {
+            let empty = inflight_cancels.lock().await.is_empty();
+            if empty || tokio::time::Instant::now() >= *deadline {
+                let remaining: Vec<oneshot::Sender<()>> =
+                    inflight_cancels.lock().await.drain().map(|(_, tx)| tx).collect();
+                for tx in remaining {
+                    let _ = tx.send(());
+                }
+                let generation = active_generation.load(Ordering::SeqCst);
+                let resp = RpcEnvelope::response_ok(
+                    shutdown_id.clone(),
+                    generation,
+                    json!({ "ok": true }),
+                );
+                let _ = write_tx.send(resp).await;
+                break;
+            }
+        }
+
+        let read_outcome = if let Some((_, deadline)) = drain_state {
+            let poll_wait = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(10));
+            tokio::select! {
+                res = read_rpc_frame(&mut reader, &mut read_buf) => Some(res),
+                _ = tokio::time::sleep(poll_wait) => None,
+            }
+        } else {
+            Some(read_rpc_frame(&mut reader, &mut read_buf).await)
+        };
+
+        let Some(frame_res) = read_outcome else {
+            continue;
+        };
+        let frame = match frame_res {
             Ok(Some(env)) => env,
             Ok(None) => break,
             Err(_err_msg) => {
@@ -1190,22 +1227,20 @@ where
                 .and_then(|v| serde_json::from_value::<ShutdownParams>(v.clone()).ok())
                 .map(|p| p.drain_ms.min(5_000))
                 .unwrap_or(1_000);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(drain_ms);
-            while !inflight_cancels.lock().await.is_empty()
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            if drain_state.is_none() {
+                drain_state = Some((
+                    req_id,
+                    tokio::time::Instant::now() + Duration::from_millis(drain_ms),
+                ));
+            } else {
+                let generation = active_generation.load(Ordering::SeqCst);
+                let _ = write_tx.try_send(RpcEnvelope::response_err(
+                    req_id,
+                    generation,
+                    RpcError::new(error_codes::CANCELLED, "shutdown already in progress"),
+                ));
             }
-            // Cancel any remaining overdue tasks after drain deadline.
-            let remaining: Vec<oneshot::Sender<()>> =
-                inflight_cancels.lock().await.drain().map(|(_, tx)| tx).collect();
-            for tx in remaining {
-                let _ = tx.send(());
-            }
-            let generation = active_generation.load(Ordering::SeqCst);
-            let resp = RpcEnvelope::response_ok(req_id, generation, json!({ "ok": true }));
-            let _ = write_tx.send(resp).await;
-            break;
+            continue;
         }
 
         if shutting_down.load(Ordering::SeqCst) {

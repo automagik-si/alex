@@ -968,11 +968,11 @@ impl MountRegistry {
     /// Build a host-mediated `host.media.fetch` callback enforcing HTTPS exact allowlist,
     /// pre-TLS `egress.authorize`, public DNS pinning, PQ TLS 1.3, and `<= 2 MiB` blob storage.
     pub fn host_media_fetch_callback_for(self: &Arc<Self>) -> Result<HostMediaFetchCallback> {
-        let shadow_policy = if self.cfg.shadow_mode {
-            alex_tools_js::transport::ShadowNetworkPolicy::block_all_non_get()
-        } else {
-            alex_tools_js::transport::ShadowNetworkPolicy::default()
-        };
+        let shadow_policy = alex_tools_js::transport::ShadowNetworkPolicy::from_env_and_flags(
+            self.cfg.shadow_mode,
+            None,
+            None,
+        )?;
         let broker = Arc::new(HostEgressBroker::new(
             alex_tools_js::transport::SecretResolver::default(),
             shadow_policy,
@@ -1056,11 +1056,11 @@ impl MountRegistry {
         self: &Arc<Self>,
         grants: alex_mount_abi::MountGrants,
     ) -> Result<HostHttpCallback> {
-        let shadow_policy = if self.cfg.shadow_mode {
-            alex_tools_js::transport::ShadowNetworkPolicy::block_all_non_get()
-        } else {
-            alex_tools_js::transport::ShadowNetworkPolicy::default()
-        };
+        let shadow_policy = alex_tools_js::transport::ShadowNetworkPolicy::from_env_and_flags(
+            self.cfg.shadow_mode,
+            None,
+            None,
+        )?;
         let broker = Arc::new(HostEgressBroker::new(
             alex_tools_js::transport::SecretResolver::default(),
             shadow_policy,
@@ -1439,6 +1439,7 @@ impl MountRegistry {
             m.draining = true;
         }
         *self.snapshot.write().expect("snapshot write") = Arc::new(next);
+        let _ = self.gen_tx.send(self.active_generation());
         self.record_lifo(format!("drain:{mount_id}"));
         Ok(())
     }
@@ -1564,6 +1565,7 @@ impl MountRegistry {
         }
         self.durable_generation.store(next_gen, Ordering::SeqCst);
         *self.snapshot.write().expect("snapshot write") = Arc::new(next_snap);
+        self.blob_store.purge_mount(mount_id, entry.generation);
         let _ = self.gen_tx.send(next_gen);
         self.record_lifo(format!("recovered:{mount_id}:gen{next_gen}"));
         Ok(next_gen)
@@ -1754,6 +1756,46 @@ impl MountRegistry {
         payload: Value,
         headers: BTreeMap<String, String>,
     ) -> Result<StimulusDeliverResult> {
+        self.deliver_stimulus_inner(None, subject, message_id, sequence, payload, headers)
+            .await
+    }
+
+    /// Generation-pinned variant used by [`crate::mount::spawn_stimulus_supervisor`]:
+    /// re-verifies `(expected_mount_id, expected_generation)` under `effect_gate.read()` so work
+    /// pulled for a superseded generation can NEVER hit a replacement mount or ACK after reload!
+    pub async fn deliver_stimulus_for_generation(
+        &self,
+        expected_mount_id: &str,
+        expected_generation: u64,
+        subject: &str,
+        message_id: &str,
+        sequence: u64,
+        payload: Value,
+        headers: BTreeMap<String, String>,
+    ) -> Result<StimulusDeliverResult> {
+        self.deliver_stimulus_inner(
+            Some((expected_mount_id, expected_generation)),
+            subject,
+            message_id,
+            sequence,
+            payload,
+            headers,
+        )
+        .await
+    }
+
+    async fn deliver_stimulus_inner(
+        &self,
+        pinned: Option<(&str, u64)>,
+        subject: &str,
+        message_id: &str,
+        sequence: u64,
+        payload: Value,
+        headers: BTreeMap<String, String>,
+    ) -> Result<StimulusDeliverResult> {
+        if message_id.trim().is_empty() {
+            bail!("INVALID_STIMULUS_ID: stimulus message_id cannot be empty (fail-closed)");
+        }
         let dedup_key = format!("{subject}::{message_id}");
         {
             let committed = self.nats_dedup.lock().expect("nats dedup lock");
@@ -1797,6 +1839,14 @@ impl MountRegistry {
             .mounts
             .get(mount_id)
             .ok_or_else(|| anyhow!("NATS mount `{mount_id}` not active"))?;
+        if let Some((expected_mid, expected_gen)) = pinned
+            && (mount_id != expected_mid || entry.generation != expected_gen)
+        {
+            bail!(
+                "STALE_GENERATION: stimulus subject `{subject}` owner changed from ({expected_mid}, gen {expected_gen}) to ({mount_id}, gen {})",
+                entry.generation
+            );
+        }
         if entry.draining {
             bail!("NATS mount `{mount_id}` is draining");
         }
@@ -1859,54 +1909,69 @@ impl MountRegistry {
 
     /// Generation-leased worker start (`worker.start`), respecting `enabled_in_shadow`.
     pub async fn start_worker(&self, mount_id: &str, worker_id: &str) -> Result<WorkerTickResult> {
-        let _gate = self.effect_gate.read().await;
-        let snap = self.snapshot();
-        let entry = snap
-            .mounts
-            .get(mount_id)
-            .ok_or_else(|| anyhow!("mount `{mount_id}` not active"))?;
-        if entry.draining {
-            bail!("mount `{mount_id}` is draining");
-        }
-        let worker_spec = entry
-            .spec
-            .workers
-            .iter()
-            .find(|w| w.id == worker_id)
-            .ok_or_else(|| anyhow!("worker `{worker_id}` not declared on mount `{mount_id}`"))?;
-        if self.cfg.shadow_mode && !worker_spec.enabled_in_shadow {
-            bail!(
-                "SHADOW_WORKER_DISABLED: worker `{worker_id}` on `{mount_id}` has enabled_in_shadow=false"
-            );
-        }
-        let params = WorkerControlParams {
-            worker_id: worker_id.to_string(),
-            generation: entry.generation,
-            lease_token: format!("{mount_id}:{worker_id}:{}", entry.generation),
-            lease_expires_at_ms: now_unix_ms().saturating_add(worker_spec.lease_ttl_ms),
-            shadow_mode: self.cfg.shadow_mode,
-        };
-        let val = entry
-            .client
-            .call(
-                "worker.start",
-                serde_json::to_value(params)?,
-                Duration::from_secs(15),
-            )
+        self.run_worker_rpc(mount_id, None, worker_id, "worker.start")
             .await
-            .map_err(|e| anyhow!("worker.start RPC error: {}", e.message))?;
-        let res: WorkerTickResult = serde_json::from_value(val)?;
-        Ok(res)
+    }
+
+    /// Generation-pinned `worker.start` re-verified under `effect_gate.read()`.
+    pub async fn start_worker_for_generation(
+        &self,
+        mount_id: &str,
+        expected_generation: u64,
+        worker_id: &str,
+    ) -> Result<WorkerTickResult> {
+        self.run_worker_rpc(
+            mount_id,
+            Some(expected_generation),
+            worker_id,
+            "worker.start",
+        )
+        .await
     }
 
     /// Generation-leased worker tick scheduler (`worker.tick`), respecting `enabled_in_shadow`.
     pub async fn tick_worker(&self, mount_id: &str, worker_id: &str) -> Result<WorkerTickResult> {
+        self.run_worker_rpc(mount_id, None, worker_id, "worker.tick")
+            .await
+    }
+
+    /// Generation-pinned `worker.tick` re-verified under `effect_gate.read()`.
+    pub async fn tick_worker_for_generation(
+        &self,
+        mount_id: &str,
+        expected_generation: u64,
+        worker_id: &str,
+    ) -> Result<WorkerTickResult> {
+        self.run_worker_rpc(
+            mount_id,
+            Some(expected_generation),
+            worker_id,
+            "worker.tick",
+        )
+        .await
+    }
+
+    async fn run_worker_rpc(
+        &self,
+        mount_id: &str,
+        expected_generation: Option<u64>,
+        worker_id: &str,
+        method: &str,
+    ) -> Result<WorkerTickResult> {
         let _gate = self.effect_gate.read().await;
         let snap = self.snapshot();
         let entry = snap
             .mounts
             .get(mount_id)
             .ok_or_else(|| anyhow!("mount `{mount_id}` not active"))?;
+        if let Some(exp_gen) = expected_generation
+            && entry.generation != exp_gen
+        {
+            bail!(
+                "STALE_GENERATION: worker `{worker_id}` on `{mount_id}` expected gen {exp_gen}, active gen {}",
+                entry.generation
+            );
+        }
         if entry.draining {
             bail!("mount `{mount_id}` is draining");
         }
@@ -1930,13 +1995,9 @@ impl MountRegistry {
         };
         let val = entry
             .client
-            .call(
-                "worker.tick",
-                serde_json::to_value(params)?,
-                Duration::from_secs(15),
-            )
+            .call(method, serde_json::to_value(params)?, Duration::from_secs(15))
             .await
-            .map_err(|e| anyhow!("worker.tick RPC error: {}", e.message))?;
+            .map_err(|e| anyhow!("{method} RPC error: {}", e.message))?;
         let res: WorkerTickResult = serde_json::from_value(val)?;
         Ok(res)
     }

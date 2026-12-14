@@ -1459,10 +1459,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
             .ok()
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or_else(|| cfg.cwd.join(".alex").join("alex.lock").is_file());
-        let js_exec = crate::mount::ToolsJsExecutor::load_from_dir(
+        let js_exec = crate::mount::ToolsJsExecutor::load_for_registry(
             &cfg.cwd,
             locked_only,
-            mount_registry.is_shadow_mode(),
+            Arc::clone(&mount_registry),
         )?;
         mount_registry.set_js_executor(js_exec);
     }
