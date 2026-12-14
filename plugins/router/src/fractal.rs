@@ -628,7 +628,7 @@ impl AlexRouterRuntime {
         //    `fractal_decision_v1` json_schema grammar, and DO NOT forward raw `tools`/`tool_choice`
         //    directives alongside `json_schema` (prevents upstream native tool calls from bypassing
         //    the closed FractalAction JSON contract).
-        let frozen_model = self.config.primary_engine.model.as_str();
+        let frozen_model = self.config().primary_engine.model.as_str();
         let decision_req = json!({
             "model": frozen_model,
             "messages": req.messages,
@@ -647,7 +647,7 @@ impl AlexRouterRuntime {
             header_domain,
             explicit_decision_effort.map(|e| e.as_str()),
             None,
-            &self.config.effort_router,
+            &self.config().effort_router,
         );
         let decision_effort = explicit_decision_effort.unwrap_or(route_dec.effort);
 
@@ -673,6 +673,9 @@ impl AlexRouterRuntime {
         let mut total_prompt_tokens = dec_res.prompt_tokens;
         let mut total_cached_tokens = dec_res.cached_tokens;
         let mut total_completion_tokens = dec_res.completion_tokens;
+        let mut any_usage_incomplete = !dec_res.usage_reported;
+        let mut any_first_pass_usage_missing = dec_res.first_pass_usage_missing;
+        let mut any_usage_estimated = dec_res.usage_estimated;
         let mut local_attempts = 1u32;
         let mut any_spin_cut = dec_res.spin_loop_cut;
         let mut max_spin_cos = dec_res.spin_loop_max_cos;
@@ -691,7 +694,7 @@ impl AlexRouterRuntime {
                 frozen_model,
                 brief,
                 v_effort,
-                &self.config.effort_router,
+                &self.config().effort_router,
             )
             .map_err(FractalTurnError::Upstream)?;
 
@@ -712,6 +715,9 @@ impl AlexRouterRuntime {
             total_prompt_tokens += voice_res.prompt_tokens;
             total_cached_tokens += voice_res.cached_tokens;
             total_completion_tokens += voice_res.completion_tokens;
+            any_usage_incomplete |= !voice_res.usage_reported;
+            any_first_pass_usage_missing |= voice_res.first_pass_usage_missing;
+            any_usage_estimated |= voice_res.usage_estimated;
             any_spin_cut |= voice_res.spin_loop_cut;
             max_spin_cos = max_spin_cos.max(voice_res.spin_loop_max_cos);
             voice_effort_used = Some(v_effort);
@@ -722,10 +728,10 @@ impl AlexRouterRuntime {
         let receipt = RouterReceipt {
             schema_version: ROUTER_RECEIPT_SCHEMA_V1.into(),
             item_id,
-            arm: self.config.arm_id.clone(),
-            arm_id: self.config.arm_id.clone(),
-            router_config_sha256: self.config_sha256.clone(),
-            config_sha256: self.config_sha256.clone(),
+            arm: self.config().arm_id.clone(),
+            arm_id: self.config().arm_id.clone(),
+            router_config_sha256: self.config_sha256().to_string(),
+            config_sha256: self.config_sha256().to_string(),
             domain: route_dec.domain,
             effort_tier: decision_effort,
             initial_effort: decision_effort,
@@ -748,6 +754,9 @@ impl AlexRouterRuntime {
             prompt_tokens: total_prompt_tokens,
             cached_tokens: total_cached_tokens,
             completion_tokens: total_completion_tokens,
+            usage_incomplete: any_usage_incomplete,
+            first_pass_usage_missing: any_first_pass_usage_missing,
+            usage_estimated: any_usage_estimated,
             ttft_ms: voice_ttft_ms.unwrap_or(decision_ttft_ms),
             wall_ms: started.elapsed().as_millis() as u64,
             fractal_action_kind: Some(parsed_action.action_name().into()),
@@ -757,7 +766,9 @@ impl AlexRouterRuntime {
             fractal_workflow_id: parsed_action.workflow_id().map(ToString::to_string),
             fractal_decision_wall_ms: Some(decision_wall_ms),
         };
-        self.append_receipt(&receipt);
+        if let Err(err) = self.append_receipt(&receipt) {
+            eprintln!("alex-router warning: failed to append fractal receipt: {err:#}");
+        }
 
         Ok(FractalTurnResponse {
             schema: FRACTAL_DECISION_SCHEMA_V1.into(),
