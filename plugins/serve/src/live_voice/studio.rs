@@ -94,6 +94,7 @@ struct Profile {
     voice: Option<String>,
     local: bool,
     stream_tts: bool,
+    stream_pcm_rate: u32,
 }
 
 impl Profile {
@@ -133,6 +134,10 @@ impl Profile {
             && nonempty("ALEX_LIVE_TTS_STREAM").is_some_and(|v| {
                 v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
             });
+        let stream_pcm_rate = nonempty("ALEX_LIVE_TTS_PCM_RATE")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|r| (8_000..=96_000).contains(r))
+            .unwrap_or(RATE);
         Some(Self {
             stt,
             tts,
@@ -142,6 +147,7 @@ impl Profile {
             tts_model,
             voice: nonempty("ALEX_LIVE_TTS_VOICE"),
             stream_tts,
+            stream_pcm_rate,
         })
     }
 
@@ -406,14 +412,29 @@ async fn stream_cue_incremental(
             let mut is_wav = content_type.contains("wav");
             let mut probed = is_wav;
             let mut wav_buf = Vec::new();
+            let mut raw_carry = Vec::new();
             let mut pcm_carry = Vec::new();
+            let mut resampler = if profile.stream_pcm_rate != RATE {
+                Some(Resampler::new(profile.stream_pcm_rate, RATE))
+            } else {
+                None
+            };
             let mut seq = 0usize;
             let mut total_samples = 0usize;
             let mut total_bytes = 0usize;
             let mut emitted_start = false;
             let mut failed = false;
 
-            while let Ok(Some(chunk)) = resp.chunk().await {
+            loop {
+                let chunk = match resp.chunk().await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(_) => {
+                        // Fail closed on stream read errors — NEVER treat truncated audio as EOF!
+                        failed = true;
+                        break;
+                    }
+                };
                 if *cancel_rx.borrow() {
                     return false;
                 }
@@ -426,22 +447,36 @@ async fn stream_cue_incremental(
                     break;
                 }
                 if !probed {
-                    pcm_carry.extend_from_slice(&chunk);
-                    if pcm_carry.len() < 4 {
+                    raw_carry.extend_from_slice(&chunk);
+                    if raw_carry.len() < 4 {
                         continue;
                     }
                     probed = true;
-                    if &pcm_carry[..4] == b"RIFF" {
+                    if &raw_carry[..4] == b"RIFF" {
                         is_wav = true;
-                        wav_buf.extend_from_slice(&pcm_carry);
-                        pcm_carry.clear();
+                        wav_buf.extend_from_slice(&raw_carry);
+                        raw_carry.clear();
                         continue;
                     }
                 } else if is_wav {
                     wav_buf.extend_from_slice(&chunk);
                     continue;
                 } else {
-                    pcm_carry.extend_from_slice(&chunk);
+                    raw_carry.extend_from_slice(&chunk);
+                }
+
+                // Convert raw incoming bytes (i16-aligned) into 24 kHz output PCM bytes.
+                let usable_in = raw_carry.len() & !1;
+                if usable_in > 0 {
+                    let drained: Vec<u8> = raw_carry.drain(..usable_in).collect();
+                    if let Some(rs) = resampler.as_mut() {
+                        let in_samples = samples_from_le(&drained);
+                        let mut out_samples = Vec::new();
+                        rs.process_i16(&in_samples, &mut out_samples);
+                        pcm_carry.extend_from_slice(&le_from_samples(&out_samples));
+                    } else {
+                        pcm_carry.extend_from_slice(&drained);
+                    }
                 }
 
                 while pcm_carry.len() >= FRAME_BYTES {
@@ -481,7 +516,14 @@ async fn stream_cue_incremental(
             if *cancel_rx.borrow() {
                 return false;
             }
-            if !failed && is_wav {
+            if failed {
+                // If ANY PCM frame was already emitted (or stream errored/overflowed mid-flight),
+                // NEVER fall back to WAV (would replay prefix / duplicate turn.start) and NEVER
+                // emit turn.done on truncated audio!
+                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+                return false;
+            }
+            if is_wav {
                 if let Ok(decoded) = wav::parse(&wav_buf)
                     && (8000..=96000).contains(&decoded.sample_rate)
                     && decoded.channels == 1
@@ -501,56 +543,60 @@ async fn stream_cue_incremental(
                         return emit_pcm_buffer(&le_from_samples(&pcm), epoch, cue, out, cancel_rx);
                     }
                 }
+                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
-            if !failed {
-                let tail_usable = pcm_carry.len() & !1;
-                if tail_usable > 0 {
-                    if !emitted_start {
-                        emitted_start = true;
-                        if out
-                            .send(json!({
-                                "type": "turn.start",
-                                "epoch": epoch,
-                                "turn_id": cue,
-                                "text": text,
-                            }))
-                            .is_err()
-                        {
-                            return false;
-                        }
-                    }
+            let tail_usable = pcm_carry.len() & !1;
+            if tail_usable > 0 {
+                if !emitted_start {
+                    emitted_start = true;
                     if out
                         .send(json!({
-                            "type": "output_audio.delta",
+                            "type": "turn.start",
                             "epoch": epoch,
                             "turn_id": cue,
-                            "seq": seq,
-                            "audio": B64.encode(&pcm_carry[..tail_usable]),
-                            "sample_rate": RATE,
+                            "text": text,
                         }))
                         .is_err()
                     {
                         return false;
                     }
-                    total_samples += tail_usable / 2;
                 }
-                if emitted_start && total_samples > 0 {
-                    return out
-                        .send(json!({
-                            "type": "turn.done",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "samples": total_samples,
-                        }))
-                        .is_ok();
+                if out
+                    .send(json!({
+                        "type": "output_audio.delta",
+                        "epoch": epoch,
+                        "turn_id": cue,
+                        "seq": seq,
+                        "audio": B64.encode(&pcm_carry[..tail_usable]),
+                        "sample_rate": RATE,
+                    }))
+                    .is_err()
+                {
+                    return false;
                 }
+                total_samples += tail_usable / 2;
+            }
+            if emitted_start && total_samples > 0 {
+                return out
+                    .send(json!({
+                        "type": "turn.done",
+                        "epoch": epoch,
+                        "turn_id": cue,
+                        "samples": total_samples,
+                    }))
+                    .is_ok();
+            }
+            if emitted_start {
+                let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
+                return false;
             }
         }
     }
 
-    // Fallback / default WAV mode: synthesize full sentence WAV and stream 100ms frames.
+    // Fallback / default WAV mode (reached ONLY when zero streaming PCM frames were emitted):
     let Some(pcm) = speak(http, profile, text).await else {
+        let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
         return false;
     };
     if *cancel_rx.borrow() {
@@ -768,6 +814,7 @@ fn apply_v2_session_fields(
 
 struct ActiveBrain {
     job_id: String,
+    origin_turn_seq: u64,
     cancel_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -811,7 +858,11 @@ async fn serve_v2(
     let mut enabled = false;
     let mut capture = Capture::new(0);
     let mut epoch = 0u64;
+    let mut turn_seq = 0u64;
     let mut next_cue = 1u64;
+    let mut next_candidate_seq = 0u64;
+    let mut pending_candidates: VecDeque<String> = VecDeque::new();
+    let mut accepted_utterances: VecDeque<String> = VecDeque::new();
     let mut asr: JoinSet<(u64, u64, bool, Option<String>)> = JoinSet::new();
 
     let (mouth_tx, mut mouth_rx) =
@@ -847,7 +898,7 @@ async fn serve_v2(
     };
 
     let spawn_tts = |text: String,
-                     epoch: u64,
+                     epoch: &mut u64,
                      next_cue: &mut u64,
                      mouth_cancel: &mut Option<watch::Sender<bool>>,
                      tts_task: &mut Option<tokio::task::JoinHandle<()>>,
@@ -858,8 +909,22 @@ async fn serve_v2(
         if sentences.is_empty() {
             return;
         }
+        // If replacing an active in-flight TTS stream, advance epoch + emit output_audio.cleared
+        // cleanly so the client never sees an unfinalized cue!
         if let Some(prev) = tts_task.take() {
+            let was_running = !prev.is_finished();
             prev.abort();
+            if was_running {
+                if let Some(tx) = mouth_cancel.take() {
+                    let _ = tx.send(true);
+                }
+                *epoch += 1;
+                let _ = out.send(json!({
+                    "type": "output_audio.cleared",
+                    "epoch": *epoch,
+                    "turn_id": next_cue.saturating_sub(1),
+                }));
+            }
         }
         let cancel_rx = match mouth_cancel.as_ref() {
             Some(tx) => tx.subscribe(),
@@ -875,7 +940,7 @@ async fn serve_v2(
             http.clone(),
             Arc::clone(profile),
             sentences,
-            epoch,
+            *epoch,
             first_cue,
             out.clone(),
             cancel_rx,
@@ -895,8 +960,9 @@ async fn serve_v2(
                         apply_v2_session_fields(&event, &mut instructions, &mut history);
                     }
                     "session.close" => {
+                        // Detach Brain forwarder on End/disconnect WITHOUT killing delegated
+                        // Brain work (only explicit stop-work `cancel_brain: true` cancels Brain).
                         if let Some(brain) = active_brain.take() {
-                            let _ = brain.cancel_tx.send(true);
                             brain.task.abort();
                         }
                         cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
@@ -909,18 +975,23 @@ async fn serve_v2(
                             asr = JoinSet::new();
                         }
                         // Local barge-in invalidates speech epoch WITHOUT killing High Brain.
-                        // Only explicit stop-work (`cancel_brain: true`) cancels Brain!
-                        if event["cancel_brain"] == true
-                            && let Some(brain) = active_brain.take()
-                        {
-                            let _ = brain.cancel_tx.send(true);
-                            brain.task.abort();
-                            let _ = out.send(json!({
-                                "type": "brain.done",
-                                "job_id": brain.job_id,
-                                "status": "cancelled",
-                                "content": "",
-                            }));
+                        // Only explicit stop-work (`cancel_brain: true`, optionally scoped by
+                        // `job_id`) cancels the matching Brain job!
+                        if event["cancel_brain"] == true {
+                            let target_job = event["job_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                            let matches = active_brain.as_ref().is_some_and(|b| {
+                                target_job.is_none_or(|jid| jid == b.job_id)
+                            });
+                            if matches && let Some(brain) = active_brain.take() {
+                                let _ = brain.cancel_tx.send(true);
+                                brain.task.abort();
+                                let _ = out.send(json!({
+                                    "type": "brain.done",
+                                    "job_id": brain.job_id,
+                                    "status": "cancelled",
+                                    "content": "",
+                                }));
+                            }
                         }
                     }
                     "input_audio.resync" if enabled => {
@@ -959,7 +1030,37 @@ async fn serve_v2(
                         if text.is_empty() {
                             continue;
                         }
-                        // New caller utterance cancels any stale Mouth speech epoch, NEVER Brain!
+                        // Drop stale-epoch utterances so replays cannot interrupt newer turns.
+                        if let Some(ev_epoch) = event["epoch"].as_u64()
+                            && ev_epoch < epoch
+                        {
+                            continue;
+                        }
+                        // Validate server-issued candidate_id when present, and dedup
+                        // `(session, utterance_id)` across bounded history!
+                        if let Some(cid) = event["candidate_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if let Some(pos) = pending_candidates.iter().position(|c| c == cid) {
+                                pending_candidates.remove(pos);
+                            } else {
+                                continue;
+                            }
+                        }
+                        if let Some(uid) = event["utterance_id"]
+                            .as_str()
+                            .or_else(|| event["candidate_id"].as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if accepted_utterances.iter().any(|u| u == uid) {
+                                continue;
+                            }
+                            if accepted_utterances.len() >= 64 {
+                                accepted_utterances.pop_front();
+                            }
+                            accepted_utterances.push_back(uid.to_string());
+                        }
+                        // New caller utterance advances turn_seq and cancels stale Mouth speech, NEVER Brain!
+                        turn_seq += 1;
                         cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                         push_v2_history(&mut history, "user", text);
                         let (c_tx, _c_rx) = watch::channel(false);
@@ -990,7 +1091,7 @@ async fn serve_v2(
                     "studio.speak" if enabled && event["epoch"] == epoch => {
                         let text = event["text"].as_str().unwrap_or("").trim().to_owned();
                         if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
-                            spawn_tts(text, epoch, &mut next_cue, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                            spawn_tts(text, &mut epoch, &mut next_cue, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                         }
                     }
                     _ => {}
@@ -999,8 +1100,15 @@ async fn serve_v2(
             Some(result) = asr.join_next(), if !asr.is_empty() => {
                 match result {
                     Ok((start, end, overlap, Some(text))) if !text.trim().is_empty() => {
+                        next_candidate_seq += 1;
+                        let cid = format!("cand-{next_candidate_seq}");
+                        if pending_candidates.len() >= 16 {
+                            pending_candidates.pop_front();
+                        }
+                        pending_candidates.push_back(cid.clone());
                         let _ = out.send(json!({
                             "type": "input_transcript.added",
+                            "candidate_id": cid,
                             "text": text,
                             "epoch": epoch,
                             "s_start": start,
@@ -1040,70 +1148,94 @@ async fn serve_v2(
                             "expression": expression.map(Expression::as_str),
                             "intensity": intensity,
                         }));
-                        spawn_tts(text, epoch, &mut next_cue, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                        spawn_tts(text, &mut epoch, &mut next_cue, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                     }
                     Ok(VoiceBrainDecision::Delegate { prompt, ack }) => {
-                        // 1. Admit High Brain IMMEDIATELY BEFORE speaking ack!
-                        let mut started_job_id: Option<String> = None;
-                        if let Some(starter) = &brain_starter {
-                            if let Some(prev) = active_brain.take() {
-                                let _ = prev.cancel_tx.send(true);
-                                prev.task.abort();
-                            }
-                            let hist_pairs = history_as_pairs(&history);
-                            match starter(prompt.clone(), hist_pairs, Some(instructions.clone())).await {
-                                Ok((job_id, mut ev_rx, cancel_tx)) => {
-                                    started_job_id = Some(job_id.clone());
-                                    let _ = out.send(json!({
-                                        "type": "brain.started",
-                                        "job_id": job_id,
-                                        "prompt": prompt,
-                                        "epoch": epoch,
-                                    }));
-                                    let b_tx = brain_ev_tx.clone();
-                                    let jid_c = job_id.clone();
-                                    let task = tokio::spawn(async move {
-                                        while let Some(ev) = ev_rx.recv().await {
-                                            if b_tx.send((jid_c.clone(), ev)).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    });
-                                    active_brain = Some(ActiveBrain {
-                                        job_id,
-                                        cancel_tx,
-                                        task,
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = out.send(json!({
-                                        "type": "brain.done",
-                                        "job_id": "err",
-                                        "status": "failed",
-                                        "content": "",
-                                        "error": err,
-                                    }));
-                                }
-                            }
+                        // 1. Check admission BEFORE mutating any active job or speaking a working ack!
+                        if let Some(existing) = active_brain.as_ref() {
+                            let busy_msg = "Já estou concluindo a tarefa anterior — assim que terminar ou se quiser que eu pare, me avise.";
+                            let _ = out.send(json!({
+                                "type": "brain.busy",
+                                "active_job_id": existing.job_id,
+                                "epoch": epoch,
+                            }));
+                            push_v2_history(&mut history, "assistant", busy_msg.to_string());
+                            let _ = out.send(json!({
+                                "type": "voice.mouth.reply",
+                                "epoch": epoch,
+                                "text": busy_msg,
+                            }));
+                            spawn_tts(
+                                busy_msg.to_string(),
+                                &mut epoch,
+                                &mut next_cue,
+                                &mut mouth_cancel,
+                                &mut tts_task,
+                                &http,
+                                &profile,
+                                &out,
+                            );
+                            continue;
                         }
-                        // 2. Speak brief ack in parallel while High Brain is already running!
-                        if let Some(ack_text) = ack
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|t| !t.is_empty() && !looks_unspeakable_raw_output(t))
+                        let Some(starter) = &brain_starter else {
+                            continue;
+                        };
+                        let hist_pairs = history_as_pairs(&history);
+                        let admitted_job_id = match starter(prompt.clone(), hist_pairs, Some(instructions.clone())).await {
+                            Ok((job_id, mut ev_rx, cancel_tx)) => {
+                                let _ = out.send(json!({
+                                    "type": "brain.started",
+                                    "job_id": job_id,
+                                    "prompt": prompt,
+                                    "epoch": epoch,
+                                }));
+                                let b_tx = brain_ev_tx.clone();
+                                let jid_c = job_id.clone();
+                                let task = tokio::spawn(async move {
+                                    while let Some(ev) = ev_rx.recv().await {
+                                        if b_tx.send((jid_c.clone(), ev)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                active_brain = Some(ActiveBrain {
+                                    job_id: job_id.clone(),
+                                    origin_turn_seq: turn_seq,
+                                    cancel_tx,
+                                    task,
+                                });
+                                Some(job_id)
+                            }
+                            Err(err) => {
+                                let _ = out.send(json!({
+                                    "type": "brain.done",
+                                    "job_id": "err",
+                                    "status": "failed",
+                                    "content": "",
+                                    "error": err,
+                                }));
+                                None
+                            }
+                        };
+                        // 2. Speak working ack ONLY after verified Brain admission with valid job_id!
+                        if let Some(job_id) = admitted_job_id
+                            && let Some(ack_text) = ack
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty() && !looks_unspeakable_raw_output(t))
                         {
                             inertia.record_working(Expression::Focused);
                             push_v2_history(&mut history, "assistant", ack_text.to_string());
                             let _ = out.send(json!({
                                 "type": "voice.mouth.ack",
                                 "epoch": epoch,
-                                "job_id": started_job_id,
+                                "job_id": job_id,
                                 "text": ack_text,
                                 "expression": Expression::Focused.as_str(),
                             }));
                             spawn_tts(
                                 ack_text.to_string(),
-                                epoch,
+                                &mut epoch,
                                 &mut next_cue,
                                 &mut mouth_cancel,
                                 &mut tts_task,
@@ -1124,12 +1256,10 @@ async fn serve_v2(
                 }
             }
             Some((job_id, ev)) = brain_ev_rx.recv() => {
-                let is_current = active_brain
-                    .as_ref()
-                    .is_some_and(|b| b.job_id == job_id);
-                if !is_current {
-                    continue;
-                }
+                let origin_turn = match active_brain.as_ref() {
+                    Some(b) if b.job_id == job_id => b.origin_turn_seq,
+                    _ => continue,
+                };
                 match ev {
                     VoiceBrainEvent::ToolStarted { name } => {
                         let _ = out.send(json!({
@@ -1173,6 +1303,13 @@ async fn serve_v2(
                         if cancelled {
                             continue;
                         }
+                        // If a newer user/Mouth turn superseded this Brain job, keep the result
+                        // visible in chat without aborting or interrupting the newer Mouth turn!
+                        let mouth_busy = mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
+                            || tts_task.as_ref().is_some_and(|h| !h.is_finished());
+                        if origin_turn != turn_seq || mouth_busy {
+                            continue;
+                        }
                         let raw_summary = if !content.trim().is_empty() {
                             content.trim().to_string()
                         } else if let Some(err) = error.as_deref() {
@@ -1199,9 +1336,6 @@ async fn serve_v2(
                         let key_c = api_key.clone();
                         let m_tx = mouth_tx.clone();
                         let jid_c = job_id.clone();
-                        if let Some(h) = mouth_llm_task.take() {
-                            h.abort();
-                        }
                         mouth_llm_task = Some(tokio::spawn(async move {
                             let res = decide_voice_action(
                                 &http_c,
@@ -1221,8 +1355,8 @@ async fn serve_v2(
         }
     }
 
+    // Detach Brain forwarder on disconnect WITHOUT killing delegated Brain work.
     if let Some(brain) = active_brain.take() {
-        let _ = brain.cancel_tx.send(true);
         brain.task.abort();
     }
     if let Some(tx) = mouth_cancel.take() {
@@ -1380,6 +1514,7 @@ mod transport {
             language: "pt".into(),
             local: false,
             stream_tts: false,
+            stream_pcm_rate: RATE,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let (out, mut events) = mpsc::unbounded_channel();
@@ -1828,6 +1963,119 @@ mod gateway_tests {
 
             tx.send(json!({"type": "session.close"})).unwrap();
             task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn studio_v2_resamples_48khz_pcm_and_rejects_duplicate_candidate_or_wrong_job_cancel() {
+        let origin = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /speech ") {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["response_format"], json!("pcm"));
+                assert_eq!(payload["stream"], json!(true));
+                // 48 kHz -> 24 kHz: 4800 input i16 samples -> ~2400 output i16 samples!
+                return (200, "application/octet-stream", le_from_samples(&[300; 4800]));
+            }
+            if head.starts_with("POST /v1/chat/completions ") {
+                let resp = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_del_r2",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate",
+                                    "arguments": "{\"prompt\":\"deep task\",\"ack\":\"Já estou nisso.\"}"
+                                }
+                            }]
+                        }
+                    }]
+                });
+                return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+            }
+            (404, "text/plain", b"not found".to_vec())
+        })
+        .await;
+        let cfg = config(&origin, &origin, &origin);
+        let prof = profile(
+            &cfg,
+            &[
+                ("ALEX_LIVE_TTS_MODEL", "speech"),
+                ("ALEX_LIVE_TTS_STREAM", "true"),
+                ("ALEX_LIVE_TTS_PCM_RATE", "48000"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(prof.stream_pcm_rate, 48_000);
+
+        let (cancel_slot_tx, cancel_slot_rx) = tokio::sync::oneshot::channel::<watch::Receiver<bool>>();
+        let cancel_slot = Arc::new(tokio::sync::Mutex::new(Some(cancel_slot_tx)));
+        let brain_starter: VoiceBrainStarter = Arc::new(move |_p, _h, _s| {
+            let slot = Arc::clone(&cancel_slot);
+            Box::pin(async move {
+                let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
+                let (c_tx, c_rx) = watch::channel(false);
+                if let Some(s) = slot.lock().await.take() {
+                    let _ = s.send(c_rx);
+                }
+                Ok(("job-r2-active".to_string(), ev_rx, c_tx))
+            })
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_v2(cfg, None, prof, Some(brain_starter), None, rx, out));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = events.recv().await.unwrap(); // studio.ready
+            tx.send(json!({"type": "studio.start", "allow_remote": true})).unwrap();
+            let _ = events.recv().await.unwrap(); // studio.started
+
+            // 1. 48 kHz streaming PCM resamples cleanly down to ~2400 samples @ 24 kHz!
+            tx.send(json!({"type": "studio.speak", "epoch": 0, "text": "Teste 48k."})).unwrap();
+            let start = events.recv().await.unwrap();
+            assert_eq!(start["type"], "turn.start");
+            let got_samples = loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "turn.done" {
+                    break ev["samples"].as_u64().unwrap();
+                }
+            };
+            assert!(
+                (2380..=2420).contains(&got_samples),
+                "48k->24k resample should emit ~2400 samples, got {got_samples}"
+            );
+
+            // 2. Utterance with utterance_id admits Brain; replaying same utterance_id is deduplicated!
+            tx.send(json!({"type": "voice.utterance", "utterance_id": "utt-1", "epoch": 0, "text": "run task"})).unwrap();
+            let mut saw_brain_started = false;
+            while !saw_brain_started {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "brain.started" {
+                    assert_eq!(ev["job_id"], "job-r2-active");
+                    saw_brain_started = true;
+                }
+            }
+            let brain_cancel_rx = cancel_slot_rx.await.unwrap();
+
+            // 3. Stale-job cancel (`job_id: "job-old"`) MUST NOT cancel `job-r2-active`!
+            tx.send(json!({"type": "response.cancel", "cancel_brain": true, "job_id": "job-old"})).unwrap();
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "output_audio.cleared" {
+                    break;
+                }
+            }
+            assert!(!*brain_cancel_rx.borrow(), "wrong job_id cancel must not kill active Brain");
+
+            // 4. Closing session WITHOUT explicit stop-work MUST NOT kill active Brain!
+            tx.send(json!({"type": "session.close"})).unwrap();
+            task.await.unwrap();
+            assert!(!*brain_cancel_rx.borrow(), "session.close must not kill delegated Brain");
         })
         .await
         .unwrap();

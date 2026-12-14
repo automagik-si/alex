@@ -1577,6 +1577,21 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     });
   }, [patch]);
 
+  const settleVoiceBrains = useCallback((badge: string) => {
+    if (!live.current.voiceBrainTurns.size) return;
+    const entries = [...live.current.voiceBrainTurns.values()];
+    live.current.voiceBrainTurns.clear();
+    for (const entry of entries) {
+      const toolMeta = entry.tools.slice(-4).map((t) => (t.status === 'done' ? `✓ ${t.name}` : `✕ ${t.name}`));
+      patch(entry.turnId, {
+        wait: null,
+        prose: entry.prose.trim() || badge,
+        typing: false,
+        meta: ['Cérebro', ...toolMeta, badge],
+      });
+    }
+  }, [patch]);
+
   const recentHistory = useCallback((): Array<{ role: 'user' | 'assistant'; content: string }> => {
     const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const t of live.current.turns.slice(-HISTORY_LIMIT)) {
@@ -1609,6 +1624,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     updateVoiceBrainTool,
     appendVoiceBrainDelta,
     finishVoiceBrain,
+    settleVoiceBrains,
     recentHistory,
   };
 }

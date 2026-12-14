@@ -1180,12 +1180,18 @@ impl CodexRpcServer {
                                     }
                                 }
                                 if let Some(summary) = completed_summary {
-                                    // Send ONE assembled speakable summary (never multiple 480B
-                                    // chunks, which would each cancel the prior speech turn!).
+                                    // Send ONE assembled speakable summary with a stable completion_id
+                                    // for host-side dedup (never multiple 480B self-cancelling chunks!).
                                     let bounded = truncate_utf8_bytes(&summary, 4096);
+                                    let completion_id = if turn_id.is_empty() {
+                                        del_id_c.clone()
+                                    } else {
+                                        format!("{del_id_c}:{turn_id}")
+                                    };
                                     let _ = tx_del.send(json!({
                                         "type": "delegation.context.append",
                                         "delegation_item_id": del_id_c,
+                                        "completion_id": completion_id,
                                         "channel": "speakable",
                                         "content": [{ "type": "input_text", "text": bounded }],
                                     }));

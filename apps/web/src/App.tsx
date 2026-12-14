@@ -372,6 +372,7 @@ export function App() {
     onBrainTool: alex.updateVoiceBrainTool,
     onBrainDelta: alex.appendVoiceBrainDelta,
     onBrainDone: alex.finishVoiceBrain,
+    onSettleBrains: alex.settleVoiceBrains,
   });
 
   const [votes, setVotes] = useState<Record<string, Vote>>({});

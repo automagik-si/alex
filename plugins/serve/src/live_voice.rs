@@ -21,6 +21,7 @@
 //!    true barge-in cancellation + speech endpointing, wrapping utterances in RIFF/WAV for
 //!    `POST /v1/audio/transcriptions` when configured.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -746,6 +747,7 @@ struct LiveSessionState {
     in_resampler: Resampler,
     speech_buf_16k: Vec<i16>,
     announced_missing_stt: bool,
+    seen_completions: VecDeque<String>,
     active_cancel: Option<watch::Sender<bool>>,
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -770,9 +772,27 @@ impl LiveSessionState {
             in_resampler: Resampler::new(input_sample_rate, VAD_SAMPLE_RATE),
             speech_buf_16k: Vec::new(),
             announced_missing_stt: false,
+            seen_completions: VecDeque::new(),
             active_cancel: None,
             active_task: None,
         }
+    }
+
+    fn record_completion_id(&mut self, id: &str) -> bool {
+        if self.seen_completions.iter().any(|existing| existing == id) {
+            return false;
+        }
+        if self.seen_completions.len() >= 64 {
+            self.seen_completions.pop_front();
+        }
+        self.seen_completions.push_back(id.to_string());
+        true
+    }
+
+    fn is_speech_active(&self) -> bool {
+        self.active_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
     }
 
     async fn push_history(&self, role: &str, content: String) {
@@ -894,13 +914,14 @@ fn spawn_voice_brain_turn(
     http: reqwest::Client,
     out_tx: mpsc::UnboundedSender<Value>,
     api_key: Option<String>,
+    allow_delegation_override: Option<bool>,
 ) {
     state.cancel_active_speech(&out_tx, true);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let instructions = state.instructions.clone();
     let history_shared = Arc::clone(&state.history);
     let inertia_shared = Arc::clone(&state.expression_inertia);
-    let allow_delegation = state.allow_delegation;
+    let allow_delegation = allow_delegation_override.unwrap_or(state.allow_delegation);
     let ack_filler = state.ack_filler;
     let voice_id = state.voice.clone();
     let out_rate = state.output_sample_rate;
@@ -1141,6 +1162,7 @@ pub(crate) async fn run_live_voice_session_with_brain(
                         http.clone(),
                         out_tx.clone(),
                         api_key.clone(),
+                        None,
                     );
                 } else {
                     // `commentary` silently updates session awareness — NEVER triggers TTS!
@@ -1159,6 +1181,17 @@ pub(crate) async fn run_live_voice_session_with_brain(
                     continue;
                 }
                 if channel == "speakable" {
+                    // Deduplicate completion replays by `completion_id` / `delegation_item_id`.
+                    if let Some(cid) = frame
+                        .get("completion_id")
+                        .or_else(|| frame.get("delegation_item_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !state.record_completion_id(cid)
+                    {
+                        continue;
+                    }
                     state
                         .push_history(
                             "user",
@@ -1167,13 +1200,18 @@ pub(crate) async fn run_live_voice_session_with_brain(
                             ),
                         )
                         .await;
-                    spawn_voice_brain_turn(
-                        &mut state,
-                        Arc::clone(&cfg),
-                        http.clone(),
-                        out_tx.clone(),
-                        api_key.clone(),
-                    );
+                    // Never interrupt a newer active user/Mouth speech turn with a late completion,
+                    // and force `allow_delegation = false` so summaries can never re-delegate!
+                    if !state.is_speech_active() {
+                        spawn_voice_brain_turn(
+                            &mut state,
+                            Arc::clone(&cfg),
+                            http.clone(),
+                            out_tx.clone(),
+                            api_key.clone(),
+                            Some(false),
+                        );
+                    }
                 } else {
                     state
                         .push_history("system", format!("[Delegation status] {text}"))
@@ -1249,6 +1287,7 @@ pub(crate) async fn run_live_voice_session_with_brain(
                                 http.clone(),
                                 out_tx.clone(),
                                 api_key.clone(),
+                                None,
                             );
                         }
                         Ok(_) => {}
@@ -1288,6 +1327,7 @@ pub(crate) async fn run_live_voice_session_with_brain(
                                 http.clone(),
                                 out_tx.clone(),
                                 api_key.clone(),
+                                None,
                             );
                         }
                         Ok(_) => {}

@@ -75,7 +75,7 @@ function rms(pcm: Int16Array) {
 }
 
 type Hop = { mic: Int16Array; ref: Int16Array; end: number };
-type Spoken = { id: number; text: string; seq: AudioSequence; cue?: Cue; done: boolean };
+type Spoken = { id: number; text: string; seq: AudioSequence; cue?: Cue; done: boolean; pendingSources?: number };
 
 /** Own the devices only between the explicit start gesture and close. */
 export class LiveVoice {
@@ -91,6 +91,7 @@ export class LiveVoice {
   private pending: string[] = [];
   private active?: Spoken;
   private v2Cues = new Map<number, Spoken>();
+  private v2Queue: Spoken[] = [];
   private mode: 'studio.audio.v1' | 'studio.voice.v2';
   private replyId?: string;
   private completed: string[] = [];
@@ -174,13 +175,20 @@ export class LiveVoice {
     this.send({ type: 'session.instructions', instructions: trimmed });
   }
 
-  sendUtterance(text: string) {
+  sendUtterance(text: string, candidateId?: string) {
     if (this.offline || this.closed || this.mode !== 'studio.voice.v2') return;
     const trimmed = text.trim();
     if (!trimmed) return;
+    const epoch = this.epoch;
     this.clear();
-    this.epoch++;
-    this.send({ type: 'voice.utterance', text: trimmed, epoch: this.epoch });
+    const payload: Record<string, unknown> = { type: 'voice.utterance', text: trimmed, epoch };
+    if (candidateId) {
+      payload.candidate_id = candidateId;
+      payload.utterance_id = candidateId;
+    } else {
+      payload.utterance_id = crypto.randomUUID();
+    }
+    this.send(payload);
     this.hooks.event('Fala enviada', this.captured);
   }
 
@@ -346,9 +354,13 @@ export class LiveVoice {
       const id = Number(event.turn_id);
       const text = typeof event.text === 'string' ? event.text : '';
       if (!Number.isInteger(id) || id <= 0) return;
-      const cue: Spoken = { id, text, seq: new AudioSequence(), done: false };
+      const cue: Spoken = { id, text, seq: new AudioSequence(), done: false, pendingSources: 0 };
       this.v2Cues.set(id, cue);
-      this.active = cue;
+      this.v2Queue.push(cue);
+      // Do NOT clobber `this.active` if an earlier sentence is still playing; advance cleanly on end!
+      if (!this.active) {
+        this.active = cue;
+      }
       clearTimeout(this.timer);
     } else if (event.type === 'error') {
       if (this.mode === 'studio.voice.v2' && (event.code === 'asr_failed' || event.code === 'mouth_failed' || event.code === 'tts_failed')) {
@@ -381,12 +393,13 @@ export class LiveVoice {
       }
       this.hooks.event('Transcrição', this.captured);
       if (this.mode === 'studio.voice.v2') {
+        const candidateId = typeof event.candidate_id === 'string' ? event.candidate_id : undefined;
         // Local barge-in clears current Mouth audio without killing High Brain.
         if (this.active || this.sources.size > 0) {
           this.cancel(false, false);
         }
         this.hooks.words(event.text);
-        this.sendUtterance(event.text);
+        this.sendUtterance(event.text, candidateId);
       } else {
         this.hooks.words(event.text);
       }
@@ -400,12 +413,8 @@ export class LiveVoice {
         clearTimeout(this.timer);
         if (this.mode === 'studio.voice.v2') {
           this.completed.push(active.text);
-          if (!this.sources.size) {
-            this.v2Cues.delete(cueId);
-            if (this.active === active) {
-              this.active = undefined;
-              this.hooks.playback(null);
-            }
+          if (!active.pendingSources) {
+            this.finishV2Cue(active);
           }
         } else if (!this.sources.size) {
           this.advance();
@@ -434,7 +443,9 @@ export class LiveVoice {
     if (!active.cue) {
       active.cue = { text: active.text, start, end: this.nextAt };
       this.fence.schedule(active.cue);
-      this.hooks.playback(active.text);
+      if (this.mode !== 'studio.voice.v2' || this.active === active) {
+        this.hooks.playback(active.text);
+      }
       this.hooks.event('Saída agendada', this.captured);
     }
     active.cue.end = this.nextAt;
@@ -453,23 +464,34 @@ export class LiveVoice {
           complete: false,
         });
     }
+    if (this.mode === 'studio.voice.v2') {
+      active.pendingSources = (active.pendingSources ?? 0) + 1;
+    }
     this.sources.add(source);
     source.onended = () => {
       source.disconnect();
       this.sources.delete(source);
       if (this.mode === 'studio.voice.v2') {
-        if (!this.sources.size && active.done) {
-          this.v2Cues.delete(active.id);
-          if (this.active === active) {
-            this.active = undefined;
-            this.hooks.playback(null);
-          }
+        active.pendingSources = Math.max(0, (active.pendingSources ?? 1) - 1);
+        if (active.done && active.pendingSources === 0) {
+          this.finishV2Cue(active);
         }
       } else if (this.active === active && active.done && !this.sources.size) {
         this.advance();
       }
     };
     source.start(start);
+  }
+
+  private finishV2Cue(cue: Spoken) {
+    this.v2Cues.delete(cue.id);
+    const idx = this.v2Queue.indexOf(cue);
+    if (idx !== -1) this.v2Queue.splice(idx, 1);
+    if (this.active === cue) {
+      const next = this.v2Queue[0];
+      this.active = next;
+      this.hooks.playback(next?.cue ? next.text : null);
+    }
   }
 
   /** A single, explicitly requested playback, never a live monitor. */
@@ -520,6 +542,7 @@ export class LiveVoice {
     }
     this.active = undefined;
     this.v2Cues.clear();
+    this.v2Queue = [];
     this.pending = [];
     for (const source of this.sources) {
       source.onended = null;
@@ -530,12 +553,18 @@ export class LiveVoice {
     this.nextAt = this.level = 0;
   }
 
-  cancel(reset = false, cancelBrain = false) {
+  cancel(reset = false, cancelBrain = false, jobId?: string | null) {
     if (!this.active && !this.sources.size && !reset && !cancelBrain) return;
     this.clear();
     if (reset) this.offset = this.lastEnd = 0;
     this.epoch++;
-    this.send({ type: 'response.cancel', reset_input: reset, cancel_brain: cancelBrain });
+    const payload: Record<string, unknown> = {
+      type: 'response.cancel',
+      reset_input: reset,
+      cancel_brain: cancelBrain,
+    };
+    if (cancelBrain && jobId) payload.job_id = jobId;
+    this.send(payload);
     this.hooks.playback(null);
     this.hooks.event('Interrupção', this.captured);
   }

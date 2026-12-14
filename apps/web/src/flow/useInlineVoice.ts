@@ -13,6 +13,7 @@ export interface InlineVoiceBridge {
   onBrainTool: (jobId: string, name: string, status: 'running' | 'done' | 'error') => void;
   onBrainDelta: (jobId: string, delta: string) => void;
   onBrainDone: (jobId: string, status: string, content: string, error?: string | null) => void;
+  onSettleBrains: (badge: string) => void;
 }
 
 export interface InlineVoiceController {
@@ -45,7 +46,8 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
   const [muted, setMuted] = useState(false);
   const [spoken, setSpoken] = useState<string | null>(null);
   const [mouthThinking, setMouthThinking] = useState(false);
-  const [brainRunning, setBrainRunning] = useState(false);
+  const [brainJobId, setBrainJobId] = useState<string | null>(null);
+  const brainRunning = brainJobId !== null;
   const [error, setError] = useState<string | null>(null);
 
   const voiceRef = useRef<LiveVoice | null>(null);
@@ -59,7 +61,7 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
       setMuted(false);
       setSpoken(null);
       setMouthThinking(false);
-      setBrainRunning(false);
+      setBrainJobId(null);
       setError(null);
       return;
     }
@@ -69,7 +71,7 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
     setMuted(false);
     setSpoken(null);
     setMouthThinking(false);
-    setBrainRunning(false);
+    setBrainJobId(null);
 
     if (!micOrigin() || !window.AudioWorkletNode) {
       setStatus('failed');
@@ -91,7 +93,8 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
           setError(message);
           setSpoken(null);
           setMouthThinking(false);
-          setBrainRunning(false);
+          setBrainJobId(null);
+          latest.current.onSettleBrains('Chamada interrompida');
         },
         playback(text) {
           setSpoken(text);
@@ -110,7 +113,7 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
           setMouthThinking(false);
         },
         brainStarted(jobId, prompt) {
-          setBrainRunning(true);
+          setBrainJobId(jobId);
           latest.current.onBrainStarted(jobId, prompt);
         },
         brainTool(jobId, name, toolStatus) {
@@ -120,7 +123,7 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
           latest.current.onBrainDelta(jobId, delta);
         },
         brainDone(jobId, doneStatus, content, doneError) {
-          setBrainRunning(false);
+          setBrainJobId((cur) => (cur === jobId ? null : cur));
           latest.current.onBrainDone(jobId, doneStatus, content, doneError);
         },
       },
@@ -152,6 +155,7 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
       call.close();
       voiceRef.current = null;
       latest.current.level.current = 0;
+      latest.current.onSettleBrains('Chamada encerrada');
     };
   }, [open, attempt]);
 
@@ -166,7 +170,9 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
   }, []);
 
   const end = useCallback(() => {
-    voiceRef.current?.cancel(true, true);
+    // End closes the voice call cleanly without killing delegated Brain work (only stopBrain cancels Brain).
+    voiceRef.current?.cancel(true, false);
+    latest.current.onSettleBrains('Chamada encerrada');
     setOpen(false);
   }, []);
 
@@ -193,11 +199,11 @@ export function useInlineVoice(bridge: InlineVoiceBridge): InlineVoiceController
     setMouthThinking(false);
   }, []);
 
-  // Explicit stop-work: cancels in-flight High Brain job.
+  // Explicit stop-work: cancels in-flight High Brain job scoped strictly to `brainJobId`.
   const stopBrain = useCallback(() => {
-    voiceRef.current?.cancel(false, true);
-    setBrainRunning(false);
-  }, []);
+    voiceRef.current?.cancel(false, true, brainJobId);
+    setBrainJobId(null);
+  }, [brainJobId]);
 
   const phase: VoicePhase =
     status !== 'live'

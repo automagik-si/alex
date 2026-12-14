@@ -396,3 +396,53 @@ test('InlineOwlBar renders minimal single-screen live controls without pre-call 
   expect(html).not.toContain('Guardar os últimos 30');
   expect(html).not.toContain('Microfone fechado');
 });
+
+test('studio.voice.v2 multi-sentence queue preserves active caption and drains v2Cues cleanly', () => {
+  const captions: Array<string | null> = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback: (text) => captions.push(text),
+      words() {},
+      event() {},
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  const sources: Array<{ onended: (() => void) | null }> = [];
+  driver.ctx = {
+    currentTime: 0,
+    state: 'running',
+    close() {},
+    createBuffer: () => ({ duration: 0.1, getChannelData: () => new Float32Array(2400) }),
+    createBufferSource: () => {
+      const s = { onended: null as (() => void) | null, connect() {}, disconnect() {}, start() {}, stop() {} };
+      sources.push(s);
+      return s;
+    },
+  };
+
+  driver.receive({ type: 'turn.start', epoch: 0, turn_id: 1, text: 'Primeira frase.' });
+  driver.receive({ type: 'output_audio.delta', epoch: 0, turn_id: 1, sample_rate: 24000, audio: btoa('aa'), seq: 0 });
+  driver.receive({ type: 'turn.done', epoch: 0, turn_id: 1, samples: 1 });
+
+  // Prefetched sentence 2 arrives while sentence 1 is still playing — must NOT overwrite caption!
+  driver.receive({ type: 'turn.start', epoch: 0, turn_id: 2, text: 'Segunda frase.' });
+  driver.receive({ type: 'output_audio.delta', epoch: 0, turn_id: 2, sample_rate: 24000, audio: btoa('aa'), seq: 0 });
+  driver.receive({ type: 'turn.done', epoch: 0, turn_id: 2, samples: 1 });
+  expect(captions).toEqual(['Primeira frase.']);
+
+  // Sentence 1 finishes -> cleanly advances caption to Sentence 2 and removes cue 1 from v2Cues!
+  sources[0].onended?.();
+  expect(captions).toEqual(['Primeira frase.', 'Segunda frase.']);
+  expect(driver.v2Cues.size).toBe(1);
+
+  // Sentence 2 finishes -> drains queue & clears caption!
+  sources[1].onended?.();
+  expect(captions).toEqual(['Primeira frase.', 'Segunda frase.', null]);
+  expect(driver.v2Cues.size).toBe(0);
+  call.close();
+});
