@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DiagnosticRunCard } from '../src/components/diagnostics/DiagnosticRunCard';
 import { DiagnosticWaterfallCard } from '../src/components/diagnostics/DiagnosticWaterfallCard';
@@ -749,5 +749,526 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     );
     expect(ghHtml).toContain('secret_token');
     expect(ghHtml).not.toContain('[object Object]');
+  });
+
+  test('R6 mounted React lifecycle: delayed 401/403 after SSE tears down cards & PTY, unauthorized reopen stays fail-closed, reauth clears stale notice, and GitHubIssueCard resets approving across job transitions', async () => {
+    // Minimal zero-dependency DOM shim sufficient for real `react-dom/client` `createRoot` + `createPortal` + `act`!
+    class MiniNode {
+      nodeType: number;
+      nodeName: string;
+      tagName: string;
+      ownerDocument: MiniDoc | null = null;
+      parentNode: MiniNode | null = null;
+      childNodes: MiniNode[] = [];
+      attrs: Record<string, string> = {};
+      style: Record<string, string> = {};
+      listeners = new Map<string, Set<(ev: unknown) => void>>();
+      private _text = '';
+      namespaceURI = 'http://www.w3.org/1999/xhtml';
+      constructor(nodeType: number, name: string, doc: MiniDoc | null) {
+        this.nodeType = nodeType;
+        this.nodeName = name;
+        this.tagName = name;
+        this.ownerDocument = doc;
+      }
+      get firstChild() { return this.childNodes[0] ?? null; }
+      get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+      }
+      get textContent(): string {
+        if (this.nodeType === 3) return this._text;
+        return this.childNodes.map((c) => c.textContent).join('');
+      }
+      set textContent(v: string) {
+        if (this.nodeType === 3) {
+          this._text = String(v ?? '');
+        } else {
+          this.childNodes = [];
+          if (v) {
+            const t = new MiniNode(3, '#text', this.ownerDocument);
+            t._text = String(v);
+            t.parentNode = this;
+            this.childNodes.push(t);
+          }
+        }
+      }
+      get nodeValue() { return this._text; }
+      set nodeValue(v: string) { this._text = String(v ?? ''); }
+      get className() { return this.attrs.class ?? ''; }
+      set className(v: string) { this.attrs.class = String(v ?? ''); }
+      get disabled() { return 'disabled' in this.attrs; }
+      set disabled(v: boolean) {
+        if (v) this.attrs.disabled = '';
+        else delete this.attrs.disabled;
+      }
+      get value() { return this.attrs.value ?? ''; }
+      set value(v: string) { this.attrs.value = String(v ?? ''); }
+      setAttribute(k: string, v: string) { this.attrs[k] = String(v); }
+      getAttribute(k: string) { return this.attrs[k] ?? null; }
+      removeAttribute(k: string) { delete this.attrs[k]; }
+      hasAttribute(k: string) { return k in this.attrs; }
+      appendChild(child: MiniNode) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      }
+      insertBefore(child: MiniNode, ref: MiniNode | null) {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        const idx = ref ? this.childNodes.indexOf(ref) : -1;
+        if (idx === -1) this.childNodes.push(child);
+        else this.childNodes.splice(idx, 0, child);
+        return child;
+      }
+      removeChild(child: MiniNode) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        let s = this.listeners.get(type);
+        if (!s) {
+          s = new Set();
+          this.listeners.set(type, s);
+        }
+        s.add(fn);
+      }
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        this.listeners.get(type)?.delete(fn);
+      }
+      dispatchEvent(ev: { type: string; target?: unknown; currentTarget?: unknown; bubbles?: boolean; defaultPrevented?: boolean; preventDefault?: () => void; stopPropagation?: () => void }) {
+        ev.target = ev.target ?? this;
+        ev.preventDefault = ev.preventDefault ?? (() => { ev.defaultPrevented = true; });
+        ev.stopPropagation = ev.stopPropagation ?? (() => {});
+        let cur: MiniNode | null = this;
+        while (cur) {
+          ev.currentTarget = cur;
+          for (const fn of cur.listeners.get(ev.type) ?? []) fn(ev);
+          if (!ev.bubbles) break;
+          cur = cur.parentNode;
+        }
+        return !ev.defaultPrevented;
+      }
+      closest(_sel: string) { return null; }
+      focus() {}
+      findAll(pred: (n: MiniNode) => boolean, out: MiniNode[] = []): MiniNode[] {
+        if (pred(this)) out.push(this);
+        for (const c of this.childNodes) c.findAll(pred, out);
+        return out;
+      }
+    }
+    class MiniDoc extends MiniNode {
+      body: MiniNode;
+      documentElement: MiniNode;
+      defaultView: unknown = null;
+      activeElement: MiniNode | null = null;
+      constructor() {
+        super(9, '#document', null);
+        this.ownerDocument = this;
+        this.documentElement = new MiniNode(1, 'HTML', this);
+        this.body = new MiniNode(1, 'BODY', this);
+        this.documentElement.appendChild(this.body);
+        this.appendChild(this.documentElement);
+      }
+      createElement(tag: string) { return new MiniNode(1, tag.toUpperCase(), this); }
+      createElementNS(_ns: string, tag: string) { return new MiniNode(1, tag.toUpperCase(), this); }
+      createTextNode(text: string) {
+        const n = new MiniNode(3, '#text', this);
+        n.textContent = text;
+        return n;
+      }
+      createComment(text: string) {
+        const n = new MiniNode(8, '#comment', this);
+        n.textContent = text;
+        return n;
+      }
+    }
+
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevElement = (globalThis as Record<string, unknown>).Element;
+    const prevHTMLElement = (globalThis as Record<string, unknown>).HTMLElement;
+    const prevNode = (globalThis as Record<string, unknown>).Node;
+    const prevEventSource = (globalThis as Record<string, unknown>).EventSource;
+    const prevFetch = globalThis.fetch;
+    const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+    const prevGetComputedStyle = (globalThis as Record<string, unknown>).getComputedStyle;
+    const prevMutationObserver = (globalThis as Record<string, unknown>).MutationObserver;
+    const prevResizeObserver = (globalThis as Record<string, unknown>).ResizeObserver;
+    const prevWebSocket = (globalThis as Record<string, unknown>).WebSocket;
+
+    const doc = new MiniDoc();
+    const fakeGetComputedStyle = () => ({
+      getPropertyValue: () => '',
+    });
+    class FakeObserver {
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    }
+    const openSockets: Array<{ closed: boolean; close: () => void }> = [];
+    class FakeWebSocket {
+      readyState = 1;
+      closed = false;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: unknown) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() { openSockets.push(this); }
+      send() {}
+      close() { this.closed = true; this.readyState = 3; }
+    }
+    const fakeWindow: Record<string, unknown> = {
+      document: doc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      getComputedStyle: fakeGetComputedStyle,
+      MutationObserver: FakeObserver,
+      ResizeObserver: FakeObserver,
+      WebSocket: FakeWebSocket,
+      location: { protocol: 'http:', host: '127.0.0.1' },
+      HTMLElement: MiniNode,
+      HTMLIFrameElement: class {},
+      SVGElement: MiniNode,
+      Element: MiniNode,
+      Node: MiniNode,
+    };
+    doc.defaultView = fakeWindow;
+
+    type MockES = {
+      url: string;
+      closed: boolean;
+      listeners: Map<string, Set<(ev: { data: string }) => void>>;
+      addEventListener: (t: string, fn: (ev: { data: string }) => void) => void;
+      close: () => void;
+      emit: (t: string, data: unknown) => void;
+    };
+    const eventSources: MockES[] = [];
+    class FakeEventSource implements MockES {
+      url: string;
+      closed = false;
+      listeners = new Map<string, Set<(ev: { data: string }) => void>>();
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        eventSources.push(this);
+      }
+      addEventListener(t: string, fn: (ev: { data: string }) => void) {
+        let s = this.listeners.get(t);
+        if (!s) {
+          s = new Set();
+          this.listeners.set(t, s);
+        }
+        s.add(fn);
+      }
+      close() { this.closed = true; }
+      emit(t: string, data: unknown) {
+        if (this.closed) return;
+        const payload = { data: JSON.stringify(data) };
+        for (const fn of this.listeners.get(t) ?? []) fn(payload);
+      }
+    }
+
+    (globalThis as Record<string, unknown>).window = fakeWindow;
+    (globalThis as Record<string, unknown>).document = doc;
+    (globalThis as Record<string, unknown>).Element = MiniNode;
+    (globalThis as Record<string, unknown>).HTMLElement = MiniNode;
+    (globalThis as Record<string, unknown>).Node = MiniNode;
+    (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+    (globalThis as Record<string, unknown>).getComputedStyle = fakeGetComputedStyle;
+    (globalThis as Record<string, unknown>).MutationObserver = FakeObserver;
+    (globalThis as Record<string, unknown>).ResizeObserver = FakeObserver;
+    (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+    let resolveFlightFetch: ((res: Response) => void) | null = null;
+    let resolveApproveFetch: ((res: Response) => void) | null = null;
+    let flightMode: 'defer-403' | '403' | '200' = 'defer-403';
+    const sampleSnap = {
+      schema: 'alex.flight_recorder.v1',
+      snapshot_max_incident_seq: 1,
+      recent_turns: [
+        {
+          turn_id: 'vt_1',
+          started_at_ms: 1000,
+          ended_at_ms: 2100,
+          total_ms: 1100,
+          waterfall: {
+            vad: [0, 120],
+            stt: [120, 340],
+            mouth: [340, 620],
+            tts: [620, 980],
+            transport: [980, 1050],
+            playback: [1050, 1100],
+          },
+          tts_http_status: 503,
+        },
+      ],
+      incidents: [
+        {
+          incident_id: 'inc-mounted-1',
+          seq: 1,
+          turn_id: 'vt_1',
+          primary_code: 'tts_http_error',
+          category: 'tts',
+          severity: 'high',
+          first_seen_ms: 1000,
+          last_seen_ms: 2100,
+          occurrences: 1,
+          fault_fingerprint: 'fp-m1',
+          metrics_summary: 'tts=503',
+        },
+      ],
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/_alex/agents')) {
+        return new Response(JSON.stringify({ agents: [] }), { status: 200 });
+      }
+      if (url.includes('/_alex/flight-recorder')) {
+        if (flightMode === 'defer-403') {
+          return await new Promise<Response>((resolve) => {
+            resolveFlightFetch = resolve;
+          });
+        }
+        if (flightMode === '403') {
+          return new Response(JSON.stringify({ error: 'Forbidden diagnostics' }), { status: 403 });
+        }
+        return new Response(JSON.stringify(sampleSnap), { status: 200 });
+      }
+      if (url.includes('/approve')) {
+        return await new Promise<Response>((resolve) => {
+          resolveApproveFetch = resolve;
+        });
+      }
+      if (url.includes('/approval')) {
+        return new Response(
+          JSON.stringify({
+            approval: {
+              job_id: url.includes('job-approve-B') ? 'job-approve-B' : 'job-approve-A',
+              approval_token: 'tok-mounted-1',
+              payload_sha256: 'sha256-mounted-1',
+              target_repo: 'automagik-si/alex',
+              target_repo_class: 'harness',
+              visibility: 'public',
+              sanitized_title: 'Bug preview',
+              sanitized_body: 'Clean sanitized preview body',
+              has_proposed_diff: false,
+              expires_at_ms: Date.now() + 300_000,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    mock.module('@xterm/xterm', () => ({
+      Terminal: class FakeTerminal {
+        options: Record<string, unknown> = {};
+        cols = 80;
+        rows = 24;
+        loadAddon() {}
+        open() {}
+        write() {}
+        onData() { return { dispose() {} }; }
+        onResize() { return { dispose() {} }; }
+        dispose() {}
+      },
+    }));
+    mock.module('@xterm/addon-fit', () => ({
+      FitAddon: class FakeFitAddon {
+        fit() {}
+      },
+    }));
+
+    const { act } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { JobsDrawer } = await import('../src/components/JobsDrawer');
+
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+
+    try {
+      const diagJob = mkDiagnoseJob({
+        id: 'job-mounted-1',
+        status: 'running',
+        stage: 'Analyzing',
+        metadata: { outcome: 'running', engine: 'codex', incident_id: 'inc-mounted-1' },
+      });
+
+      // 1. Mount JobsDrawer open: BEFORE auth resolves, diagnostic cards MUST NOT render (fail-closed)!
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={true}
+            jobs={[diagJob]}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      expect(doc.body.textContent).not.toContain('AUTONOMOUS DIAGNOSE');
+      expect(eventSources.length).toBe(1);
+
+      // 2. SSE snapshot arrives BEFORE deferred HTTP fetch -> authorizes & renders cards + embedded observe-only PTY!
+      await act(async () => {
+        eventSources[0].emit('snapshot', sampleSnap);
+      });
+      expect(doc.body.textContent).toContain('AUTONOMOUS DIAGNOSE');
+      expect(openSockets.length).toBeGreaterThanOrEqual(1);
+      expect(openSockets[0].closed).toBe(false);
+
+      // 3. Delayed HTTP fetch returns 403 -> MUST close SSE, tear down diagnostic cards AND close embedded PTY WS, and show denial notice!
+      await act(async () => {
+        resolveFlightFetch?.(new Response(JSON.stringify({ error: 'Forbidden diagnostics' }), { status: 403 }));
+        await Promise.resolve();
+      });
+      expect(eventSources[0].closed).toBe(true);
+      expect(openSockets[0].closed).toBe(true);
+      expect(doc.body.textContent).not.toContain('AUTONOMOUS DIAGNOSE');
+      expect(doc.body.textContent).toContain('Forbidden diagnostics');
+
+      // 4. Close & reopen with unauthorized 403 -> stays fail-closed (no diagnostic cards)!
+      flightMode = '403';
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={false}
+            jobs={[diagJob]}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={true}
+            jobs={[diagJob]}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      expect(doc.body.textContent).not.toContain('AUTONOMOUS DIAGNOSE');
+      expect(doc.body.textContent).toContain('Forbidden diagnostics');
+
+      // 5. Close & reopen after reauthorization (200 OK) -> stale 403 notice MUST be cleared and cards render!
+      flightMode = '200';
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={false}
+            jobs={[diagJob]}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={true}
+            jobs={[diagJob]}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      expect(doc.body.textContent).not.toContain('Forbidden diagnostics');
+      expect(doc.body.textContent).toContain('AUTONOMOUS DIAGNOSE');
+
+      // 6. Mounted GitHubIssueCard resets `approving` state across job.id transitions!
+      const jobA = mkDiagnoseJob({
+        id: 'job-approve-A',
+        status: 'running',
+        metadata: {
+          outcome: 'awaiting_approval',
+          target_repo: 'automagik-si/alex',
+          title: 'Bug A',
+          sanitization_passed: true,
+        },
+      });
+      const jobB = mkDiagnoseJob({
+        id: 'job-approve-B',
+        status: 'running',
+        metadata: {
+          outcome: 'awaiting_approval',
+          target_repo: 'automagik-si/alex',
+          title: 'Bug B',
+          sanitization_passed: true,
+        },
+      });
+
+      await act(async () => {
+        root.render(<GitHubIssueCard job={jobA} csrfToken="csrf-1" />);
+      });
+      const btnA = container
+        .findAll((n) => n.tagName === 'BUTTON' && n.textContent.includes('Approve & Publish'))[0];
+      expect(btnA).toBeDefined();
+      const reactPropsKey = Object.keys(btnA).find((k) => k.startsWith('__reactProps$'));
+      const onClick = reactPropsKey
+        ? ((btnA as unknown as Record<string, { onClick?: () => void }>)[reactPropsKey]?.onClick)
+        : undefined;
+      expect(typeof onClick).toBe('function');
+      await act(async () => {
+        onClick?.();
+      });
+      expect(container.textContent).toContain('Publishing');
+
+      // Transition to Job B while Job A approval POST is still in flight -> `approving` MUST reset!
+      await act(async () => {
+        root.render(<GitHubIssueCard job={jobB} csrfToken="csrf-1" />);
+      });
+      expect(container.textContent).toContain('Approve & Publish');
+      expect(container.textContent).not.toContain('Publishing');
+      await act(async () => {
+        resolveApproveFetch?.(new Response(JSON.stringify({ ok: true, local_only: true }), { status: 200 }));
+        await Promise.resolve();
+      });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      (globalThis as Record<string, unknown>).window = prevWindow;
+      (globalThis as Record<string, unknown>).document = prevDocument;
+      (globalThis as Record<string, unknown>).Element = prevElement;
+      (globalThis as Record<string, unknown>).HTMLElement = prevHTMLElement;
+      (globalThis as Record<string, unknown>).Node = prevNode;
+      (globalThis as Record<string, unknown>).EventSource = prevEventSource;
+      (globalThis as Record<string, unknown>).getComputedStyle = prevGetComputedStyle;
+      (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
+      (globalThis as Record<string, unknown>).ResizeObserver = prevResizeObserver;
+      (globalThis as Record<string, unknown>).WebSocket = prevWebSocket;
+      globalThis.fetch = prevFetch;
+      (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+    }
   });
 });

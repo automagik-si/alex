@@ -168,6 +168,7 @@ export function JobsDrawer({
     let unsubFlight = () => {};
     setDiagAuthorized(false);
     setDiagAuthRevoked(false);
+    setNotice('');
 
     const syncFlightSnapshot = () => {
       const reqGen = authState.reqGen + 1;
@@ -196,6 +197,7 @@ export function JobsDrawer({
         }
         if (transition.action === 'apply' && res.data) {
           setDiagAuthorized(true);
+          setNotice('');
           setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
         }
       });
@@ -211,6 +213,7 @@ export function JobsDrawer({
         authState = t.next;
         flightReqGenRef.current = authState.reqGen;
         setDiagAuthorized(true);
+        setNotice('');
         setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
       },
       onEvent: (ev) => {
