@@ -478,3 +478,63 @@ test('studio.voice.v2 multi-sentence queue preserves active caption and drains v
   expect(driver.v2Cues.size).toBe(0);
   call.close();
 });
+
+test('studio.voice.v2 enforces half-duplex playback echo gate + 300ms tail and releases on explicit interrupt', () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback() {},
+      words() {},
+      event() {},
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  driver.offline = false;
+  driver.send = (v: Record<string, unknown>) => sent.push(v);
+  let nowSec = 1.0;
+  const sources: Array<{ onended: (() => void) | null }> = [];
+  driver.ctx = {
+    get currentTime() {
+      return nowSec;
+    },
+    state: 'running',
+    close() {},
+    createBuffer: () => ({ duration: 0.2, getChannelData: () => new Float32Array(4800) }),
+    createBufferSource: () => {
+      const s = { onended: null as (() => void) | null, connect() {}, disconnect() {}, start() {}, stop() {} };
+      sources.push(s);
+      return s;
+    },
+  };
+
+  // Schedule a 200ms cue at t=1.0 -> plays 1.045..1.245, echo tail holds until 1.545s.
+  driver.receive({ type: 'turn.start', epoch: 0, turn_id: 1, text: 'Olá!' });
+  driver.receive({ type: 'output_audio.delta', epoch: 0, turn_id: 1, sample_rate: 24000, audio: btoa('aa'), seq: 0 });
+  driver.receive({ type: 'turn.done', epoch: 0, turn_id: 1, samples: 1 });
+
+  const mic = new Int16Array(400);
+  const ref = new Int16Array(400);
+  // During active playback: suppressed MUST be true!
+  driver.hop({ mic, ref, end: 400 });
+  expect(sent.at(-1)?.suppressed).toBe(true);
+  expect(sent.at(-1)?.overlap).toBe(true);
+
+  // Immediately after audio finishes (t=1.30s, inside 300ms tail): suppressed MUST stay true!
+  sources[0].onended?.();
+  nowSec = 1.3;
+  driver.hop({ mic, ref, end: 800 });
+  expect(sent.at(-1)?.suppressed).toBe(true);
+
+  // Explicit Interrupt clears tail immediately -> next hop is unsuppressed!
+  call.cancel(false, false);
+  driver.hop({ mic, ref, end: 1200 });
+  expect(sent.at(-1)?.suppressed).toBe(false);
+  expect(sent.at(-1)?.overlap).toBe(false);
+
+  call.close();
+});

@@ -118,6 +118,7 @@ export class LiveVoice {
   private cueId = 0;
   private epoch = 0;
   private nextAt = 0;
+  private playbackTailUntil = 0;
   private closed = false;
   private muted = false;
   private offset = 0;
@@ -215,12 +216,13 @@ export class LiveVoice {
       if (ctx.state !== 'running' || ctx.sampleRate !== rate) throw new Error();
       await ctx.audioWorklet.addModule('/voice-capture.js');
       if (this.closed) return;
+      const useBrowserAec = !review;
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
+          echoCancellation: useBrowserAec,
+          noiseSuppression: useBrowserAec,
+          autoGainControl: useBrowserAec,
         },
       });
       if (this.closed) {
@@ -295,13 +297,18 @@ export class LiveVoice {
       if (this.captures.length > 60 * 30) this.captures.shift();
       while (this.spans.length && this.spans[0].end <= this.captured + 400 - 30 * rate) this.spans.shift();
     }
+    const now = this.ctx?.currentTime ?? 0;
+    const playbackActive =
+      this.sources.size > 0 || (this.mode === 'studio.voice.v2' && !this.review && now < this.playbackTailUntil);
+    const suppressed =
+      !!estimate?.suppressed || (this.mode === 'studio.voice.v2' && !this.review && playbackActive);
     this.captured += 400;
     if (!this.offline)
       this.send({
         type: 'input_audio.append',
         offset: this.offset,
-        overlap: this.sources.size > 0,
-        suppressed: !!estimate?.suppressed,
+        overlap: playbackActive,
+        suppressed,
         audio: btoa(String.fromCharCode(...new Uint8Array(routed.buffer))),
       });
     this.offset += 400;
@@ -428,23 +435,38 @@ export class LiveVoice {
         if (event.sample_rate !== rate || typeof event.audio !== 'string' || active.done) throw new Error();
         const bytes = Uint8Array.from(atob(event.audio), (c) => c.charCodeAt(0));
         const pcm = new Int16Array(bytes.buffer);
-        active.seq.accept(Number(event.seq), pcm.length);
-        this.schedule(active, pcm);
+        const seqNum = Number(event.seq);
+        active.seq.accept(seqNum, pcm.length);
+        this.schedule(active, pcm, seqNum === 0);
       }
     }
   }
 
-  private schedule(active: Spoken, pcm: Int16Array) {
+  private schedule(active: Spoken, pcm: Int16Array, isFirstChunk = false) {
     const ctx = this.ctx!;
     if (ctx.state !== 'running') throw new Error('Audio suspended');
     const buffer = ctx.createBuffer(1, pcm.length, rate);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < pcm.length; i++) data[i] = pcm[i] / 32768;
+    // Apply a subtle 6ms half-cosine fade-in ONLY on the opening chunk of a live v2 cue
+    // (never mid-stream, so consecutive 100ms PCM frames remain sample-continuous!).
+    if (this.mode === 'studio.voice.v2' && isFirstChunk && pcm.length >= 64) {
+      const fade = Math.min(144, Math.floor(pcm.length / 4));
+      for (let i = 0; i < fade; i++) {
+        data[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / fade));
+      }
+    }
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(this.bus!);
-    const start = Math.max(this.nextAt, ctx.currentTime + 0.016);
+    const leadIn = this.mode === 'studio.voice.v2' && !this.sources.size ? 0.045 : 0.016;
+    const start = Math.max(this.nextAt, ctx.currentTime + leadIn);
     this.nextAt = start + buffer.duration;
+    if (this.mode === 'studio.voice.v2' && !this.review) {
+      // Hold half-duplex echo gate through speaker playback + 300ms room-reverb tail;
+      // explicit Interrupt resets `playbackTailUntil` immediately in `clear()`.
+      this.playbackTailUntil = Math.max(this.playbackTailUntil, this.nextAt + 0.3);
+    }
     if (!active.cue) {
       active.cue = { text: active.text, start, end: this.nextAt };
       this.fence.schedule(active.cue);
@@ -555,11 +577,11 @@ export class LiveVoice {
       source.disconnect();
     }
     this.sources.clear();
-    this.nextAt = this.level = 0;
+    this.nextAt = this.playbackTailUntil = this.level = 0;
   }
 
   cancel(reset = false, cancelBrain = false, jobId?: string | null) {
-    if (!this.active && !this.sources.size && !reset && !cancelBrain) return;
+    if (!this.active && !this.sources.size && !this.playbackTailUntil && !reset && !cancelBrain) return;
     if (cancelBrain) {
       // Explicit stop-work is gated by exact server `job_id` match: never speculatively
       // bump `this.epoch` or clear local playback before the server confirms via

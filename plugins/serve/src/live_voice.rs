@@ -443,7 +443,8 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
 const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM: &str = "\n\n\
 Voice output policy (conscious speech):\n\
 - Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
-- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly for the ear (no code, JSON, URLs, tables, or markdown).\n\
+- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, or markdown such as *asterisks* or _underscores_).\n\
+- Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
 - Call `delegate` when the listener asks for coding, file work, deep research, or structured output on screen.\n\
 - If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
 
