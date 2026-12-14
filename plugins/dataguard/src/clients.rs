@@ -6,10 +6,12 @@
 //! - `local_cmd`: local subprocess runner (ONNX / GGUF / Candle / script speaking JSON over stdin/stdout)
 
 use std::collections::{BTreeMap, HashSet};
+use std::error::Error as StdError;
 use std::fs;
+use std::io::ErrorKind;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alex_protocol::dataguard::{
     ALLOWED_IMAGE_MIMES, ImageAttachment, InboundAction, MAX_IMAGE_DECODED_BYTES,
@@ -79,6 +81,10 @@ pub fn install_pq_provider() {
     );
 }
 
+/// Keep pooled idle sockets strictly below common ASGI/uvicorn keep-alive defaults (5s)
+/// while preserving socket reuse across parallel fan-out and rapid back-to-back calls.
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
 pub fn build_http_client() -> Result<Client> {
     install_pq_provider();
@@ -89,8 +95,83 @@ pub fn build_http_client() -> Result<Client> {
     Client::builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(10))
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
         .build()
         .context("failed building reqwest client")
+}
+
+/// Detect transport errors caused by reusing an idle keep-alive socket that the upstream server
+/// closed mid-FIN (e.g. uvicorn `--timeout-keep-alive 5s` vs reqwest idle pool). Never classifies
+/// timeouts, connect failures, or HTTP status errors as stale-pool reuse.
+fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout()
+        || err.is_connect()
+        || err.is_builder()
+        || err.is_redirect()
+        || err.is_status()
+        || err.is_decode()
+    {
+        return false;
+    }
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("connection closed before message completed")
+            || msg.contains("channel closed")
+            || msg.contains("connection reset")
+            || msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("connection closed")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Send an idempotent System-1 JSON POST with at most one fresh-connection retry (`Connection: close`)
+/// when an idle pooled keep-alive socket closes mid-request, strictly bounded by `timeout`.
+async fn send_json_post_with_stale_pool_retry(
+    http: &Client,
+    url: &str,
+    body: &Value,
+    bearer_key: Option<&str>,
+    timeout: Duration,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let deadline = Instant::now() + timeout;
+    let build_req = |rem: Duration, force_close: bool| {
+        let mut req = http.post(url).timeout(rem).json(body);
+        if let Some(key) = bearer_key {
+            req = req.bearer_auth(key);
+        }
+        if force_close {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        req
+    };
+    match build_req(timeout, false).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() && is_stale_keepalive_error(&first_err) {
+                build_req(remaining, true).send().await
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 /// Strictly validate inline multimodal image attachments:
@@ -546,18 +627,16 @@ async fn run_openai_compat(
         images,
     )?;
 
-    let mut req = http
-        .post(&url)
-        .timeout(Duration::from_millis(spec.timeout_ms))
-        .json(&body);
-    if let Some(key) = resolve_secret_key(spec) {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("System-1 HTTP call failed for block `{}` ({url})", block.id))?;
+    let key = resolve_secret_key(spec);
+    let resp = send_json_post_with_stale_pool_retry(
+        http.as_ref(),
+        &url,
+        &body,
+        key.as_deref(),
+        Duration::from_millis(spec.timeout_ms),
+    )
+    .await
+    .with_context(|| format!("System-1 HTTP call failed for block `{}` ({url})", block.id))?;
     let status = resp.status();
     let raw = resp.text().await.context("failed reading System-1 HTTP body")?;
     if !status.is_success() {
@@ -663,14 +742,16 @@ async fn run_openai_martelo_code(
                 body.insert(k, v);
             }
 
-            let mut req = http_c
-                .post(&url_c)
-                .timeout(Duration::from_millis(timeout_ms))
-                .json(&Value::Object(body));
-            if let Some(k) = key_c {
-                req = req.bearer_auth(k);
-            }
-            let resp = req.send().await.with_context(|| {
+            let payload = Value::Object(body);
+            let resp = send_json_post_with_stale_pool_retry(
+                http_c.as_ref(),
+                &url_c,
+                &payload,
+                key_c.as_deref(),
+                Duration::from_millis(timeout_ms),
+            )
+            .await
+            .with_context(|| {
                 format!("martelo_code HTTP call failed for block `{blk_id}` q=`{}`", q_cloned.name)
             })?;
             let status = resp.status();
@@ -1298,18 +1379,16 @@ async fn run_d3_system1(
         ]
     });
 
-    let mut req = http
-        .post(url)
-        .timeout(Duration::from_millis(spec.timeout_ms))
-        .json(&payload);
-    if let Some(key) = resolve_secret_key(spec) {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("d3_system1 HTTP call failed for block `{}`", block.id))?;
+    let key = resolve_secret_key(spec);
+    let resp = send_json_post_with_stale_pool_retry(
+        http.as_ref(),
+        url,
+        &payload,
+        key.as_deref(),
+        Duration::from_millis(spec.timeout_ms),
+    )
+    .await
+    .with_context(|| format!("d3_system1 HTTP call failed for block `{}`", block.id))?;
     let status = resp.status();
     let raw = resp.text().await.context("failed reading d3_system1 body")?;
     if !status.is_success() {
@@ -2189,5 +2268,109 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn stale_keepalive_socket_close_retries_once_on_fresh_connection_without_retrying_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        // 1. Reproduce uvicorn mid-FIN keep-alive close: socket 1 serves req 1 with keep-alive,
+        //    then drops socket 1 mid-reuse on req 2; client retries once on socket 2 with
+        //    `Connection: close` and succeeds cleanly!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            // Connection 1: serve request 1 with keep-alive, then immediately close on request 2.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = s1.read(&mut buf).await.unwrap();
+            let ok_body = r#"{"ok":1}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok_body}",
+                ok_body.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            s1.flush().await.unwrap();
+            // Simulate uvicorn closing the idle keep-alive socket right as request 2 arrives.
+            let _ = s1.read(&mut buf).await;
+            drop(s1);
+
+            // Connection 2 (fresh retry): must carry `connection: close` and succeed!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_ascii_lowercase();
+            assert!(
+                req2.contains("connection: close"),
+                "stale-pool retry must force a fresh non-pooled connection: {req2}"
+            );
+            let ok_body2 = r#"{"ok":2}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body2}",
+                ok_body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+        });
+
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let r1 = send_json_post_with_stale_pool_retry(
+            &client,
+            &url,
+            &json!({"n": 1}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.status(), 200);
+        assert_eq!(r1.text().await.unwrap(), r#"{"ok":1}"#);
+
+        let r2 = send_json_post_with_stale_pool_retry(
+            &client,
+            &url,
+            &json!({"n": 2}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.status(), 200);
+        assert_eq!(r2.text().await.unwrap(), r#"{"ok":2}"#);
+        server.await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // 2. Timeouts MUST fail closed on attempt 1 without retrying!
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_accepts = Arc::new(AtomicUsize::new(0));
+        let slow_accepts_srv = Arc::clone(&slow_accepts);
+        let slow_srv = tokio::spawn(async move {
+            let (mut s, _) = slow_listener.accept().await.unwrap();
+            slow_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        });
+
+        let slow_url = format!("http://{slow_addr}/v1/chat/completions");
+        let err = send_json_post_with_stale_pool_retry(
+            &client,
+            &slow_url,
+            &json!({"n": 3}),
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_timeout(), "expected timeout error, got: {err}");
+        assert!(!is_stale_keepalive_error(&err));
+        slow_srv.await.unwrap();
+        assert_eq!(slow_accepts.load(Ordering::SeqCst), 1, "timeout must NOT retry");
     }
 }
