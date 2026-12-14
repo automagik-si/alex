@@ -646,11 +646,43 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
     let mut digest_errors = Vec::new();
     let mut tool_count = 0usize;
     let organ_toml_path = dir.join("alex-organ.toml");
-    if !draft_mode && !organ_toml_path.is_file() {
-        digest_errors.push(format!(
-            "missing required alex-organ.toml at {} in release verification mode",
-            organ_toml_path.display()
-        ));
+    let sums_path = dir.join("SHA256SUMS");
+    let mut sums_map: BTreeMap<String, String> = BTreeMap::new();
+    if sums_path.is_file() {
+        let raw_sums = std::fs::read_to_string(&sums_path)
+            .with_context(|| format!("reading {}", sums_path.display()))?;
+        for line in raw_sums.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((hex_dig, rel)) = trimmed.split_once(char::is_whitespace) {
+                sums_map.insert(rel.trim_start().to_string(), format!("sha256:{hex_dig}"));
+            }
+        }
+    }
+    if !draft_mode {
+        if !organ_toml_path.is_file() {
+            digest_errors.push(format!(
+                "missing required alex-organ.toml at {} in release verification mode",
+                organ_toml_path.display()
+            ));
+        }
+        if !sums_path.is_file() {
+            digest_errors.push(format!(
+                "missing required SHA256SUMS at {} in release verification mode",
+                sums_path.display()
+            ));
+        } else {
+            let mounts_actual = sha256_prefixed(raw.as_bytes());
+            match sums_map.get("mounts.json") {
+                Some(expected) if expected == &mounts_actual => {}
+                Some(expected) => digest_errors.push(format!(
+                    "SHA256SUMS mounts.json digest mismatch (expected {expected}, got {mounts_actual})"
+                )),
+                None => digest_errors.push("SHA256SUMS does not cover mounts.json".into()),
+            }
+        }
     }
 
     for m in &parsed.mounts {
@@ -671,6 +703,12 @@ pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificatio
                 digest_errors.push(format!(
                     "{}: binary {} digest mismatch (expected {}, got {actual})",
                     m.id, m.binary_path, m.artifact_sha256
+                ));
+            }
+            if !draft_mode && sums_map.get(&m.binary_path).map(String::as_str) != Some(actual.as_str()) {
+                digest_errors.push(format!(
+                    "{}: SHA256SUMS missing or mismatched entry for binary `{}`",
+                    m.id, m.binary_path
                 ));
             }
         } else if !draft_mode {

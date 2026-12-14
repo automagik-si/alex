@@ -361,6 +361,19 @@ impl HostEgressBroker {
             )
             .await?;
 
+        // Logical destinations MUST NEVER be dispatched over the network client!
+        if grants
+            .logical_destinations
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&canon.host))
+        {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "EGRESS_DENIED: logical destination `{}` cannot be dispatched over network egress (must route via local logical.handle IPC)",
+                canon.host
+            );
+        }
+
         // Resolve blind secret refs strictly on host AFTER pre-TLS authorization succeeded.
         let mut req_headers = HeaderMap::new();
         let mut resolved_secrets: Vec<String> = Vec::new();

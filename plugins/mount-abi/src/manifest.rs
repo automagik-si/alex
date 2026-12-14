@@ -702,25 +702,16 @@ impl NativeToolAttestationRecord {
 }
 
 /// Deterministic recursive sorted-key compact JSON serialization following RFC 8785 (JCS)
-/// UTF-16 code-unit key ordering.
+/// UTF-16 code-unit key ordering and IEEE-754 binary64 number semantics (§3.2.2.3).
 pub fn canonical_json_value(value: &Value) -> String {
     fn write_canonical(v: &Value, out: &mut String) {
         match v {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    out.push_str(&i.to_string());
-                } else if let Some(u) = n.as_u64() {
-                    out.push_str(&u.to_string());
-                } else if let Some(f) = n.as_f64() {
-                    if f == 0.0 {
-                        out.push('0');
-                    } else if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
-                        out.push_str(&(f as i64).to_string());
-                    } else {
-                        out.push_str(&serde_json::to_string(n).expect("finite json number"));
-                    }
+                // RFC 8785 §3.2.2.3: ECMAScript Number::toString over IEEE-754 binary64.
+                if let Some(f) = n.as_f64() {
+                    write_jcs_f64(f, out);
                 } else {
                     out.push_str(&n.to_string());
                 }
@@ -758,6 +749,56 @@ pub fn canonical_json_value(value: &Value) -> String {
     let mut out = String::new();
     write_canonical(value, &mut out);
     out
+}
+
+/// Format a finite `f64` per RFC 8785 §3.2.2.3 (ECMAScript `Number::toString` radix 10).
+fn write_jcs_f64(f: f64, out: &mut String) {
+    if !f.is_finite() || f == 0.0 {
+        out.push('0');
+        return;
+    }
+    let abs = if f < 0.0 {
+        out.push('-');
+        -f
+    } else {
+        f
+    };
+    let sci = format!("{abs:e}");
+    let (mantissa, exp_str) = sci.split_once('e').expect("scientific format");
+    let exp: i32 = exp_str.parse().expect("exponent");
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        if k == 1 {
+            out.push_str(&digits);
+        } else {
+            out.push_str(&digits[..1]);
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
 }
 
 /// Lowercase `sha256:<64-hex>` digest.

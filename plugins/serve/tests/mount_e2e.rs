@@ -804,8 +804,11 @@ async fn pre_tls_egress_broker_zero_sockets_logical_adapter_nats_and_crash_recov
     });
 
     let mut tool = sample_native_tool("native_read", false, false);
-    tool.egress_hosts.clear(); // read-only non-egress native tool so attestation is not triggered by http_write+egress_hosts
-    let mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
+    tool.egress_hosts.clear();
+    tool.secrets.clear(); // unattested non-secret read-only tool
+    let mut mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
+    mf.mounts[0].grants.allow_http_write = false;
+    mf.mounts[0].grants.secrets.clear();
     let stim_count = Arc::new(AtomicU64::new(0));
     let logical_count = Arc::new(AtomicU64::new(0));
 
@@ -1088,7 +1091,10 @@ async fn live_daemon_http_serves_redacted_mount_status_and_mounted_webhook_route
 
     let mut tool = sample_native_tool("daemon_ping", false, false);
     tool.egress_hosts.clear();
-    let mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
+    tool.secrets.clear();
+    let mut mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
+    mf.mounts[0].grants.allow_http_write = false;
+    mf.mounts[0].grants.secrets.clear();
     let plugin = Arc::new(FixtureMountPlugin {
         id: "sample-plugin".into(),
         tools: vec![tool],
@@ -1269,16 +1275,58 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
     let ledger = WriteIntentLedger::new();
     let k = WriteIntentLedger::op_key("native_write", "op-timeout-1");
     assert!(ledger.acquire_or_replay(&k).unwrap().is_none());
-    ledger.mark_uncertain(&k, "DEADLINE_EXCEEDED");
+    ledger.mark_uncertain(&k, "DEADLINE_EXCEEDED").unwrap();
     assert!(ledger.is_uncertain(&k));
     let retry_err = ledger.acquire_or_replay(&k).unwrap_err();
     assert!(format!("{retry_err:#}").contains("UNCERTAIN_WRITE_FENCED"));
 
-    // 5. Unsupported JSON Schema keyword (`pattern`, `if`) rejected fail-closed!
+    // 4b. RFC 8785 §3.2.2.3 IEEE-754 binary64 number canonicalization vectors!
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(9223372036854775808u64)),
+        "9223372036854776000"
+    );
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(-0.0)), "0");
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(1.0)), "1");
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(1e20)),
+        "100000000000000000000"
+    );
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e21)), "1e+21");
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(1e-6)),
+        "0.000001"
+    );
+    assert_eq!(alex_mount_abi::canonical_json_value(&json!(1e-7)), "1e-7");
+
+    // 4c. Signer key replacement MUST invalidate prior verified approval on invocation recheck!
+    let pk1 = verifier
+        .verify_at_activation(&rec, &payload, &rec.args_digest, now_unix_ms())
+        .unwrap();
+    let alt_pub = tmp.path().join("alt_pub.json");
+    let alt_sec = tmp.path().join("alt_sec.key");
+    let alt_pub_file = generate_ed25519_keypair_files(&alt_pub, &alt_sec).unwrap();
+    verifier
+        .add_trusted_signer("signer-1", &alt_pub_file.publisher_pubkey_hex)
+        .unwrap();
+    assert!(
+        verifier
+            .recheck_at_invocation(&rec, &pk1, now_unix_ms())
+            .is_err(),
+        "replacing signer key behind signer_key_id MUST invalidate old approvals"
+    );
+
+    // 5. Unsupported JSON Schema keyword (`pattern`) AND malformed `required` rejected fail-closed!
     assert!(
         alex_mount_abi::validate_json_schema_definition(&json!({
             "type": "object",
             "properties": { "a": { "type": "string", "pattern": "^[a-z]+$" } }
+        }))
+        .is_err()
+    );
+    assert!(
+        alex_mount_abi::validate_json_schema_definition(&json!({
+            "type": "object",
+            "required": [123]
         }))
         .is_err()
     );
@@ -1352,12 +1400,23 @@ async fn linux_sealed_memfd_execveat_seccomp_denies_inet_and_unix_sockets_and_mo
     let mini_template = r##"use std::io::{BufRead, Write};
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
     fn __errno_location() -> *mut i32;
 }
 fn probe_socket_errno(domain: i32) -> i32 {
     unsafe {
         let fd = socket(domain, 1, 0);
         if fd >= 0 {
+            return 0;
+        }
+        *__errno_location()
+    }
+}
+fn probe_connect_errno() -> i32 {
+    unsafe {
+        let addr = [0u8; 16];
+        let rc = connect(0, addr.as_ptr(), addr.len() as u32);
+        if rc >= 0 {
             return 0;
         }
         *__errno_location()
@@ -1378,6 +1437,7 @@ fn main() {
     let mut stdout = std::io::stdout();
     let inet_errno = probe_socket_errno(2);  // AF_INET
     let unix_errno = probe_socket_errno(1);  // AF_UNIX
+    let conn_errno = probe_connect_errno();  // SYS_connect
     let env_count = std::env::vars_os().count();
     let catalog = "__CATALOG__";
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -1388,7 +1448,7 @@ fn main() {
                 "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"abi\":\"alex.mount.v1\",\"mount_id\":\"mini-mount\",\"generation\":1,\"capabilities\":[\"egress_guard\"],\"catalog_sha256\":\"{catalog}\"}}}}\n"
             ),
             "health" => format!(
-                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"ok\":true,\"generation\":1,\"inflight\":0,\"detail\":\"inet={inet_errno},unix={unix_errno},env={env_count}\"}}}}\n"
+                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"ok\":true,\"generation\":1,\"inflight\":0,\"detail\":\"inet={inet_errno},unix={unix_errno},conn={conn_errno},env={env_count}\"}}}}\n"
             ),
             "tools.list" => format!(
                 "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"catalog_sha256\":\"{catalog}\",\"tools\":[]}}}}\n"
@@ -1556,8 +1616,13 @@ rollback_expert_on_detach = true
     let detail = health_val["detail"].as_str().unwrap_or("");
     assert_eq!(
         detail,
-        format!("inet={},unix={},env=0", libc::EACCES, libc::EACCES),
-        "expected seccomp EACCES for AF_INET & AF_UNIX and 0 ambient env vars, got `{detail}`"
+        format!(
+            "inet={},unix={},conn={},env=0",
+            libc::EACCES,
+            libc::EACCES,
+            libc::EACCES
+        ),
+        "expected seccomp EACCES for AF_INET, AF_UNIX & SYS_connect and 0 ambient env vars, got `{detail}`"
     );
 
     // Clean unmount + reap!
@@ -1623,6 +1688,7 @@ async fn unattested_native_cannot_shadow_js_tool_and_egress_grants_require_guard
     //    even if require_egress_guard=false!
     let mut read_tool = sample_native_tool("plain_tool", false, false);
     read_tool.egress_hosts.clear();
+    read_tool.secrets.clear();
     let mut mf_noguard = build_mounts_file(1, "sample-plugin", vec![read_tool.clone()], BTreeMap::new());
     mf_noguard.mounts[0].capabilities = vec![MountCapability::Tools]; // NO EgressGuard!
     mf_noguard.mounts[0].routes.clear();
@@ -1631,10 +1697,11 @@ async fn unattested_native_cannot_shadow_js_tool_and_egress_grants_require_guard
     mf_noguard.mounts[0].grants.logical_destinations.clear();
     mf_noguard.mounts[0].grants.require_egress_guard = false;
     mf_noguard.mounts[0].grants.allow_http_write = false;
+    mf_noguard.mounts[0].grants.secrets.clear();
     mf_noguard.mounts[0].grants.egress_hosts = vec!["api.example.com".into()];
     let p2 = Arc::new(FixtureMountPlugin {
         id: "sample-plugin".into(),
-        tools: vec![read_tool],
+        tools: vec![read_tool.clone()],
         fail_tool: false,
         allow_egress_writes: false,
         commit_nats_dedup: true,
@@ -1660,4 +1727,42 @@ async fn unattested_native_cannot_shadow_js_tool_and_egress_grants_require_guard
         format!("{err2:#}").contains("no active egress_guard mount"),
         "expected mandatory egress_guard rejection, got: {err2:#}"
     );
+
+    // 3. Unattested tool on a mount with grants.allow_http_write OR grants.secrets MUST fail closed!
+    for (label, allow_write, secrets) in [
+        ("mount_http_write", true, vec![]),
+        ("mount_secrets", false, vec!["SAMPLE_TOKEN".to_string()]),
+    ] {
+        let mut mf_priv = build_mounts_file(1, "sample-plugin", vec![read_tool.clone()], BTreeMap::new());
+        mf_priv.mounts[0].grants.allow_http_write = allow_write;
+        mf_priv.mounts[0].grants.secrets = secrets;
+        let p_priv = Arc::new(FixtureMountPlugin {
+            id: "sample-plugin".into(),
+            tools: vec![read_tool.clone()],
+            fail_tool: false,
+            allow_egress_writes: false,
+            commit_nats_dedup: true,
+            tool_invocations: Arc::new(AtomicU64::new(0)),
+            stimulus_invocations: Arc::new(AtomicU64::new(0)),
+            logical_invocations: Arc::new(AtomicU64::new(0)),
+        });
+        let mut clients_priv = HashMap::new();
+        clients_priv.insert("sample-plugin".into(), spawn_in_memory_plugin(p_priv, 1));
+        let err_priv = reg
+            .stage_and_activate(
+                mf_priv,
+                &pub_file.publisher_pubkey_hex,
+                &sha256_prefixed(format!("manifest-{label}").as_bytes()),
+                "abcd2345",
+                "sample-svc",
+                clients_priv,
+                BTreeMap::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err_priv:#}").contains("ATTESTATION_REQUIRED"),
+            "expected ATTESTATION_REQUIRED for {label}, got: {err_priv:#}"
+        );
+    }
 }

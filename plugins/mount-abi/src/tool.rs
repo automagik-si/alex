@@ -389,13 +389,54 @@ pub fn validate_json_schema_definition(schema: &Value) -> Result<()> {
                         if !s.starts_with('#') {
                             bail!("remote JSON Schema `$ref` (`{s}`) is forbidden (fail-closed)");
                         }
-                        // Ensure local pointer resolves at registration time!
                         let _ = resolve_local_ref(root, s)?;
-                    } else if k == "$id"
-                        && let Some(id_val) = v.as_str()
-                        && id_val.starts_with("file://")
-                    {
-                        bail!("file:// JSON Schema `$id` (`{id_val}`) is forbidden");
+                    } else if k == "$id" {
+                        let Some(id_val) = v.as_str() else {
+                            bail!("JSON Schema `$id` must be a string");
+                        };
+                        if id_val.starts_with("file://") {
+                            bail!("file:// JSON Schema `$id` (`{id_val}`) is forbidden");
+                        }
+                    } else if matches!(k.as_str(), "$schema" | "title" | "description") {
+                        if !v.is_string() {
+                            bail!("JSON Schema `{k}` must be a string");
+                        }
+                    } else if k == "type" {
+                        let valid_t = |s: &str| {
+                            matches!(
+                                s,
+                                "null" | "boolean" | "integer" | "number" | "string" | "array" | "object"
+                            )
+                        };
+                        match v {
+                            Value::String(s) if valid_t(s) => {}
+                            Value::Array(arr)
+                                if !arr.is_empty()
+                                    && arr.iter().all(|x| x.as_str().is_some_and(valid_t)) => {}
+                            _ => bail!("JSON Schema `type` has invalid value `{v}`"),
+                        }
+                    } else if k == "required" {
+                        let Some(arr) = v.as_array() else {
+                            bail!("JSON Schema `required` must be an array of strings");
+                        };
+                        if !arr.iter().all(Value::is_string) {
+                            bail!("JSON Schema `required` entries must all be strings");
+                        }
+                    } else if k == "enum" {
+                        let Some(arr) = v.as_array() else {
+                            bail!("JSON Schema `enum` must be an array");
+                        };
+                        if arr.is_empty() {
+                            bail!("JSON Schema `enum` must be non-empty");
+                        }
+                    } else if matches!(k.as_str(), "minItems" | "maxItems" | "minLength" | "maxLength") {
+                        if v.as_u64().is_none() {
+                            bail!("JSON Schema `{k}` must be a non-negative integer");
+                        }
+                    } else if matches!(k.as_str(), "minimum" | "maximum") {
+                        if !v.as_f64().is_some_and(f64::is_finite) {
+                            bail!("JSON Schema `{k}` must be a finite number");
+                        }
                     } else if matches!(k.as_str(), "properties" | "$defs" | "definitions") {
                         let Some(sub) = v.as_object() else {
                             bail!("JSON Schema `{k}` must be an object");
@@ -409,6 +450,9 @@ pub fn validate_json_schema_definition(schema: &Value) -> Result<()> {
                         let Some(arr) = v.as_array() else {
                             bail!("JSON Schema `{k}` must be an array");
                         };
+                        if arr.is_empty() {
+                            bail!("JSON Schema `{k}` must be non-empty");
+                        }
                         for child in arr {
                             walk(root, child, depth + 1)?;
                         }

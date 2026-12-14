@@ -22,7 +22,7 @@ use alex_mount_abi::{
     WorkerTickResult, compute_catalog_sha256, compute_grants_sha256, compute_tool_schema_sha256,
     validate_json_against_schema,
 };
-use alex_organ::lifecycle::{CoeffectSnapshot, OrganLifecycle, OrganManager};
+use alex_organ::lifecycle::{AttachedOrgan, CoeffectSnapshot, OrganLifecycle, OrganManager, OrganState};
 use alex_organ::manifest::OrganVerificationPolicy;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -60,21 +60,28 @@ impl Default for MountHostConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedWriteIntents {
+    #[serde(default)]
+    in_flight: BTreeSet<String>,
+    #[serde(default)]
+    uncertain: BTreeMap<String, String>,
+    #[serde(default)]
+    committed: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Default)]
+struct WriteIntentInner {
+    in_flight: BTreeSet<String>,
     uncertain: BTreeMap<String, String>,
     committed: BTreeMap<String, Value>,
 }
 
-/// Durable single-flight & write-intent ledger whose unique keys **EXCLUDE `generation`**
+/// Atomic single-lock durable write-intent ledger whose unique keys **EXCLUDE `generation`**
 /// so in-flight claims, uncertain-write fences, and receipts survive `N -> N+1` hot-reloads
-/// AND process restarts intact.
+/// AND process restarts intact (any leftover `in_flight` on restart loads as `uncertain`).
 #[derive(Debug, Default)]
 pub struct WriteIntentLedger {
     path: Option<PathBuf>,
-    in_flight: StdMutex<BTreeSet<String>>,
-    /// Uncertain writes (e.g., `DEADLINE_EXCEEDED` or pipe drop mid-call where the remote side
-    /// effect may have already landed) remain fenced until explicitly reconciled.
-    uncertain: StdMutex<BTreeMap<String, String>>,
-    committed: StdMutex<BTreeMap<String, Value>>,
+    inner: StdMutex<WriteIntentInner>,
 }
 
 impl WriteIntentLedger {
@@ -83,115 +90,131 @@ impl WriteIntentLedger {
     }
 
     pub fn load_or_create(path: PathBuf) -> Result<Self> {
-        let persisted: PersistedWriteIntents = if path.is_file() {
+        let mut inner = WriteIntentInner::default();
+        if path.is_file() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("reading write intents {}", path.display()))?;
-            serde_json::from_str(&raw)
-                .with_context(|| format!("parsing write intents {}", path.display()))?
-        } else {
-            PersistedWriteIntents::default()
-        };
+            let persisted: PersistedWriteIntents = serde_json::from_str(&raw)
+                .with_context(|| format!("parsing write intents {}", path.display()))?;
+            inner.committed = persisted.committed;
+            inner.uncertain = persisted.uncertain;
+            for k in persisted.in_flight {
+                inner
+                    .uncertain
+                    .entry(k)
+                    .or_insert_with(|| "host_restarted_mid_write".into());
+            }
+        }
         Ok(Self {
             path: Some(path),
-            in_flight: StdMutex::new(BTreeSet::new()),
-            uncertain: StdMutex::new(persisted.uncertain),
-            committed: StdMutex::new(persisted.committed),
+            inner: StdMutex::new(inner),
         })
     }
 
-    fn persist_locked(&self, uncertain: &BTreeMap<String, String>, committed: &BTreeMap<String, Value>) {
-        let Some(path) = &self.path else {
-            return;
+    fn persist_snapshot(path: &Option<PathBuf>, inner: &WriteIntentInner) -> Result<()> {
+        let Some(path) = path else {
+            return Ok(());
         };
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
         let payload = PersistedWriteIntents {
-            uncertain: uncertain.clone(),
-            committed: committed.clone(),
+            in_flight: inner.in_flight.clone(),
+            uncertain: inner.uncertain.clone(),
+            committed: inner.committed.clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-                }
-                let _ = fs::rename(&tmp, path);
-            }
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
+        fs::rename(&tmp, path)?;
+        Ok(())
     }
 
-    /// Canonical operation key excluding generation: `<tool_name>::<idempotency_key>`.
     pub fn op_key(tool_name: &str, idempotency_key: &str) -> String {
         format!("{tool_name}::{idempotency_key}")
     }
 
-    /// Acquire a durable single-flight claim. Returns `Ok(Some(prev))` if already committed,
-    /// `Ok(None)` if newly claimed, or `Err` if another call is in-flight or fenced as uncertain.
     pub fn acquire_or_replay(&self, key: &str) -> Result<Option<Value>> {
-        if let Some(prev) = self
-            .committed
-            .lock()
-            .expect("committed lock")
-            .get(key)
-            .cloned()
-        {
+        let mut g = self.inner.lock().expect("write intent lock");
+        if let Some(prev) = g.committed.get(key).cloned() {
             return Ok(Some(prev));
         }
-        if let Some(reason) = self.uncertain.lock().expect("uncertain lock").get(key) {
+        if let Some(reason) = g.uncertain.get(key) {
             bail!(
                 "UNCERTAIN_WRITE_FENCED: operation `{key}` is fenced after an ambiguous outcome ({reason}); reconcile before retrying"
             );
         }
-        let mut flight = self.in_flight.lock().expect("in_flight lock");
-        if !flight.insert(key.to_string()) {
+        if g.in_flight.contains(key) {
             bail!("SINGLE_FLIGHT_CONFLICT: operation `{key}` is already in-flight");
+        }
+        g.in_flight.insert(key.to_string());
+        if let Err(err) = Self::persist_snapshot(&self.path, &g) {
+            g.in_flight.remove(key);
+            return Err(err.context("persisting durable in_flight write claim"));
         }
         Ok(None)
     }
 
-    pub fn commit(&self, key: &str, receipt: Value) {
-        let mut comm = self.committed.lock().expect("committed lock");
-        let mut unc = self.uncertain.lock().expect("uncertain lock");
-        comm.insert(key.to_string(), receipt);
-        unc.remove(key);
-        self.persist_locked(&unc, &comm);
-        self.in_flight.lock().expect("in_flight lock").remove(key);
+    pub fn commit(&self, key: &str, receipt: Value) -> Result<()> {
+        let mut g = self.inner.lock().expect("write intent lock");
+        let prev_comm = g.committed.insert(key.to_string(), receipt);
+        let prev_unc = g.uncertain.remove(key);
+        let was_flight = g.in_flight.remove(key);
+        if let Err(err) = Self::persist_snapshot(&self.path, &g) {
+            match prev_comm {
+                Some(v) => {
+                    g.committed.insert(key.to_string(), v);
+                }
+                None => {
+                    g.committed.remove(key);
+                }
+            }
+            if let Some(u) = prev_unc {
+                g.uncertain.insert(key.to_string(), u);
+            } else if was_flight {
+                g.uncertain
+                    .insert(key.to_string(), "commit_persist_failed".into());
+            }
+            return Err(err.context("persisting committed write receipt"));
+        }
+        Ok(())
     }
 
-    /// Fence an ambiguous write outcome (timeout/crash/pipe-drop/cancel) so retries cannot double-execute.
-    pub fn mark_uncertain(&self, key: &str, reason: impl Into<String>) {
-        let comm = self.committed.lock().expect("committed lock");
-        let mut unc = self.uncertain.lock().expect("uncertain lock");
-        unc.insert(key.to_string(), reason.into());
-        self.persist_locked(&unc, &comm);
-        self.in_flight.lock().expect("in_flight lock").remove(key);
+    pub fn mark_uncertain(&self, key: &str, reason: impl Into<String>) -> Result<()> {
+        let mut g = self.inner.lock().expect("write intent lock");
+        g.uncertain.insert(key.to_string(), reason.into());
+        g.in_flight.remove(key);
+        Self::persist_snapshot(&self.path, &g)
     }
 
-    /// Release ONLY when the write definitively never started or was cleanly declined before effect.
     pub fn release_unstarted(&self, key: &str) {
-        self.in_flight.lock().expect("in_flight lock").remove(key);
+        let mut g = self.inner.lock().expect("write intent lock");
+        g.in_flight.remove(key);
+        let _ = Self::persist_snapshot(&self.path, &g);
     }
 
     pub fn has_committed(&self, key: &str) -> bool {
-        self.committed
+        self.inner
             .lock()
-            .expect("committed lock")
+            .expect("write intent lock")
+            .committed
             .contains_key(key)
     }
 
     pub fn is_uncertain(&self, key: &str) -> bool {
-        self.uncertain
+        self.inner
             .lock()
-            .expect("uncertain lock")
+            .expect("write intent lock")
+            .uncertain
             .contains_key(key)
     }
 }
 
-/// RAII guard ensuring a dropped/cancelled mutating tool future transitions its single-flight
-/// claim to `Uncertain` instead of leaving `in_flight` leaked forever.
 struct WriteClaimGuard {
     ledger: Arc<WriteIntentLedger>,
     key: Option<String>,
@@ -205,10 +228,11 @@ impl WriteClaimGuard {
         }
     }
 
-    fn commit(mut self, receipt: Value) {
+    fn commit(mut self, receipt: Value) -> Result<()> {
         if let Some(k) = self.key.take() {
-            self.ledger.commit(&k, receipt);
+            self.ledger.commit(&k, receipt)?;
         }
+        Ok(())
     }
 
     fn release_unstarted(mut self) {
@@ -219,7 +243,7 @@ impl WriteClaimGuard {
 
     fn mark_uncertain(mut self, reason: impl Into<String>) {
         if let Some(k) = self.key.take() {
-            self.ledger.mark_uncertain(&k, reason);
+            let _ = self.ledger.mark_uncertain(&k, reason);
         }
     }
 }
@@ -227,7 +251,8 @@ impl WriteClaimGuard {
 impl Drop for WriteClaimGuard {
     fn drop(&mut self) {
         if let Some(k) = self.key.take() {
-            self.ledger
+            let _ = self
+                .ledger
                 .mark_uncertain(&k, "caller_future_cancelled_mid_write");
         }
     }
@@ -276,7 +301,7 @@ pub struct MountedPluginEntry {
     pub spec: MountSpec,
     pub generation: u64,
     pub client: Arc<MountRpcClient>,
-    pub attestations: BTreeMap<String, NativeToolAttestationRecord>,
+    pub attestations: BTreeMap<String, (NativeToolAttestationRecord, Vec<u8>)>,
     pub draining: bool,
 }
 
@@ -345,6 +370,8 @@ pub struct MountRegistry {
     nats_dedup: StdMutex<BTreeSet<String>>,
     /// Single-flight lock preventing concurrent NATS deliveries for the same `<subject>::<message_id>`.
     nats_in_flight: StdMutex<BTreeSet<String>>,
+    /// Retained live `AttachedOrgan` teardown handles keyed by `organ_id`.
+    attached_organs: StdMutex<HashMap<String, (AttachedOrgan, MountOrganHost)>>,
     /// Ordered LIFO lifecycle audit events for verification & observability.
     lifo_audit: StdMutex<Vec<String>>,
     /// Optional registered JS tool executor for duplicate-name checking & dual dispatch.
@@ -375,6 +402,15 @@ impl MountRegistry {
         } else {
             0
         };
+        let trust_path = std::env::var_os("ALEX_MOUNT_TRUST_KEYS")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cfg.data_dir.join("trust_keys.json"));
+        let trust_store = if trust_path.is_file() {
+            TrustKeyStore::load_from_file(&trust_path)?
+        } else {
+            TrustKeyStore::new()
+        };
         let rollback = RollbackGuard::load_or_create(cfg.data_dir.join("mount_rollback.json"))?;
         let write_intents =
             Arc::new(WriteIntentLedger::load_or_create(cfg.data_dir.join("mount_write_intents.json"))?);
@@ -389,7 +425,7 @@ impl MountRegistry {
         };
         Ok(Arc::new(Self {
             cfg,
-            trust_keys: StdRwLock::new(TrustKeyStore::new()),
+            trust_keys: StdRwLock::new(trust_store),
             rollback,
             attest_verifier: Arc::new(NativeAttestationVerifier::new()),
             write_intents,
@@ -401,6 +437,7 @@ impl MountRegistry {
             effect_gate: AsyncRwLock::new(()),
             nats_dedup: StdMutex::new(nats_dedup_init),
             nats_in_flight: StdMutex::new(BTreeSet::new()),
+            attached_organs: StdMutex::new(HashMap::new()),
             lifo_audit: StdMutex::new(Vec::new()),
             js_executor: StdRwLock::new(None),
             tool_guard: StdRwLock::new(None),
@@ -646,7 +683,10 @@ impl MountRegistry {
                         .is_some_and(|js| js.has_js_tool(&tool.name));
                     let restricted_flags = tool.mutating
                         || tool.allow_pii_unscrub
-                        || (spec.grants.allow_http_write && !tool.egress_hosts.is_empty());
+                        || !tool.secrets.is_empty()
+                        || spec.grants.allow_http_write
+                        || spec.grants.allow_pii_unscrub
+                        || !spec.grants.secrets.is_empty();
                     let must_attest = tool.requires_attestation || restricted_flags || shadows_js_tool;
                     if must_attest {
                         let ref_digest = spec.attestation_refs.get(&tool.name).ok_or_else(|| {
@@ -686,13 +726,13 @@ impl MountRegistry {
                             },
                             grants_sha256: grants_sha.clone(),
                         };
-                        self.attest_verifier.verify_at_activation(
+                        let verified_pubkey = self.attest_verifier.verify_at_activation(
                             rec,
                             &expected_payload,
                             ref_digest,
                             now_ms,
                         )?;
-                        mount_attestations.insert(tool.name.clone(), rec.clone());
+                        mount_attestations.insert(tool.name.clone(), (rec.clone(), verified_pubkey));
                     }
                     let mut effective_tool = tool.clone();
                     if must_attest {
@@ -764,16 +804,14 @@ impl MountRegistry {
         .await;
 
         if let Err(err) = stage_res {
-            // Failed staging retains N active untouched and cleanly reaps staged N+1 children.
-            for (_, c) in clients_by_mount_id {
-                c.shutdown_and_reap(Duration::from_millis(500)).await;
+            for spec in mounts_file.mounts.iter().rev() {
+                if let Some(c) = clients_by_mount_id.get(&spec.id) {
+                    c.shutdown_and_reap(Duration::from_millis(500)).await;
+                }
             }
             return Err(err);
         }
 
-        // 3. Serialize effect admission against durable persistence + atomic generation flip.
-        // Persist rollback & generation BEFORE advancing in-memory `durable_generation` / `snapshot`
-        // so any disk error leaves generation `N` completely intact!
         let prev_snapshot = {
             let _gate = self.effect_gate.write().await;
             let live_gen = self.durable_generation.load(Ordering::SeqCst);
@@ -782,13 +820,16 @@ impl MountRegistry {
                     "concurrent mount generation CAS conflict: expected {prev_gen}, saw {live_gen}"
                 );
             }
-            self.rollback.commit_accepted(
+            self.persist_generation(next_gen)?;
+            if let Err(rb_err) = self.rollback.commit_accepted(
                 &mounts_file.publisher,
                 &mounts_file.organ_id,
                 mounts_file.release_sequence,
                 manifest_digest,
-            )?;
-            self.persist_generation(next_gen)?;
+            ) {
+                let _ = self.persist_generation(prev_gen);
+                return Err(rb_err);
+            }
 
             let new_snap = Arc::new(ActiveMountSnapshot {
                 generation: next_gen,
@@ -835,17 +876,92 @@ impl MountRegistry {
             let grants = grants.clone();
             let reg = Arc::clone(&reg);
             Box::pin(async move {
+                let snap = reg.snapshot();
                 let active_gen = reg.active_generation();
-                if req_gen != active_gen {
+                if req_gen != active_gen && !snap.mounts.values().any(|m| m.generation == req_gen) {
                     return Err(alex_mount_abi::RpcError::new(
                         alex_mount_abi::frame::error_codes::STALE_GENERATION,
-                        format!("stale host.http.send generation {req_gen} != active {active_gen}"),
+                        format!("stale host.http.send generation {req_gen} (active {active_gen})"),
                     ));
                 }
                 let body_bytes = hreq.body.as_ref().map(|v| match v {
                     Value::String(s) => s.as_bytes().to_vec(),
                     other => serde_json::to_vec(other).unwrap_or_default(),
                 });
+
+                let canon = crate::mount::broker::canonicalize_egress_request(
+                    &hreq.method,
+                    &hreq.url,
+                    body_bytes.as_deref(),
+                )
+                .map_err(|e| {
+                    alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                        format!("{e:#}"),
+                    )
+                })?;
+                if grants
+                    .logical_destinations
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&canon.host))
+                {
+                    broker
+                        .authorize_pre_tls(
+                            &hreq.caller_tool,
+                            req_gen,
+                            &grants,
+                            &hreq.method,
+                            &hreq.url,
+                            body_bytes.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| {
+                            alex_mount_abi::RpcError::new(
+                                alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                                format!("{e:#}"),
+                            )
+                        })?;
+                    let handlers = reg.logical_destination_handlers();
+                    let Some(handler) = handlers.get(&canon.host) else {
+                        return Err(alex_mount_abi::RpcError::new(
+                            alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                            format!(
+                                "logical destination `{}` has no active local native handler",
+                                canon.host
+                            ),
+                        ));
+                    };
+                    let mut plain_headers = BTreeMap::new();
+                    for (k, v) in &hreq.headers {
+                        if let Some(s) = v.as_str() {
+                            plain_headers.insert(k.to_ascii_lowercase(), s.to_string());
+                        }
+                    }
+                    let lresp = handler(LogicalRequest {
+                        destination: canon.host,
+                        method: canon.method,
+                        path: canon.normalized_path,
+                        query: canon.query,
+                        headers: plain_headers,
+                        body: hreq.body,
+                        caller_tool: hreq.caller_tool,
+                        generation: req_gen,
+                    })
+                    .await
+                    .map_err(|e| {
+                        alex_mount_abi::RpcError::new(
+                            alex_mount_abi::frame::error_codes::INTERNAL_ERROR,
+                            format!("{e:#}"),
+                        )
+                    })?;
+                    return Ok(alex_mount_abi::HostHttpResponse {
+                        status: lresp.status,
+                        ok: (200..300).contains(&lresp.status),
+                        headers: lresp.headers,
+                        body_text: serde_json::to_string(&lresp.body).unwrap_or_default(),
+                    });
+                }
+
                 let resp = broker
                     .send_verified(
                         &hreq.caller_tool,
@@ -974,11 +1090,17 @@ impl MountRegistry {
             }
         }
 
-        // Verify OrganHost attach hooks cleanly before launching children.
         let organ_host = MountOrganHost::new();
-        let _attached = OrganManager
+        let mut attached = OrganManager
             .attach(verified.clone(), &organ_host)
             .map_err(|ae| anyhow!("organ attach failed: {}", ae.error))?;
+        if !matches!(attached.state(), OrganState::Active) {
+            let _ = OrganManager.detach(&mut attached, &organ_host);
+            bail!(
+                "refusing mount launch: organ `{organ_id}` attached in non-Active state {:?} (missing required coeffects)",
+                attached.state()
+            );
+        }
 
         let next_gen = self.active_generation().saturating_add(1);
         let mut launched_clients: HashMap<String, Arc<MountRpcClient>> = HashMap::new();
@@ -997,24 +1119,45 @@ impl MountRegistry {
                     launched_clients.insert(spec.id.clone(), client);
                 }
                 Err(err) => {
-                    for (_, c) in launched_clients {
-                        c.shutdown_and_reap(Duration::from_millis(500)).await;
+                    for s in mounts_file.mounts.iter().rev() {
+                        if let Some(c) = launched_clients.remove(&s.id) {
+                            c.shutdown_and_reap(Duration::from_millis(500)).await;
+                        }
                     }
+                    let _ = OrganManager.detach(&mut attached, &organ_host);
                     return Err(err);
                 }
             }
         }
 
-        self.stage_and_activate(
-            mounts_file,
-            &pubkey_hex,
-            verified.manifest_sha256(),
-            tenant,
-            service,
-            launched_clients,
-            attestations_by_tool,
-        )
-        .await
+        match self
+            .stage_and_activate(
+                mounts_file,
+                &pubkey_hex,
+                verified.manifest_sha256(),
+                tenant,
+                service,
+                launched_clients,
+                attestations_by_tool,
+            )
+            .await
+        {
+            Ok(active_gen) => {
+                if let Some((mut prev_att, prev_host)) = self
+                    .attached_organs
+                    .lock()
+                    .expect("attached organs lock")
+                    .insert(organ_id.to_string(), (attached, organ_host))
+                {
+                    let _ = OrganManager.detach(&mut prev_att, &prev_host);
+                }
+                Ok(active_gen)
+            }
+            Err(err) => {
+                let _ = OrganManager.detach(&mut attached, &organ_host);
+                Err(err)
+            }
+        }
     }
 
     /// Execute strict LIFO teardown on a superseded or unmounted snapshot in exact reverse
@@ -1099,10 +1242,27 @@ impl MountRegistry {
 
         let mut single = ActiveMountSnapshot {
             generation: removed_entry.generation,
+            mount_order: vec![mount_id.to_string()],
             ..ActiveMountSnapshot::default()
         };
+        let organ_id = removed_entry.organ_id.clone();
         single.mounts.insert(mount_id.to_string(), removed_entry);
         self.teardown_snapshot_lifo(&single).await;
+
+        let organ_still_active = self
+            .snapshot()
+            .mounts
+            .values()
+            .any(|m| m.organ_id == organ_id);
+        if !organ_still_active
+            && let Some((mut attached, host)) = self
+                .attached_organs
+                .lock()
+                .expect("attached organs lock")
+                .remove(&organ_id)
+        {
+            let _ = OrganManager.detach(&mut attached, &host);
+        }
         Ok(())
     }
 
@@ -1154,6 +1314,17 @@ impl MountRegistry {
         }
 
         let _gate = self.effect_gate.write().await;
+        let cur_snap = self.snapshot();
+        let Some(cur_entry) = cur_snap.mounts.get(mount_id) else {
+            new_client.shutdown_and_reap(Duration::from_millis(500)).await;
+            bail!("mount `{mount_id}` was unmounted during crash recovery");
+        };
+        if cur_entry.generation != entry.generation {
+            new_client.shutdown_and_reap(Duration::from_millis(500)).await;
+            bail!(
+                "concurrent mount generation change on `{mount_id}` during crash recovery"
+            );
+        }
         let live_gen = self.durable_generation.load(Ordering::SeqCst);
         if live_gen != next_gen.saturating_sub(1) {
             new_client.shutdown_and_reap(Duration::from_millis(500)).await;
@@ -1162,9 +1333,8 @@ impl MountRegistry {
                 next_gen.saturating_sub(1)
             );
         }
-        // Persist generation before advancing in-memory durable_generation & snapshot!
         self.persist_generation(next_gen)?;
-        let mut next_snap = (*self.snapshot()).clone();
+        let mut next_snap = (*cur_snap).clone();
         next_snap.generation = next_gen;
         if let Some(m) = next_snap.mounts.get_mut(mount_id) {
             m.generation = next_gen;
@@ -1317,13 +1487,21 @@ impl MountRegistry {
             body_utf8,
             generation: entry.generation,
         };
+        let req_params = serde_json::to_value(req)?;
+        let encoded_probe_len = serde_json::to_string(&req_params)?.len() + 256;
+        if encoded_probe_len > alex_mount_abi::MAX_FRAME_BYTES {
+            return Ok(Some(WebhookResponse {
+                status: 413,
+                headers: BTreeMap::new(),
+                body: json!({
+                    "refused": "payload_too_large",
+                    "max_frame_bytes": alex_mount_abi::MAX_FRAME_BYTES,
+                }),
+            }));
+        }
         let val = entry
             .client
-            .call(
-                "route.handle",
-                serde_json::to_value(req)?,
-                Duration::from_secs(15),
-            )
+            .call("route.handle", req_params, Duration::from_secs(15))
             .await
             .map_err(|e| anyhow!("route.handle RPC error: {}", e.message))?;
         let resp: WebhookResponse = serde_json::from_value(val)?;
@@ -1421,19 +1599,29 @@ impl MountRegistry {
         let res: StimulusDeliverResult = serde_json::from_value(val)?;
         if res.ack && res.dedup_committed {
             let mut committed = self.nats_dedup.lock().expect("nats dedup lock");
-            committed.insert(dedup_key);
+            let mut candidate = committed.clone();
+            candidate.insert(dedup_key);
             let dedup_path = self.cfg.data_dir.join("mount_nats_dedup.json");
             let tmp = dedup_path.with_extension("json.tmp");
-            if let Ok(bytes) = serde_json::to_vec_pretty(&*committed)
-                && fs::write(&tmp, &bytes).is_ok()
-            {
+            let persist_res: Result<()> = (|| {
+                let bytes = serde_json::to_vec_pretty(&candidate)?;
+                fs::write(&tmp, &bytes)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
                     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
                 }
-                let _ = fs::rename(&tmp, &dedup_path);
+                fs::rename(&tmp, &dedup_path)?;
+                Ok(())
+            })();
+            if let Err(err) = persist_res {
+                return Ok(StimulusDeliverResult {
+                    ack: false,
+                    dedup_committed: false,
+                    reason: Some(format!("host_dedup_persist_failed: {err:#}")),
+                });
             }
+            *committed = candidate;
             Ok(res)
         } else {
             // Fail-closed: NEVER ACK unless plugin durably committed dedup!
@@ -1605,15 +1793,17 @@ impl DualToolDispatcher {
         turn_id: Option<&str>,
     ) -> ToolOutcome {
         let _gate = self.registry.effect_gate.read().await;
-        // Re-verify active generation didn't flip past this snapshot before admission.
-        let current_gen = self.registry.active_generation();
+        let live_snap = self.registry.snapshot();
         let Some(entry) = snap.mounts.get(mount_id) else {
             return fail_outcome(format!("MOUNT_UNAVAILABLE: mount `{mount_id}` not active"));
         };
-        if entry.generation != current_gen {
+        let Some(live_entry) = live_snap.mounts.get(mount_id) else {
+            return fail_outcome(format!("MOUNT_UNAVAILABLE: mount `{mount_id}` unmounted"));
+        };
+        if entry.generation != live_entry.generation {
             return fail_outcome(format!(
-                "STALE_GENERATION: mount `{mount_id}` gen {} != active gen {current_gen}",
-                entry.generation
+                "STALE_GENERATION: mount `{mount_id}` gen {} != live gen {}",
+                entry.generation, live_entry.generation
             ));
         }
         if entry.draining || !entry.client.is_alive() {
@@ -1622,9 +1812,8 @@ impl DualToolDispatcher {
             ));
         }
 
-        // Recheck alex.native_tool_attest.v1 expiry & revocation at EVERY invocation!
         if desc.requires_attestation {
-            let Some(rec) = entry.attestations.get(tool_name) else {
+            let Some((rec, verified_pk)) = entry.attestations.get(tool_name) else {
                 return fail_outcome(format!(
                     "ATTESTATION_MISSING: native tool `{tool_name}` has no verified alex.native_tool_attest.v1 record"
                 ));
@@ -1632,7 +1821,7 @@ impl DualToolDispatcher {
             if let Err(err) = self
                 .registry
                 .attest_verifier
-                .recheck_at_invocation(rec, now_unix_ms())
+                .recheck_at_invocation(rec, verified_pk, now_unix_ms())
             {
                 return fail_outcome(format!("ATTESTATION_INVALID: {err:#}"));
             }
@@ -1762,7 +1951,9 @@ impl DualToolDispatcher {
 
         if let Some(wg) = write_guard {
             if invoke_res.ok {
-                wg.commit(invoke_res.output.clone());
+                if let Err(err) = wg.commit(invoke_res.output.clone()) {
+                    return fail_outcome(format!("WRITE_RECEIPT_PERSIST_FAILED: {err:#}"));
+                }
             } else {
                 wg.release_unstarted();
             }
@@ -1859,7 +2050,9 @@ impl DualToolDispatcher {
             if outcome.ok {
                 let parsed = serde_json::from_str::<Value>(&outcome.output)
                     .unwrap_or_else(|_| Value::String(outcome.output.clone()));
-                wg.commit(parsed);
+                if let Err(err) = wg.commit(parsed) {
+                    return fail_outcome(format!("WRITE_RECEIPT_PERSIST_FAILED: {err:#}"));
+                }
             } else {
                 wg.release_unstarted();
             }

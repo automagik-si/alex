@@ -78,6 +78,38 @@ impl TrustKeyStore {
         Ok(())
     }
 
+    /// Load host-provisioned Ed25519 trust keys from a host-owned JSON file:
+    /// `{ "keys": [{ "publisher": "...", "organ_id": "...", "pubkey_hex": "..." }], "revoked": [...] }`.
+    pub fn load_from_file(path: &std::path::Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct KeyEntry {
+            publisher: String,
+            organ_id: String,
+            pubkey_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TrustFile {
+            #[serde(default)]
+            keys: Vec<KeyEntry>,
+            #[serde(default)]
+            revoked: Vec<String>,
+        }
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading host trust keys {}", path.display()))?;
+        let parsed: TrustFile = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing host trust keys {}", path.display()))?;
+        let mut store = Self::new();
+        for k in parsed.keys {
+            store.allow_key(k.publisher, k.organ_id, k.pubkey_hex)?;
+        }
+        for r in parsed.revoked {
+            store.revoke_pubkey(&r);
+        }
+        Ok(store)
+    }
+
     /// Return the set of active (non-revoked) allowed publisher pubkeys for `(publisher, organ_id)`.
     pub fn allowed_keys_for(&self, publisher: &str, organ_id: &str) -> Vec<String> {
         self.scoped_keys
@@ -256,13 +288,14 @@ impl NativeAttestationVerifier {
     }
 
     /// Full cryptographic + payload + expiry + revocation check performed at mount activation.
+    /// Returns the verified 32-byte signer public key so invocation checks bind to the exact key.
     pub fn verify_at_activation(
         &self,
         record: &NativeToolAttestationRecord,
         expected_payload: &NativeToolAttestPayload,
         expected_ref_digest: &str,
         now_ms: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         if record.domain != NATIVE_TOOL_ATTEST_DOMAIN {
             bail!(
                 "native tool attestation domain `{}` rejected (expected `{NATIVE_TOOL_ATTEST_DOMAIN}`; JS tool_attest v1 cannot be inherited)",
@@ -301,8 +334,6 @@ impl NativeAttestationVerifier {
             );
         }
 
-        self.recheck_at_invocation(record, now_ms)?;
-
         let pubkey = {
             let keys = self.verifier_keys.lock().expect("verifier keys lock");
             keys.get(&record.signer_key_id).cloned().ok_or_else(|| {
@@ -312,6 +343,8 @@ impl NativeAttestationVerifier {
                 )
             })?
         };
+        self.recheck_at_invocation(record, &pubkey, now_ms)?;
+
         let sig_bytes = decode_hex_64(&record.signature_hex)?;
         let signing_bytes = record.envelope_signing_bytes();
         UnparsedPublicKey::new(&ED25519, &pubkey)
@@ -322,28 +355,33 @@ impl NativeAttestationVerifier {
                     expected_payload.tool
                 )
             })?;
-        Ok(())
+        Ok(pubkey)
     }
 
-    /// Fast fail-closed trust, expiry & revocation check re-run at EVERY native tool invocation.
+    /// Fast fail-closed trust, exact-key binding, expiry & revocation check re-run at EVERY native tool invocation.
     pub fn recheck_at_invocation(
         &self,
         record: &NativeToolAttestationRecord,
+        expected_pubkey: &[u8],
         now_ms: u64,
     ) -> Result<()> {
         if record.domain != NATIVE_TOOL_ATTEST_DOMAIN {
             bail!("invalid native attestation domain `{}`", record.domain);
         }
-        if !self
-            .verifier_keys
-            .lock()
-            .expect("verifier keys lock")
-            .contains_key(&record.signer_key_id)
         {
-            bail!(
-                "native attestation signer `{}` is no longer in the trusted verifier key store",
-                record.signer_key_id
-            );
+            let keys = self.verifier_keys.lock().expect("verifier keys lock");
+            let Some(live_pk) = keys.get(&record.signer_key_id) else {
+                bail!(
+                    "native attestation signer `{}` is no longer in the trusted verifier key store",
+                    record.signer_key_id
+                );
+            };
+            if live_pk.as_slice() != expected_pubkey {
+                bail!(
+                    "native attestation signer `{}` public key was rotated/replaced since approval (fail-closed)",
+                    record.signer_key_id
+                );
+            }
         }
         if self
             .revoked_key_ids
