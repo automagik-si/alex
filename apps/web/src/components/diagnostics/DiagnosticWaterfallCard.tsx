@@ -149,7 +149,7 @@ export function DiagnosticWaterfallCard({
         </div>
       )}
 
-      {canDiagnose && onRunDeepDiagnosis && (
+      {canDiagnose && onRunDeepDiagnosis && incident?.incident_id && (
         <footer className="diag-card-foot">
           <span className="diag-foot-note">
             Read-only sandbox · zero raw audio or transcripts shared
@@ -158,7 +158,7 @@ export function DiagnosticWaterfallCard({
             type="button"
             className="diag-btn-accent"
             disabled={diagnoseBusy}
-            onClick={() => onRunDeepDiagnosis(incident?.incident_id)}
+            onClick={() => onRunDeepDiagnosis(incident.incident_id)}
           >
             {diagnoseBusy ? 'Starting…' : 'Run Deep Diagnosis'}
           </button>

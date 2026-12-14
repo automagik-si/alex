@@ -108,6 +108,7 @@ export interface IncidentSnapshot {
 
 export interface FlightRecorderSnapshot {
   schema?: string;
+  boot_utc_ms?: number;
   snapshot_max_incident_seq?: number;
   seq?: number;
   voice_turns: VoiceTurnRecord[];
@@ -231,6 +232,7 @@ export interface WaterfallLayout {
 }
 
 export interface DiagnosticsStoreState {
+  bootUtcMs: number | null;
   lastFlightSeq: number;
   lastJobSeq: number;
   connected: boolean;
@@ -242,6 +244,7 @@ export interface DiagnosticsStoreState {
 
 export function createDiagnosticsState(): DiagnosticsStoreState {
   return {
+    bootUtcMs: null,
     lastFlightSeq: 0,
     lastJobSeq: 0,
     connected: false,
@@ -332,6 +335,18 @@ export function applyFlightSnapshot(
   state: DiagnosticsStoreState,
   snap: FlightRecorderSnapshot,
 ): DiagnosticsStoreState {
+  // Detect daemon/recorder restart via `boot_utc_ms` change: reset cursor + cached flight records
+  // so fresh low-sequence events after restart are never dropped as stale replays!
+  const incomingBoot =
+    typeof snap.boot_utc_ms === 'number' && Number.isFinite(snap.boot_utc_ms)
+      ? snap.boot_utc_ms
+      : null;
+  const restarted =
+    incomingBoot !== null && state.bootUtcMs !== null && incomingBoot !== state.bootUtcMs;
+  const baseSeq = restarted ? 0 : state.lastFlightSeq;
+  const prevTurns = restarted ? [] : state.voiceTurns;
+  const prevIncidents = restarted ? [] : state.incidents;
+
   // Backend `GET /_alex/flight-recorder` and SSE `event: snapshot` emit `snapshot_max_incident_seq`
   // as the incident-event SSE cursor. Never advance `lastFlightSeq` using `vt.seq`, which lives on
   // a separate counter and can outpace concurrent incident seqs and silently drop `fault.*` events!
@@ -342,23 +357,24 @@ export function applyFlightSnapshot(
       : typeof snap.seq === 'number' && Number.isFinite(snap.seq)
         ? snap.seq
         : 0;
-  let maxSeq = Math.max(state.lastFlightSeq, snapCursor);
-  let turns = [...state.voiceTurns];
+  let maxSeq = Math.max(baseSeq, snapCursor);
+  let turns = [...prevTurns];
   for (const vt of snap.voice_turns ?? []) {
     if (vt && typeof vt.turn_id === 'string') {
       turns = mergeVoiceTurn(turns, vt);
     }
   }
-  let incidents = [...state.incidents];
+  let incidents = [...prevIncidents];
   for (const inc of snap.incidents ?? []) {
     if (inc && typeof inc.incident_id === 'string') {
       maxSeq = Math.max(maxSeq, inc.seq ?? 0);
       incidents = mergeIncident(incidents, inc);
     }
   }
-  turns = reconcileTurnLateFaults(turns, incidents, state.voiceTurns);
+  turns = reconcileTurnLateFaults(turns, incidents, prevTurns);
   return {
     ...state,
+    bootUtcMs: incomingBoot ?? state.bootUtcMs,
     lastFlightSeq: maxSeq,
     voiceTurns: turns,
     incidents,
@@ -470,24 +486,45 @@ export function recoverDiagnosticsAfterDisconnect(
 }
 
 export function deriveDiagnosePhase(job: AlexJob): DiagnosePhaseInfo {
-  const meta = job.metadata ?? {};
+  const meta = (job?.metadata && typeof job.metadata === 'object' ? job.metadata : {}) as Record<string, unknown>;
   const outcomeRaw = typeof meta.outcome === 'string' ? meta.outcome : '';
   const engine = typeof meta.engine === 'string' && meta.engine ? meta.engine : 'alex-code';
   const mode = typeof meta.mode === 'string' && meta.mode ? meta.mode : 'confirm';
-  const maxWallS = typeof meta.max_wall_s === 'number' && meta.max_wall_s > 0 ? meta.max_wall_s : 120;
-  const stageLower = (job.stage ?? '').toLowerCase();
+  const maxWallS = typeof meta.max_wall_s === 'number' && Number.isFinite(meta.max_wall_s) && meta.max_wall_s > 0 ? meta.max_wall_s : 120;
+  const stageLower = typeof job?.stage === 'string' ? job.stage.toLowerCase() : '';
 
+  // Always prioritize terminal `job.status` over stale `metadata.outcome` (e.g. a job cancelled
+  // while `awaiting_approval` retains its prior metadata key on disk!).
   let outcome: DiagnoseOutcomeKind;
-  if (outcomeRaw === 'awaiting_approval') outcome = 'awaiting_approval';
-  else if (outcomeRaw === 'privacy_blocked') outcome = 'privacy_blocked';
-  else if (outcomeRaw === 'approval_expired') outcome = 'approval_expired';
-  else if (outcomeRaw === 'publish_failed') outcome = 'publish_failed';
-  else if (outcomeRaw === 'timed_out') outcome = 'timed_out';
-  else if (outcomeRaw === 'cancelled' || job.status === 'cancelled') outcome = 'cancelled';
-  else if (outcomeRaw === 'completed' || job.status === 'succeeded') outcome = 'completed';
-  else if (outcomeRaw === 'failed' || job.status === 'failed') outcome = 'failed';
-  else if (job.status === 'queued') outcome = 'queued';
-  else outcome = 'running';
+  if (job?.status === 'cancelled' || outcomeRaw === 'cancelled') {
+    outcome = 'cancelled';
+  } else if (job?.status === 'succeeded') {
+    outcome = 'completed';
+  } else if (job?.status === 'failed') {
+    if (outcomeRaw === 'privacy_blocked') outcome = 'privacy_blocked';
+    else if (outcomeRaw === 'approval_expired') outcome = 'approval_expired';
+    else if (outcomeRaw === 'publish_failed') outcome = 'publish_failed';
+    else if (outcomeRaw === 'timed_out') outcome = 'timed_out';
+    else outcome = 'failed';
+  } else if (outcomeRaw === 'awaiting_approval') {
+    outcome = 'awaiting_approval';
+  } else if (outcomeRaw === 'privacy_blocked') {
+    outcome = 'privacy_blocked';
+  } else if (outcomeRaw === 'approval_expired') {
+    outcome = 'approval_expired';
+  } else if (outcomeRaw === 'publish_failed') {
+    outcome = 'publish_failed';
+  } else if (outcomeRaw === 'timed_out') {
+    outcome = 'timed_out';
+  } else if (outcomeRaw === 'completed') {
+    outcome = 'completed';
+  } else if (outcomeRaw === 'failed') {
+    outcome = 'failed';
+  } else if (job?.status === 'queued') {
+    outcome = 'queued';
+  } else {
+    outcome = 'running';
+  }
 
   const isTerminal =
     outcome === 'completed' ||
@@ -609,9 +646,9 @@ export function computeWaterfallLayout(turn: VoiceTurnRecord): WaterfallLayout {
         ? 'healthy'
         : 'unmeasured';
   const micSummary =
-    turn.mic_vad?.rms_dbfs != null
+    typeof turn.mic_vad?.rms_dbfs === 'number' && Number.isFinite(turn.mic_vad.rms_dbfs)
       ? `${turn.mic_vad.rms_dbfs.toFixed(1)} dBFS`
-      : turn.mic_vad?.measurement_source
+      : typeof turn.mic_vad?.measurement_source === 'string' && turn.mic_vad.measurement_source
         ? `${turn.mic_vad.measurement_source}`
         : 'n/a';
 
@@ -644,7 +681,7 @@ export function computeWaterfallLayout(turn: VoiceTurnRecord): WaterfallLayout {
         ? 'healthy'
         : 'unmeasured';
   const dgSummary =
-    turn.dataguard?.system1_ms != null
+    typeof turn.dataguard?.system1_ms === 'number' && Number.isFinite(turn.dataguard.system1_ms)
       ? `${turn.dataguard.system1_ms.toFixed(0)} ms${turn.dataguard.verdict ? ` · ${turn.dataguard.verdict}` : ''}`
       : 'n/a';
 
@@ -682,9 +719,9 @@ export function computeWaterfallLayout(turn: VoiceTurnRecord): WaterfallLayout {
         ? 'healthy'
         : 'unmeasured';
   const ttsSummary =
-    turn.tts?.rtf != null
+    typeof turn.tts?.rtf === 'number' && Number.isFinite(turn.tts.rtf)
       ? `RTF ${turn.tts.rtf.toFixed(2)}${turn.tts.http_status ? ` · HTTP ${turn.tts.http_status}` : ''}`
-      : turn.tts?.tts_total_ms != null
+      : typeof turn.tts?.tts_total_ms === 'number' && Number.isFinite(turn.tts.tts_total_ms)
         ? `${turn.tts.tts_total_ms} ms`
         : 'n/a';
 

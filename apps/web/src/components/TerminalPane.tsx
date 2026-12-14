@@ -37,9 +37,15 @@ function readActivePaletteTerminalTheme() {
     };
   }
   const cs = getComputedStyle(document.documentElement);
-  const bg = cs.getPropertyValue('--surface').trim() || cs.getPropertyValue('--bg').trim() || '#0d0b0a';
-  const fg = cs.getPropertyValue('--ink').trim() || '#ebe6da';
-  const accent = cs.getPropertyValue('--accent').trim() || '#d9b45a';
+  const bg =
+    cs.getPropertyValue('--surface').trim() ||
+    cs.getPropertyValue('--ground').trim() ||
+    '#0f0d0c';
+  const fg = cs.getPropertyValue('--text').trim() || '#ebe6da';
+  const accent =
+    cs.getPropertyValue('--gold').trim() ||
+    cs.getPropertyValue('--accent').trim() ||
+    '#d9b45a';
   return {
     background: bg,
     foreground: fg,

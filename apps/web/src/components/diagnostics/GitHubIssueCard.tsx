@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   approveDiagnoseJob,
   fetchJobApprovalPreview,
@@ -32,7 +32,8 @@ function parseLocations(raw: unknown): SuspectedLocation[] {
     .filter((x) => x.file.length > 0);
 }
 
-function extractDiffBlock(body: string): string | null {
+function extractDiffBlock(body: unknown): string | null {
+  if (typeof body !== 'string') return null;
   const match = body.match(/```diff\s*\n([\s\S]*?)```/);
   return match ? match[1].trim() : null;
 }
@@ -100,20 +101,47 @@ export function GitHubIssueCard({
 }: GitHubIssueCardProps) {
   const safeJobId = typeof job?.id === 'string' ? job.id : 'unknown';
   const meta = (job?.metadata && typeof job.metadata === 'object' ? job.metadata : {}) as Record<string, unknown>;
-  const outcome = typeof meta.outcome === 'string' ? meta.outcome : job?.status ?? 'queued';
+  const isTerminalJob =
+    job?.status === 'cancelled' || job?.status === 'succeeded' || job?.status === 'failed';
+  const outcome =
+    job?.status === 'cancelled'
+      ? 'cancelled'
+      : job?.status === 'succeeded'
+        ? 'completed'
+        : job?.status === 'failed'
+          ? (typeof meta.outcome === 'string' &&
+              ['privacy_blocked', 'approval_expired', 'publish_failed', 'timed_out'].includes(
+                meta.outcome,
+              )
+              ? meta.outcome
+              : 'failed')
+          : typeof meta.outcome === 'string'
+            ? meta.outcome
+            : job?.status ?? 'queued';
   const targetRepo = typeof meta.target_repo === 'string' ? meta.target_repo : null;
   const targetRepoClass: TargetRepoClass | null =
     meta.target_repo_class === 'harness' || meta.target_repo_class === 'agent_repo'
       ? meta.target_repo_class
       : null;
-  const visibility: RepoVisibility | null =
+  const verifiedVisibility: RepoVisibility | null =
     meta.visibility === 'public' || meta.visibility === 'private' || meta.visibility === 'unknown'
       ? meta.visibility
-      : targetRepoClass === 'harness'
+      : null;
+  const inferredVisibility: 'public' | 'private' | null =
+    verifiedVisibility === null
+      ? targetRepoClass === 'harness'
         ? 'public'
         : targetRepoClass === 'agent_repo'
           ? 'private'
-          : null;
+          : null
+      : null;
+  const visibilityTone: 'slow' | 'neutral' =
+    verifiedVisibility === 'public' || inferredVisibility === 'public' ? 'slow' : 'neutral';
+  const visibilityLabel = verifiedVisibility
+    ? verifiedVisibility
+    : inferredVisibility
+      ? `expected ${inferredVisibility} (unverified)`
+      : 'unverified';
   const localOnly = meta.local_only === true;
   const issueNumber = typeof meta.issue_number === 'number' ? meta.issue_number : null;
   const issueUrl = typeof meta.issue_url === 'string' ? meta.issue_url : null;
@@ -123,13 +151,23 @@ export function GitHubIssueCard({
   const sanitizationHits = Array.isArray(meta.sanitization_hits)
     ? meta.sanitization_hits.map(String)
     : [];
-  const title = typeof meta.title === 'string' && meta.title ? meta.title : job.title;
+  const title = typeof meta.title === 'string' && meta.title ? meta.title : job?.title ?? 'Diagnostic issue';
   const localReportPath =
     typeof meta.local_report_path === 'string' ? meta.local_report_path : null;
   const localFallbackReason =
     typeof meta.local_fallback_reason === 'string' ? meta.local_fallback_reason : null;
   const locations = parseLocations(meta.suspected_locations);
-  const awaitingApproval = outcome === 'awaiting_approval';
+  const awaitingApproval = !isTerminalJob && outcome === 'awaiting_approval';
+
+  const activeApprovalKeyRef = useRef<string>('');
+  const mountedRef = useRef<boolean>(true);
+  activeApprovalKeyRef.current = `${safeJobId}:${awaitingApproval ? '1' : '0'}`;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [cardState, setCardState] = useState<IssueCardPreviewState>(() =>
     createResetIssueCardPreviewState(safeJobId, initialApprovalPreview),
@@ -173,29 +211,32 @@ export function GitHubIssueCard({
   const repoBadgeText = localOnly && !awaitingApproval
     ? 'local-only'
     : targetRepo
-      ? `${targetRepoClass === 'agent_repo' ? 'agent-repo' : 'harness'} · ${visibility ?? 'unverified'}`
+      ? `${targetRepoClass === 'agent_repo' ? 'agent-repo' : 'harness'} · ${visibilityLabel}`
       : 'local-only';
 
   const stateBadge =
-    outcome === 'privacy_blocked'
-      ? { label: 'Privacy Blocked', tone: 'fault' as const }
-      : outcome === 'publish_failed'
-        ? { label: 'Publish Failed', tone: 'fault' as const }
-        : outcome === 'approval_expired'
-          ? { label: 'Approval Expired', tone: 'fault' as const }
-          : awaitingApproval
-            ? { label: 'Awaiting Approval', tone: 'slow' as const }
-            : issueNumber !== null
-              ? {
-                  label: deduped
-                    ? `Updated #${issueNumber} · ${occurrences} occurrence${occurrences === 1 ? '' : 's'}`
-                    : `Opened #${issueNumber}`,
-                  tone: 'healthy' as const,
-                }
-              : { label: 'Local Only', tone: 'neutral' as const };
+    outcome === 'cancelled'
+      ? { label: 'Cancelled', tone: 'fault' as const }
+      : outcome === 'privacy_blocked'
+        ? { label: 'Privacy Blocked', tone: 'fault' as const }
+        : outcome === 'publish_failed'
+          ? { label: 'Publish Failed', tone: 'fault' as const }
+          : outcome === 'approval_expired'
+            ? { label: 'Approval Expired', tone: 'fault' as const }
+            : awaitingApproval
+              ? { label: 'Awaiting Approval', tone: 'slow' as const }
+              : issueNumber !== null
+                ? {
+                    label: deduped
+                      ? `Updated #${issueNumber} · ${occurrences} occurrence${occurrences === 1 ? '' : 's'}`
+                      : `Opened #${issueNumber}`,
+                    tone: 'healthy' as const,
+                  }
+                : { label: 'Local Only', tone: 'neutral' as const };
 
   const handleApprove = async () => {
-    if (!allowApprove || !preview || approving || expiredLocally) return;
+    if (!allowApprove || !awaitingApproval || !preview || approving || expiredLocally) return;
+    const reqKey = activeApprovalKeyRef.current;
     setApproving(true);
     setCardState((prev) => ({ ...prev, actionError: '' }));
     const res = await approveDiagnoseJob(
@@ -207,6 +248,7 @@ export function GitHubIssueCard({
       },
       csrfToken,
     );
+    if (!mountedRef.current || activeApprovalKeyRef.current !== reqKey) return;
     setApproving(false);
     if (res.ok && res.data?.result) {
       onApproved?.(res.data.result);
@@ -227,7 +269,7 @@ export function GitHubIssueCard({
           <h3 className="diag-title">{title}</h3>
         </div>
         <div className="diag-head-badges">
-          <span className="diag-pill" data-tone={visibility === 'public' ? 'slow' : 'neutral'}>
+          <span className="diag-pill" data-tone={visibilityTone}>
             {repoBadgeText}
           </span>
           <span className="diag-pill" data-tone={stateBadge.tone}>
@@ -305,7 +347,7 @@ export function GitHubIssueCard({
             <strong>Owner confirmation required before any GitHub API call</strong>
             <span>
               Will publish to <code>{preview?.target_repo ?? targetRepo ?? 'unknown'}</code> (
-              <strong>{visibility ?? 'unverified'}</strong>)
+              <strong>{visibilityLabel}</strong>)
               {remainingSec !== null && (
                 <>
                   {' '}

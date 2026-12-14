@@ -76,6 +76,9 @@ export function JobsDrawer({
   const openRef = useRef<boolean>(open);
   openRef.current = open;
   const openGenRef = useRef<number>(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const flightReqGenRef = useRef<number>(0);
 
   const loadAgents = useCallback(async () => {
     const res = await fetchCodingAgents();
@@ -109,14 +112,16 @@ export function JobsDrawer({
     let authRevoked = false;
     let unsubFlight = () => {};
 
-    const syncFlightSnapshot = () =>
-      fetchFlightRecorder().then((res) => {
-        if (cancelled) return;
+    const syncFlightSnapshot = () => {
+      const reqGen = ++flightReqGenRef.current;
+      return fetchFlightRecorder().then((res) => {
+        if (cancelled || reqGen !== flightReqGenRef.current) return;
         if (res.status === 401 || res.status === 403) {
           authRevoked = true;
+          flightReqGenRef.current += 1;
           unsubFlight();
           unsubFlight = () => {};
-          setDiagState((prev) => ({ ...prev, connected: false }));
+          setDiagState(createDiagnosticsState());
           setNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
           return;
         }
@@ -124,6 +129,7 @@ export function JobsDrawer({
           setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
         }
       });
+    };
 
     void loadAgents();
     void syncFlightSnapshot();
@@ -135,9 +141,9 @@ export function JobsDrawer({
       onEvent: (ev) => {
         if (cancelled || authRevoked) return;
         setDiagState((prev) => applyFlightEvent(prev, ev));
-        // Re-sync snapshot on `fault.late` so server-updated transport underruns/ws_rtt_ms
-        // stay consistent with `GET /_alex/flight-recorder`.
-        if (ev.event === 'fault.late') {
+        // Re-sync snapshot on BOTH `fault.detected` and `fault.late` because `flight_recorder.rs`
+        // broadcasts incident events (not `voice.turn`) so newly faulting turns stay visible live!
+        if (ev.event === 'fault.detected' || ev.event === 'fault.late') {
           void syncFlightSnapshot();
         }
       },
@@ -157,15 +163,16 @@ export function JobsDrawer({
       if (e.target instanceof Element && e.target.closest('.rfc7-xterm-host')) {
         return;
       }
-      onClose();
+      onCloseRef.current();
     };
     document.addEventListener('keydown', onKey);
     return () => {
       cancelled = true;
+      flightReqGenRef.current += 1;
       unsubFlight();
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, onClose, loadAgents]);
+  }, [open, loadAgents]);
 
   const activeAgentObj = agents.find((a) => a.id === selectedAgent);
   const activeModels = activeAgentObj?.models ?? [];
@@ -281,6 +288,10 @@ export function JobsDrawer({
 
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
   const diagnoseJobs = jobs.filter((j) => j.kind === 'diagnose.incident');
+
+  if (!open) {
+    return null;
+  }
 
   return createPortal(
     <>

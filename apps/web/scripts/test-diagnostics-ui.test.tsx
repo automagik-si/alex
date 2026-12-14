@@ -249,15 +249,39 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     expect(dgBar.measured).toBe(false);
     expect(dgBar.durationMs).toBeNull();
 
+    const matchingInc: IncidentSnapshot = {
+      incident_id: 'inc-wf-1',
+      fault_fingerprint: 'fp-wf-1',
+      seq: 1,
+      ts_ms: 1_765_000_000_000,
+      principal_id: 'owner:primary',
+      session_id: 'sess:main',
+      turn_id: 'vt_overlap_01',
+      subsystem: 'voice',
+      primary_code: 'tts_http_error',
+      metrics_summary: 'tts_http=503',
+      late_fault: false,
+    };
     const ownerHtml = renderToStaticMarkup(
-      <DiagnosticWaterfallCard turn={turn} canDiagnose onRunDeepDiagnosis={() => {}} />,
+      <DiagnosticWaterfallCard
+        turn={turn}
+        incident={matchingInc}
+        canDiagnose
+        onRunDeepDiagnosis={() => {}}
+      />,
     );
     expect(ownerHtml).toContain('vt_overlap_01');
     expect(ownerHtml).toContain('Run Deep Diagnosis');
     expect(ownerHtml).toContain('diag-na-chip">n/a</span>');
 
+    // Without an explicit matching incident, Run Deep Diagnosis MUST NOT render (never target unrelated latest incident)!
+    const noIncHtml = renderToStaticMarkup(
+      <DiagnosticWaterfallCard turn={turn} canDiagnose onRunDeepDiagnosis={() => {}} />,
+    );
+    expect(noIncHtml).not.toContain('Run Deep Diagnosis');
+
     const endUserHtml = renderToStaticMarkup(
-      <DiagnosticWaterfallCard turn={turn} canDiagnose={false} />,
+      <DiagnosticWaterfallCard turn={turn} incident={matchingInc} canDiagnose={false} />,
     );
     expect(endUserHtml).not.toContain('Run Deep Diagnosis');
   });
@@ -447,5 +471,96 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     expect(partialRunHtml).toContain('Partial');
     expect(partialRunHtml).not.toContain('NaN');
     expect(partialRunHtml).toContain('split pane');
+  });
+
+  test('R3 regressions: boot_utc_ms restart reset, cancelled job hides stale approval UI, unverified visibility label, and strict catalog schema rejects malformed nested props', async () => {
+    const { catalog } = await import('../src/jsonRender/catalog');
+
+    // 1. boot_utc_ms restart resets cursor & cached records so fresh low-seq events are NOT dropped!
+    let state = createDiagnosticsState();
+    state = applyFlightSnapshot(state, {
+      boot_utc_ms: 1000,
+      snapshot_max_incident_seq: 42,
+      voice_turns: [mkVoiceTurn({ seq: 42, turn_id: 'vt_old_boot' })],
+      incidents: [],
+    });
+    expect(state.bootUtcMs).toBe(1000);
+    expect(state.lastFlightSeq).toBe(42);
+    state = applyFlightSnapshot(state, {
+      boot_utc_ms: 2000,
+      snapshot_max_incident_seq: 1,
+      voice_turns: [mkVoiceTurn({ seq: 1, turn_id: 'vt_new_boot' })],
+      incidents: [],
+    });
+    expect(state.bootUtcMs).toBe(2000);
+    expect(state.lastFlightSeq).toBe(1);
+    expect(state.voiceTurns.map((t) => t.turn_id)).toEqual(['vt_new_boot']);
+    // Fresh seq=2 incident after restart MUST be accepted!
+    state = applyFlightEvent(state, {
+      seq: 2,
+      ts_ms: 2_000_001,
+      event: 'fault.detected',
+      payload: {
+        incident: {
+          incident_id: 'inc-new-2',
+          fault_fingerprint: 'fp-new-2',
+          seq: 2,
+          ts_ms: 2_000_001,
+          principal_id: 'owner:primary',
+          session_id: 'sess:main',
+          turn_id: 'vt_new_boot',
+          subsystem: 'voice',
+          primary_code: 'tts_http_error',
+          metrics_summary: 'tts_http=503',
+          late_fault: false,
+        },
+      },
+    });
+    expect(state.lastFlightSeq).toBe(2);
+    expect(state.incidents.length).toBe(1);
+
+    // 2. Cancelled job with stale `metadata.outcome === 'awaiting_approval'` MUST NOT show Approve UI!
+    const cancelledStaleJob = mkDiagnoseJob({
+      id: 'job-cancelled-stale',
+      status: 'cancelled',
+      metadata: {
+        outcome: 'awaiting_approval',
+        target_repo: 'automagik-si/alex',
+        target_repo_class: 'harness',
+      },
+    });
+    expect(deriveDiagnosePhase(cancelledStaleJob).outcome).toBe('cancelled');
+    expect(deriveDiagnosePhase(cancelledStaleJob).isTerminal).toBe(true);
+    const cancelledHtml = renderToStaticMarkup(<GitHubIssueCard job={cancelledStaleJob} />);
+    expect(cancelledHtml).toContain('Cancelled');
+    expect(cancelledHtml).not.toContain('Approve &amp; Publish');
+    // Unverified pre-Gate-2 visibility must be labeled expected/unverified, not confirmed!
+    expect(cancelledHtml).toContain('expected public (unverified)');
+
+    // 3. Strict @json-render catalog schemas MUST reject malformed nested tts.rtf, stage, and sanitized_body!
+    const wfProps = catalog.data.components.DiagnosticWaterfallCard.props;
+    expect(wfProps.safeParse({ turn: { turn_id: 'vt_bad', tts: { rtf: 'not-a-number' } } }).success).toBe(false);
+    const runProps = catalog.data.components.DiagnosticRunCard.props;
+    expect(runProps.safeParse({ job: { id: 'j1', title: 't', status: 'running', stage: 123 } }).success).toBe(false);
+    const ghProps = catalog.data.components.GitHubIssueCard.props;
+    expect(
+      ghProps.safeParse({
+        job: { id: 'j1', title: 't', status: 'running' },
+        initialApprovalPreview: {
+          job_id: 'j1',
+          incident_id: 'i1',
+          fault_fingerprint: 'fp',
+          approval_token: 'tok',
+          payload_sha256: 'sha',
+          target_repo: 'automagik-si/alex',
+          target_repo_class: 'harness',
+          operation: 'publish',
+          sanitized_title: 'T',
+          sanitized_body: 999,
+          has_proposed_diff: false,
+          expires_at_ms: 1000,
+        },
+      }).success,
+    ).toBe(false);
   });
 });
