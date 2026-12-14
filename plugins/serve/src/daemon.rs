@@ -2011,37 +2011,65 @@ where
                         .await
                         .map_err(|(_, msg)| msg.to_string())?;
                     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                    // Separate explicit stop-work channel from the daemon's `cancel_tx`:
+                    // dropping `stop_tx` on WS disconnect / `session.close` detaches cleanly
+                    // WITHOUT dropping `cancel_tx` (so `wait_cancelled` does NOT kill Brain!).
+                    let (stop_tx, mut stop_rx) = watch::channel(false);
                     tokio::spawn(async move {
-                        while let Some(ev) = live_rx.recv().await {
-                            let mapped = match ev {
-                                LiveTurnEvent::ReasoningDelta(_) => continue,
-                                LiveTurnEvent::ContentDelta(delta) => {
-                                    VoiceBrainEvent::ContentDelta(delta)
+                        let _keep_cancel_alive = cancel_tx;
+                        let mut stop_open = true;
+                        loop {
+                            tokio::select! {
+                                res = stop_rx.changed(), if stop_open => {
+                                    match res {
+                                        Ok(()) => {
+                                            if *stop_rx.borrow() {
+                                                let _ = _keep_cancel_alive.send(true);
+                                                stop_open = false;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            // Socket closed without explicit stop-work: keep
+                                            // `_keep_cancel_alive` alive until Brain finishes!
+                                            stop_open = false;
+                                        }
+                                    }
                                 }
-                                LiveTurnEvent::ToolStarted { name } => {
-                                    VoiceBrainEvent::ToolStarted { name }
+                                maybe_ev = live_rx.recv() => {
+                                    let Some(ev) = maybe_ev else { break };
+                                    let mapped = match ev {
+                                        LiveTurnEvent::ReasoningDelta(_) => continue,
+                                        LiveTurnEvent::ContentDelta(delta) => {
+                                            VoiceBrainEvent::ContentDelta(delta)
+                                        }
+                                        LiveTurnEvent::ToolStarted { name } => {
+                                            VoiceBrainEvent::ToolStarted { name }
+                                        }
+                                        LiveTurnEvent::ToolFinished { name, ok } => {
+                                            VoiceBrainEvent::ToolFinished { name, ok }
+                                        }
+                                        LiveTurnEvent::Finished {
+                                            status,
+                                            content,
+                                            error,
+                                            ..
+                                        } => VoiceBrainEvent::Finished {
+                                            ok: status == ResponseStatus::Completed,
+                                            cancelled: status == ResponseStatus::Cancelled,
+                                            content,
+                                            error,
+                                        },
+                                    };
+                                    let is_done = matches!(mapped, VoiceBrainEvent::Finished { .. });
+                                    let _ = ev_tx.send(mapped);
+                                    if is_done {
+                                        break;
+                                    }
                                 }
-                                LiveTurnEvent::ToolFinished { name, ok } => {
-                                    VoiceBrainEvent::ToolFinished { name, ok }
-                                }
-                                LiveTurnEvent::Finished {
-                                    status,
-                                    content,
-                                    error,
-                                    ..
-                                } => VoiceBrainEvent::Finished {
-                                    ok: status == ResponseStatus::Completed,
-                                    cancelled: status == ResponseStatus::Cancelled,
-                                    content,
-                                    error,
-                                },
-                            };
-                            if ev_tx.send(mapped).is_err() {
-                                break;
                             }
                         }
                     });
-                    Ok((turn_id, ev_rx, cancel_tx))
+                    Ok((turn_id, ev_rx, stop_tx))
                 })
             });
             serve_live_voice_websocket_with_brain(live_cfg, Some(brain_starter), stream, ws_key)

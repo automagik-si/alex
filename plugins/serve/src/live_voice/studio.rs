@@ -3,6 +3,7 @@
 use super::*;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use std::collections::VecDeque;
+use std::time::Instant;
 use tokio::task::JoinSet;
 
 const RATE: u32 = 24_000;
@@ -861,7 +862,13 @@ async fn serve_v2(
     let mut turn_seq = 0u64;
     let mut next_cue = 1u64;
     let mut next_candidate_seq = 0u64;
-    let mut pending_candidates: VecDeque<String> = VecDeque::new();
+    struct PendingCandidate {
+        id: String,
+        epoch: u64,
+        issued_at: Instant,
+    }
+    const CANDIDATE_TTL: Duration = Duration::from_secs(30);
+    let mut pending_candidates: VecDeque<PendingCandidate> = VecDeque::new();
     let mut accepted_utterances: VecDeque<String> = VecDeque::new();
     let mut asr: JoinSet<(u64, u64, bool, Option<String>)> = JoinSet::new();
 
@@ -873,6 +880,9 @@ async fn serve_v2(
     let mut mouth_llm_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut tts_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_brain: Option<ActiveBrain> = None;
+    // Queues at most ONE same-turn Brain completion summary when Brain finishes while its own
+    // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
+    let mut pending_summary: Option<(u64, String, String)> = None;
 
     let cancel_mouth = |epoch: &mut u64,
                         mouth_cancel: &mut Option<watch::Sender<bool>>,
@@ -969,20 +979,29 @@ async fn serve_v2(
                         break;
                     }
                     "response.cancel" if enabled => {
-                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
-                        if event["reset_input"] == true {
-                            capture = Capture::new(0);
-                            asr = JoinSet::new();
-                        }
-                        // Local barge-in invalidates speech epoch WITHOUT killing High Brain.
-                        // Only explicit stop-work (`cancel_brain: true`, optionally scoped by
-                        // `job_id`) cancels the matching Brain job!
+                        // Explicit stop-work (`cancel_brain: true`) MUST carry an exact, non-empty
+                        // `job_id` matching the active Brain BEFORE clearing speech or cancelling!
                         if event["cancel_brain"] == true {
-                            let target_job = event["job_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                            let matches = active_brain.as_ref().is_some_and(|b| {
-                                target_job.is_none_or(|jid| jid == b.job_id)
-                            });
-                            if matches && let Some(brain) = active_brain.take() {
+                            let Some(target_job) = event["job_id"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let matches = active_brain
+                                .as_ref()
+                                .is_some_and(|b| b.job_id == target_job);
+                            if !matches {
+                                continue;
+                            }
+                            pending_summary = None;
+                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                            if event["reset_input"] == true {
+                                capture = Capture::new(0);
+                                asr = JoinSet::new();
+                            }
+                            if let Some(brain) = active_brain.take() {
                                 let _ = brain.cancel_tx.send(true);
                                 brain.task.abort();
                                 let _ = out.send(json!({
@@ -991,6 +1010,14 @@ async fn serve_v2(
                                     "status": "cancelled",
                                     "content": "",
                                 }));
+                            }
+                        } else {
+                            // Local barge-in invalidates speech epoch WITHOUT killing High Brain.
+                            pending_summary = None;
+                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
+                            if event["reset_input"] == true {
+                                capture = Capture::new(0);
+                                asr = JoinSet::new();
                             }
                         }
                     }
@@ -1030,37 +1057,57 @@ async fn serve_v2(
                         if text.is_empty() {
                             continue;
                         }
-                        // Drop stale-epoch utterances so replays cannot interrupt newer turns.
-                        if let Some(ev_epoch) = event["epoch"].as_u64()
-                            && ev_epoch < epoch
+                        // Enforce exact epoch binding when provided (never accept stale or forged epochs).
+                        let ev_epoch = event["epoch"].as_u64();
+                        if let Some(ev_ep) = ev_epoch
+                            && ev_ep != epoch
                         {
                             continue;
                         }
-                        // Validate server-issued candidate_id when present, and dedup
-                        // `(session, utterance_id)` across bounded history!
-                        if let Some(cid) = event["candidate_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            if let Some(pos) = pending_candidates.iter().position(|c| c == cid) {
+                        // Prune expired server-issued candidates before matching.
+                        let now = Instant::now();
+                        pending_candidates.retain(|c| now.duration_since(c.issued_at) <= CANDIDATE_TTL);
+
+                        let cid_opt = event["candidate_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let uid_opt = event["utterance_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(cid_opt);
+                        // Require a dedup identity on ALL utterance frames (including text-only)
+                        // so replays can never bypass `(session, utterance_id)` deduplication!
+                        let Some(uid) = uid_opt else {
+                            continue;
+                        };
+                        if let Some(cid) = cid_opt {
+                            let expected_epoch = ev_epoch.unwrap_or(epoch);
+                            if let Some(pos) = pending_candidates
+                                .iter()
+                                .position(|c| c.id == cid && c.epoch == expected_epoch)
+                            {
                                 pending_candidates.remove(pos);
                             } else {
                                 continue;
                             }
+                        } else if ev_epoch.is_none() {
+                            // Text-only utterance frames must also bind to the current epoch.
+                            continue;
                         }
-                        if let Some(uid) = event["utterance_id"]
-                            .as_str()
-                            .or_else(|| event["candidate_id"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if accepted_utterances.iter().any(|u| u == uid) {
-                                continue;
-                            }
-                            if accepted_utterances.len() >= 64 {
-                                accepted_utterances.pop_front();
-                            }
-                            accepted_utterances.push_back(uid.to_string());
+                        if accepted_utterances.iter().any(|u| u == uid) {
+                            continue;
                         }
-                        // New caller utterance advances turn_seq and cancels stale Mouth speech, NEVER Brain!
+                        if accepted_utterances.len() >= 64 {
+                            accepted_utterances.pop_front();
+                        }
+                        accepted_utterances.push_back(uid.to_string());
+
+                        // New caller utterance advances turn_seq, invalidates any pending summary,
+                        // and cancels stale Mouth speech — NEVER Brain!
                         turn_seq += 1;
+                        pending_summary = None;
                         cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                         push_v2_history(&mut history, "user", text);
                         let (c_tx, _c_rx) = watch::channel(false);
@@ -1105,7 +1152,11 @@ async fn serve_v2(
                         if pending_candidates.len() >= 16 {
                             pending_candidates.pop_front();
                         }
-                        pending_candidates.push_back(cid.clone());
+                        pending_candidates.push_back(PendingCandidate {
+                            id: cid.clone(),
+                            epoch,
+                            issued_at: Instant::now(),
+                        });
                         let _ = out.send(json!({
                             "type": "input_transcript.added",
                             "candidate_id": cid,
@@ -1124,6 +1175,7 @@ async fn serve_v2(
                 }
             }
             Some((tag_epoch, for_job, decision)) = mouth_rx.recv() => {
+                mouth_llm_task = None;
                 if tag_epoch != epoch {
                     continue;
                 }
@@ -1254,6 +1306,41 @@ async fn serve_v2(
                         }));
                     }
                 }
+                if tts_task.is_none()
+                    && mouth_llm_task.is_none()
+                    && let Some((orig, jid, raw_summary)) = pending_summary.take()
+                    && orig == turn_seq
+                {
+                    let mut summary_history = history.clone();
+                    let bounded_summary = truncate_utf8(&raw_summary, 3000);
+                    push_v2_history(
+                        &mut summary_history,
+                        "user",
+                        format!(
+                            "[Delegated task completed; speak ONE brief, natural human takeaway in 1-2 sentences — never read code, JSON, or tables]: {bounded_summary}"
+                        ),
+                    );
+                    let cur_epoch = epoch;
+                    let http_c = http.clone();
+                    let cfg_c = Arc::clone(&cfg);
+                    let inst_c = instructions.clone();
+                    let expr_state = inertia.snapshot();
+                    let key_c = api_key.clone();
+                    let m_tx = mouth_tx.clone();
+                    mouth_llm_task = Some(tokio::spawn(async move {
+                        let res = decide_voice_action(
+                            &http_c,
+                            &cfg_c,
+                            &inst_c,
+                            &summary_history,
+                            expr_state,
+                            false,
+                            key_c.as_deref(),
+                        )
+                        .await;
+                        let _ = m_tx.send((cur_epoch, Some(jid), res));
+                    }));
+                }
             }
             Some((job_id, ev)) = brain_ev_rx.recv() => {
                 let origin_turn = match active_brain.as_ref() {
@@ -1305,9 +1392,7 @@ async fn serve_v2(
                         }
                         // If a newer user/Mouth turn superseded this Brain job, keep the result
                         // visible in chat without aborting or interrupting the newer Mouth turn!
-                        let mouth_busy = mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
-                            || tts_task.as_ref().is_some_and(|h| !h.is_finished());
-                        if origin_turn != turn_seq || mouth_busy {
+                        if origin_turn != turn_seq {
                             continue;
                         }
                         let raw_summary = if !content.trim().is_empty() {
@@ -1317,6 +1402,14 @@ async fn serve_v2(
                         } else {
                             continue;
                         };
+                        let mouth_busy = mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
+                            || tts_task.as_ref().is_some_and(|h| !h.is_finished());
+                        if mouth_busy {
+                            // Brain finished while its own same-turn ack TTS is still playing:
+                            // queue ONE pending summary to speak the instant speech goes idle!
+                            pending_summary = Some((origin_turn, job_id, raw_summary));
+                            continue;
+                        }
                         // Ask the fast off-thinking Mouth for ONE clean spoken takeaway
                         // (allow_delegation = false so it never loops back into Delegate!).
                         let mut summary_history = history.clone();
@@ -1350,6 +1443,47 @@ async fn serve_v2(
                             let _ = m_tx.send((cur_epoch, Some(jid_c), res));
                         }));
                     }
+                }
+            }
+            _ = async {
+                if let Some(h) = tts_task.as_mut() {
+                    let _ = h.await;
+                }
+            }, if tts_task.is_some() => {
+                tts_task = None;
+                if let Some((orig, jid, raw_summary)) = pending_summary.take()
+                    && orig == turn_seq
+                    && !mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
+                {
+                    let mut summary_history = history.clone();
+                    let bounded_summary = truncate_utf8(&raw_summary, 3000);
+                    push_v2_history(
+                        &mut summary_history,
+                        "user",
+                        format!(
+                            "[Delegated task completed; speak ONE brief, natural human takeaway in 1-2 sentences — never read code, JSON, or tables]: {bounded_summary}"
+                        ),
+                    );
+                    let cur_epoch = epoch;
+                    let http_c = http.clone();
+                    let cfg_c = Arc::clone(&cfg);
+                    let inst_c = instructions.clone();
+                    let expr_state = inertia.snapshot();
+                    let key_c = api_key.clone();
+                    let m_tx = mouth_tx.clone();
+                    mouth_llm_task = Some(tokio::spawn(async move {
+                        let res = decide_voice_action(
+                            &http_c,
+                            &cfg_c,
+                            &inst_c,
+                            &summary_history,
+                            expr_state,
+                            false,
+                            key_c.as_deref(),
+                        )
+                        .await;
+                        let _ = m_tx.send((cur_epoch, Some(jid), res));
+                    }));
                 }
             }
         }
@@ -1845,9 +1979,18 @@ mod gateway_tests {
             let stt = events.recv().await.unwrap();
             assert_eq!(stt["type"], "input_transcript.added");
             assert_eq!(stt["text"], "verifica o repo");
+            let cid = stt["candidate_id"].as_str().unwrap().to_string();
 
-            // Send accepted utterance -> Mouth delegates -> brain.started MUST arrive BEFORE voice.mouth.ack!
-            tx.send(json!({"type": "voice.utterance", "text": "verifica o repo"})).unwrap();
+            // Send accepted utterance with server-issued candidate_id + epoch ->
+            // Mouth delegates -> brain.started MUST arrive BEFORE voice.mouth.ack!
+            tx.send(json!({
+                "type": "voice.utterance",
+                "candidate_id": cid,
+                "utterance_id": cid,
+                "epoch": stt["epoch"],
+                "text": "verifica o repo"
+            }))
+            .unwrap();
             let mut seen_order = Vec::new();
             let mut saw_ack_audio = false;
             while !saw_ack_audio {
@@ -2062,15 +2205,23 @@ mod gateway_tests {
             }
             let brain_cancel_rx = cancel_slot_rx.await.unwrap();
 
-            // 3. Stale-job cancel (`job_id: "job-old"`) MUST NOT cancel `job-r2-active`!
+            // 3. Blank or stale-job cancel MUST NOT clear speech OR kill `job-r2-active`!
+            tx.send(json!({"type": "response.cancel", "cancel_brain": true, "job_id": ""})).unwrap();
             tx.send(json!({"type": "response.cancel", "cancel_brain": true, "job_id": "job-old"})).unwrap();
+            // Text-only utterance without utterance_id/epoch MUST be dropped without killing ack!
+            tx.send(json!({"type": "voice.utterance", "text": "unbounded replay"})).unwrap();
+            // Wait for ack turn.done (proving blank/stale cancel_brain did NOT emit output_audio.cleared)!
             loop {
                 let ev = events.recv().await.unwrap();
-                if ev["type"] == "output_audio.cleared" {
+                assert_ne!(
+                    ev["type"], "output_audio.cleared",
+                    "stale/blank cancel_brain must not clear current speech"
+                );
+                if ev["type"] == "turn.done" {
                     break;
                 }
             }
-            assert!(!*brain_cancel_rx.borrow(), "wrong job_id cancel must not kill active Brain");
+            assert!(!*brain_cancel_rx.borrow(), "wrong/blank job_id cancel must not kill active Brain");
 
             // 4. Closing session WITHOUT explicit stop-work MUST NOT kill active Brain!
             tx.send(json!({"type": "session.close"})).unwrap();

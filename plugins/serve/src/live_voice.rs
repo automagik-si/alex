@@ -748,6 +748,7 @@ struct LiveSessionState {
     speech_buf_16k: Vec<i16>,
     announced_missing_stt: bool,
     seen_completions: VecDeque<String>,
+    pending_completion: Option<(Option<String>, String)>,
     active_cancel: Option<watch::Sender<bool>>,
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -773,13 +774,18 @@ impl LiveSessionState {
             speech_buf_16k: Vec::new(),
             announced_missing_stt: false,
             seen_completions: VecDeque::new(),
+            pending_completion: None,
             active_cancel: None,
             active_task: None,
         }
     }
 
+    fn has_seen_completion_id(&self, id: &str) -> bool {
+        self.seen_completions.iter().any(|existing| existing == id)
+    }
+
     fn record_completion_id(&mut self, id: &str) -> bool {
-        if self.seen_completions.iter().any(|existing| existing == id) {
+        if self.has_seen_completion_id(id) {
             return false;
         }
         if self.seen_completions.len() >= 64 {
@@ -800,6 +806,7 @@ impl LiveSessionState {
     }
 
     fn cancel_active_speech(&mut self, out_tx: &mpsc::UnboundedSender<Value>, emit_clear: bool) {
+        self.pending_completion = None;
         if let Some(tx) = self.active_cancel.take() {
             let _ = tx.send(true);
         }
@@ -1062,7 +1069,42 @@ pub(crate) async fn run_live_voice_session_with_brain(
         }
     }));
 
-    while let Some(frame) = in_rx.recv().await {
+    loop {
+        let frame = tokio::select! {
+            _ = async {
+                if let Some(h) = state.active_task.as_mut() {
+                    let _ = h.await;
+                }
+            }, if state.active_task.is_some() => {
+                state.active_task = None;
+                if let Some((cid_opt, pending_text)) = state.pending_completion.take() {
+                    if let Some(cid) = cid_opt.as_deref() {
+                        state.record_completion_id(cid);
+                    }
+                    state
+                        .push_history(
+                            "user",
+                            format!(
+                                "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {pending_text}"
+                            ),
+                        )
+                        .await;
+                    spawn_voice_brain_turn(
+                        &mut state,
+                        Arc::clone(&cfg),
+                        http.clone(),
+                        out_tx.clone(),
+                        api_key.clone(),
+                        Some(false),
+                    );
+                }
+                continue;
+            }
+            maybe_frame = in_rx.recv() => {
+                let Some(f) = maybe_frame else { break };
+                f
+            }
+        };
         let ev_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
             "session.update" => {
@@ -1181,28 +1223,35 @@ pub(crate) async fn run_live_voice_session_with_brain(
                     continue;
                 }
                 if channel == "speakable" {
-                    // Deduplicate completion replays by `completion_id` / `delegation_item_id`.
-                    if let Some(cid) = frame
+                    let cid_opt = frame
                         .get("completion_id")
                         .or_else(|| frame.get("delegation_item_id"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        && !state.record_completion_id(cid)
+                        .map(str::to_string);
+                    if let Some(cid) = cid_opt.as_deref()
+                        && state.has_seen_completion_id(cid)
                     {
                         continue;
                     }
-                    state
-                        .push_history(
-                            "user",
-                            format!(
-                                "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {text}"
-                            ),
-                        )
-                        .await;
-                    // Never interrupt a newer active user/Mouth speech turn with a late completion,
-                    // and force `allow_delegation = false` so summaries can never re-delegate!
-                    if !state.is_speech_active() {
+                    // Queue ONE pending completion if speech (e.g., ack TTS) is currently playing,
+                    // recording `completion_id` ONLY once accepted for speech (invalidated by any
+                    // newer user turn or barge-in cancel!).
+                    if state.is_speech_active() {
+                        state.pending_completion = Some((cid_opt, text));
+                    } else {
+                        if let Some(cid) = cid_opt.as_deref() {
+                            state.record_completion_id(cid);
+                        }
+                        state
+                            .push_history(
+                                "user",
+                                format!(
+                                    "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {text}"
+                                ),
+                            )
+                            .await;
                         spawn_voice_brain_turn(
                             &mut state,
                             Arc::clone(&cfg),
