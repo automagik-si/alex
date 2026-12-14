@@ -155,14 +155,14 @@ fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
     false
 }
 
-/// Send a stateless, read-only System-1 inference JSON POST (all three System-1 endpoints —
-/// `openai_compat`, `martelo_code`, `d3_system1` — are pure classification/scoring calls with zero
-/// server-side state mutation and are strictly replay-safe).
+/// Send a System-1 inference JSON POST with at most one fresh-connection retry on premature
+/// keep-alive socket close.
 ///
 /// Serializes JSON once up front and enforces an absolute wall-clock `deadline` via
-/// `tokio::time::timeout_at` across both attempts. On a premature keep-alive socket close, retries
-/// at most once on `fresh_connection_retry_client()` (`pool_max_idle_per_host(0)` +
-/// `Connection: close`) so a second stale pooled socket can never be selected.
+/// `tokio::time::timeout_at` (with explicit post-prep / post-init deadline rechecks before
+/// polling `.send()`). Retries at most once on `fresh_connection_retry_client()`
+/// (`pool_max_idle_per_host(0)` + `Connection: close`) ONLY for stateless calls (skipping retry
+/// when `body.get("store") == Some(&Value::Bool(true))`).
 async fn send_json_post_with_stale_pool_retry(
     http: &Client,
     url: &str,
@@ -172,6 +172,7 @@ async fn send_json_post_with_stale_pool_retry(
 ) -> Result<reqwest::Response> {
     let deadline = Instant::now() + timeout;
     let deadline_tokio = tokio::time::Instant::from_std(deadline);
+    let replay_safe = body.get("store") != Some(&Value::Bool(true));
     let payload_bytes =
         serde_json::to_vec(body).context("failed serializing System-1 JSON payload")?;
 
@@ -194,24 +195,26 @@ async fn send_json_post_with_stale_pool_retry(
     if rem0.is_zero() {
         bail!("System-1 request timed out after {}ms before send", timeout.as_millis());
     }
-    let first_attempt = tokio::time::timeout_at(
-        deadline_tokio,
-        build_req(http, payload_bytes.clone(), rem0, false).send(),
-    )
-    .await;
+    let req0 = build_req(http, payload_bytes.clone(), rem0, false);
+    if Instant::now() >= deadline {
+        bail!("System-1 request timed out after {}ms before send", timeout.as_millis());
+    }
+    let first_attempt = tokio::time::timeout_at(deadline_tokio, req0.send()).await;
     match first_attempt {
         Ok(Ok(resp)) => Ok(resp),
         Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
         Ok(Err(first_err)) => {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() && is_stale_keepalive_error(&first_err) {
+            if replay_safe && is_stale_keepalive_error(&first_err) && Instant::now() < deadline {
                 let retry_client = fresh_connection_retry_client()?;
-                match tokio::time::timeout_at(
-                    deadline_tokio,
-                    build_req(retry_client, payload_bytes, remaining, true).send(),
-                )
-                .await
-                {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("System-1 request timed out after {}ms", timeout.as_millis());
+                }
+                let req1 = build_req(retry_client, payload_bytes, remaining, true);
+                if Instant::now() >= deadline {
+                    bail!("System-1 request timed out after {}ms", timeout.as_millis());
+                }
+                match tokio::time::timeout_at(deadline_tokio, req1.send()).await {
                     Ok(Ok(resp)) => Ok(resp),
                     Ok(Err(retry_err)) => Err(retry_err.into()),
                     Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
@@ -2332,7 +2335,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
+        let pooled_reuses = Arc::new(AtomicUsize::new(0));
         let accepts_srv = Arc::clone(&accepts);
+        let pooled_reuses_srv = Arc::clone(&pooled_reuses);
         let server = tokio::spawn(async move {
             let (mut s1, _) = listener.accept().await.unwrap();
             accepts_srv.fetch_add(1, Ordering::SeqCst);
@@ -2356,12 +2361,22 @@ mod tests {
 
             // Simulate uvicorn expiring BOTH pooled keep-alive sockets concurrently: whichever
             // socket request #3 grabs closes without responding, and the other stays closed too.
+            let pr1 = Arc::clone(&pooled_reuses_srv);
             let drop_s1 = tokio::spawn(async move {
-                let _ = s1.read(&mut buf1).await;
+                if let Ok(n) = s1.read(&mut buf1).await
+                    && n > 0
+                {
+                    pr1.fetch_add(1, Ordering::SeqCst);
+                }
                 drop(s1);
             });
+            let pr2 = Arc::clone(&pooled_reuses_srv);
             let drop_s2 = tokio::spawn(async move {
-                let _ = s2.read(&mut buf2).await;
+                if let Ok(n) = s2.read(&mut buf2).await
+                    && n > 0
+                {
+                    pr2.fetch_add(1, Ordering::SeqCst);
+                }
                 drop(s2);
             });
 
@@ -2433,8 +2448,48 @@ mod tests {
             3,
             "must recover in exactly 1 fresh connection even with 2 stale sockets in the pool"
         );
+        assert_eq!(
+            pooled_reuses.load(Ordering::SeqCst),
+            1,
+            "request #3 must hit exactly 1 pooled socket and retry on a fresh non-pooled connection without touching the 2nd stale socket"
+        );
 
-        // 2. Timeouts MUST fail closed on attempt 1 without retrying (continuous accept loop
+        // 2. Stateful requests (`store: true`) MUST NOT retry even on premature socket close!
+        let store_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store_addr = store_listener.local_addr().unwrap();
+        let store_accepts = Arc::new(AtomicUsize::new(0));
+        let store_accepts_srv = Arc::clone(&store_accepts);
+        let store_srv = tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = store_listener.accept().await {
+                    store_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        drop(s);
+                    });
+                }
+            }
+        });
+        let store_url = format!("http://{store_addr}/v1/chat/completions");
+        let store_err = send_json_post_with_stale_pool_retry(
+            &client,
+            &store_url,
+            &json!({"store": true, "n": 9}),
+            None,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(store_err.is_err(), "store=true premature close must fail closed without retry");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        store_srv.abort();
+        assert_eq!(
+            store_accepts.load(Ordering::SeqCst),
+            1,
+            "store=true request must NEVER be replayed"
+        );
+
+        // 3. Timeouts MUST fail closed on attempt 1 without retrying (continuous accept loop
         //    verifies zero queued or second retry connections during the full observation window).
         let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_addr = slow_listener.local_addr().unwrap();
