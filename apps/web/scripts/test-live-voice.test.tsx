@@ -984,4 +984,79 @@ test('R6 doubleTalkDetector catches -3 dB quiet near-end barge-in (<100ms) with 
     expect(hitHop).toBeLessThanOrEqual(3);
   }
   expect(triggers).toBe(20);
+
+  // R7: Real `speakerGuard()` at 45% render coupling with loud render peaks (32000 & 11500)
+  // MUST trigger 20/20 on BOTH -22 dBFS and -32 dBFS callers and 0/20 on pure echo!
+  for (const [renderPeak, callerPeak] of [
+    [32000, 3600], // ~ -22 dBFS near-end against full-scale 45% render
+    [11500, 1150], // ~ -32 dBFS near-end against moderate 45% render
+  ] as const) {
+    let echoFalseReal = 0;
+    let dtHitsReal = 0;
+    for (let trial = 0; trial < 20; trial++) {
+      const guard = speakerGuard();
+      const dt = doubleTalkDetector();
+      const delay = 200 + (trial % 5) * 20;
+      const ring = new Float32Array(delay + 400);
+      for (let h = 0; h < 20; h++) {
+        const ref = new Int16Array(400);
+        for (let i = 0; i < 400; i++) {
+          const t = h * 400 + i;
+          ref[i] = Math.round(
+            (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+          );
+        }
+        ring.copyWithin(0, 400);
+        for (let i = 0; i < 400; i++) ring[delay + i] = ref[i];
+        const mic = new Int16Array(400);
+        for (let i = 0; i < 400; i++) {
+          const echo = ring[i] * 0.45;
+          mic[i] = Math.max(-32768, Math.min(32767, Math.round(echo)));
+        }
+        const est = guard(mic, ref);
+        const d = dt.step({ residual: mic, rendered: ref, estimate: est, playbackActive: true, nowMs: h * 16.67 });
+        if (d.bargeIn) {
+          echoFalseReal++;
+          break;
+        }
+      }
+
+      // Now inject near-end caller after 6 echo warmup hops
+      const guard2 = speakerGuard();
+      const dt2 = doubleTalkDetector();
+      const ring2 = new Float32Array(delay + 400);
+      for (let h = 0; h < 20; h++) {
+        const ref = new Int16Array(400);
+        for (let i = 0; i < 400; i++) {
+          const t = h * 400 + i;
+          ref[i] = Math.round(
+            (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+          );
+        }
+        ring2.copyWithin(0, 400);
+        for (let i = 0; i < 400; i++) ring2[delay + i] = ref[i];
+        const mic = new Int16Array(400);
+        for (let i = 0; i < 400; i++) {
+          const echo = ring2[i] * 0.45;
+          const near =
+            h >= 6
+              ? Math.round(
+                  (Math.sin((h * 400 + i) * 0.077 + trial) * 0.7 +
+                    Math.cos((h * 400 + i) * 0.191) * 0.3) *
+                    callerPeak,
+                )
+              : 0;
+          mic[i] = Math.max(-32768, Math.min(32767, Math.round(echo + near)));
+        }
+        const est = guard2(mic, ref);
+        const d = dt2.step({ residual: mic, rendered: ref, estimate: est, playbackActive: true, nowMs: h * 16.67 });
+        if (d.bargeIn) {
+          if (h >= 6) dtHitsReal++;
+          break;
+        }
+      }
+    }
+    expect(echoFalseReal).toBe(0);
+    expect(dtHitsReal).toBe(20);
+  }
 });

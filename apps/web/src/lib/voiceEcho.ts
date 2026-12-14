@@ -277,15 +277,14 @@ export function doubleTalkDetector(opts?: {
 
       const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
       const rho = input.estimate?.correlation ?? 0;
-      const pureEcho = !!input.estimate?.suppressed && rho >= 0.96;
-      const clearlyNearEnd = residualDb >= thresholdDb && !pureEcho;
+      const clearlyNearEnd = residualDb >= thresholdDb;
 
       // Only adapt the residual echo floor from high-confidence echo hops (`rho >= 0.92` and
       // cancelled energy) so borderline near-end speech (e.g. -3 dB double-talk) can never
       // poison the echo floor upward and mask subsequent speech hops.
       const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
       if (stronglyCorrelated && !clearlyNearEnd) {
-        if (residualDb > -88 && (pureEcho || (!!input.estimate?.suppressed && rho >= 0.92))) {
+        if (residualDb > -88 && !!input.estimate?.suppressed && rho >= 0.92) {
           residualEchoFloorDb = Math.max(
             -72,
             Math.min(-28, residualEchoFloorDb * 0.75 + residualDb * 0.25),

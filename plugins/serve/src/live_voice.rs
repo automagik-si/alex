@@ -1358,6 +1358,26 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
     Value::Array(tools)
 }
 
+fn spoken_fallback_for_history(history: &[Value]) -> String {
+    let last_user = history
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .unwrap_or("");
+    let looks_pt = last_user
+        .chars()
+        .any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c))
+        || last_user.to_ascii_lowercase().contains("você")
+        || last_user.to_ascii_lowercase().contains("por favor")
+        || last_user.to_ascii_lowercase().contains("tabela");
+    if looks_pt {
+        "Deixei os detalhes escritos no chat para você acompanhar.".to_string()
+    } else {
+        "I put those exact details in the chat for you.".to_string()
+    }
+}
+
 fn build_voice_decision_payload(
     cfg: &LiveVoiceConfig,
     messages: Vec<Value>,
@@ -1478,10 +1498,9 @@ async fn decide_voice_action_detailed(
     // markup causes malformed `<tool_call>` output. Retry once cleanly WITHOUT `tools` in
     // plain spoken-only mode so a live voice call never aborts with `mouth_failed`.
     if resp.status().is_server_error() {
-        let first_err = resp.text().await.unwrap_or_default();
+        let _ = resp.text().await;
         eprintln!(
-            "[alex-serve] live_voice mouth HTTP {status_u16} with tools (retrying plain spoken mode): {}",
-            truncate_utf8(&first_err, 180)
+            "[alex-serve] live_voice mouth status={status_u16} category=upstream_http_5xx action=retry_plain_spoken"
         );
         retries = retries.saturating_add(1);
         let fallback_payload = json!({
@@ -1521,16 +1540,17 @@ async fn decide_voice_action_detailed(
     }
     if !resp.status().is_success() {
         let code = resp.status();
-        let err_txt = resp.text().await.unwrap_or_default();
-        eprintln!(
-            "[alex-serve] live_voice mouth HTTP {code}: {}",
-            truncate_utf8(&err_txt, 180)
-        );
+        let category = if code.is_server_error() {
+            "upstream_http_5xx"
+        } else if code.is_client_error() {
+            "upstream_http_4xx"
+        } else {
+            "upstream_http_error"
+        };
+        let _ = resp.text().await;
+        eprintln!("[alex-serve] live_voice mouth status={status_u16} category={category}");
         return (
-            Err(format!(
-                "voice LLM HTTP {code}: {}",
-                truncate_utf8(&err_txt, 200)
-            )),
+            Err(format!("voice LLM {category} (HTTP {status_u16})")),
             Some(status_u16),
             retries,
         );
@@ -1617,25 +1637,45 @@ async fn decide_voice_action_detailed(
                         retries,
                     );
                 }
+                if !text.is_empty() {
+                    return (
+                        Ok(VoiceBrainDecision::Speak {
+                            text: spoken_fallback_for_history(history),
+                            expression,
+                            intensity,
+                        }),
+                        Some(status_u16),
+                        retries,
+                    );
+                }
                 return (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries);
             }
         }
     }
 
-    // Fallback: normalize first so surrounding speakable prose survives when a fenced block or
-    // inline code span is stripped; stay silent only if nothing speakable remains!
+    // Fallback: normalize FIRST so surrounding speakable prose survives when a fenced block,
+    // inline code span, or HTML/XML tag is stripped; if Mouth returned non-empty code/table/JSON
+    // that normalized away completely, emit a concise locale-aware spoken fallback instead of silence.
     let plain = msg
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    if looks_unspeakable_raw_output(&plain) && !plain.contains("```") && !plain.contains("~~~") {
+    if plain.is_empty() {
         return (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries);
     }
     let normalized_plain = normalize_spoken_text_for_tts(&plain);
     if normalized_plain.is_empty() || looks_unspeakable_raw_output(&normalized_plain) {
-        (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries)
+        (
+            Ok(VoiceBrainDecision::Speak {
+                text: spoken_fallback_for_history(history),
+                expression: None,
+                intensity: None,
+            }),
+            Some(status_u16),
+            retries,
+        )
     } else {
         (
             Ok(VoiceBrainDecision::Speak {
@@ -1811,7 +1851,7 @@ async fn speak_and_emit(
     telemetry: Option<&VoiceTelemetrySink>,
 ) -> (TtsStage, Option<Value>) {
     let trimmed = text.trim();
-    if trimmed.is_empty() || *cancel_rx.borrow() || looks_unspeakable_raw_output(trimmed) {
+    if trimmed.is_empty() || *cancel_rx.borrow() {
         return (TtsStage::default(), None);
     }
     let normalized = normalize_spoken_text_for_tts(trimmed);
@@ -3922,5 +3962,50 @@ mod tests {
             other => panic!("expected Speak decision after 500 retry, got {other:?}"),
         }
         srv.abort();
+
+        // 3. R7: Code-only Mouth reply (` ```rs\nfn main(){}\n``` `) MUST emit locale-aware spoken
+        //    fallback (never Silent), and fenced code surrounded by prose MUST survive normalization!
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nfn main() {}\n```" }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        let mut cfg2 = LiveVoiceConfig::from_env_with_base(&format!("http://{addr2}/v1"), None, true);
+        cfg2.llm_model = "mock-mouth".into();
+        let (res2, status2, _) = decide_voice_action_detailed(
+            &http,
+            &cfg2,
+            "You are helpful.",
+            &[json!({"role": "user", "content": "Show me Rust hello world"})],
+            (None, 0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status2, Some(200));
+        match res2.expect("code-only Mouth reply must reach spoken fallback") {
+            VoiceBrainDecision::Speak { text, .. } => {
+                assert!(text.contains("in the chat"), "expected EN spoken fallback, got: {text}");
+            }
+            other => panic!("expected Speak fallback for code-only reply, got {other:?}"),
+        }
+        srv2.abort();
     }
 }

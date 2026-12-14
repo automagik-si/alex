@@ -311,7 +311,7 @@ pub(super) fn sanitize_spoken_prose_for_tts(raw: &str) -> String {
 
 pub(super) fn split_speakable_sentences(text: &str) -> Vec<String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || looks_unspeakable_raw_output(trimmed) {
+    if trimmed.is_empty() {
         return Vec::new();
     }
     let prose = sanitize_spoken_prose_for_tts(trimmed);
@@ -1789,11 +1789,20 @@ async fn serve_v2(
                         }
                     }
                     Err(err) => {
-                        eprintln!("[alex-serve] live_voice mouth_failed (epoch={epoch}): {err}");
+                        let category = if err.contains("HTTP 5") || err.contains("5xx") {
+                            "upstream_http_5xx"
+                        } else if err.contains("HTTP 4") || err.contains("4xx") {
+                            "upstream_http_4xx"
+                        } else {
+                            "upstream_transport_or_decode_error"
+                        };
+                        eprintln!(
+                            "[alex-serve] live_voice mouth_failed epoch={epoch} category={category}"
+                        );
                         let _ = out.send(json!({
                             "type": "error",
                             "code": "mouth_failed",
-                            "message": err,
+                            "message": category,
                             "epoch": epoch,
                         }));
                     }
@@ -3167,7 +3176,12 @@ mod gateway_tests {
                 if ev["type"] == "output_audio.cleared" {
                     ep_after_turn1 = ev["epoch"].as_u64().unwrap();
                 }
-                if ev["type"] == "brain.started" {
+                if ev["type"] == "voice.tap.turn_metrics" && ev["job_id"] == "job-ov-1" {
+                    assert_eq!(
+                        ev["delegated_brain_survived"],
+                        false,
+                        "delegated_brain_survived MUST be false at admission before barge-in"
+                    );
                     break;
                 }
             }
