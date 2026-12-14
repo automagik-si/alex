@@ -58,7 +58,12 @@ use crate::anthropic_bridge::{
     AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
 };
 use crate::codex_rpc::{CodexRpcConfig, CodexRpcServer, serve_upgraded_websocket};
+use crate::coding_agents::{
+    CodingAgentId, CodingAgentManager, CompleteOAuthRelayRequest, DelegateTaskRequest,
+    RegisterOAuthRelayRequest,
+};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
+use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::live_voice::{LiveVoiceConfig, serve_live_voice_websocket};
@@ -290,6 +295,7 @@ struct Daemon {
     _volume_lock: VolumeLock,
     identity_repo: Arc<IdentityRepo>,
     jobs: Arc<JobStore>,
+    coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
 }
 
@@ -1526,6 +1532,13 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     );
     let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
         .context("opening /alex/runtime/jobs/jobs.jsonl")?;
+    let hc_runtime = Arc::new(HcRuntime::new(identity_repo.layout().clone()));
+    let coding_agents = Arc::new(CodingAgentManager::new(
+        identity_repo.layout().clone(),
+        hc_runtime,
+        Arc::clone(&jobs),
+    ));
+    let _reconciled_orphans = coding_agents.reconcile_orphaned_terminals_on_boot().await;
     let fractal_cx = match &cfg.fractal_cx {
         Some(fcx_cfg) => {
             let mut resolved = fcx_cfg.clone();
@@ -1586,6 +1599,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         _volume_lock: volume_lock,
         identity_repo,
         jobs,
+        coding_agents,
         sessions: Arc::new(OwnerSessionStore::new()),
     });
 
@@ -1809,15 +1823,21 @@ where
         && let Some(ws_key) = req.sec_websocket_key.as_deref()
     {
         let has_browser_ws_headers = req.origin.is_some() || req.cookie.is_some() || req.sec_fetch_site.is_some();
-        let required_ws_token: Option<&str> = daemon.cfg.ws_auth_token.as_deref().or_else(|| {
-            // In single-origin SPA mode (`--web-dir`), browser WebSockets on loopback MUST also
-            // authenticate with a valid owner session cookie (or Bearer token), never anonymously.
-            if daemon.cfg.web_dir.is_some() && has_browser_ws_headers {
-                Some(daemon.token.as_str())
-            } else {
-                None
-            }
-        });
+        let is_job_terminal_ws = path.starts_with("/_alex/jobs/terminal/");
+        let required_ws_token: Option<&str> = if is_job_terminal_ws {
+            // Terminal inspection/takeover strictly requires owner authentication in every mode.
+            Some(daemon.token.as_str())
+        } else {
+            daemon.cfg.ws_auth_token.as_deref().or_else(|| {
+                // In single-origin SPA mode (`--web-dir`), browser WebSockets on loopback MUST also
+                // authenticate with a valid owner session cookie (or Bearer token), never anonymously.
+                if daemon.cfg.web_dir.is_some() && has_browser_ws_headers {
+                    Some(daemon.token.as_str())
+                } else {
+                    None
+                }
+            })
+        };
         if let Some(ws_tok) = required_ws_token {
             let expected = format!("Bearer {ws_tok}");
             let bearer_ok = req
@@ -1868,6 +1888,31 @@ where
                 &mut stream,
                 403,
                 &json!({ "refused": "origin", "error": { "message": "Cross-origin WebSocket upgrade refused" } }),
+            )
+            .await;
+            return;
+        }
+        // RFC 0007 §3.5: Route `WSS /_alex/jobs/terminal/:id` BEFORE generic Codex WebSocket handler.
+        if let Some(target_id) = path.strip_prefix("/_alex/jobs/terminal/") {
+            if target_id.is_empty() || target_id.contains('/') {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid terminal id" })).await;
+                return;
+            }
+            let Some(meta) = daemon.coding_agents.resolve_owned_terminal(target_id).await else {
+                let _ = write_http_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": format!("terminal `{target_id}` not found") }),
+                )
+                .await;
+                return;
+            };
+            serve_job_terminal_websocket(
+                Arc::clone(daemon.coding_agents.hc()),
+                stream,
+                ws_key,
+                meta.terminal_id,
+                meta.auth_mode,
             )
             .await;
             return;
@@ -2295,6 +2340,140 @@ where
                 }
             }
         }
+        ("GET", "/_alex/agents") => {
+            let agents = daemon.coding_agents.list_agents().await;
+            let _ = write_http_json(&mut stream, 200, &json!({ "agents": agents })).await;
+        }
+        ("POST", p) if p.starts_with("/_alex/agents/") => {
+            let rest = p.strip_prefix("/_alex/agents/").unwrap_or("");
+            let parts: Vec<&str> = rest.split('/').collect();
+            let Some(agent_id) = parts.first().and_then(|s| CodingAgentId::parse(s)) else {
+                let _ = write_http_json(&mut stream, 404, &json!({ "error": "unknown coding agent" })).await;
+                return;
+            };
+            match parts.as_slice() {
+                [_, "install"] => match daemon.coding_agents.start_install(agent_id).await {
+                    Ok(job) => {
+                        let _ = write_http_json(&mut stream, 202, &json!({ "job": job })).await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                [_, "login"] => match daemon.coding_agents.start_login(agent_id).await {
+                    Ok((job, ws_path)) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            201,
+                            &json!({ "job": job, "terminal_ws_path": ws_path }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                [_, "discover"] => match daemon.coding_agents.discover_models(agent_id).await {
+                    Ok(models) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            200,
+                            &json!({ "agent": agent_id.as_str(), "models": models }),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                [_, "delegate"] => match serde_json::from_slice::<DelegateTaskRequest>(&req.body) {
+                    Ok(del_req) => match daemon.coding_agents.delegate_task(agent_id, del_req).await {
+                        Ok((job, ws_path)) => {
+                            let _ = write_http_json(
+                                &mut stream,
+                                201,
+                                &json!({ "job": job, "terminal_ws_path": ws_path }),
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid delegation payload: {e}") }),
+                        )
+                        .await;
+                    }
+                },
+                [_, "oauth-relay", "register"] => {
+                    match serde_json::from_slice::<RegisterOAuthRelayRequest>(&req.body) {
+                        Ok(reg_req) => {
+                            let mut forbidden_ports = vec![daemon.observer_addr.port()];
+                            if let Some(la) = daemon.listen_addr {
+                                forbidden_ports.push(la.port());
+                            }
+                            match daemon
+                                .coding_agents
+                                .register_oauth_relay(agent_id, reg_req, &forbidden_ports)
+                                .await
+                            {
+                                Ok((relay_id, expires_at_ms)) => {
+                                    let _ = write_http_json(
+                                        &mut stream,
+                                        201,
+                                        &json!({ "relay_id": relay_id, "expires_at_ms": expires_at_ms }),
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let _ = write_http_json(
+                                &mut stream,
+                                400,
+                                &json!({ "error": "invalid oauth relay registration" }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                [_, "oauth-relay", "complete"] => {
+                    match serde_json::from_slice::<CompleteOAuthRelayRequest>(&req.body) {
+                        Ok(comp_req) => match daemon.coding_agents.complete_oauth_relay(agent_id, comp_req).await {
+                            Ok(upstream_status) => {
+                                let _ = write_http_json(
+                                    &mut stream,
+                                    200,
+                                    &json!({ "relayed": true, "upstream_status": upstream_status }),
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                            }
+                        },
+                        Err(_) => {
+                            let _ = write_http_json(
+                                &mut stream,
+                                400,
+                                &json!({ "error": "invalid oauth relay payload" }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = write_http_json(&mut stream, 404, &json!({ "error": "unknown coding agent action" })).await;
+                }
+            }
+        }
         ("GET", "/_alex/identity") => {
             match daemon.identity_repo.snapshot().await {
                 Ok(snap) => {
@@ -2332,14 +2511,27 @@ where
         }
         ("POST", "/_alex/jobs") => {
             match serde_json::from_slice::<CreateJobRequest>(&req.body) {
-                Ok(create_req) => match daemon.jobs.create(create_req).await {
-                    Ok((job, _cancel_rx)) => {
-                        let _ = write_http_json(&mut stream, 201, &json!({ "job": job })).await;
+                Ok(create_req) => {
+                    if let Some(ref tid) = create_req.terminal_id
+                        && daemon.coding_agents.is_auth_terminal(tid.trim()).await
+                    {
+                        let _ = write_http_json(
+                            &mut stream,
+                            409,
+                            &json!({ "error": "cannot attach a custom job to an active sign-in terminal" }),
+                        )
+                        .await;
+                        return;
                     }
-                    Err(e) => {
-                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    match daemon.jobs.create(create_req).await {
+                        Ok((job, _cancel_rx)) => {
+                            let _ = write_http_json(&mut stream, 201, &json!({ "job": job })).await;
+                        }
+                        Err(e) => {
+                            let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid job payload: {e}") })).await;
                 }
@@ -3314,6 +3506,7 @@ fn http_reason_phrase(code: u16) -> &'static str {
     match code {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -4906,6 +5099,336 @@ mod tests {
         assert_eq!(c_lb_ws_unauth, 401, "loopback SPA browser WS without session must be 401");
         let _ = stx_lb.send(true);
         h_lb.wait().await;
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_and_ws_coding_agents_oauth_relay_and_terminal_bridge_e2e() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let tmp = short_test_tmp("p2d");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut cfg = DaemonConfig::from_defaults(rt.clone(), ws);
+        cfg.alex_dir = tmp.join("alex");
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        // 1. GET /_alex/agents reports claude, codex, agy with isolated /alex/runtime/auth/<agent> homes.
+        let (ca, ba) = tcp_http_raw(addr, "GET", "/_alex/agents", &h.token, None).await;
+        assert_eq!(ca, 200, "GET /_alex/agents failed: {ba}");
+        let agents_json: Value = serde_json::from_str(&ba).unwrap();
+        let arr = agents_json["agents"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert!(arr.iter().any(|a| a["id"] == "claude"));
+        assert!(arr.iter().any(|a| a["id"] == "codex"));
+        assert!(arr.iter().any(|a| a["id"] == "agy"));
+
+        // 2. OAuth relay registration MUST fail (409) when no active sign-in session exists!
+        let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cb_port = cb_listener.local_addr().unwrap().port();
+        let (c_no_login, _) = tcp_http_raw(
+            addr,
+            "POST",
+            "/_alex/agents/agy/oauth-relay/register",
+            &h.token,
+            Some(json!({ "port": cb_port, "path": "/cb", "state": "st-42" })),
+        )
+        .await;
+        assert_eq!(c_no_login, 409, "oauth-relay register must require an active sign-in session");
+
+        // 3. WSS /_alex/jobs/terminal/:id enforces auth (401) and routes BEFORE Codex WS (404 on unknown id).
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let (c_ws_unauth, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/jobs/terminal/job-missing",
+            &[("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Key", ws_key)],
+            None,
+        )
+        .await;
+        assert_eq!(c_ws_unauth, 401);
+
+        let auth_hdr = format!("Bearer {}", h.token);
+        let (c_ws_404, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/jobs/terminal/job-missing",
+            &[
+                ("Authorization", &auth_hdr),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Key", ws_key),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_ws_404, 404, "terminal WS must route BEFORE generic Codex WS");
+
+        // 4. Live end-to-end login + OAuth relay + delegation + WebSocket <-> isolated herdr-core PTY bridge!
+        let layout = AlexVolumeLayout::new(tmp.join("alex"));
+        let hc = HcRuntime::new(layout.clone());
+        if hc.resolve_bin_no_download().await.is_some() {
+            // Install tiny fake `agy` and `codex` CLIs inside `<alex>/runtime/tools/` for offline E2E.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let fake_agy = layout.tools_dir.join("agy");
+                std::fs::write(&fake_agy, "#!/bin/sh\necho LOGIN_READY && cat\n").unwrap();
+                std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let fake_codex = layout.tools_dir.join("codex");
+                std::fs::write(&fake_codex, "#!/bin/sh\necho ALEX_WS_BANNER && cat\n").unwrap();
+                std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            // Start a real auth_mode=true login session for `agy` -> unlocks OAuth relay for `agy`!
+            let (c_login, b_login) = tcp_http_raw(addr, "POST", "/_alex/agents/agy/login", &h.token, None).await;
+            assert_eq!(c_login, 201, "POST /_alex/agents/agy/login failed: {b_login}");
+            let login_json: Value = serde_json::from_str(&b_login).unwrap();
+            let login_job_id = login_json["job"]["id"].as_str().unwrap().to_string();
+            let login_tid = login_json["job"]["terminal_id"].as_str().unwrap().to_string();
+
+            // Custom job trying to attach to the active sign-in terminal MUST be refused (409)!
+            let (c_spoof, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/jobs",
+                &h.token,
+                Some(json!({
+                    "kind": "code.delegate",
+                    "title": "spoof auth",
+                    "terminal_id": login_tid,
+                    "metadata": { "auth_mode": false }
+                })),
+            )
+            .await;
+            assert_eq!(c_spoof, 409, "POST /_alex/jobs must refuse active sign-in terminal_id");
+
+            // Registering Alex's own daemon port MUST fail (400).
+            let (c_self_port, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/register",
+                &h.token,
+                Some(json!({ "port": addr.port(), "path": "/cb", "state": "st-42" })),
+            )
+            .await;
+            assert_eq!(c_self_port, 400);
+
+            // Malformed payload MUST NOT echo submitted secret text in error response!
+            let (c_bad_json, b_bad_json) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({ "wrong": "TOP_SECRET_OAUTH_CODE_999" })),
+            )
+            .await;
+            assert_eq!(c_bad_json, 400);
+            assert!(
+                !b_bad_json.contains("TOP_SECRET_OAUTH_CODE_999"),
+                "error must never echo submitted OAuth payload"
+            );
+
+            // Valid registration + SSRF rejection + loopback relay + single-use replay rejection!
+            let (cr, br) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/register",
+                &h.token,
+                Some(json!({ "port": cb_port, "path": "/cb", "state": "st-42" })),
+            )
+            .await;
+            assert_eq!(cr, 201, "oauth-relay register failed: {br}");
+            let relay_id = serde_json::from_str::<Value>(&br).unwrap()["relay_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            let (c_ssrf, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://169.254.169.254:{cb_port}/cb?state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_ssrf, 400);
+
+            let cb_srv = tokio::spawn(async move {
+                let (mut s, _) = cb_listener.accept().await.unwrap();
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await.unwrap();
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await
+                    .unwrap();
+            });
+            let (c_rel, b_rel) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_rel, 200, "valid oauth relay failed: {b_rel}");
+            assert!(!b_rel.contains("secret"), "relay response must never echo OAuth code");
+            cb_srv.await.unwrap();
+
+            let (c_replay, _) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/agy/oauth-relay/complete",
+                &h.token,
+                Some(json!({
+                    "relay_id": relay_id,
+                    "redirect_url": format!("http://127.0.0.1:{cb_port}/cb?code=secret&state=st-42")
+                })),
+            )
+            .await;
+            assert_eq!(c_replay, 404, "single-use OAuth relay must reject replay");
+
+            // Cancel login job so its PTY cleans up cleanly.
+            let _ = tcp_http_raw(
+                addr,
+                "POST",
+                &format!("/_alex/jobs/{login_job_id}/cancel"),
+                &h.token,
+                None,
+            )
+            .await;
+
+            // Delegate a real task to `codex` -> owns its terminal in `managed_terminals`!
+            let (cd, bd) = tcp_http_raw(
+                addr,
+                "POST",
+                "/_alex/agents/codex/delegate",
+                &h.token,
+                Some(json!({
+                    "prompt": "inspect workspace",
+                    "title": "Watch live delegation"
+                })),
+            )
+            .await;
+            assert_eq!(cd, 201, "POST /_alex/agents/codex/delegate failed: {bd}");
+            let del_json: Value = serde_json::from_str(&bd).unwrap();
+            let job_id = del_json["job"]["id"].as_str().unwrap().to_string();
+            let tid = del_json["job"]["terminal_id"].as_str().unwrap().to_string();
+
+            let mut ws_req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                format!("ws://{addr}/_alex/jobs/terminal/{job_id}"),
+            )
+            .unwrap();
+            ws_req.headers_mut().insert(
+                "Authorization",
+                auth_hdr.parse().unwrap(),
+            );
+            let (mut ws_stream, resp) = tokio_tungstenite::connect_async(ws_req).await.expect("ws connect");
+            assert_eq!(resp.status().as_u16(), 101);
+
+            // First text frame MUST be attached with observe=true.
+            let first = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let first_json: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            assert_eq!(first_json["type"], "attached");
+            assert_eq!(first_json["observe"], true);
+
+            // Attempt input while observe=true -> MUST be refused with error frame!
+            ws_stream
+                .send(Message::Text(json!({ "type": "input", "data": "blocked\n" }).to_string().into()))
+                .await
+                .unwrap();
+            let mut saw_refusal = false;
+            for _ in 0..8 {
+                let m = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(t) = m
+                    && t.contains("read-only observe mode")
+                {
+                    saw_refusal = true;
+                    break;
+                }
+            }
+            assert!(saw_refusal, "observe=true must refuse terminal input");
+
+            // Take over -> observe becomes false -> send input -> receive echoed binary frame!
+            ws_stream
+                .send(Message::Text(json!({ "type": "take_over", "cols": 100, "rows": 30 }).to_string().into()))
+                .await
+                .unwrap();
+            let mut took_over = false;
+            for _ in 0..8 {
+                let m = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(t) = m
+                    && let Ok(v) = serde_json::from_str::<Value>(t.as_str())
+                    && v["type"] == "attached"
+                    && v["observe"] == false
+                {
+                    took_over = true;
+                    break;
+                }
+            }
+            assert!(took_over, "take_over must re-attach with observe=false");
+
+            ws_stream
+                .send(Message::Text(
+                    json!({ "type": "input", "data": "ALEX_WS_TERMINAL_OK\n" }).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            let mut echoed = String::new();
+            for _ in 0..12 {
+                let m = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Binary(b) = m {
+                    echoed.push_str(&String::from_utf8_lossy(&b));
+                    if echoed.contains("ALEX_WS_TERMINAL_OK") {
+                        break;
+                    }
+                }
+            }
+            assert!(echoed.contains("ALEX_WS_TERMINAL_OK"), "missing terminal echo: {echoed}");
+
+            // Close inspector WebSocket cleanly -> underlying herdr-core terminal MUST stay live!
+            let _ = ws_stream.close(None).await;
+            drop(ws_stream);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut c = hc.connect_framed().await.unwrap();
+            let st = c.call("terminal.get", json!({ "terminal": tid })).await.unwrap();
+            assert_eq!(st["state"], "live", "closing WS inspector must not kill terminal");
+            c.close().await;
+            let _ = hc.kill_terminal(&tid).await;
+            let _ = hc.stop_server().await;
+        }
 
         let _ = stx.send(true);
         h.wait().await;
