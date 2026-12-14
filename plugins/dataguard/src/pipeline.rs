@@ -1322,6 +1322,32 @@ impl PipelineEngine {
             }
         }
 
+        // Pre-compute whether every subsequent wave (Wave 2+) executes strictly within a
+        // local/sovereign privacy boundary. Only then may a Wave-1 zero-span `Extract` `Block`
+        // defer across Wave 2+ (unscrubbed text MUST NEVER leave a local/sovereign boundary!).
+        let later_waves_all_sovereign_or_local = self.cfg.pipeline.inbound.wave.len() > 1
+            && self.cfg.pipeline.inbound.wave[1..].iter().all(|w| {
+                w.blocks.iter().all(|b| {
+                    let alias = b.model.as_deref().unwrap_or("tier1_rust");
+                    self.cfg
+                        .models
+                        .models
+                        .get(alias)
+                        .is_some_and(crate::config::ModelSpec::is_sovereign_or_local)
+                })
+            });
+        // Deferred Wave-1 enforceable Block kept strictly separate from `observed_trigger`
+        // so a pre-existing GuardPolicyPack Escalate can NEVER weaken the empty-text guarantee!
+        struct DeferredWave1Block {
+            desired: EnforcementMode,
+            effective: EnforcementMode,
+            rule_id: String,
+            violation_code: Option<String>,
+            reason: Option<String>,
+            safe_reply: Option<String>,
+        }
+        let mut deferred_wave1_block: Option<DeferredWave1Block> = None;
+
         for (wave_idx, wave) in self.cfg.pipeline.inbound.wave.iter().enumerate() {
             let mut join_set = JoinSet::new();
             let snapshot_text = current_text.clone();
@@ -1513,7 +1539,7 @@ impl PipelineEngine {
                             && action == InboundAction::Block
                             && count == 0
                             && images.is_empty()
-                            && wave_idx + 1 < self.cfg.pipeline.inbound.wave.len();
+                            && later_waves_all_sovereign_or_local;
                         if action != InboundAction::Allow {
                             let desired = if action == InboundAction::Escalate {
                                 EnforcementMode::Escalate
@@ -1760,18 +1786,29 @@ impl PipelineEngine {
                         alarm_channel,
                     };
                 }
-                consider_inbound(InboundTrigger {
-                    desired: v.desired,
-                    effective: v.effective,
-                    pack_id: None,
-                    rule_id: v.rule_id,
-                    violation_code: v.violation_code,
-                    reason: v.reason,
-                    alarm_reason: None,
-                    safe_reply: v.safe_reply.or(write_safe_reply),
-                    alarm_channel: None,
-                    fail_closed_withhold: false,
-                });
+                if v.effective == EnforcementMode::Block && v.defer_for_later_waves {
+                    deferred_wave1_block = Some(DeferredWave1Block {
+                        desired: v.desired,
+                        effective: v.effective,
+                        rule_id: v.rule_id,
+                        violation_code: v.violation_code,
+                        reason: v.reason,
+                        safe_reply: v.safe_reply.or(write_safe_reply),
+                    });
+                } else {
+                    consider_inbound(InboundTrigger {
+                        desired: v.desired,
+                        effective: v.effective,
+                        pack_id: None,
+                        rule_id: v.rule_id,
+                        violation_code: v.violation_code,
+                        reason: v.reason,
+                        alarm_reason: None,
+                        safe_reply: v.safe_reply.or(write_safe_reply),
+                        alarm_channel: None,
+                        fail_closed_withhold: false,
+                    });
+                }
             }
 
             if let Some(err) = wave_fail_closed_err {
@@ -1788,6 +1825,39 @@ impl PipelineEngine {
                     fail_closed_withhold: true,
                 });
             }
+        }
+
+        // Enforce any deferred Wave-1 Block BEFORE `observed_trigger` so a pre-existing
+        // GuardPolicyPack Escalate can NEVER weaken the empty-text fail-closed guarantee!
+        if let Some(v) = deferred_wave1_block {
+            let would = v.desired.as_str().to_string();
+            let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+                hook,
+                v.effective,
+                &v.rule_id,
+                &would,
+                v.violation_code.as_deref(),
+                v.reason.as_deref(),
+                None,
+            );
+            return DataGuardRpcResponse::InboundResult {
+                action: InboundAction::Block,
+                scrubbed_text: String::new(),
+                safe_reply: v.safe_reply,
+                violation_code: v.violation_code,
+                reason: v.reason,
+                unlocked_tools: Vec::new(),
+                disclosed_cards: Vec::new(),
+                smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
+                tag_count: all_redactions.len(),
+                redactions: all_redactions,
+                wave_metrics: metrics,
+                enforcement_mode: reported_mode,
+                flagged: true,
+                would_action: Some(would),
+                alarm_triggered,
+                alarm_channel,
+            };
         }
 
         // Apply any GuardPolicyPack or downgraded wave trigger cleanly according to progressive ceiling.
@@ -5012,6 +5082,81 @@ deterministic_precheck = "contains:exfil.example"
             other => panic!("expected fail-closed deferred Block, got {other:?}"),
         }
         assert_eq!(wave2_hits.load(Ordering::SeqCst), 2, "Wave-2 must have executed before deferred Block");
+
+        // 3. Remote/public Wave-2 model MUST NOT receive unscrubbed text via deferral ->
+        //    Wave-1 zero-span Extract Block MUST short-circuit immediately (0 remote Wave-2 hits)!
+        let mut remote_models = BTreeMap::new();
+        let mut pii_spec2 = mk_http_model(format!("http://{addr}/v1"), 4_000);
+        pii_spec2.model = Some("pii-extract-model".into());
+        remote_models.insert("tier2_pii".to_string(), pii_spec2);
+        let mut public_guard = mk_http_model(format!("http://{addr}/v1"), 4_000);
+        public_guard.model = Some("guard-injection-model".into());
+        public_guard.locality = crate::config::ModelLocality::Public;
+        remote_models.insert("guard_inj".to_string(), public_guard);
+        let cfg_remote = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                enforcement: Some(EnforcementMode::Block),
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models: remote_models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![
+                        WaveConfig {
+                            name: "wave1".into(),
+                            blocks: vec![mk_block(
+                                "pii-tier2",
+                                BlockKind::Extract,
+                                Some("tier2_pii"),
+                                None,
+                            )],
+                        },
+                        WaveConfig {
+                            name: "wave2".into(),
+                            blocks: vec![mk_block(
+                                "guard-injection",
+                                BlockKind::Decide,
+                                Some("guard_inj"),
+                                None,
+                            )],
+                        },
+                    ],
+                },
+                outbound: DirectionWaves::default(),
+                tool: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+            guard_packs: Vec::new(),
+        };
+        let eng_remote = PipelineEngine::new(cfg_remote).unwrap();
+        let hits_before_remote = wave2_hits.load(Ordering::SeqCst);
+        let r3 = eng_remote
+            .eval_inbound("s-defer-remote", "Mixed PII and injection text.", None, &[])
+            .await;
+        match r3 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                scrubbed_text,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Block);
+                assert_eq!(violation_code.as_deref(), Some("INJECTION_SUSPECT"));
+                assert!(scrubbed_text.is_empty());
+            }
+            other => panic!("expected immediate Wave-1 Block for public Wave-2, got {other:?}"),
+        }
+        assert_eq!(
+            wave2_hits.load(Ordering::SeqCst),
+            hits_before_remote,
+            "public Wave-2 must NEVER be invoked when Wave-1 Extract returned 0-span Block"
+        );
         srv.abort();
     }
 }
