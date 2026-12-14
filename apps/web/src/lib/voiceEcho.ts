@@ -197,9 +197,131 @@ export interface Cue {
   end: number;
   recognized?: string;
 }
+export function hopDbfs(pcm: Int16Array): number {
+  if (!pcm.length) return -96;
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const x = pcm[i] / 32768;
+    sum += x * x;
+  }
+  const rms = Math.sqrt(sum / pcm.length);
+  return rms <= 1e-5 ? -96 : Math.max(-96, 20 * Math.log10(rms));
+}
+
+export interface DoubleTalkDecision {
+  suppressed: boolean;
+  bargeIn: boolean;
+  vadTriggerSource: 'near_end' | 'self_echo' | 'silence';
+  residualDb: number;
+  echoEstimateDb: number;
+}
+
+/**
+ * Calibrated energy-differential double-talk detector (modeled on EchoMonitor physics):
+ * - During active playback (and short reverb tail), suppresses frames whose residual energy
+ *   falls inside the calibrated echo floor or strong FIR correlation (0 self-echo false triggers).
+ * - Immediately confirms near-end human barge-in after `confirmHops` (~67ms @ 60Hz) of
+ *   uncorrelated residual energy clearly above the echo floor (<300ms local cutoff, zero ASR wait).
+ */
+export function doubleTalkDetector(opts?: {
+  minSpeechDb?: number;
+  echoMarginDb?: number;
+  couplingDb?: number;
+  confirmHops?: number;
+  tailMs?: number;
+}) {
+  const minSpeechDb = opts?.minSpeechDb ?? -34;
+  const echoMarginDb = opts?.echoMarginDb ?? 6;
+  const defaultCouplingDb = opts?.couplingDb ?? -10;
+  const confirmHops = opts?.confirmHops ?? 4; // 4 * 16.67ms ~= 67ms
+  const tailMs = opts?.tailMs ?? 200;
+
+  let echoFloorDb = -96;
+  let lastRenderMs = -1e9;
+  let streak = 0;
+  let bargeInLatched = false;
+
+  return {
+    reset() {
+      echoFloorDb = -96;
+      lastRenderMs = -1e9;
+      streak = 0;
+      bargeInLatched = false;
+    },
+    step(input: {
+      residual: Int16Array;
+      rendered: Int16Array;
+      estimate: { correlation: number; suppressed: boolean; removed: boolean } | null;
+      playbackActive: boolean;
+      nowMs: number;
+    }): DoubleTalkDecision {
+      const residualDb = hopDbfs(input.residual);
+      const refDb = hopDbfs(input.rendered);
+      if (refDb > -65) {
+        const est = refDb + defaultCouplingDb;
+        echoFloorDb = Math.max(est, echoFloorDb * 0.85 + est * 0.15);
+        lastRenderMs = input.nowMs;
+      } else if (input.nowMs - lastRenderMs < tailMs) {
+        const elapsed = Math.max(0, input.nowMs - lastRenderMs);
+        echoFloorDb = Math.max(-96, echoFloorDb - (60 * (16.67 / tailMs)));
+        if (elapsed >= tailMs) echoFloorDb = -96;
+      } else {
+        echoFloorDb = -96;
+      }
+
+      if (!input.playbackActive) {
+        streak = 0;
+        bargeInLatched = false;
+        const vadTriggerSource = residualDb >= -42 ? 'near_end' : 'silence';
+        return {
+          suppressed: false,
+          bargeIn: false,
+          vadTriggerSource,
+          residualDb,
+          echoEstimateDb: echoFloorDb,
+        };
+      }
+
+      const thresholdDb = Math.max(minSpeechDb, echoFloorDb + echoMarginDb);
+      const stronglyCorrelated = !!input.estimate?.suppressed || (input.estimate?.correlation ?? 0) >= 0.72;
+      const clearlyNearEnd = !stronglyCorrelated && residualDb >= thresholdDb;
+
+      if (clearlyNearEnd) {
+        streak++;
+        if (!bargeInLatched && streak >= confirmHops) {
+          bargeInLatched = true;
+          return {
+            suppressed: false,
+            bargeIn: true,
+            vadTriggerSource: 'near_end',
+            residualDb,
+            echoEstimateDb: echoFloorDb,
+          };
+        }
+        return {
+          suppressed: !bargeInLatched,
+          bargeIn: false,
+          vadTriggerSource: 'near_end',
+          residualDb,
+          echoEstimateDb: echoFloorDb,
+        };
+      }
+
+      streak = 0;
+      const isEcho = refDb > -65 || echoFloorDb > -75 || !!input.estimate?.removed;
+      return {
+        suppressed: true,
+        bargeIn: false,
+        vadTriggerSource: isEcho ? 'self_echo' : 'silence',
+        residualDb,
+        echoEstimateDb: echoFloorDb,
+      };
+    },
+  };
+}
+
 export function feedbackFence() {
   const cues: Cue[] = [];
-  let consecutive = 0;
   return {
     schedule(cue: Cue) {
       cues.push(cue);
@@ -216,11 +338,14 @@ export function feedbackFence() {
       onset: { time: number; near: boolean; overlap: boolean },
       until: number,
       text: string,
-      final: boolean,
-      lastVoice = onset.time,
+      _final: boolean,
+      _lastVoice = onset.time,
+      bargeInConfirmed = false,
     ) {
       const speech = tokens(text);
       if (!speech.length) return 'empty';
+      // A confirmed near-end double-talk barge-in must NEVER be discarded by a post-ASR timer.
+      if (bargeInConfirmed) return 'caller';
       // A previous overlap must never consume an explicit stop command.
       if (speech.length === 1 && /^(para|pare|cancela|espera|pera)$/.test(speech[0])) {
         const same = cues.some(
@@ -233,17 +358,7 @@ export function feedbackFence() {
         const same = (key: 'text' | 'recognized') =>
           matchesPlayback(speech, tokens(rendered.map((c) => c[key] || c.text).join(' ')));
         if (same('text') || same('recognized')) return 'playback';
-        // Even if ASR hallucinates unrelated words, the same chain of
-        // playback-started turns cannot keep feeding back forever.
-        if (onset.overlap && consecutive >= 1) {
-          // If the caller keeps speaking in the clear, accept the same take
-          // without requiring a fresh onset or a repeated sentence.
-          if (!final || !rendered.every((cue) => lastVoice > cue.end + 0.5)) return 'chain';
-          consecutive = 0;
-          return 'caller';
-        }
       }
-      if (final) consecutive = onset.overlap ? consecutive + 1 : 0;
       return 'caller';
     },
   };

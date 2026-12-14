@@ -2273,6 +2273,10 @@ where
                 daemon.cfg.api_key_env.clone(),
                 daemon.cfg.allow_unauthenticated,
             );
+            live_cfg.voice_persona_prompt = crate::live_voice::load_confined_voice_persona_prompt(
+                &daemon.cfg.cwd,
+                Some(&daemon.cfg.alex_dir),
+            );
             if std::env::var("ALEX_LIVE_LLM_MODEL")
                 .ok()
                 .map(|s| s.trim().is_empty())
@@ -2304,7 +2308,10 @@ where
                 let daemon_c = Arc::clone(&daemon_for_brain);
                 let scope_c = brain_scope.clone();
                 Box::pin(async move {
-                    let mut msgs = Vec::with_capacity(history.len() + 2);
+                    let mut msgs = Vec::with_capacity(history.len() + 3);
+                    msgs.push(ChatMessage::System(
+                        crate::live_voice::VOICE_CALL_BRAIN_REGISTER.to_string(),
+                    ));
                     if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
                         msgs.push(ChatMessage::System(sys));
                     }

@@ -1,4 +1,4 @@
-import { feedbackFence, speakerGuard, type Cue } from './voiceEcho';
+import { doubleTalkDetector, feedbackFence, speakerGuard, type Cue } from './voiceEcho';
 
 const rate = 24_000;
 export interface ReviewWindow {
@@ -34,6 +34,7 @@ export interface VoiceHooks {
   brainTool?: (jobId: string, name: string, status: 'running' | 'done' | 'error') => void;
   brainDelta?: (jobId: string, delta: string) => void;
   brainDone?: (jobId: string, status: string, content: string, error?: string | null) => void;
+  tap?: (event: Record<string, unknown>) => void;
 }
 
 export interface LiveVoiceOptions {
@@ -87,7 +88,9 @@ export class LiveVoice {
   private bus?: GainNode;
   private sources = new Set<AudioBufferSourceNode>();
   private guard = speakerGuard();
+  private doubleTalk = doubleTalkDetector();
   private fence = feedbackFence();
+  private recentBargeInAt = 0;
   private pending: string[] = [];
   private active?: Spoken;
   private v2Cues = new Map<number, Spoken>();
@@ -277,6 +280,7 @@ export class LiveVoice {
       // Live call resilience: resync echo guard & sample clock cleanly on AudioWorklet
       // jitter or mute/unmute instead of fatally terminating the voice session.
       this.guard = speakerGuard();
+      this.doubleTalk.reset();
       this.origin = (end - 400) / rate - this.captured / rate;
       this.lastEnd = end;
       if (!this.offline) {
@@ -298,10 +302,50 @@ export class LiveVoice {
       while (this.spans.length && this.spans[0].end <= this.captured + 400 - 30 * rate) this.spans.shift();
     }
     const now = this.ctx?.currentTime ?? 0;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const playbackActive =
       this.sources.size > 0 || (this.mode === 'studio.voice.v2' && !this.review && now < this.playbackTailUntil);
-    const suppressed =
-      !!estimate?.suppressed || (this.mode === 'studio.voice.v2' && !this.review && playbackActive);
+    let suppressed = !!estimate?.suppressed;
+    let vadTriggerSource: 'near_end' | 'self_echo' | 'silence' = suppressed ? 'self_echo' : 'near_end';
+
+    if (this.mode === 'studio.voice.v2' && !this.review) {
+      const dt = this.doubleTalk.step({
+        residual: routed,
+        rendered: ref,
+        estimate,
+        playbackActive,
+        nowMs,
+      });
+      suppressed = dt.suppressed;
+      vadTriggerSource = dt.vadTriggerSource;
+      if (dt.bargeIn) {
+        const detectedMs = nowMs;
+        this.recentBargeInAt = detectedMs;
+        this.clear();
+        const stoppedMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this.epoch++;
+        if (!this.offline) {
+          this.send({
+            type: 'response.cancel',
+            reset_input: false,
+            cancel_brain: false,
+            barge_in: true,
+            barge_in_detected_ms: Math.round(detectedMs),
+            local_audio_stopped_ms: Math.round(stoppedMs),
+            vad_trigger_source: 'near_end',
+          });
+        }
+        this.hooks.playback(null);
+        this.hooks.event('Interrupção por voz', this.captured);
+        this.hooks.tap?.({
+          type: 'voice.tap.barge_in_local',
+          epoch: this.epoch,
+          barge_in_detected_ms: Math.round(detectedMs),
+          local_audio_stopped_ms: Math.round(stoppedMs),
+          vad_trigger_source: 'near_end',
+        });
+      }
+    }
     this.captured += 400;
     if (!this.offline)
       this.send({
@@ -309,6 +353,7 @@ export class LiveVoice {
         offset: this.offset,
         overlap: playbackActive,
         suppressed,
+        vad_trigger_source: vadTriggerSource,
         audio: btoa(String.fromCharCode(...new Uint8Array(routed.buffer))),
       });
     this.offset += 400;
@@ -317,6 +362,10 @@ export class LiveVoice {
   }
 
   private receive(event: Record<string, unknown>) {
+    if (typeof event.type === 'string' && event.type.startsWith('voice.tap.')) {
+      this.hooks.tap?.(event);
+      return;
+    }
     if (event.type === 'studio.ready' && event.sample_rate === rate && typeof event.local === 'boolean') {
       window.clearTimeout(this.timer);
       this.local = event.local;
@@ -395,7 +444,10 @@ export class LiveVoice {
       }
       const onset = this.fence.onset(this.origin + Number(event.s_start) / rate + 0.25);
       const until = this.origin + Number(event.s_end) / rate;
-      const verdict = this.fence.assess(onset, until, event.text, true, until - 0.56);
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const bargeInConfirmed = this.recentBargeInAt > 0 && nowMs - this.recentBargeInAt < 4000;
+      const verdict = this.fence.assess(onset, until, event.text, true, until - 0.56, bargeInConfirmed);
+      if (bargeInConfirmed) this.recentBargeInAt = 0;
       if (verdict !== 'caller') {
         this.hooks.event('Retorno ignorado', this.captured);
         return;
@@ -587,23 +639,27 @@ export class LiveVoice {
       // bump `this.epoch` or clear local playback before the server confirms via
       // `output_audio.cleared` (prevents client/server epoch desync if Brain already finished).
       if (!jobId) return;
-      this.send({
-        type: 'response.cancel',
-        reset_input: reset,
-        cancel_brain: true,
-        job_id: jobId,
-      });
+      if (!this.offline && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
+        this.send({
+          type: 'response.cancel',
+          reset_input: reset,
+          cancel_brain: true,
+          job_id: jobId,
+        });
+      }
       this.hooks.event('Parada solicitada', this.captured);
       return;
     }
     this.clear();
     if (reset) this.offset = this.lastEnd = 0;
     this.epoch++;
-    this.send({
-      type: 'response.cancel',
-      reset_input: reset,
-      cancel_brain: false,
-    });
+    if (!this.offline && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
+      this.send({
+        type: 'response.cancel',
+        reset_input: reset,
+        cancel_brain: false,
+      });
+    }
     this.hooks.playback(null);
     this.hooks.event('Interrupção', this.captured);
   }
@@ -611,16 +667,22 @@ export class LiveVoice {
   mute(muted: boolean) {
     this.muted = muted;
     this.lastEnd = 0;
+    this.doubleTalk.reset();
     this.mic?.getTracks().forEach((track) => {
       track.enabled = !muted;
     });
+    const tsMs = Date.now();
+    this.hooks.tap?.({ type: 'voice.tap.mute_state', muted, ts_ms: tsMs });
     if (muted) {
       this.cancel(true, false);
       this.spans = [];
       this.captures = [];
-    } else if (!this.offline && this.mode === 'studio.voice.v2') {
+    } else if (!this.offline && this.mode === 'studio.voice.v2' && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
       this.offset = 0;
       this.send({ type: 'input_audio.resync' });
+    }
+    if (!this.offline && this.mode === 'studio.voice.v2' && this.ws?.readyState === WebSocket.OPEN) {
+      this.send({ type: 'voice.mute_state', muted, ts_ms: tsMs });
     }
   }
 
@@ -680,11 +742,38 @@ export class LiveVoice {
     if (this.closed) return;
     this.closed = true;
     this.clear();
+    this.doubleTalk.reset();
     this.work?.disconnect();
     this.work?.port.close();
     this.mic?.getTracks().forEach((track) => track.stop());
     void this.ctx?.close();
-    this.ws?.close();
+    if (this.ws) {
+      const ws = this.ws;
+      this.ws = undefined;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.CONNECTING) {
+        // Avoid browser console error "WebSocket is closed before the connection is established"
+        // when closing during React StrictMode remounts or early teardown.
+        ws.onopen = () => {
+          try {
+            ws.close();
+          } catch {
+            /* ignore */
+          }
+        };
+      } else {
+        ws.onopen = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.close();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
     this.spans = [];
     this.captures = [];
   }

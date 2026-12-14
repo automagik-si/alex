@@ -7,7 +7,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import { InlineOwlBar } from '../src/components/InlineOwlBar';
 import { VoiceFeedback } from '../src/components/VoiceFeedback';
 import { AudioSequence, LiveVoice, reading, type ReviewWindow } from '../src/lib/liveVoice';
-import { feedbackFence, speakerGuard } from '../src/lib/voiceEcho';
+import { doubleTalkDetector, feedbackFence, speakerGuard } from '../src/lib/voiceEcho';
 import { buildArchive, replySpan } from '../src/lib/voiceExport';
 import { takeSentences } from '../src/lib/speech';
 
@@ -70,13 +70,17 @@ test('Studio counts Unicode characters after trimming just like the server', () 
   expect(reading('\ufeff' + 'a'.repeat(1200))).toBe(false);
 });
 
-test('feedback guard rejects playback, permits a correction, and releases after the tail', () => {
+test('feedback guard rejects playback, permits corrections and double-talk barge-in without 1.2s chain drops', () => {
   const f = feedbackFence();
   f.schedule({ text: 'Tudo certo para continuar?', start: 1, end: 4 });
-  const check = (t: number, text: string) => f.assess(f.onset(t), t + 0.4, text, true);
+  const check = (t: number, text: string, bargeInConfirmed = false) =>
+    f.assess(f.onset(t), t + 0.4, text, true, t, bargeInConfirmed);
   expect(check(2, 'Tudo certo para continuar')).toBe('playback');
   expect(check(2.2, 'Uhum, não, pera.')).toBe('caller');
-  expect(check(2.7, 'outra transcrição')).toBe('chain');
+  // Unrelated caller speech during/after playback is no longer dropped as a 1.2s 'chain'
+  expect(check(2.7, 'outra transcrição')).toBe('caller');
+  // Confirmed near-end double-talk barge-in is ALWAYS accepted as caller speech
+  expect(check(2.1, 'Tudo certo para continuar', true)).toBe('caller');
   expect(check(5.5, 'Tudo certo para continuar')).toBe('caller');
   expect(check(2.3, 'Para!')).toBe('caller');
 });
@@ -537,4 +541,126 @@ test('studio.voice.v2 enforces half-duplex playback echo gate + 300ms tail and r
   expect(sent.at(-1)?.overlap).toBe(false);
 
   call.close();
+});
+
+test('DoubleTalkDetector achieves 0/20 self-echo triggers and <300ms immediate local barge-in on near-end speech', () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const taps: Array<Record<string, unknown>> = [];
+  const playbacks: Array<string | null> = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback: (t) => playbacks.push(t),
+      words() {},
+      event() {},
+      tap: (ev) => taps.push(ev),
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  driver.offline = false;
+  driver.send = (v: Record<string, unknown>) => sent.push(v);
+  let stoppedCount = 0;
+  driver.ctx = {
+    currentTime: 1.0,
+    state: 'running',
+    close() {},
+    createBuffer: () => ({ duration: 0.5, getChannelData: () => new Float32Array(12000) }),
+    createBufferSource: () => ({
+      onended: null,
+      connect() {},
+      disconnect() {},
+      start() {},
+      stop() {
+        stoppedCount++;
+      },
+    }),
+  };
+
+  driver.receive({ type: 'turn.start', epoch: 0, turn_id: 1, text: 'Falando uma resposta longa.' });
+  driver.receive({ type: 'output_audio.delta', epoch: 0, turn_id: 1, sample_rate: 24000, audio: btoa('aa'), seq: 0 });
+
+  // 1. 20 correlated self-echo hops during playback -> 0/20 false barge-in triggers!
+  let end = 400;
+  for (let i = 0; i < 20; i++) {
+    const ref = Int16Array.from({ length: 400 }, (_, j) => Math.round(Math.sin((i * 400 + j) * 0.13) * 9000));
+    const mic = Int16Array.from({ length: 400 }, (_, j) => Math.round(ref[j] * 0.45));
+    driver.hop({ mic, ref, end });
+    end += 400;
+  }
+  expect(stoppedCount).toBe(0);
+  expect(sent.filter((m) => m.type === 'response.cancel').length).toBe(0);
+  expect(sent.every((m) => m.type !== 'input_audio.append' || m.suppressed === true)).toBe(true);
+
+  // 2. Near-end human speech (uncorrelated, strong energy above echo floor) for 4 hops (~67ms):
+  //    MUST stop local playback immediately (<300ms) and send response.cancel(cancel_brain:false)!
+  const dtStandalone = doubleTalkDetector();
+  expect(dtStandalone).toBeTruthy();
+  for (let i = 0; i < 4; i++) {
+    const ref = Int16Array.from({ length: 400 }, (_, j) => Math.round(Math.sin((i * 400 + j) * 0.09) * 3000));
+    const mic = Int16Array.from({ length: 400 }, (_, j) =>
+      Math.round(Math.cos((i * 400 + j) * 0.37 + j * 0.01) * 14000),
+    );
+    driver.hop({ mic, ref, end });
+    end += 400;
+  }
+  expect(stoppedCount).toBe(1);
+  const cancelMsg = sent.find((m) => m.type === 'response.cancel');
+  expect(cancelMsg).toBeTruthy();
+  expect(cancelMsg?.cancel_brain).toBe(false);
+  expect(cancelMsg?.barge_in).toBe(true);
+  expect(cancelMsg?.vad_trigger_source).toBe('near_end');
+  const localTap = taps.find((t) => t.type === 'voice.tap.barge_in_local');
+  expect(localTap).toBeTruthy();
+  expect(Number(localTap!.local_audio_stopped_ms) - Number(localTap!.barge_in_detected_ms)).toBeLessThan(100);
+  expect(playbacks.at(-1)).toBeNull();
+  call.close();
+});
+
+test('LiveVoice close() on CONNECTING WebSocket defers close cleanly without error and mute emits tap', () => {
+  const failures: string[] = [];
+  const taps: Array<Record<string, unknown>> = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure: (m) => failures.push(m),
+      started() {},
+      playback() {},
+      words() {},
+      event() {},
+      tap: (ev) => taps.push(ev),
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  let closedEarly = false;
+  let closedOnOpen = false;
+  const fakeWs: any = {
+    readyState: 0, // WebSocket.CONNECTING
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+    close() {
+      if (this.readyState === 0) closedEarly = true;
+      else closedOnOpen = true;
+    },
+  };
+  (globalThis as any).WebSocket = { CONNECTING: 0, OPEN: 1 };
+  driver.ws = fakeWs;
+
+  call.mute(true);
+  expect(taps.some((t) => t.type === 'voice.tap.mute_state' && t.muted === true)).toBe(true);
+
+  call.close();
+  expect(closedEarly).toBe(false);
+  expect(failures).toEqual([]);
+  // When handshake finishes later, deferred onopen closes it cleanly
+  fakeWs.readyState = 1;
+  fakeWs.onopen?.();
+  expect(closedOnOpen).toBe(true);
 });

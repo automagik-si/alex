@@ -124,6 +124,8 @@ pub struct LiveVoiceConfig {
     pub voice_dir: Option<PathBuf>,
     /// Target mono PCM16 sample rate emitted on `output_audio.delta` (default 24_000 Hz).
     pub output_sample_rate: u32,
+    /// Optional confined organ spoken-persona prompt loaded generically from workspace/alex_dir.
+    pub voice_persona_prompt: Option<String>,
 }
 
 impl LiveVoiceConfig {
@@ -163,8 +165,77 @@ impl LiveVoiceConfig {
             stt_model,
             voice_dir,
             output_sample_rate: DEFAULT_LIVE_OUTPUT_SAMPLE_RATE,
+            voice_persona_prompt: None,
         }
     }
+}
+
+const MAX_VOICE_PERSONA_BYTES: usize = 32 * 1024;
+
+/// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
+/// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
+/// strictly confined inside `workspace_root` or `alex_dir` (regular file, <= 32 KiB).
+pub fn load_confined_voice_persona_prompt(
+    workspace_root: &Path,
+    alex_dir: Option<&Path>,
+) -> Option<String> {
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(c) = std::fs::canonicalize(workspace_root) {
+        allowed_roots.push(c);
+    }
+    if let Some(ad) = alex_dir
+        && let Ok(c) = std::fs::canonicalize(ad)
+    {
+        allowed_roots.push(c);
+    }
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = env_non_empty("ALEX_VOICE_PROMPT_PATH") {
+        let p = PathBuf::from(&custom);
+        if p.is_absolute() {
+            candidates.push(p);
+        } else {
+            candidates.push(workspace_root.join(&p));
+            if let Some(ad) = alex_dir {
+                candidates.push(ad.join(&p));
+            }
+        }
+    }
+    for rel in [
+        ".alex/voice-persona.md",
+        ".alex/prompts/voice-system.md",
+        ".alex/prompts/voice-system-sip.md",
+    ] {
+        candidates.push(workspace_root.join(rel));
+        if let Some(ad) = alex_dir {
+            candidates.push(ad.join("repo").join(rel));
+        }
+    }
+
+    for cand in candidates {
+        let Ok(canon) = std::fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_VOICE_PERSONA_BYTES {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&canon) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -526,12 +597,290 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
     false
 }
 
+/// Deterministic `SpokenText` normalizer applied strictly BEFORE every TTS synthesis call:
+/// - Strips fenced/inline code, bare URLs, Markdown links (`[label](url)` -> `label`),
+///   contextual list/heading markers, emphasis delimiters, emojis, and keycap selectors.
+/// - Expands common PT-BR and EN text-chat shorthand (`vc`, `tb`, `pq`, `blz`, `pls`, `thx`, ...)
+///   at strict word boundaries while preserving capitalization, signed numbers (`-3,5 °C`),
+///   and natural spoken prose.
+pub fn normalize_spoken_text_for_tts(text: &str) -> String {
+    // 1. Strip any fenced code blocks cleanly.
+    let mut without_fences = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for seg in text.split("```") {
+        if !in_fence {
+            without_fences.push_str(seg);
+            without_fences.push(' ');
+        }
+        in_fence = !in_fence;
+    }
+
+    // 2. Replace Markdown links `[label](url)` with just `label`.
+    let without_md_links = strip_markdown_links(&without_fences);
+
+    // 3. Process line-by-line: strip contextual list/heading markers, bare URLs, inline markdown & emojis.
+    let mut cleaned = String::with_capacity(without_md_links.len());
+    for raw_line in without_md_links.lines() {
+        let mut s = raw_line.trim();
+        loop {
+            let next = if let Some(rest) = s.strip_prefix('#') {
+                let after_hashes = rest.trim_start_matches('#');
+                if after_hashes.starts_with(char::is_whitespace) || after_hashes.is_empty() {
+                    after_hashes.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s.strip_prefix('>') {
+                if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                    rest.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s
+                .strip_prefix("- ")
+                .or_else(|| s.strip_prefix("* "))
+                .or_else(|| s.strip_prefix("+ "))
+                .or_else(|| s.strip_prefix("• "))
+            {
+                rest.trim_start()
+            } else if matches!(s, "-" | "*" | "+" | "•") {
+                ""
+            } else {
+                break;
+            };
+            s = next;
+        }
+        if s.is_empty() {
+            continue;
+        }
+
+        // Remove bare URLs token-by-token while keeping surrounding prose.
+        let line_no_urls = strip_bare_urls(s);
+        let mut line_out = String::with_capacity(line_no_urls.len());
+        let chars: Vec<char> = line_no_urls.chars().collect();
+        let mut last_space = false;
+        for (idx, &ch) in chars.iter().enumerate() {
+            if matches!(
+                ch,
+                '*' | '_' | '`' | '~' | '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}'
+            ) {
+                continue;
+            }
+            let is_emoji = ('\u{1F000}'..='\u{1FAFF}').contains(&ch)
+                || ('\u{2600}'..='\u{27BF}').contains(&ch);
+            if is_emoji {
+                let next_is_word = chars[idx + 1..]
+                    .iter()
+                    .copied()
+                    .find(|c| {
+                        !matches!(
+                            c,
+                            '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '*' | '_' | '`' | '~'
+                        ) && !('\u{1F000}'..='\u{1FAFF}').contains(c)
+                            && !('\u{2600}'..='\u{27BF}').contains(c)
+                    })
+                    .is_some_and(char::is_alphanumeric);
+                if next_is_word && !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
+                    last_space = true;
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                line_out.push(ch);
+                last_space = false;
+            }
+        }
+        let expanded = expand_chat_shorthand_for_speech(line_out.trim());
+        let trimmed_out = expanded.trim();
+        if !trimmed_out.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+            cleaned.push_str(trimmed_out);
+        }
+    }
+    cleaned
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ']' && chars[j] != '\n' {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == '(' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] != ')' && chars[k] != '\n' {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ')' {
+                    let label: String = chars[i + 1..j].iter().collect();
+                    out.push_str(&label);
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn strip_bare_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for tok in line.split_whitespace() {
+        let stripped = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("www.")
+        {
+            // Keep trailing terminal punctuation if the URL ended a sentence.
+            if let Some(p) = tok.chars().last().filter(|c| matches!(c, '.' | '!' | '?'))
+                && !out.ends_with(p)
+            {
+                out.push(p);
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn expand_chat_shorthand_for_speech(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphanumeric() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let lower = word.to_lowercase();
+            let replacement = match lower.as_str() {
+                // PT-BR chat shorthand
+                "vc" => Some("você"),
+                "vcs" => Some("vocês"),
+                "tb" | "tbm" => Some("também"),
+                "pq" => Some("porque"),
+                "blz" => Some("beleza"),
+                "msg" => Some("mensagem"),
+                "msgs" => Some("mensagens"),
+                "qdo" => Some("quando"),
+                "hj" => Some("hoje"),
+                "obg" | "obgd" => Some("obrigado"),
+                "vlw" => Some("valeu"),
+                "pfv" | "pfvr" => Some("por favor"),
+                "ctz" => Some("certeza"),
+                "flw" => Some("falou"),
+                "qql" | "qqlr" => Some("qualquer"),
+                "aki" => Some("aqui"),
+                "fds" => Some("fim de semana"),
+                "att" => Some("atenciosamente"),
+                // EN chat shorthand
+                "pls" | "plz" => Some("please"),
+                "thx" => Some("thanks"),
+                "idk" => Some("I don't know"),
+                "fyi" => Some("for your information"),
+                "imo" => Some("in my opinion"),
+                "brb" => Some("be right back"),
+                _ => None,
+            };
+            if let Some(rep) = replacement {
+                let starts_upper = word.chars().next().is_some_and(char::is_uppercase);
+                if starts_upper && !rep.starts_with('I') {
+                    let mut rep_chars = rep.chars();
+                    if let Some(first) = rep_chars.next() {
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                        out.push_str(rep_chars.as_str());
+                    }
+                } else {
+                    out.push_str(rep);
+                }
+            } else {
+                out.push_str(&word);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Server-owned, immutable voice-call channel register ALWAYS prepended to the Mouth prompt
+/// (NEVER overwritten by chat `SOUL.md` or client `session.instructions`).
+pub const VOICE_CALL_CHANNEL_REGISTER: &str = "\
+[CHANNEL REGISTER: channel=voice_call | SERVER-OWNED, IMMUTABLE]\n\
+You are currently speaking in a LIVE VOICE CALL. The listener hears your words aloud in real time and is NOT reading a text chat or messaging app.\n\
+Strict spoken-channel rules (take precedence over any text-chat formatting rules below):\n\
+- Speak naturally for the ear in 1 to 2 concise conversational sentences.\n\
+- NEVER use text-chat abbreviations or internet shorthand (for example: vc, vcs, tb, tbm, pq, blz, msg, qdo, hj, obg, vlw, pfv, pls, thx, idk). Always use full spoken words.\n\
+- NEVER output markdown (*bold*, _italic_, # headings, bullet lists, code ticks), emojis, raw URLs, file paths, JSON, or tables in spoken speech.\n\
+- Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.";
+
+/// Server-owned call-modality register prepended to the delegated High Brain when invoked
+/// from a live voice call (`channel="voice_call"`).
+pub const VOICE_CALL_BRAIN_REGISTER: &str = "\
+[CHANNEL REGISTER: channel=voice_call | DELEGATED BRAIN]\n\
+This request originated from an active LIVE VOICE CALL.\n\
+- Your full response is displayed visually in the main chat (structured details are welcome on screen), while the fast Mouth lane will speak a concise 1-2 sentence summary aloud.\n\
+- Avoid text-chat abbreviations (vc, tb, pq, blz, msg, pls, thx) in prose and do not repeat opening self-introductions.\n\
+- Lead with the direct answer or concrete action outcome so the spoken summary stays crisp and natural.";
+
+/// Compose the Mouth system prompt with server-owned `VOICE_CALL_CHANNEL_REGISTER` ALWAYS first,
+/// followed by optional confined organ spoken-persona instructions, followed by session persona
+/// context, followed by the conscious-speech contract.
+pub fn compose_voice_call_mouth_prompt(
+    persona_instructions: &str,
+    organ_voice_persona: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(
+        VOICE_CALL_CHANNEL_REGISTER.len()
+            + persona_instructions.len()
+            + organ_voice_persona.map_or(0, str::len)
+            + CONSCIOUS_SPEECH_SYSTEM_ADDENDUM.len()
+            + 128,
+    );
+    out.push_str(VOICE_CALL_CHANNEL_REGISTER);
+    if let Some(vp) = organ_voice_persona.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n\nSpoken persona guidance:\n");
+        out.push_str(vp);
+    }
+    let persona = persona_instructions.trim();
+    if !persona.is_empty() {
+        out.push_str("\n\nIdentity and tone context (follow the voice_call channel rules above over any text-chat formatting conventions below):\n");
+        out.push_str(persona);
+    }
+    out.push_str(CONSCIOUS_SPEECH_SYSTEM_ADDENDUM);
+    out
+}
+
 /// Unbiased base capability contract appended to session instructions so Alex decides consciously
 /// whether to speak, delegate structured work, or stay silent.
 const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM: &str = "\n\n\
 Voice output policy (conscious speech):\n\
 - Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
-- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, or markdown such as *asterisks* or _underscores_).\n\
+- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, chat abbreviations, or markdown such as *asterisks* or _underscores_).\n\
 - Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
 - Call `delegate` when the listener asks for coding, file work, deep research, or structured output on screen.\n\
 - If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
@@ -662,7 +1011,7 @@ async fn decide_voice_action_detailed(
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
-        "content": format!("{instructions}{CONSCIOUS_SPEECH_SYSTEM_ADDENDUM}"),
+        "content": compose_voice_call_mouth_prompt(instructions, cfg.voice_persona_prompt.as_deref()),
     }));
     messages.extend(history.iter().cloned());
     // Append rolling expression inertia ONLY as a transient tail hint (never saved into
@@ -1006,14 +1355,18 @@ async fn speak_and_emit(
     telemetry: Option<&VoiceTelemetrySink>,
 ) -> (TtsStage, Option<Value>) {
     let trimmed = text.trim();
-    if trimmed.is_empty() || *cancel_rx.borrow() {
+    if trimmed.is_empty() || *cancel_rx.borrow() || looks_unspeakable_raw_output(trimmed) {
+        return (TtsStage::default(), None);
+    }
+    let normalized = normalize_spoken_text_for_tts(trimmed);
+    if normalized.is_empty() || looks_unspeakable_raw_output(&normalized) {
         return (TtsStage::default(), None);
     }
     if let Some(expr) = expression {
         let update = ExpressionUpdate::some(expr, intensity, ExpressionSource::Voice);
         let _ = out_tx.send(update.to_frameless_event());
     }
-    let sentences = split_spoken_sentences(trimmed);
+    let sentences = split_spoken_sentences(&normalized);
     let mut spoken_all = String::new();
     let chunk_bytes = (output_sample_rate as usize * OUTPUT_CHUNK_MS / 1000).max(320) * 2;
 
@@ -2321,6 +2674,49 @@ mod tests {
         assert!(!is_safe_voice_id("../etc/passwd"));
     }
 
+    #[test]
+    fn voice_call_register_never_overwritten_by_soul_and_normalizes_shorthand() {
+        let composed = compose_voice_call_mouth_prompt(
+            "You are a WhatsApp text assistant. Feel free to write vc and **bold** bullets.",
+            Some("Speak warmly in short spoken phrases for telephony callers."),
+        );
+        assert!(composed.starts_with(VOICE_CALL_CHANNEL_REGISTER));
+        assert!(composed.contains("channel=voice_call"));
+        assert!(composed.contains("Speak warmly in short spoken phrases"));
+        assert!(composed.contains("WhatsApp text assistant"));
+
+        // Confined persona loader loads `.alex/prompts/voice-system-sip.md` inside workspace
+        // and refuses traversal outside workspace.
+        let tmp = std::env::temp_dir().join(format!("alv-persona-{}", uuid::Uuid::new_v4().simple()));
+        let prompt_dir = tmp.join(".alex/prompts");
+        std::fs::create_dir_all(&prompt_dir).unwrap();
+        std::fs::write(prompt_dir.join("voice-system-sip.md"), "Custom organ voice persona.").unwrap();
+        let loaded = load_confined_voice_persona_prompt(&tmp, None);
+        assert_eq!(loaded.as_deref(), Some("Custom organ voice persona."));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips URLs/code/markdown/emojis,
+        // and preserves signed numbers & word boundaries!
+        let normalized = normalize_spoken_text_for_tts(
+            "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou https://foo.bar/x.\n\
+             Temperatura -3,5 °C, fila +3, ticket #123, >5 min.\n\
+             Olá😊mundo! ```json\n{\"secret\":1}\n``` thx pls!",
+        );
+        assert!(normalized.contains("você"), "vc must expand: {normalized}");
+        assert!(normalized.contains("também"), "tb must expand: {normalized}");
+        assert!(normalized.contains("porque"), "pq must expand: {normalized}");
+        assert!(normalized.contains("beleza"), "blz must expand: {normalized}");
+        assert!(normalized.contains("os detalhes"), "md link label preserved: {normalized}");
+        assert!(!normalized.contains("https://"), "URLs must be stripped: {normalized}");
+        assert!(!normalized.contains("```"), "code fences must be stripped: {normalized}");
+        assert!(!normalized.contains("secret"), "fenced code content must be stripped: {normalized}");
+        assert!(normalized.contains("-3,5 °C") && normalized.contains("+3") && normalized.contains("#123") && normalized.contains(">5"));
+        assert!(normalized.contains("Olá mundo!"));
+        assert!(normalized.contains("thanks") && normalized.contains("please"));
+        // Must NOT corrupt words that merely contain `vc` or `tb` as substrings (e.g. `advc` or `chatbot`).
+        assert_eq!(normalize_spoken_text_for_tts("O chatbot funciona."), "O chatbot funciona.");
+    }
+
     #[tokio::test]
     async fn live_voice_session_enforces_conscious_speech_inline_drama3_and_silent_commentary() {
         let tmp = std::env::temp_dir().join(format!("alv-{}", std::process::id()));
@@ -2395,6 +2791,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: Some(tmp.clone()),
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
 
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -2511,6 +2908,7 @@ mod tests {
                 stt_model: "whisper-1".into(),
                 voice_dir: None,
                 output_sample_rate: 24_000,
+            voice_persona_prompt: None,
             };
             serve_live_voice_websocket(cfg, sock, &key).await;
         });
@@ -2560,6 +2958,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let payload = build_voice_decision_payload(
             &cfg,
@@ -2678,6 +3077,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
