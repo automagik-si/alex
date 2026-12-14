@@ -3022,10 +3022,28 @@ where
             }
         }
         ("GET", "/_alex/agents") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: coding agents require Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             let agents = daemon.coding_agents.list_agents().await;
             let _ = write_http_json(&mut stream, 200, &json!({ "agents": agents })).await;
         }
         ("POST", p) if p.starts_with("/_alex/agents/") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: coding agents require Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             let rest = p.strip_prefix("/_alex/agents/").unwrap_or("");
             let parts: Vec<&str> = rest.split('/').collect();
             let Some(agent_id) = parts.first().and_then(|s| CodingAgentId::parse(s)) else {
@@ -3166,6 +3184,15 @@ where
             }
         }
         ("PUT", "/_alex/identity") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: identity mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
             match serde_json::from_slice::<IdentityUpdateRequest>(&req.body) {
                 Ok(update_req) => match daemon.identity_repo.update(update_req).await {
                     Ok(snap) => {
@@ -3181,6 +3208,15 @@ where
             }
         }
         ("POST", "/_alex/identity/revert") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: identity revert requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
             match daemon.identity_repo.revert_last().await {
                 Ok(snap) => {
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
@@ -3978,13 +4014,17 @@ where
                 .await;
                 return;
             }
-            let conv_id = p
+            let raw_conv_id = p
                 .strip_prefix("/_alex/conversations/")
                 .and_then(|rest| rest.strip_suffix("/messages"))
                 .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
             match daemon
                 .supervision
-                .get_messages(conv_id, caller_scope.can_training_xray())
+                .get_messages(&conv_id, caller_scope.can_training_xray())
                 .await
             {
                 Ok((conversation, messages)) => {
@@ -4010,16 +4050,20 @@ where
                 .await;
                 return;
             }
-            let conv_id = p
+            let raw_conv_id = p
                 .strip_prefix("/_alex/conversations/")
                 .and_then(|rest| rest.strip_suffix("/takeover"))
                 .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
             let ttl_ms = serde_json::from_slice::<Value>(&req.body)
                 .ok()
                 .and_then(|v| v.get("ttl_ms").and_then(Value::as_u64));
             match daemon
                 .supervision
-                .takeover(conv_id, &caller_scope.principal_id, &caller_display_name, ttl_ms)
+                .takeover(&conv_id, &caller_scope.principal_id, &caller_display_name, ttl_ms)
                 .await
             {
                 Ok(conversation) => {
@@ -4040,14 +4084,18 @@ where
                 .await;
                 return;
             }
-            let conv_id = p
+            let raw_conv_id = p
                 .strip_prefix("/_alex/conversations/")
                 .and_then(|rest| rest.strip_suffix("/handback"))
                 .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
             match daemon
                 .supervision
                 .handback(
-                    conv_id,
+                    &conv_id,
                     &caller_scope.principal_id,
                     caller_scope.can_override_lease(),
                 )
@@ -4071,10 +4119,14 @@ where
                 .await;
                 return;
             }
-            let conv_id = p
+            let raw_conv_id = p
                 .strip_prefix("/_alex/conversations/")
                 .and_then(|rest| rest.strip_suffix("/messages"))
                 .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
                 return;
@@ -4082,7 +4134,7 @@ where
             let text = body.get("text").and_then(Value::as_str).unwrap_or("");
             match daemon
                 .supervision
-                .post_message(conv_id, &caller_scope.principal_id, &caller_display_name, text)
+                .post_message(&conv_id, &caller_scope.principal_id, &caller_display_name, text)
                 .await
             {
                 Ok(message) => {
@@ -4103,10 +4155,14 @@ where
                 .await;
                 return;
             }
-            let conv_id = p
+            let raw_conv_id = p
                 .strip_prefix("/_alex/conversations/")
                 .and_then(|rest| rest.strip_suffix("/feedback"))
                 .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
                 return;
@@ -4120,7 +4176,7 @@ where
             match daemon
                 .supervision
                 .submit_feedback(
-                    conv_id,
+                    &conv_id,
                     &caller_scope.principal_id,
                     &caller_display_name,
                     message_id,
@@ -4208,7 +4264,12 @@ where
             let _ = write_http_json(&mut stream, 200, &body).await;
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(daemon, &req.body, caller_scope, &mut stream).await;
+            let sup_ctx = SupervisionTurnBridgeCtx {
+                conversation_id: req.x_alex_conversation_id.clone(),
+                channel_id: req.x_alex_channel_id.clone(),
+                customer_label: req.x_alex_customer_label.clone(),
+            };
+            handle_chat_completions(daemon, &req.body, caller_scope, sup_ctx, &mut stream).await;
         }
         ("POST", "/v1/responses") => {
             handle_responses(daemon, &req.body, caller_scope, &mut stream).await;
@@ -4471,10 +4532,51 @@ fn responses_usage_json(u: &TokenUsage) -> Value {
     })
 }
 
+/// Strictly percent-decode a single HTTP path segment (`%XX` only, never `+` -> space),
+/// rejecting path separators (`/` / `\`), NUL bytes, or malformed escape sequences.
+fn decode_path_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 || b == b'/' || b == b'\\' {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] == b'/' || bytes[i] == b'\\' {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+#[derive(Debug, Default, Clone)]
+struct SupervisionTurnBridgeCtx {
+    conversation_id: Option<String>,
+    channel_id: Option<String>,
+    customer_label: Option<String>,
+}
+
 async fn handle_chat_completions<S>(
     daemon: Arc<Daemon>,
     raw_body: &[u8],
     caller_scope: SessionScope,
+    sup_ctx: SupervisionTurnBridgeCtx,
     stream: &mut S,
 )
 where
@@ -4510,6 +4612,113 @@ where
         .map(|n| n as u32);
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+
+    // RFC 0009 runtime supervision bridge: if the caller identifies a supervised conversation
+    // (via `X-Alex-Conversation-Id` header or `conversation_id` / `metadata.conversation_id`),
+    // record the incoming customer message and SUSPEND AI inference whenever a human holds an
+    // active takeover lease!
+    let supervised_conv_id: Option<String> = sup_ctx
+        .conversation_id
+        .or_else(|| {
+            body.get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            body.pointer("/metadata/conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "mother" && crate::supervision::is_valid_conversation_id(s));
+
+    if let Some(ref conv_id) = supervised_conv_id {
+        let last_user_text = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .rev()
+                    .find(|item| {
+                        item.get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("user")
+                            == "user"
+                    })
+                    .and_then(|item| item.get("content"))
+                    .map(extract_openai_text)
+            })
+            .unwrap_or_default();
+        let ch = sup_ctx
+            .channel_id
+            .as_deref()
+            .or_else(|| body.pointer("/metadata/channel_id").and_then(Value::as_str))
+            .unwrap_or("web");
+        let label = sup_ctx
+            .customer_label
+            .as_deref()
+            .or_else(|| body.pointer("/metadata/customer_label").and_then(Value::as_str))
+            .unwrap_or(conv_id.as_str());
+        match daemon
+            .supervision
+            .record_customer_message(conv_id, ch, label, &last_user_text)
+            .await
+        {
+            Ok((_summary, true)) => {
+                // Active human takeover lease: suspend AI auto-reply completely (0 LLM calls)!
+                let created = utc_ms() / 1000;
+                let paused_id = format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple());
+                if want_stream {
+                    let headers = "HTTP/1.1 202 Accepted\r\nContent-Type: text/event-stream\r\nX-Alex-Ai-Paused: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    let out = json!({
+                        "id": paused_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": "paused",
+                        "ai_paused": true,
+                        "conversation_id": conv_id,
+                        "choices": [],
+                    });
+                    let _ = write_http_json_with_headers(
+                        stream,
+                        202,
+                        &[("X-Alex-Ai-Paused", "true")],
+                        &out,
+                    )
+                    .await;
+                }
+                return;
+            }
+            Ok((_summary, false)) => {}
+            Err(_) => {
+                // Fail-safe: if conversation store is at capacity, still check pause status before running AI.
+                if daemon.supervision.is_ai_paused(conv_id).await {
+                    let out = json!({
+                        "id": format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple()),
+                        "object": "chat.completion",
+                        "created": utc_ms() / 1000,
+                        "model": "paused",
+                        "ai_paused": true,
+                        "conversation_id": conv_id,
+                        "choices": [],
+                    });
+                    let _ = write_http_json_with_headers(
+                        stream,
+                        202,
+                        &[("X-Alex-Ai-Paused", "true")],
+                        &out,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    }
 
     let (response_id, model, mut live_rx, cancel_tx) = match daemon
         .start_openai_turn(
@@ -4585,7 +4794,16 @@ where
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
-                LiveTurnEvent::Finished { status, usage, .. } => {
+                LiveTurnEvent::Finished { status, content, usage, .. } => {
+                    if status == ResponseStatus::Completed
+                        && let Some(ref conv_id) = supervised_conv_id
+                        && !content.trim().is_empty()
+                    {
+                        let _ = daemon
+                            .supervision
+                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                            .await;
+                    }
                     let finish_reason = match status {
                         ResponseStatus::Completed => "stop",
                         ResponseStatus::Cancelled => "cancelled",
@@ -4621,6 +4839,15 @@ where
                 )
                 .await;
                 return;
+            }
+            if status == ResponseStatus::Completed
+                && let Some(ref conv_id) = supervised_conv_id
+                && !content.trim().is_empty()
+            {
+                let _ = daemon
+                    .supervision
+                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                    .await;
             }
             let finish_reason = if status == ResponseStatus::Cancelled { "cancelled" } else { "stop" };
             let mut msg = json!({ "role": "assistant", "content": content });
@@ -4859,6 +5086,9 @@ struct ParsedHttpRequest {
     sec_fetch_site: Option<String>,
     x_alex_csrf: Option<String>,
     x_alex_caller_role: Option<String>,
+    x_alex_conversation_id: Option<String>,
+    x_alex_channel_id: Option<String>,
+    x_alex_customer_label: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     #[cfg(feature = "mounts")]
@@ -4905,6 +5135,9 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut sec_fetch_site: Option<String> = None;
     let mut x_alex_csrf: Option<String> = None;
     let mut x_alex_caller_role: Option<String> = None;
+    let mut x_alex_conversation_id: Option<String> = None;
+    let mut x_alex_channel_id: Option<String> = None;
+    let mut x_alex_customer_label: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     #[cfg(feature = "mounts")]
@@ -4989,6 +5222,24 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                     }
                     x_alex_caller_role = Some(val.to_string());
                 }
+                "x-alex-conversation-id" => {
+                    if x_alex_conversation_id.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_conversation_id = Some(val.to_string());
+                }
+                "x-alex-channel-id" => {
+                    if x_alex_channel_id.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_channel_id = Some(val.to_string());
+                }
+                "x-alex-customer-label" => {
+                    if x_alex_customer_label.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_customer_label = Some(val.to_string());
+                }
                 "upgrade" => {
                     if upgrade.is_some() {
                         return Err((400, "duplicate_header"));
@@ -5041,6 +5292,9 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         sec_fetch_site,
         x_alex_csrf,
         x_alex_caller_role,
+        x_alex_conversation_id,
+        x_alex_channel_id,
+        x_alex_customer_label,
         upgrade,
         sec_websocket_key,
         #[cfg(feature = "mounts")]
@@ -7297,8 +7551,38 @@ mod tests {
         .unwrap();
 
         let secret = "rfc9-e2e-owner-secret-token";
+        // Spin up a tiny mock OpenAI SSE backend so we prove REAL live AI inference ->
+        // human takeover AI suspension (0 upstream LLM calls!) -> human delivery -> handback AI resume!
+        let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_calls_srv = Arc::clone(&llm_calls);
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&llm_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let body = format!(
+                        "data: {{\"id\":\"cmpl-{n}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"AI reply #{n}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"cmpl-{n}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}}}\n\ndata: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
         let mut cfg = DaemonConfig::from_defaults(rt, ws);
         cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.base_url = format!("http://{llm_addr}/v1");
         cfg.alex_dir = alex_dir.clone();
         cfg.evolution_dir = Some(tmp.join("evolution"));
         cfg.enable_journal = false;
@@ -7307,6 +7591,29 @@ mod tests {
         let (stx, srx) = watch::channel(false);
         let h = start_daemon(cfg, srx).await.unwrap();
         let addr = h.listen_addr.expect("listen addr");
+
+        // Snapshot complete `/alex/repo/` tree (every file + SHA-256) to prove ZERO bytes mutated!
+        fn snapshot_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+            use sha2::{Digest, Sha256};
+            fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut std::collections::BTreeMap<String, String>) {
+                if let Ok(rd) = std::fs::read_dir(cur) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            walk(base, &p, out);
+                        } else if p.is_file() {
+                            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                            let bytes = std::fs::read(&p).unwrap_or_default();
+                            out.insert(rel, format!("{:x}", Sha256::digest(&bytes)));
+                        }
+                    }
+                }
+            }
+            let mut m = std::collections::BTreeMap::new();
+            walk(root, root, &mut m);
+            m
+        }
+        let repo_snapshot_before = snapshot_tree(&alex_dir.join("repo"));
 
         // Mint distinct server-verified sessions: Curator Alice, Curator Bob, Trainer Dana.
         let (alice_tok, alice_info) = h
@@ -7434,17 +7741,52 @@ mod tests {
         assert_eq!(me_dana["capabilities"]["training_xray"], json!(true));
         assert_eq!(me_dana["capabilities"]["approve_issues"], json!(false));
 
-        // 2. Curator Alice MUST get 403 fail-closed on FlightRecorder, DoctorBundle, Jobs, and Jobs SSE!
+        // 2. Curator Alice MUST get 403 fail-closed on FlightRecorder, DoctorBundle, Jobs, Jobs SSE,
+        //    Coding Agents, AND Owner-only Identity mutations!
         for forbidden_path in [
             "/_alex/flight-recorder",
             "/_alex/flight-recorder/events",
             "/_alex/doctor/bundle",
             "/_alex/jobs",
             "/_alex/jobs/events",
+            "/_alex/agents",
         ] {
             let (st, _, _) = cookie_req(addr, "GET", forbidden_path, &alice_tok, None, None, None).await;
-            assert_eq!(st, 403, "Curator must be refused on {forbidden_path}");
+            assert_eq!(st, 403, "Curator must be refused on GET {forbidden_path}");
         }
+        let (st_id_put, _, _) = cookie_req(
+            addr,
+            "PUT",
+            "/_alex/identity",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"name":"Hijacked","soul":"Modified by curator"}"#),
+        )
+        .await;
+        assert_eq!(st_id_put, 403, "Curator MUST be refused on PUT /_alex/identity");
+        let (st_id_rev, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/identity/revert",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_id_rev, 403, "Curator MUST be refused on POST /_alex/identity/revert");
+        let (st_ag_post, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/agents/codex/discover",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_ag_post, 403, "Curator MUST be refused on POST /_alex/agents/*");
 
         // EndUser MUST get 403 fail-closed on supervision endpoints!
         for sup_path in [
@@ -7654,6 +7996,129 @@ mod tests {
         let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
         assert!(eof_res.is_ok(), "conversations SSE must terminate immediately on logout");
 
+        // 8. Live runtime AI-pause bridge E2E with percent-encoded `wa%3Acust-7`:
+        //    (a) Unpaused live customer `/v1/chat/completions` invokes AI (llm_calls: 0 -> 1) and populates SupervisionStore.
+        let bearer_tok = h.token.clone();
+        let send_customer_chat = |conv_id: &str, text: &str| {
+            let conv_id = conv_id.to_string();
+            let bearer_tok = bearer_tok.clone();
+            let body = json!({
+                "model": "test-model",
+                "messages": [{ "role": "user", "content": text }]
+            })
+            .to_string();
+            async move {
+                let raw = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: {conv_id}\r\nX-Alex-Channel-Id: whatsapp\r\nX-Alex-Customer-Label: Customer 7\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                let resp_str = String::from_utf8_lossy(&resp).to_string();
+                let status = resp_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let (head, b) = resp_str.split_once("\r\n\r\n").unwrap_or((resp_str.as_str(), ""));
+                (status, head.to_string(), b.to_string())
+            }
+        };
+
+        let (st_c1, _, b_c1) = send_customer_chat("wa:cust-7", "Hello AI!").await;
+        assert_eq!(st_c1, 200, "initial unpaused chat must run AI: {b_c1}");
+        assert_eq!(llm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        //    (b) Curator Bob takes over via percent-encoded `wa%3Acust-7` -> AI is now PAUSED!
+        let (st_b_tk, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/takeover",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_b_tk, 200, "percent-encoded wa%3Acust-7 takeover must succeed");
+
+        //    (c) Next live customer message while leased MUST suspend AI (HTTP 202 + X-Alex-Ai-Paused: true, ZERO LLM call)!
+        let (st_c2, h_c2, b_c2) = send_customer_chat("wa:cust-7", "Are you still there?").await;
+        assert_eq!(st_c2, 202, "paused conversation must suspend AI with 202: {b_c2}");
+        assert!(h_c2.contains("X-Alex-Ai-Paused: true"), "missing X-Alex-Ai-Paused header: {h_c2}");
+        assert_eq!(
+            llm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "ZERO upstream LLM calls allowed while human holds takeover lease"
+        );
+
+        //    (d) Bob sends human reply -> outbound delivery bridge records receipt on whatsapp!
+        let (st_b_msg, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/messages",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some(r#"{"text":"Bob here, handling your request directly!"}"#),
+        )
+        .await;
+        assert_eq!(st_b_msg, 201);
+        let deliveries = h.supervision.outbound_deliveries().await;
+        assert!(
+            deliveries.iter().any(|d| d.conversation_id == "wa:cust-7"
+                && d.channel_id == "whatsapp"
+                && d.text.contains("Bob here")),
+            "outbound delivery receipt must record leased human reply: {deliveries:?}"
+        );
+
+        //    (e) Bob hands back -> next customer message RESUMES AI inference (llm_calls: 1 -> 2)!
+        let (st_b_hb, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/handback",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_b_hb, 200);
+        let (st_c3, _, b_c3) = send_customer_chat("wa:cust-7", "Thanks, one more question!").await;
+        assert_eq!(st_c3, 200, "resumed conversation must invoke AI again: {b_c3}");
+        assert_eq!(llm_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 9. SSE cookie-expiry termination test (no logout needed — deterministic expiry close!).
+        let (short_tok, _) = h
+            .sessions
+            .create_with_role_and_ttl(CallerRole::Curator, "Ephemeral", 150)
+            .await;
+        let sse_exp_raw = format!(
+            "GET /_alex/conversations/events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={short_tok}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut sse_exp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sse_exp.write_all(sse_exp_raw.as_bytes()).await.unwrap();
+        let mut exp_snap = vec![0u8; 4096];
+        let n_exp = tokio::time::timeout(Duration::from_secs(2), sse_exp.read(&mut exp_snap))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&exp_snap[..n_exp]).contains("event: snapshot"));
+        let mut exp_tail = Vec::new();
+        let exp_eof = tokio::time::timeout(Duration::from_secs(2), sse_exp.read_to_end(&mut exp_tail)).await;
+        assert!(exp_eof.is_ok(), "conversations SSE MUST terminate deterministically on cookie expiry");
+
+        // 10. Complete `/alex/repo/` tree snapshot MUST remain byte-identical across all Curator actions!
+        let repo_snapshot_after = snapshot_tree(&alex_dir.join("repo"));
+        assert_eq!(
+            repo_snapshot_before, repo_snapshot_after,
+            "Curator operations MUST NOT modify a single byte anywhere inside /alex/repo/"
+        );
+
+        llm_task.abort();
         let _ = stx.send(true);
         h.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);

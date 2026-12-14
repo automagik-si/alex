@@ -11,8 +11,9 @@
 //! - Custom `icon.svg` files are opened strictly via FD-bound `O_NOFOLLOW` confinement (`<= 4 KiB`),
 //!   validated against XSS/script/entity payloads, and served with `CSP: default-src 'none'; sandbox`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
+use std::future::Future;
 #[cfg(unix)]
 use std::io::Read as _;
 use std::io::Write as _;
@@ -23,6 +24,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alex_protocol::utc_ms;
@@ -37,6 +40,10 @@ pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 pub const MAX_CONVERSATIONS: usize = 256;
 pub const MAX_MESSAGES_PER_CONVERSATION: usize = 500;
+pub const MAX_CURATION_EXAMPLES_IN_MEMORY: usize = 1024;
+pub const MAX_CURATION_EXAMPLES_ACTIVE_DISK: usize = 2048;
+pub const MAX_CURATION_EXAMPLES_TOTAL_DISK: usize = 8192;
+pub const MAX_OUTBOUND_DELIVERY_RECEIPTS: usize = 512;
 pub const DEFAULT_LEASE_TTL_MS: u64 = 15 * 60 * 1000;
 pub const MAX_LEASE_TTL_MS: u64 = 60 * 60 * 1000;
 pub const MIN_LEASE_TTL_MS: u64 = 10 * 1000;
@@ -107,10 +114,32 @@ pub struct InlineActivityPill {
     pub job_id: String,
     pub kind: String,
     pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub status: String,
     pub elapsed_s: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+/// Outbound delivery receipt recorded whenever a leased supervisor message is dispatched
+/// through the supervision channel delivery bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundDeliveryReceipt {
+    pub conversation_id: String,
+    pub channel_id: String,
+    pub message_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub delivered_at_ms: u64,
+}
+
+/// Optional host bridge that delivers leased human supervisor replies to the external customer channel.
+pub trait SupervisionDeliveryBridge: Send + Sync {
+    fn deliver_supervisor_message<'a>(
+        &'a self,
+        receipt: OutboundDeliveryReceipt,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +520,31 @@ pub struct IconManifestRegistry {
     roots: Vec<PathBuf>,
 }
 
+fn is_safe_svg_rel_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.len() > 256
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+    {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    if !lower.ends_with(".svg") {
+        return false;
+    }
+    let p = Path::new(rel);
+    let mut saw_normal = false;
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    saw_normal
+}
+
 impl IconManifestRegistry {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self { roots }
@@ -540,7 +594,10 @@ impl IconManifestRegistry {
         let mut custom_icons: HashMap<String, CustomIconRef> = HashMap::new();
 
         for root in &self.roots {
-            if !root.is_dir() {
+            let Ok(root_meta) = fs::symlink_metadata(root) else {
+                continue;
+            };
+            if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
                 continue;
             }
             // 1. Optional `channels.json` inside confined root.
@@ -555,13 +612,13 @@ impl IconManifestRegistry {
                     }
                     let mut icon_url = None;
                     if let Some(ref rel) = ch.icon_file {
-                        let rel_p = PathBuf::from(rel.trim());
-                        if !rel.trim().is_empty() {
+                        let trimmed = rel.trim();
+                        if is_safe_svg_rel_path(trimmed) {
                             custom_icons.insert(
                                 id.clone(),
                                 CustomIconRef {
                                     root: root.clone(),
-                                    rel_path: rel_p,
+                                    rel_path: PathBuf::from(trimmed),
                                 },
                             );
                             icon_url = Some(format!("/_alex/assets/icons/{id}"));
@@ -592,9 +649,13 @@ impl IconManifestRegistry {
                 }
             }
 
-            // 2. Optional `workflows/<dir>/workflow.json` inside confined root.
+            // 2. Optional `workflows/<dir>/workflow.json` inside confined root (refuse symlinked workflows/).
             let wf_dir = root.join("workflows");
-            if let Ok(entries) = fs::read_dir(&wf_dir) {
+            let wf_ok = fs::symlink_metadata(&wf_dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+            if wf_ok
+                && let Ok(entries) = fs::read_dir(&wf_dir)
+            {
                 let mut names: Vec<String> = entries
                     .flatten()
                     .filter_map(|e| {
@@ -633,7 +694,7 @@ impl IconManifestRegistry {
                     let mut icon_url = None;
                     if let Some(ref rel_icon) = ui.icon_file {
                         let trimmed = rel_icon.trim();
-                        if !trimmed.is_empty() {
+                        if is_safe_svg_rel_path(trimmed) {
                             let rel_p = PathBuf::from("workflows").join(&folder).join(trimmed);
                             custom_icons.insert(
                                 kind.clone(),
@@ -700,20 +761,27 @@ impl IconManifestRegistry {
             )));
         };
         let bytes = read_confined_regular_file(&icon_ref.root, &icon_ref.rel_path, MAX_ICON_SVG_BYTES)
-            .map_err(|e| SupervisionError::NotFound(format!("icon unavailable: {e}")))?;
+            .map_err(|_| SupervisionError::NotFound("icon unavailable".into()))?;
         validate_safe_svg(&bytes)
-            .map_err(|e| SupervisionError::BadRequest(format!("unsafe icon.svg rejected: {e}")))?;
+            .map_err(|_| SupervisionError::BadRequest("unsafe icon.svg rejected".into()))?;
         Ok(bytes)
     }
 }
 
 /// Deterministic lightweight PII scrubber applied before persisting `CurationExampleV1`.
-/// Redacts email addresses and 9+ digit sequences (phones/national IDs/card numbers).
+/// Redacts email addresses and 9+ digit sequences (phones/national IDs/card numbers), including
+/// digit runs separated by spaces or punctuation (e.g. `+55 11 98765 4321` or `123 456 789 01`).
 pub fn scrub_curation_pii(input: &str) -> (String, bool) {
     let mut scrubbed = false;
+    // Pass 1: scrub email addresses and single-token 9+ digit identifiers.
     let mut tokens: Vec<String> = Vec::new();
     for tok in input.split_whitespace() {
-        if tok.contains('@') && tok.contains('.') && tok.len() >= 5 {
+        let stripped = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '<' | '>' | '"' | '\''));
+        if let Some((local, domain)) = stripped.split_once('@')
+            && !local.is_empty()
+            && domain.contains('.')
+            && stripped.len() >= 5
+        {
             tokens.push("[REDACTED_EMAIL]".into());
             scrubbed = true;
             continue;
@@ -726,10 +794,57 @@ pub fn scrub_curation_pii(input: &str) -> (String, bool) {
         }
         tokens.push(tok.to_string());
     }
-    (tokens.join(" "), scrubbed)
+    let pass1 = tokens.join(" ");
+
+    // Pass 2: scrub cross-whitespace / punctuation digit runs with >= 9 digits.
+    let mut out = String::with_capacity(pass1.len());
+    let mut run_start: Option<usize> = None;
+    let mut run_digits = 0usize;
+    let mut last_digit_end = 0usize;
+    for (idx, ch) in pass1.char_indices() {
+        let ch_end = idx + ch.len_utf8();
+        if ch.is_ascii_digit() {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+            run_digits += 1;
+            last_digit_end = ch_end;
+        } else if run_start.is_some() && matches!(ch, ' ' | '-' | '.' | '/' | '(' | ')' | '+') {
+            // Potential separator inside phone/CPF/card digit run; keep scanning.
+        } else {
+            if let Some(st) = run_start.take() {
+                if run_digits >= 9 {
+                    out.push_str("[REDACTED_ID]");
+                    scrubbed = true;
+                } else {
+                    out.push_str(&pass1[st..last_digit_end]);
+                }
+                if last_digit_end < idx {
+                    out.push_str(&pass1[last_digit_end..idx]);
+                }
+                run_digits = 0;
+            }
+            out.push(ch);
+        }
+    }
+    if let Some(st) = run_start.take() {
+        if run_digits >= 9 {
+            out.push_str("[REDACTED_ID]");
+            scrubbed = true;
+        } else {
+            out.push_str(&pass1[st..last_digit_end]);
+        }
+        if last_digit_end < pass1.len() {
+            out.push_str(&pass1[last_digit_end..]);
+        }
+    }
+    (out, scrubbed)
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
     fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     #[cfg(unix)]
     {
@@ -771,29 +886,75 @@ fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct CurationLedgerIndex {
+    recent: VecDeque<CurationExampleV1>,
+    active_files: VecDeque<PathBuf>,
+    archived_disk_count: usize,
+    impact_by_principal: HashMap<String, CurationImpactResponse>,
+    max_in_memory: usize,
+    max_active_disk: usize,
+    max_total_disk: usize,
+}
+
+impl CurationLedgerIndex {
+    fn record_impact(&mut self, ex: &CurationExampleV1) {
+        let entry = self
+            .impact_by_principal
+            .entry(ex.submitted_by_principal.clone())
+            .or_insert(CurationImpactResponse {
+                submitted_count: 0,
+                promoted_count: 0,
+                helped_conversations_7d: 0,
+            });
+        entry.submitted_count = entry.submitted_count.saturating_add(1);
+        if ex.promoted {
+            entry.promoted_count = entry.promoted_count.saturating_add(1);
+            entry.helped_conversations_7d = entry
+                .helped_conversations_7d
+                .saturating_add(u64::from(ex.helped_conversations_7d));
+        }
+    }
+
+    fn total_disk_count(&self) -> usize {
+        self.active_files.len().saturating_add(self.archived_disk_count)
+    }
+}
+
 /// Durable human supervision + atomic takeover + immutable curation ledger runtime.
 pub struct SupervisionStore {
     supervision_dir: PathBuf,
     curation_dir: PathBuf,
+    curation_archive_dir: PathBuf,
     icons: IconManifestRegistry,
     boot_utc_ms: u64,
     seq: AtomicU64,
     state: Mutex<PersistedSupervisionState>,
-    curation_examples: Mutex<Vec<CurationExampleV1>>,
+    curation: Mutex<CurationLedgerIndex>,
+    outbound_deliveries: Mutex<VecDeque<OutboundDeliveryReceipt>>,
+    delivery_bridge: Mutex<Option<Arc<dyn SupervisionDeliveryBridge>>>,
     events: broadcast::Sender<SupervisionEvent>,
+    #[cfg(test)]
+    clock_override_ms: Mutex<Option<u64>>,
 }
 
 impl SupervisionStore {
     pub fn open(runtime_dir: PathBuf, icon_roots: Vec<PathBuf>) -> Result<Self> {
         let supervision_dir = runtime_dir.join("supervision");
         let curation_dir = runtime_dir.join("curation");
+        let curation_archive_dir = curation_dir.join("archive");
         ensure_private_dir(&supervision_dir)?;
         ensure_private_dir(&curation_dir)?;
+        ensure_private_dir(&curation_archive_dir)?;
 
+        // Fail closed on corrupted `conversations.json` so existing conversation history is NEVER
+        // silently wiped or overwritten on restart!
         let state_path = supervision_dir.join("conversations.json");
         let mut persisted: PersistedSupervisionState = if state_path.exists() {
-            let raw = fs::read(&state_path)?;
-            serde_json::from_slice(&raw).unwrap_or_default()
+            let raw = fs::read(&state_path).context("reading supervision conversations state")?;
+            serde_json::from_slice(&raw).map_err(|_| {
+                anyhow!("corrupted supervision state file; refusing to overwrite existing history")
+            })?
         } else {
             PersistedSupervisionState::default()
         };
@@ -819,7 +980,32 @@ impl SupervisionStore {
                 messages: Vec::new(),
             });
 
-        let mut loaded_curation = Vec::new();
+        let mut curation_idx = CurationLedgerIndex {
+            recent: VecDeque::new(),
+            active_files: VecDeque::new(),
+            archived_disk_count: 0,
+            impact_by_principal: HashMap::new(),
+            max_in_memory: MAX_CURATION_EXAMPLES_IN_MEMORY,
+            max_active_disk: MAX_CURATION_EXAMPLES_ACTIVE_DISK,
+            max_total_disk: MAX_CURATION_EXAMPLES_TOTAL_DISK,
+        };
+
+        // Count archived immutable examples into O(1) aggregate impact without loading all into RAM.
+        if let Ok(entries) = fs::read_dir(&curation_archive_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && let Ok(raw) = fs::read(&p)
+                    && let Ok(ex) = serde_json::from_slice::<CurationExampleV1>(&raw)
+                {
+                    curation_idx.archived_disk_count += 1;
+                    curation_idx.record_impact(&ex);
+                }
+            }
+        }
+
+        // Load active immutable examples sorted oldest-first, keeping bounded memory tail.
+        let mut active_loaded: Vec<(u64, PathBuf, CurationExampleV1)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&curation_dir) {
             for ent in entries.flatten() {
                 let p = ent.path();
@@ -827,8 +1013,17 @@ impl SupervisionStore {
                     && let Ok(raw) = fs::read(&p)
                     && let Ok(ex) = serde_json::from_slice::<CurationExampleV1>(&raw)
                 {
-                    loaded_curation.push(ex);
+                    active_loaded.push((ex.created_at_ms, p, ex));
                 }
+            }
+        }
+        active_loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, p, ex) in active_loaded {
+            curation_idx.record_impact(&ex);
+            curation_idx.active_files.push_back(p);
+            curation_idx.recent.push_back(ex);
+            while curation_idx.recent.len() > curation_idx.max_in_memory {
+                curation_idx.recent.pop_front();
             }
         }
 
@@ -836,13 +1031,59 @@ impl SupervisionStore {
         Ok(Self {
             supervision_dir,
             curation_dir,
+            curation_archive_dir,
             icons: IconManifestRegistry::new(icon_roots),
             boot_utc_ms: now,
             seq: AtomicU64::new(0),
             state: Mutex::new(persisted),
-            curation_examples: Mutex::new(loaded_curation),
+            curation: Mutex::new(curation_idx),
+            outbound_deliveries: Mutex::new(VecDeque::new()),
+            delivery_bridge: Mutex::new(None),
             events,
+            #[cfg(test)]
+            clock_override_ms: Mutex::new(None),
         })
+    }
+
+    async fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        {
+            if let Some(t) = *self.clock_override_ms.lock().await {
+                return t;
+            }
+        }
+        utc_ms()
+    }
+
+    #[cfg(test)]
+    pub async fn set_test_clock_ms(&self, ts: Option<u64>) {
+        *self.clock_override_ms.lock().await = ts;
+    }
+
+    #[cfg(test)]
+    pub async fn set_curation_limits_for_test(
+        &self,
+        max_in_memory: usize,
+        max_active_disk: usize,
+        max_total_disk: usize,
+    ) {
+        let mut idx = self.curation.lock().await;
+        idx.max_in_memory = max_in_memory.max(1);
+        idx.max_active_disk = max_active_disk.max(1);
+        idx.max_total_disk = max_total_disk.max(idx.max_active_disk);
+    }
+
+    pub async fn set_delivery_bridge(&self, bridge: Option<Arc<dyn SupervisionDeliveryBridge>>) {
+        *self.delivery_bridge.lock().await = bridge;
+    }
+
+    pub async fn outbound_deliveries(&self) -> Vec<OutboundDeliveryReceipt> {
+        self.outbound_deliveries
+            .lock()
+            .await
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn boot_utc_ms(&self) -> u64 {
@@ -861,12 +1102,20 @@ impl SupervisionStore {
         self.icons.load_validated_svg(kind)
     }
 
-    fn emit(&self, event: &str, payload: Value) -> SupervisionEvent {
+    /// Commit-ordered SSE sequence assignment & broadcast strictly while holding `self.state` lock,
+    /// AFTER durable persistence has succeeded.
+    fn emit_locked(
+        &self,
+        _state_guard: &PersistedSupervisionState,
+        now: u64,
+        event: &str,
+        payload: Value,
+    ) -> SupervisionEvent {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let ev = SupervisionEvent {
             boot_utc_ms: self.boot_utc_ms,
             seq,
-            ts_ms: utc_ms(),
+            ts_ms: now,
             event: event.to_string(),
             payload,
         };
@@ -877,7 +1126,7 @@ impl SupervisionStore {
     fn persist_state_locked(&self, st: &PersistedSupervisionState) -> std::result::Result<(), SupervisionError> {
         let state_path = self.supervision_dir.join("conversations.json");
         write_json_atomic(&state_path, st)
-            .map_err(|e| SupervisionError::Internal(format!("persisting supervision state: {e}")))
+            .map_err(|_| SupervisionError::Internal("failed to persist supervision state".into()))
     }
 
     fn clear_expired_lease(summary: &mut ConversationSummary, now: u64) -> bool {
@@ -889,6 +1138,204 @@ impl SupervisionStore {
             return true;
         }
         false
+    }
+
+    /// Check whether AI auto-reply is currently paused by an active human takeover lease on `conv_id`.
+    /// Automatically expires stale TTL leases (atomically persisted + broadcast in commit order).
+    pub async fn is_ai_paused(&self, conv_id: &str) -> bool {
+        if !is_valid_conversation_id(conv_id) {
+            return false;
+        }
+        let now = self.now_ms().await;
+        let mut st = self.state.lock().await;
+        let Some(conv) = st.conversations.get(conv_id) else {
+            return false;
+        };
+        let lease_expired = conv
+            .summary
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.expires_at_ms <= now);
+        if lease_expired {
+            let mut staged = st.clone();
+            if let Some(c) = staged.conversations.get_mut(conv_id) {
+                Self::clear_expired_lease(&mut c.summary, now);
+                let summary = c.summary.clone();
+                if self.persist_state_locked(&staged).is_ok() {
+                    *st = staged;
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "lease.changed",
+                        json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+                    );
+                    self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
+                }
+            }
+        }
+        st.conversations
+            .get(conv_id)
+            .is_some_and(|c| c.summary.ai_paused)
+    }
+
+    /// Record an incoming live customer message from a channel/HTTP inference bridge and return
+    /// `(summary, ai_paused)`. When `ai_paused == true`, the caller MUST suspend AI inference!
+    pub async fn record_customer_message(
+        &self,
+        conv_id: &str,
+        channel_id: &str,
+        customer_label: &str,
+        text: &str,
+    ) -> std::result::Result<(ConversationSummary, bool), SupervisionError> {
+        if !is_valid_conversation_id(conv_id) || conv_id == "mother" {
+            return Err(SupervisionError::BadRequest("invalid conversation id".into()));
+        }
+        let trimmed = text.trim();
+        let safe_text: String = trimmed.chars().take(MAX_MESSAGE_BYTES).collect();
+        let now = self.now_ms().await;
+        let mut st = self.state.lock().await;
+        let mut staged = st.clone();
+        if !staged.conversations.contains_key(conv_id)
+            && staged.conversations.len() >= MAX_CONVERSATIONS
+        {
+            return Err(SupervisionError::Conflict {
+                message: "conversation store capacity reached".into(),
+                holder_display_name: None,
+                expires_at_ms: None,
+            });
+        }
+        let ch = channel_id.trim();
+        let ch_norm = if is_valid_icon_kind(&ch.to_ascii_lowercase()) {
+            ch.to_ascii_lowercase()
+        } else {
+            "web".to_string()
+        };
+        let label = customer_label.trim();
+        let label_norm = if label.is_empty() {
+            conv_id.to_string()
+        } else {
+            label.chars().take(96).collect()
+        };
+        let entry = staged
+            .conversations
+            .entry(conv_id.to_string())
+            .or_insert_with(|| StoredConversation {
+                summary: ConversationSummary {
+                    id: conv_id.to_string(),
+                    bucket: ConversationBucket::Active,
+                    channel_id: ch_norm.clone(),
+                    customer_label: label_norm.clone(),
+                    needs_help_reason: None,
+                    waiting_since_ms: None,
+                    updated_at_ms: now,
+                    ai_paused: false,
+                    lease: None,
+                    unread_count: 0,
+                    last_preview: String::new(),
+                },
+                messages: Vec::new(),
+            });
+        let lease_expired = Self::clear_expired_lease(&mut entry.summary, now);
+        let msg = ConversationMessage {
+            id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+            conversation_id: conv_id.to_string(),
+            ts_ms: now,
+            sender_role: "customer".into(),
+            sender_name: entry.summary.customer_label.clone(),
+            text: safe_text.clone(),
+            activity_pills: Vec::new(),
+            xray: None,
+        };
+        entry.messages.push(msg.clone());
+        if entry.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+            let excess = entry.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
+            entry.messages.drain(0..excess);
+        }
+        entry.summary.updated_at_ms = now;
+        entry.summary.unread_count = entry.summary.unread_count.saturating_add(1);
+        entry.summary.last_preview = safe_text.chars().take(120).collect();
+        let summary = entry.summary.clone();
+        let paused = summary.ai_paused;
+        self.persist_state_locked(&staged)?;
+        *st = staged;
+
+        if lease_expired {
+            self.emit_locked(
+                &st,
+                now,
+                "lease.changed",
+                json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+            );
+        }
+        self.emit_locked(
+            &st,
+            now,
+            "message.added",
+            json!({ "conversation_id": conv_id, "message": msg }),
+        );
+        self.emit_locked(
+            &st,
+            now,
+            "conversation.updated",
+            json!({ "conversation": summary }),
+        );
+        Ok((summary, paused))
+    }
+
+    /// Record an assistant reply produced for an unpaused supervised conversation.
+    pub async fn record_assistant_reply(
+        &self,
+        conv_id: &str,
+        text: &str,
+        activity_pills: Vec<InlineActivityPill>,
+        xray: Option<Value>,
+    ) -> std::result::Result<ConversationMessage, SupervisionError> {
+        if !is_valid_conversation_id(conv_id) {
+            return Err(SupervisionError::BadRequest("invalid conversation id".into()));
+        }
+        let now = self.now_ms().await;
+        let mut st = self.state.lock().await;
+        let mut staged = st.clone();
+        let Some(entry) = staged.conversations.get_mut(conv_id) else {
+            return Err(SupervisionError::NotFound(format!(
+                "conversation `{conv_id}` not found"
+            )));
+        };
+        let safe_text: String = text.trim().chars().take(MAX_MESSAGE_BYTES).collect();
+        let msg = ConversationMessage {
+            id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+            conversation_id: conv_id.to_string(),
+            ts_ms: now,
+            sender_role: "assistant".into(),
+            sender_name: "Alex".into(),
+            text: safe_text.clone(),
+            activity_pills,
+            xray,
+        };
+        entry.messages.push(msg.clone());
+        if entry.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+            let excess = entry.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
+            entry.messages.drain(0..excess);
+        }
+        entry.summary.updated_at_ms = now;
+        entry.summary.last_preview = safe_text.chars().take(120).collect();
+        let summary = entry.summary.clone();
+        self.persist_state_locked(&staged)?;
+        *st = staged;
+
+        self.emit_locked(
+            &st,
+            now,
+            "message.added",
+            json!({ "conversation_id": conv_id, "message": msg }),
+        );
+        self.emit_locked(
+            &st,
+            now,
+            "conversation.updated",
+            json!({ "conversation": summary }),
+        );
+        Ok(msg)
     }
 
     /// Upsert a real or escalated conversation (used by runtime bridges / tests).
@@ -904,9 +1351,10 @@ impl SupervisionStore {
         if !is_valid_conversation_id(id) || id == "mother" {
             return Err(SupervisionError::BadRequest("invalid conversation id".into()));
         }
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let mut st = self.state.lock().await;
-        if !st.conversations.contains_key(id) && st.conversations.len() >= MAX_CONVERSATIONS {
+        let mut staged = st.clone();
+        if !staged.conversations.contains_key(id) && staged.conversations.len() >= MAX_CONVERSATIONS {
             return Err(SupervisionError::Conflict {
                 message: "conversation store capacity reached".into(),
                 holder_display_name: None,
@@ -914,7 +1362,7 @@ impl SupervisionStore {
             });
         }
         let is_needs_help = bucket == ConversationBucket::NeedsHelp;
-        let entry = st
+        let entry = staged
             .conversations
             .entry(id.to_string())
             .or_insert_with(|| StoredConversation {
@@ -950,11 +1398,12 @@ impl SupervisionStore {
             }
         }
         let summary = entry.summary.clone();
-        self.persist_state_locked(&st)?;
-        drop(st);
-        self.emit("conversation.updated", json!({ "conversation": summary }));
+        self.persist_state_locked(&staged)?;
+        *st = staged;
+
+        self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
         if is_needs_help {
-            self.emit("needs_help.changed", json!({ "conversation_id": id }));
+            self.emit_locked(&st, now, "needs_help.changed", json!({ "conversation_id": id }));
         }
         Ok(summary)
     }
@@ -965,16 +1414,34 @@ impl SupervisionStore {
         cursor: Option<usize>,
         limit: usize,
     ) -> ConversationsListResponse {
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let mut st = self.state.lock().await;
-        let mut expired_any = false;
-        for c in st.conversations.values_mut() {
-            if Self::clear_expired_lease(&mut c.summary, now) {
-                expired_any = true;
+        let has_expired = st.conversations.values().any(|c| {
+            c.summary
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.expires_at_ms <= now)
+        });
+        if has_expired {
+            let mut staged = st.clone();
+            let mut expired_summaries = Vec::new();
+            for c in staged.conversations.values_mut() {
+                if Self::clear_expired_lease(&mut c.summary, now) {
+                    expired_summaries.push(c.summary.clone());
+                }
             }
-        }
-        if expired_any {
-            let _ = self.persist_state_locked(&st);
+            if !expired_summaries.is_empty() && self.persist_state_locked(&staged).is_ok() {
+                *st = staged;
+                for summary in expired_summaries {
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "lease.changed",
+                        json!({ "conversation_id": summary.id, "lease": Value::Null, "ai_paused": false }),
+                    );
+                    self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
+                }
+            }
         }
 
         let mother = st
@@ -1060,15 +1527,35 @@ impl SupervisionStore {
         if !is_valid_conversation_id(conv_id) {
             return Err(SupervisionError::BadRequest("invalid conversation id".into()));
         }
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let mut st = self.state.lock().await;
-        let Some(conv) = st.conversations.get_mut(conv_id) else {
+        let Some(existing) = st.conversations.get(conv_id) else {
             return Err(SupervisionError::NotFound(format!(
                 "conversation `{conv_id}` not found"
             )));
         };
-        if Self::clear_expired_lease(&mut conv.summary, now) {
-            let _ = self.persist_state_locked(&st);
+        let expired = existing
+            .summary
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.expires_at_ms <= now);
+        if expired {
+            let mut staged = st.clone();
+            if let Some(conv) = staged.conversations.get_mut(conv_id)
+                && Self::clear_expired_lease(&mut conv.summary, now)
+            {
+                let summary = conv.summary.clone();
+                if self.persist_state_locked(&staged).is_ok() {
+                    *st = staged;
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "lease.changed",
+                        json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+                    );
+                    self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
+                }
+            }
         }
         let conv = st.conversations.get(conv_id).unwrap();
         let msgs = conv
@@ -1091,13 +1578,14 @@ impl SupervisionStore {
         if !is_valid_conversation_id(conv_id) {
             return Err(SupervisionError::BadRequest("invalid conversation id".into()));
         }
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let effective_ttl = ttl_ms
             .unwrap_or(DEFAULT_LEASE_TTL_MS)
             .clamp(MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
 
         let mut st = self.state.lock().await;
-        let Some(conv) = st.conversations.get_mut(conv_id) else {
+        let mut staged = st.clone();
+        let Some(conv) = staged.conversations.get_mut(conv_id) else {
             return Err(SupervisionError::NotFound(format!(
                 "conversation `{conv_id}` not found"
             )));
@@ -1132,14 +1620,16 @@ impl SupervisionStore {
         conv.summary.ai_paused = true;
         conv.summary.updated_at_ms = now;
         let summary = conv.summary.clone();
-        self.persist_state_locked(&st)?;
-        drop(st);
+        self.persist_state_locked(&staged)?;
+        *st = staged;
 
-        self.emit(
+        self.emit_locked(
+            &st,
+            now,
             "lease.changed",
             json!({ "conversation_id": conv_id, "lease": lease, "ai_paused": true }),
         );
-        self.emit("conversation.updated", json!({ "conversation": summary }));
+        self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
         Ok(summary)
     }
 
@@ -1153,9 +1643,10 @@ impl SupervisionStore {
         if !is_valid_conversation_id(conv_id) {
             return Err(SupervisionError::BadRequest("invalid conversation id".into()));
         }
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let mut st = self.state.lock().await;
-        let Some(conv) = st.conversations.get_mut(conv_id) else {
+        let mut staged = st.clone();
+        let Some(conv) = staged.conversations.get_mut(conv_id) else {
             return Err(SupervisionError::NotFound(format!(
                 "conversation `{conv_id}` not found"
             )));
@@ -1174,14 +1665,16 @@ impl SupervisionStore {
         conv.summary.ai_paused = false;
         conv.summary.updated_at_ms = now;
         let summary = conv.summary.clone();
-        self.persist_state_locked(&st)?;
-        drop(st);
+        self.persist_state_locked(&staged)?;
+        *st = staged;
 
-        self.emit(
+        self.emit_locked(
+            &st,
+            now,
             "lease.changed",
             json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
         );
-        self.emit("conversation.updated", json!({ "conversation": summary }));
+        self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
         Ok(summary)
     }
 
@@ -1203,70 +1696,102 @@ impl SupervisionStore {
                 "message text must be non-empty and <= 8192 bytes".into(),
             ));
         }
-        let now = utc_ms();
-        let mut st = self.state.lock().await;
-        let Some(conv) = st.conversations.get_mut(conv_id) else {
-            return Err(SupervisionError::NotFound(format!(
-                "conversation `{conv_id}` not found"
-            )));
-        };
-        Self::clear_expired_lease(&mut conv.summary, now);
+        let now = self.now_ms().await;
+        let (msg, delivery_receipt) = {
+            let mut st = self.state.lock().await;
+            let mut staged = st.clone();
+            let Some(conv) = staged.conversations.get_mut(conv_id) else {
+                return Err(SupervisionError::NotFound(format!(
+                    "conversation `{conv_id}` not found"
+                )));
+            };
+            Self::clear_expired_lease(&mut conv.summary, now);
 
-        let requires_lease = matches!(
-            conv.summary.bucket,
-            ConversationBucket::NeedsHelp | ConversationBucket::Active
-        );
-        if requires_lease {
-            match &conv.summary.lease {
-                Some(l) if l.holder_principal_id == principal_id => {}
-                Some(l) => {
-                    return Err(SupervisionError::Conflict {
-                        message: format!("Being handled by {}", l.holder_display_name),
-                        holder_display_name: Some(l.holder_display_name.clone()),
-                        expires_at_ms: Some(l.expires_at_ms),
-                    });
-                }
-                None => {
-                    return Err(SupervisionError::Conflict {
-                        message: "Take over the conversation before replying to a live customer"
-                            .into(),
-                        holder_display_name: None,
-                        expires_at_ms: None,
-                    });
+            let requires_lease = matches!(
+                conv.summary.bucket,
+                ConversationBucket::NeedsHelp | ConversationBucket::Active
+            );
+            if requires_lease {
+                match &conv.summary.lease {
+                    Some(l) if l.holder_principal_id == principal_id => {}
+                    Some(l) => {
+                        return Err(SupervisionError::Conflict {
+                            message: format!("Being handled by {}", l.holder_display_name),
+                            holder_display_name: Some(l.holder_display_name.clone()),
+                            expires_at_ms: Some(l.expires_at_ms),
+                        });
+                    }
+                    None => {
+                        return Err(SupervisionError::Conflict {
+                            message:
+                                "Take over the conversation before replying to a live customer"
+                                    .into(),
+                            holder_display_name: None,
+                            expires_at_ms: None,
+                        });
+                    }
                 }
             }
-        }
 
-        let msg = ConversationMessage {
-            id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
-            conversation_id: conv_id.to_string(),
-            ts_ms: now,
-            sender_role: "supervisor".into(),
-            sender_name: display_name.to_string(),
-            text: trimmed.to_string(),
-            activity_pills: Vec::new(),
-            xray: None,
+            let msg = ConversationMessage {
+                id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
+                conversation_id: conv_id.to_string(),
+                ts_ms: now,
+                sender_role: "supervisor".into(),
+                sender_name: display_name.to_string(),
+                text: trimmed.to_string(),
+                activity_pills: Vec::new(),
+                xray: None,
+            };
+            conv.messages.push(msg.clone());
+            if conv.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
+                let excess = conv.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
+                conv.messages.drain(0..excess);
+            }
+            conv.summary.updated_at_ms = now;
+            conv.summary.last_preview = trimmed.chars().take(120).collect();
+            let summary = conv.summary.clone();
+            self.persist_state_locked(&staged)?;
+            *st = staged;
+
+            self.emit_locked(
+                &st,
+                now,
+                "message.added",
+                json!({ "conversation_id": conv_id, "message": msg }),
+            );
+            self.emit_locked(&st, now, "conversation.updated", json!({ "conversation": summary }));
+            let receipt = if requires_lease {
+                Some(OutboundDeliveryReceipt {
+                    conversation_id: conv_id.to_string(),
+                    channel_id: summary.channel_id,
+                    message_id: msg.id.clone(),
+                    sender_name: display_name.to_string(),
+                    text: trimmed.to_string(),
+                    delivered_at_ms: now,
+                })
+            } else {
+                None
+            };
+            (msg, receipt)
         };
-        conv.messages.push(msg.clone());
-        if conv.messages.len() > MAX_MESSAGES_PER_CONVERSATION {
-            let excess = conv.messages.len() - MAX_MESSAGES_PER_CONVERSATION;
-            conv.messages.drain(0..excess);
-        }
-        conv.summary.updated_at_ms = now;
-        conv.summary.last_preview = trimmed.chars().take(120).collect();
-        let summary = conv.summary.clone();
-        self.persist_state_locked(&st)?;
-        drop(st);
 
-        self.emit(
-            "message.added",
-            json!({ "conversation_id": conv_id, "message": msg }),
-        );
-        self.emit("conversation.updated", json!({ "conversation": summary }));
+        if let Some(receipt) = delivery_receipt {
+            let bridge = self.delivery_bridge.lock().await.clone();
+            if let Some(b) = bridge {
+                let _ = b.deliver_supervisor_message(receipt.clone()).await;
+            }
+            let mut q = self.outbound_deliveries.lock().await;
+            q.push_back(receipt);
+            while q.len() > MAX_OUTBOUND_DELIVERY_RECEIPTS {
+                q.pop_front();
+            }
+        }
         Ok(msg)
     }
 
     /// Record immutable `CurationExampleV1` under `<runtime_dir>/curation/` (NEVER touches `/alex/repo/`).
+    /// Enforces bounded active disk/memory capacity while preserving immutable records via archival.
     pub async fn submit_feedback(
         &self,
         conv_id: &str,
@@ -1308,6 +1833,7 @@ impl SupervisionStore {
             conv.summary.channel_id.clone()
         };
 
+        let now = self.now_ms().await;
         let example_id = format!("cur-{}", uuid::Uuid::new_v4().simple());
         let example = CurationExampleV1 {
             schema: CURATION_EXAMPLE_SCHEMA_V1.into(),
@@ -1319,18 +1845,47 @@ impl SupervisionStore {
             suggested_reply: clean_suggested,
             submitted_by_principal: principal_id.to_string(),
             submitted_by_name: display_name.to_string(),
-            created_at_ms: utc_ms(),
+            created_at_ms: now,
             pii_scrubbed: scrubbed,
             promoted: false,
             helped_conversations_7d: 0,
         };
 
+        let mut idx = self.curation.lock().await;
+        if idx.total_disk_count() >= idx.max_total_disk {
+            return Err(SupervisionError::Conflict {
+                message: "curation ledger capacity reached".into(),
+                holder_display_name: None,
+                expires_at_ms: None,
+            });
+        }
+
         let target = self.curation_dir.join(format!("{example_id}.json"));
         write_json_atomic(&target, &example)
-            .map_err(|e| SupervisionError::Internal(format!("persisting curation example: {e}")))?;
+            .map_err(|_| SupervisionError::Internal("failed to persist curation example".into()))?;
 
-        let mut list = self.curation_examples.lock().await;
-        list.push(example.clone());
+        idx.record_impact(&example);
+        idx.active_files.push_back(target);
+        idx.recent.push_back(example.clone());
+        while idx.recent.len() > idx.max_in_memory {
+            idx.recent.pop_front();
+        }
+        // Rotate oldest immutable active records into `curation/archive/` to bound active dir size
+        // while preserving every immutable file untouched!
+        while idx.active_files.len() > idx.max_active_disk {
+            if let Some(oldest_path) = idx.active_files.pop_front() {
+                if let Some(fname) = oldest_path.file_name() {
+                    let archive_target = self.curation_archive_dir.join(fname);
+                    if fs::rename(&oldest_path, &archive_target).is_ok() {
+                        idx.archived_disk_count += 1;
+                    } else {
+                        // Preserve path in active queue if archive rename failed.
+                        idx.active_files.push_front(oldest_path);
+                        break;
+                    }
+                }
+            }
+        }
         Ok(example)
     }
 
@@ -1350,7 +1905,7 @@ impl SupervisionStore {
             .map(|s| s.chars().take(64).collect::<String>())
             .unwrap_or_else(|| "Random customer".into());
         let conv_id = format!("prac-{}", uuid::Uuid::new_v4().simple());
-        let now = utc_ms();
+        let now = self.now_ms().await;
         let opening = ConversationMessage {
             id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
             conversation_id: conv_id.clone(),
@@ -1375,24 +1930,15 @@ impl SupervisionStore {
     }
 
     pub async fn curation_impact(&self, principal_id: &str) -> CurationImpactResponse {
-        let list = self.curation_examples.lock().await;
-        let mut submitted_count = 0u64;
-        let mut promoted_count = 0u64;
-        let mut helped_conversations_7d = 0u64;
-        for ex in list.iter() {
-            if ex.submitted_by_principal == principal_id {
-                submitted_count += 1;
-                if ex.promoted {
-                    promoted_count += 1;
-                    helped_conversations_7d += u64::from(ex.helped_conversations_7d);
-                }
-            }
-        }
-        CurationImpactResponse {
-            submitted_count,
-            promoted_count,
-            helped_conversations_7d,
-        }
+        let idx = self.curation.lock().await;
+        idx.impact_by_principal
+            .get(principal_id)
+            .cloned()
+            .unwrap_or(CurationImpactResponse {
+                submitted_count: 0,
+                promoted_count: 0,
+                helped_conversations_7d: 0,
+            })
     }
 }
 
@@ -1563,6 +2109,183 @@ mod tests {
 
         let impact = store.curation_impact("curator:alice").await;
         assert_eq!(impact.submitted_count, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn r2_concurrent_takeover_ttl_expiry_rollback_corrupt_json_bounded_curation_and_sse_order() {
+        let base = temp_dir("r2-hardening");
+        let runtime_dir = base.join("runtime");
+
+        // 1. Cross-whitespace PII scrubbing (spaced phone & CPF).
+        let (scrubbed_text, hit) =
+            scrub_curation_pii("Call +55 11 98765 4321 or doc 123 456 789 01 or mail a@b.co.");
+        assert!(hit);
+        assert!(!scrubbed_text.contains("98765"), "spaced phone leaked: {scrubbed_text}");
+        assert!(!scrubbed_text.contains("456"), "spaced ID leaked: {scrubbed_text}");
+        assert!(!scrubbed_text.contains("a@b.co"), "email leaked: {scrubbed_text}");
+
+        // 2. Non-.svg icon_file & symlinked workflows/ dir rejected fail-closed, AND errors leak ZERO host paths.
+        #[cfg(unix)]
+        {
+            let icon_root = base.join("icon-root");
+            let ext_wf = base.join("external-workflows");
+            fs::create_dir_all(&icon_root).unwrap();
+            fs::create_dir_all(&ext_wf).unwrap();
+            fs::write(
+                icon_root.join("channels.json"),
+                r#"{"channels":[{"id":"badext","label":"Bad","icon_file":"not_svg.txt"}]}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&ext_wf, icon_root.join("workflows")).unwrap();
+            let reg = IconManifestRegistry::new(vec![icon_root.clone()]);
+            let (cat, _) = reg.load_catalog();
+            assert!(
+                cat.channels
+                    .iter()
+                    .find(|c| c.id == "badext")
+                    .is_some_and(|c| c.icon_url.is_none()),
+                "non-.svg icon_file MUST be ignored"
+            );
+            let err = reg.load_validated_svg("badext").unwrap_err();
+            let err_str = err.to_json().to_string();
+            assert!(!err_str.contains(&base.display().to_string()), "error leaked host path: {err_str}");
+        }
+
+        // 3. Genuinely concurrent `tokio::join!` takeover race -> EXACTLY 1 succeeds, others get 409!
+        let store = Arc::new(SupervisionStore::open(runtime_dir.clone(), vec![]).unwrap());
+        let t0 = 1_750_000_000_000u64;
+        store.set_test_clock_ms(Some(t0)).await;
+        let mut rx = store.subscribe_events();
+        store
+            .upsert_conversation(
+                "wa:race-1",
+                ConversationBucket::NeedsHelp,
+                "whatsapp",
+                "Customer Race",
+                Some("Escalated".into()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (r1, r2, r3) = tokio::join!(
+            store.takeover("wa:race-1", "curator:a", "Alice", Some(30_000)),
+            store.takeover("wa:race-1", "curator:b", "Bob", Some(30_000)),
+            store.takeover("wa:race-1", "curator:c", "Carol", Some(30_000)),
+        );
+        let results = [r1, r2, r3];
+        let wins: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+        let conflicts: Vec<_> = results
+            .iter()
+            .filter(|r| matches!(r, Err(SupervisionError::Conflict { .. })))
+            .collect();
+        assert_eq!(wins.len(), 1, "exactly 1 concurrent takeover MUST win");
+        assert_eq!(conflicts.len(), 2, "all other concurrent takeovers MUST get 409 Conflict");
+        assert!(store.is_ai_paused("wa:race-1").await);
+
+        // 4. Lease TTL expiry auto-resumes AI & emits lease.changed(ai_paused: false).
+        store.set_test_clock_ms(Some(t0 + 35_000)).await;
+        assert!(
+            !store.is_ai_paused("wa:race-1").await,
+            "expired takeover lease MUST automatically resume AI"
+        );
+
+        // Verify strictly monotonic commit-ordered SSE sequence numbers across all events so far!
+        let mut last_seq = 0u64;
+        let mut saw_lease_expired = false;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                ev.seq > last_seq,
+                "SSE events MUST arrive strictly in commit seq order ({} <= {last_seq})",
+                ev.seq
+            );
+            last_seq = ev.seq;
+            if ev.event == "lease.changed" && ev.payload["ai_paused"] == json!(false) {
+                saw_lease_expired = true;
+            }
+        }
+        assert!(saw_lease_expired, "expired lease MUST broadcast lease.changed(ai_paused=false)");
+
+        // 5. Persistence failure rollback: read-only supervision dir causes takeover to fail 500
+        //    with ZERO host-path leakage AND leaves in-memory state completely unchanged!
+        #[cfg(unix)]
+        {
+            let sup_dir = runtime_dir.join("supervision");
+            fs::set_permissions(&sup_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let err = store
+                .takeover("wa:race-1", "curator:a", "Alice", Some(30_000))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status_code(), 500);
+            let err_json = err.to_json().to_string();
+            assert!(
+                !err_json.contains(&sup_dir.display().to_string()),
+                "persist error leaked host path: {err_json}"
+            );
+            assert!(
+                !store.is_ai_paused("wa:race-1").await,
+                "failed persistence MUST roll back in-memory state (ai_paused must remain false)"
+            );
+            fs::set_permissions(&sup_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let retry_ok = store
+                .takeover("wa:race-1", "curator:a", "Alice", Some(30_000))
+                .await
+                .unwrap();
+            assert!(retry_ok.ai_paused);
+        }
+
+        // 6. Bounded curation ledger: active disk rotates oldest immutable files into archive/,
+        //    total capacity fails closed with 409, and O(1) impact preserves total across restarts!
+        store.set_curation_limits_for_test(2, 2, 4).await;
+        for i in 0..4 {
+            store
+                .submit_feedback(
+                    "wa:race-1",
+                    "curator:a",
+                    "Alice",
+                    None,
+                    "good",
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("feedback #{i} failed: {e:?}"));
+        }
+        let cap_err = store
+            .submit_feedback("wa:race-1", "curator:a", "Alice", None, "good", None)
+            .await
+            .unwrap_err();
+        assert_eq!(cap_err.status_code(), 409, "exceeding total curation cap MUST return 409");
+        let active_count = fs::read_dir(runtime_dir.join("curation"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        let archive_count = fs::read_dir(runtime_dir.join("curation/archive"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .count();
+        assert_eq!(active_count, 2, "active curation dir MUST stay bounded at max_active_disk");
+        assert_eq!(archive_count, 2, "oldest immutable examples MUST rotate into curation/archive/");
+        assert_eq!(store.curation_impact("curator:a").await.submitted_count, 4);
+
+        // Reloading store preserves exact impact across active + archive!
+        let reloaded = SupervisionStore::open(runtime_dir.clone(), vec![]).unwrap();
+        assert_eq!(reloaded.curation_impact("curator:a").await.submitted_count, 4);
+
+        // 7. Corrupted `conversations.json` MUST fail closed on open AND preserve exact bytes!
+        let state_file = runtime_dir.join("supervision/conversations.json");
+        let corrupt_bytes = b"{corrupted-json-must-not-be-wiped";
+        fs::write(&state_file, corrupt_bytes).unwrap();
+        let open_err = SupervisionStore::open(runtime_dir.clone(), vec![]).err();
+        assert!(open_err.is_some(), "corrupt conversations.json MUST fail closed");
+        assert_eq!(
+            fs::read(&state_file).unwrap(),
+            corrupt_bytes,
+            "corrupt conversations.json MUST remain untouched on disk"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

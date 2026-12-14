@@ -88,12 +88,32 @@ impl OwnerSessionStore {
         role: crate::flight_recorder::CallerRole,
         display_name: impl Into<String>,
     ) -> (String, SessionInfo) {
+        self.create_with_role_ttl(role, display_name, SESSION_TTL_MS)
+            .await
+    }
+
+    #[cfg(test)]
+    pub async fn create_with_role_and_ttl(
+        &self,
+        role: crate::flight_recorder::CallerRole,
+        display_name: impl Into<String>,
+        ttl_ms: u64,
+    ) -> (String, SessionInfo) {
+        self.create_with_role_ttl(role, display_name, ttl_ms).await
+    }
+
+    async fn create_with_role_ttl(
+        &self,
+        role: crate::flight_recorder::CallerRole,
+        display_name: impl Into<String>,
+        ttl_ms: u64,
+    ) -> (String, SessionInfo) {
         let now = utc_ms();
         let display_name = display_name.into();
         let raw_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let csrf_token = uuid::Uuid::new_v4().simple().to_string();
         let digest = sha256_hex(raw_token.as_bytes());
-        let expires_at_ms = now.saturating_add(SESSION_TTL_MS);
+        let expires_at_ms = now.saturating_add(ttl_ms);
 
         let mut g = self.sessions.lock().await;
         g.retain(|_, s| s.expires_at_ms > now);
