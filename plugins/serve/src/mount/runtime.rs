@@ -292,15 +292,14 @@ fn tool_declares_idempotency_key(parameters: &Value) -> bool {
 }
 
 fn advertise_mutating_js_parameters(parameters: &Value) -> Value {
-    if tool_declares_idempotency_key(parameters) {
-        return parameters.clone();
-    }
     let mut out = parameters.clone();
     if let Some(obj) = out.as_object_mut() {
         let props = obj
             .entry("properties")
             .or_insert_with(|| Value::Object(serde_json::Map::new()));
-        if let Some(props_map) = props.as_object_mut() {
+        if let Some(props_map) = props.as_object_mut()
+            && !props_map.contains_key("idempotency_key")
+        {
             props_map.insert(
                 "idempotency_key".into(),
                 json!({
@@ -310,6 +309,8 @@ fn advertise_mutating_js_parameters(parameters: &Value) -> Value {
                 }),
             );
         }
+        // Always ensure `idempotency_key` is in `required` for mutating JS tools — even when the
+        // tool's own schema declared it as optional in `properties` — matching DualToolDispatcher.
         let req = obj
             .entry("required")
             .or_insert_with(|| Value::Array(Vec::new()));

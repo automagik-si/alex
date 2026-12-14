@@ -3328,7 +3328,9 @@ export default async function run(args, _ctx) {
 "#,
     );
 
-    // 2. `httpWrite: true` JS tool that explicitly declares `idempotency_key` in its own schema.
+    // 2. `httpWrite: true` JS tool that explicitly declares `idempotency_key` in its own schema
+    //    as OPTIONAL (in `properties`, omitted from `required`) -> host MUST promote it into `required`
+    //    when advertising schemas AND preserve it when passing args to QuickJS!
     write_attested_tool(
         tmp.path(),
         "explicit_idem_write",
@@ -3340,7 +3342,7 @@ export const meta = {
   parameters: {
     type: "object",
     additionalProperties: false,
-    required: ["amount", "idempotency_key"],
+    required: ["amount"],
     properties: {
       amount: { type: "number" },
       idempotency_key: { type: "string" }
@@ -3356,24 +3358,26 @@ export default async function run(args, _ctx) {
     let js_exec =
         ToolsJsExecutor::load_with_transport(tmp.path(), false, Arc::new(NoopTransport)).unwrap();
 
-    // Advertised schema for `strict_write` MUST expose `idempotency_key` in properties & required
-    // so LLMs supply it on the first attempt without hitting IDEMPOTENCY_KEY_REQUIRED.
+    // Advertised schema for BOTH `strict_write` and `explicit_idem_write` MUST expose
+    // `idempotency_key` in `properties` AND `required` so LLMs supply it on the first attempt.
     let defs = js_exec.list_js_tools();
-    let strict_def = defs.iter().find(|d| d.name == "strict_write").unwrap();
-    assert!(
-        strict_def.parameters["properties"]
-            .get("idempotency_key")
-            .is_some(),
-        "httpWrite JS tool must advertise idempotency_key in parameters.properties"
-    );
-    assert!(
-        strict_def.parameters["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str() == Some("idempotency_key")),
-        "httpWrite JS tool must advertise idempotency_key in parameters.required"
-    );
+    for expected_name in ["strict_write", "explicit_idem_write"] {
+        let def = defs.iter().find(|d| d.name == expected_name).unwrap();
+        assert!(
+            def.parameters["properties"]
+                .get("idempotency_key")
+                .is_some(),
+            "{expected_name} must advertise idempotency_key in parameters.properties"
+        );
+        assert!(
+            def.parameters["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("idempotency_key")),
+            "{expected_name} must advertise idempotency_key in parameters.required"
+        );
+    }
 
     let reg = MountRegistry::new(MountHostConfig {
         data_dir: tmp.path().join("state"),

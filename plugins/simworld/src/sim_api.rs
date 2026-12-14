@@ -1720,7 +1720,29 @@ impl SimulatedApiRuntime {
             );
             let ref_responses: Vec<&Value> = sel.examples.iter().map(|e| &e.response).collect();
             let resolved_effort = resolve_effort_for_endpoint(&self.config.effort, ep, &truth);
-            let inlined_schema = inline_truth_into_schema(active_schema, &truth.fact_fields);
+            // For Tier-1 DeterministicTable misses falling through to SLM Telescope, pin request
+            // identity keys (e.g. `branch`) into effective truth facts so generated output cannot
+            // invent or drift request identity fields.
+            let mut effective_fact_fields = truth.fact_fields.clone();
+            if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
+                let schema_props = active_schema.get("properties").and_then(Value::as_object);
+                for row in &ep.table_rows {
+                    for match_key in row.match_fields.keys() {
+                        if let Some(req_val) = get_by_path(request_payload, match_key) {
+                            let pointer = if match_key.starts_with('/') {
+                                match_key.clone()
+                            } else {
+                                format!("/{match_key}")
+                            };
+                            let top_key = match_key.trim_start_matches('/');
+                            if schema_props.is_some_and(|p| p.contains_key(top_key)) {
+                                effective_fact_fields.entry(pointer).or_insert_with(|| req_val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let inlined_schema = inline_truth_into_schema(active_schema, &effective_fact_fields);
 
             let mut total_pt = 0u64;
             let mut total_ct_cached = 0u64;
@@ -1781,16 +1803,39 @@ impl SimulatedApiRuntime {
                         last_raw_sha = Some(llm_res.raw_body_sha256);
 
                         // Independent validation of RAW LLM output BEFORE any overlay!
-                        let check = validate_candidate_payload(
+                        let mut check = validate_candidate_payload(
                             &llm_res.parsed_json,
                             active_schema,
-                            &truth.fact_fields,
+                            &effective_fact_fields,
                             if truth.is_error {
                                 None
                             } else {
                                 ep.distribution_bounds.as_ref()
                             },
                         );
+                        // Enforce numeric minor/decimal consistency when band_pricing defines both paths!
+                        if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
+                            for bp in ep.table_rows.iter().filter_map(|r| r.band_pricing.as_ref()) {
+                                if let Some(minor_v) = get_by_path(&llm_res.parsed_json, &bp.total_minor_path)
+                                    .and_then(Value::as_i64)
+                                {
+                                    if minor_v < 0 {
+                                        check.distribution_ok = false;
+                                        check.errors.push("negative_minor_total".into());
+                                    }
+                                    if let Some(dec_path) = &bp.total_decimal_path
+                                        && let Some(dec_v) = get_by_path(&llm_res.parsed_json, dec_path)
+                                            .and_then(Value::as_f64)
+                                    {
+                                        let expected_dec = (minor_v as f64) / 100.0;
+                                        if !dec_v.is_finite() || (dec_v - expected_dec).abs() > 0.011 {
+                                            check.distribution_ok = false;
+                                            check.errors.push("inconsistent_minor_decimal_total".into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         raw_schema_ok = check.schema_valid;
                         pinned_ok = check.pinned_truth_ok;
                         dist_ok = check.distribution_ok;
@@ -1801,11 +1846,12 @@ impl SimulatedApiRuntime {
                         }
                         last_errors = check.errors;
                     }
-                    Err(e) => {
+                    Err(_e) => {
                         raw_schema_ok = false;
                         pinned_ok = false;
                         dist_ok = false;
-                        last_errors = vec![format!("llm shell call failed: {e:#}")];
+                        // Closed category only: never echo raw upstream HTTP/transport text into retry prompts or logs.
+                        last_errors = vec!["llm_shell_call_failed".into()];
                     }
                 }
             }
@@ -2089,13 +2135,14 @@ impl SimulatedApiRuntime {
             }
         }
 
+        let safe_request_data = sanitize_request_for_slm_prompt(request_payload);
         let mut user_data = json!({
             "endpoint_id": ep.id,
             "http_status": truth.http_status,
             "error_class": truth.error_class,
             "pinned_facts": truth.fact_fields,
             "state_summary": state_slice,
-            "request_data": request_payload,
+            "request_data": safe_request_data,
         });
         if let Some(fb) = retry_feedback {
             user_data["previous_validation_errors"] = json!(fb);
@@ -2169,11 +2216,8 @@ impl SimulatedApiRuntime {
             resp_bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            bail!(
-                "LLM shell HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&resp_bytes)
-            );
+            // Never echo raw upstream error body text into logs, receipts, or retry prompts.
+            bail!("LLM shell HTTP {}", status.as_u16());
         }
         let resp_json: Value =
             serde_json::from_slice(&resp_bytes).context("parsing LLM shell HTTP JSON")?;
@@ -2369,6 +2413,10 @@ impl SimulatedApiRuntime {
             m.total_calls += 1;
             if receipt.replayed_from_cache {
                 m.replayed_cache_calls += 1;
+            } else if receipt.model.is_some() {
+                // Tier-2 HybridLlm OR Tier-1 table-miss calls that actually invoked the SLM
+                // are accounted strictly under SLM inference calls, never deterministic table hits.
+                m.tier2_llm_calls += 1;
             } else {
                 match receipt.tier.as_str() {
                     "deterministic_table" => m.tier1_deterministic_calls += 1,
@@ -3002,6 +3050,131 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(digest))
 }
 
+/// Sanitize caller request payloads before embedding them into SLM Telescope prompts:
+/// - Redacts sensitive/PII keys (`token`, `password`, `authorization`, `secret`, `api_key`, `cpf`, `email`, `cookie`, `credential`).
+/// - Masks email addresses and long digit runs (`>= 9` digits, e.g. phone/tax/card numbers) inside string values.
+/// - Caps individual string values to 256 UTF-8 bytes so untrusted payloads cannot blow up prompts.
+fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
+    const MAX_STR_BYTES: usize = 256;
+    fn is_sensitive_key(k: &str) -> bool {
+        let lower = k.to_ascii_lowercase();
+        lower.contains("token")
+            || lower.contains("password")
+            || lower.contains("passwd")
+            || lower.contains("authorization")
+            || lower.contains("secret")
+            || lower.contains("api_key")
+            || lower.contains("apikey")
+            || lower.contains("cookie")
+            || lower.contains("credential")
+            || lower == "cpf"
+            || lower.ends_with("_cpf")
+            || lower == "email"
+            || lower.ends_with("_email")
+            || lower == "e_mail"
+    }
+    fn sanitize_str(s: &str) -> String {
+        // Mask email-like tokens and >=9-digit numeric spans across separators.
+        let mut out = String::with_capacity(s.len().min(MAX_STR_BYTES));
+        let chars: Vec<char> = s.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            // Check for email token starting at `i` (non-whitespace span containing '@' and '.' after '@').
+            if !chars[i].is_whitespace() {
+                let start = i;
+                while i < chars.len() && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let token: String = chars[start..i].iter().collect();
+                let is_email = token
+                    .split_once('@')
+                    .is_some_and(|(l, r)| !l.is_empty() && r.contains('.'));
+                let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
+                if is_email {
+                    out.push_str("[REDACTED_EMAIL]");
+                } else if digit_count >= 9 {
+                    out.push_str("[REDACTED_NUM]");
+                } else {
+                    out.push_str(&token);
+                }
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+        // Also collapse spaced digit runs (e.g. "+55 11 98765 4321" -> >= 9 digits separated by spaces/punctuation).
+        let total_digits = out.chars().filter(|c| c.is_ascii_digit()).count();
+        if total_digits >= 9 {
+            let mut scrubbed = String::with_capacity(out.len());
+            let mut run_start: Option<usize> = None;
+            let mut run_digits = 0usize;
+            let mut last_digit_end = 0usize;
+            let flush = |buf: &mut String, src: &str, start: usize, end: usize, digits: usize| {
+                if digits >= 9 {
+                    buf.push_str("[REDACTED_NUM]");
+                } else {
+                    buf.push_str(&src[start..end]);
+                }
+            };
+            for (idx, ch) in out.char_indices() {
+                let ch_end = idx + ch.len_utf8();
+                if ch.is_ascii_digit() {
+                    if run_start.is_none() {
+                        run_start = Some(idx);
+                    }
+                    run_digits += 1;
+                    last_digit_end = ch_end;
+                } else if run_start.is_some()
+                    && matches!(ch, ' ' | '-' | '.' | '/' | '(' | ')' | '+')
+                {
+                    // Keep scanning potential separator inside digit run.
+                } else {
+                    if let Some(st) = run_start.take() {
+                        flush(&mut scrubbed, &out, st, last_digit_end, run_digits);
+                        if last_digit_end < idx {
+                            scrubbed.push_str(&out[last_digit_end..idx]);
+                        }
+                        run_digits = 0;
+                    }
+                    scrubbed.push(ch);
+                }
+            }
+            if let Some(st) = run_start.take() {
+                flush(&mut scrubbed, &out, st, last_digit_end, run_digits);
+                if last_digit_end < out.len() {
+                    scrubbed.push_str(&out[last_digit_end..]);
+                }
+            }
+            out = scrubbed;
+        }
+        if out.len() > MAX_STR_BYTES {
+            let mut cut = MAX_STR_BYTES;
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("...[truncated]");
+        }
+        out
+    }
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if is_sensitive_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".into()));
+                } else {
+                    out.insert(k.clone(), sanitize_request_for_slm_prompt(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_request_for_slm_prompt).collect()),
+        Value::String(s) => Value::String(sanitize_str(s)),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3567,6 +3740,230 @@ mod tests {
         assert_eq!(d0.json_payload["branch"], json!("000"));
         assert!(d0.receipt.model.is_none());
         assert_eq!(slm_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Metrics accounting: Tier-1 hit counts under tier1_deterministic_calls; Tier-1 miss
+        //    that invoked the SLM counts under tier2_llm_calls (NOT tier1_deterministic_calls)!
+        let m_live = runtime.metrics.lock().unwrap().clone();
+        assert_eq!(m_live.tier1_deterministic_calls, 1, "known branch hit must count as Tier-1 deterministic");
+        assert_eq!(m_live.tier2_llm_calls, 1, "Tier-1 table miss routed to SLM must count as Tier-2 LLM");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn tier1_table_miss_slm_negative_controls_identity_pricing_error_sanitization_and_prompt_redaction() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mode = Arc::new(StdMutex::new("wrong_branch".to_string()));
+        let captured_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let mode_srv = Arc::clone(&mode);
+        let prompts_srv = Arc::clone(&captured_prompts);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode_c = Arc::clone(&mode_srv);
+                let prompts_c = Arc::clone(&prompts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    prompts_c.lock().unwrap().push(raw);
+                    let m = mode_c.lock().unwrap().clone();
+                    let (status_line, body) = match m.as_str() {
+                        "wrong_branch" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"999","total_minor":34500,"total_decimal":345.0}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        "bad_decimal" => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":999.99}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        "upstream_500" => (
+                            "HTTP/1.1 500 Internal Server Error",
+                            json!({ "error": "INTERNAL_SECRET_UPSTREAM_STACK_TRACE_XYZ" }).to_string(),
+                        ),
+                        _ => (
+                            "HTTP/1.1 200 OK",
+                            json!({
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":345.0}"# } }],
+                                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                    };
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ep = EndpointSpec {
+            id: "quote_plans".into(),
+            tool_name: Some("quote_plans".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/quotes".into()),
+            tier: EndpointTier::DeterministicTable,
+            adaptive_effort: None,
+            description: "Tier-1 quote".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["branch", "total_minor", "total_decimal"],
+                "additionalProperties": false,
+                "properties": {
+                    "branch": { "type": "string" },
+                    "total_minor": { "type": "integer", "minimum": 0 },
+                    "total_decimal": { "type": "number" }
+                }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"branch": "000", "total_minor": 19900, "total_decimal": 199.0}),
+            distribution_bounds: None,
+            table_rows: vec![DeterministicTableRow {
+                match_fields: BTreeMap::from([("branch".into(), json!("001"))]),
+                response: json!({"branch": "001", "total_minor": 0, "total_decimal": 0.0}),
+                band_pricing: Some(BandPricingRule {
+                    ages_field: "ages".into(),
+                    addon_flag_field: None,
+                    addon_per_life_minor: 0,
+                    bands: vec![AgeBandPrice { min_age: 0, max_age: 99, price_minor: 20000 }],
+                    total_minor_path: "/total_minor".into(),
+                    total_decimal_path: Some("/total_decimal".into()),
+                }),
+            }],
+            state_rules: EndpointStateRules::default(),
+            examples: vec![ApiExample {
+                example_id: "ex-1".into(),
+                source_scenario_id: None,
+                source_family: None,
+                latent_key: None,
+                request: json!({"branch": "001", "ages": [30]}),
+                response: json!({"branch": "001", "total_minor": 20000, "total_decimal": 200.0}),
+                error_class: Some("ok".into()),
+            }],
+        };
+
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "test-tier1-slm-neg".into(),
+            endpoints: vec![ep],
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "simworld-tier1-slm-neg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bundle_path = tmp_dir.join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            max_retries: 0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime = SimulatedApiRuntime::new(cfg, &tmp_dir, &BTreeSet::new()).unwrap();
+
+        // A. Wrong request identity ("branch": "999" != "216") MUST be rejected -> fail-closed fallback!
+        let r_wrong_id = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({
+                    "branch": "216",
+                    "ages": [30],
+                    "api_token": "tok_sensitive_val",
+                    "email": "user@example.test",
+                    "note": "call +55 11 98765 4321"
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_wrong_id.receipt.validator_fallback, "wrong branch identity must trigger fallback");
+        assert!(!r_wrong_id.receipt.pinned_truth_ok);
+        assert_eq!(r_wrong_id.json_payload["branch"], json!("000"));
+        // Verify prompt request sanitization redacted sensitive key, email, and spaced phone!
+        let prompt_sent = captured_prompts.lock().unwrap().last().unwrap().clone();
+        assert!(!prompt_sent.contains("tok_sensitive_val"), "prompt leaked api_token");
+        assert!(!prompt_sent.contains("user@example.test"), "prompt leaked email");
+        assert!(!prompt_sent.contains("98765"), "prompt leaked spaced phone digits");
+
+        // B. Inconsistent total_minor (34500) vs total_decimal (999.99) MUST be rejected -> fallback!
+        *mode.lock().unwrap() = "bad_decimal".into();
+        let r_bad_dec = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_bad_dec.receipt.validator_fallback, "inconsistent minor/decimal must trigger fallback");
+        assert!(
+            r_bad_dec
+                .receipt
+                .validation_errors
+                .iter()
+                .any(|e| e == "inconsistent_minor_decimal_total"),
+            "expected inconsistent_minor_decimal_total, got {:?}",
+            r_bad_dec.receipt.validation_errors
+        );
+
+        // C. Upstream HTTP 500 body MUST NEVER leak into receipt validation_errors!
+        *mode.lock().unwrap() = "upstream_500".into();
+        let r_500 = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "s-neg",
+                "sc-neg",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_500.receipt.validator_fallback);
+        assert_eq!(r_500.receipt.validation_errors, vec!["llm_shell_call_failed".to_string()]);
+        assert!(
+            !r_500
+                .receipt
+                .validation_errors
+                .iter()
+                .any(|e| e.contains("INTERNAL_SECRET_UPSTREAM")),
+            "raw upstream error body leaked into receipt!"
+        );
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
