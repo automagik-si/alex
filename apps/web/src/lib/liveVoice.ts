@@ -28,6 +28,18 @@ export interface VoiceHooks {
   playback: (text: string | null) => void;
   words: (text: string) => void;
   event: (stage: string, sample: number) => void;
+  mouthReply?: (text: string, meta?: { expression?: string | null; jobId?: string | null; ack?: boolean }) => void;
+  mouthSilence?: () => void;
+  brainStarted?: (jobId: string, prompt: string) => void;
+  brainTool?: (jobId: string, name: string, status: 'running' | 'done' | 'error') => void;
+  brainDelta?: (jobId: string, delta: string) => void;
+  brainDone?: (jobId: string, status: string, content: string, error?: string | null) => void;
+}
+
+export interface LiveVoiceOptions {
+  mode?: 'studio.audio.v1' | 'studio.voice.v2';
+  instructions?: string | null;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 }
 
 export class AudioSequence {
@@ -78,6 +90,8 @@ export class LiveVoice {
   private fence = feedbackFence();
   private pending: string[] = [];
   private active?: Spoken;
+  private v2Cues = new Map<number, Spoken>();
+  private mode: 'studio.audio.v1' | 'studio.voice.v2';
   private replyId?: string;
   private completed: string[] = [];
   private device: ReviewWindow['device'] = {};
@@ -118,7 +132,9 @@ export class LiveVoice {
   constructor(
     private hooks: VoiceHooks,
     private offline = false,
+    options?: LiveVoiceOptions,
   ) {
+    this.mode = options?.mode ?? 'studio.audio.v1';
     if (offline) {
       this.local = true;
       hooks.ready(true);
@@ -127,11 +143,18 @@ export class LiveVoice {
     const url = new URL('/v1/live', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     this.ws = new WebSocket(url);
-    this.ws.onopen = () =>
-      this.send({
-        type: 'session.update',
-        session: { mode: 'studio.audio.v1', sample_rate: rate, input_sample_rate: rate },
-      });
+    this.ws.onopen = () => {
+      const session: Record<string, unknown> = {
+        mode: this.mode,
+        sample_rate: rate,
+        input_sample_rate: rate,
+      };
+      if (this.mode === 'studio.voice.v2') {
+        if (options?.instructions?.trim()) session.instructions = options.instructions.trim();
+        if (options?.history?.length) session.history = options.history.slice(-16);
+      }
+      this.send({ type: 'session.update', session });
+    };
     this.ws.onmessage = ({ data }) => {
       if (this.closed) return;
       try {
@@ -142,6 +165,23 @@ export class LiveVoice {
     };
     this.ws.onclose = this.ws.onerror = () => this.fail('Conexão com o serviço de voz interrompida.');
     this.timeout(8000);
+  }
+
+  updateInstructions(instructions: string | null) {
+    if (this.offline || this.closed || this.mode !== 'studio.voice.v2') return;
+    const trimmed = instructions?.trim();
+    if (!trimmed) return;
+    this.send({ type: 'session.instructions', instructions: trimmed });
+  }
+
+  sendUtterance(text: string) {
+    if (this.offline || this.closed || this.mode !== 'studio.voice.v2') return;
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.clear();
+    this.epoch++;
+    this.send({ type: 'voice.utterance', text: trimmed, epoch: this.epoch });
+    this.hooks.event('Fala enviada', this.captured);
   }
 
   private timeout(ms: number) {
@@ -215,12 +255,29 @@ export class LiveVoice {
 
   private hop({ mic, ref, end }: Hop) {
     if (this.closed || this.muted) return;
-    if (mic.length !== 400 || ref.length !== 400 || (this.lastEnd && end !== this.lastEnd + 400)) {
-      this.fail('Houve uma lacuna na captura.');
+    if (mic.length !== 400 || ref.length !== 400) {
+      if (this.review) this.fail('Houve uma lacuna na captura.');
       return;
     }
-    if (!this.lastEnd) this.origin = (end - 400) / rate;
-    this.lastEnd = end;
+    if (this.lastEnd && end !== this.lastEnd + 400) {
+      if (this.review) {
+        this.fail('Houve uma lacuna na captura.');
+        return;
+      }
+      // Live call resilience: resync echo guard & sample clock cleanly on AudioWorklet
+      // jitter or mute/unmute instead of fatally terminating the voice session.
+      this.guard = speakerGuard();
+      this.origin = (end - 400) / rate - this.captured / rate;
+      this.lastEnd = end;
+      if (!this.offline) {
+        this.offset = 0;
+        this.send({ type: 'input_audio.resync' });
+      }
+      this.hooks.event('Ressincronizado', this.captured);
+    } else {
+      if (!this.lastEnd) this.origin = (end - 400) / rate - this.captured / rate;
+      this.lastEnd = end;
+    }
     const residual = mic.slice();
     const estimate = this.guard(residual, ref);
     const routed = this.echo ? residual : mic;
@@ -253,9 +310,54 @@ export class LiveVoice {
       window.clearTimeout(this.timer);
       this.work!.connect(this.ctx!.destination);
       this.hooks.started(this.mic.getAudioTracks()[0].getSettings());
+    } else if (event.type === 'output_audio.cleared') {
+      if (typeof event.epoch === 'number' && event.epoch > this.epoch) {
+        this.epoch = event.epoch;
+      }
+      return;
+    } else if (event.type === 'brain.started') {
+      this.hooks.brainStarted?.(String(event.job_id ?? ''), String(event.prompt ?? ''));
+    } else if (event.type === 'brain.tool') {
+      const status = event.status === 'done' ? 'done' : event.status === 'error' ? 'error' : 'running';
+      this.hooks.brainTool?.(String(event.job_id ?? ''), String(event.name ?? ''), status);
+    } else if (event.type === 'brain.delta') {
+      this.hooks.brainDelta?.(String(event.job_id ?? ''), String(event.delta ?? ''));
+    } else if (event.type === 'brain.done') {
+      this.hooks.brainDone?.(
+        String(event.job_id ?? ''),
+        String(event.status ?? 'completed'),
+        String(event.content ?? ''),
+        typeof event.error === 'string' ? event.error : null,
+      );
     } else if (event.epoch !== undefined && event.epoch !== this.epoch) {
       return;
+    } else if (event.type === 'voice.mouth.reply' || event.type === 'voice.mouth.ack') {
+      const text = typeof event.text === 'string' ? event.text.trim() : '';
+      if (text) {
+        this.hooks.mouthReply?.(text, {
+          expression: typeof event.expression === 'string' ? event.expression : null,
+          jobId: typeof event.job_id === 'string' ? event.job_id : null,
+          ack: event.type === 'voice.mouth.ack',
+        });
+      }
+    } else if (event.type === 'voice.mouth.silence') {
+      this.hooks.mouthSilence?.();
+    } else if (event.type === 'turn.start' && this.mode === 'studio.voice.v2') {
+      const id = Number(event.turn_id);
+      const text = typeof event.text === 'string' ? event.text : '';
+      if (!Number.isInteger(id) || id <= 0) return;
+      const cue: Spoken = { id, text, seq: new AudioSequence(), done: false };
+      this.v2Cues.set(id, cue);
+      this.active = cue;
+      clearTimeout(this.timer);
     } else if (event.type === 'error') {
+      if (this.mode === 'studio.voice.v2' && (event.code === 'asr_failed' || event.code === 'mouth_failed' || event.code === 'tts_failed')) {
+        // Recoverable per-turn errors in studio.voice.v2 should notify without tearing down the live call.
+        this.clear();
+        this.hooks.playback(null);
+        this.hooks.event('Turno falhou', this.captured);
+        return;
+      }
       this.fail(
         event.code === 'audio_unconfigured'
           ? 'Voz ou transcrição sem configuração.'
@@ -278,15 +380,36 @@ export class LiveVoice {
         return;
       }
       this.hooks.event('Transcrição', this.captured);
-      this.hooks.words(event.text);
+      if (this.mode === 'studio.voice.v2') {
+        // Local barge-in clears current Mouth audio without killing High Brain.
+        if (this.active || this.sources.size > 0) {
+          this.cancel(false, false);
+        }
+        this.hooks.words(event.text);
+        this.sendUtterance(event.text);
+      } else {
+        this.hooks.words(event.text);
+      }
     } else if (event.type === 'output_audio.delta' || event.type === 'turn.done') {
-      const active = this.active;
-      if (!active || event.turn_id !== active.id || event.epoch !== this.epoch) return;
+      const cueId = Number(event.turn_id);
+      const active = this.mode === 'studio.voice.v2' ? this.v2Cues.get(cueId) : this.active;
+      if (!active || cueId !== active.id || event.epoch !== this.epoch) return;
       if (event.type === 'turn.done') {
         active.seq.finish(Number(event.samples));
         active.done = true;
         clearTimeout(this.timer);
-        if (!this.sources.size) this.advance();
+        if (this.mode === 'studio.voice.v2') {
+          this.completed.push(active.text);
+          if (!this.sources.size) {
+            this.v2Cues.delete(cueId);
+            if (this.active === active) {
+              this.active = undefined;
+              this.hooks.playback(null);
+            }
+          }
+        } else if (!this.sources.size) {
+          this.advance();
+        }
       } else {
         if (event.sample_rate !== rate || typeof event.audio !== 'string' || active.done) throw new Error();
         const bytes = Uint8Array.from(atob(event.audio), (c) => c.charCodeAt(0));
@@ -334,7 +457,17 @@ export class LiveVoice {
     source.onended = () => {
       source.disconnect();
       this.sources.delete(source);
-      if (this.active === active && active.done && !this.sources.size) this.advance();
+      if (this.mode === 'studio.voice.v2') {
+        if (!this.sources.size && active.done) {
+          this.v2Cues.delete(active.id);
+          if (this.active === active) {
+            this.active = undefined;
+            this.hooks.playback(null);
+          }
+        }
+      } else if (this.active === active && active.done && !this.sources.size) {
+        this.advance();
+      }
     };
     source.start(start);
   }
@@ -386,6 +519,7 @@ export class LiveVoice {
       for (const span of this.spans) if (span.cue === this.active) span.end = Math.min(span.end, stop);
     }
     this.active = undefined;
+    this.v2Cues.clear();
     this.pending = [];
     for (const source of this.sources) {
       source.onended = null;
@@ -396,25 +530,29 @@ export class LiveVoice {
     this.nextAt = this.level = 0;
   }
 
-  cancel(reset = false) {
-    if (!this.active && !reset) return;
+  cancel(reset = false, cancelBrain = false) {
+    if (!this.active && !this.sources.size && !reset && !cancelBrain) return;
     this.clear();
     if (reset) this.offset = this.lastEnd = 0;
     this.epoch++;
-    this.send({ type: 'response.cancel', reset_input: reset });
+    this.send({ type: 'response.cancel', reset_input: reset, cancel_brain: cancelBrain });
     this.hooks.playback(null);
     this.hooks.event('Interrupção', this.captured);
   }
 
   mute(muted: boolean) {
     this.muted = muted;
+    this.lastEnd = 0;
     this.mic?.getTracks().forEach((track) => {
       track.enabled = !muted;
     });
     if (muted) {
-      this.cancel(true);
+      this.cancel(true, false);
       this.spans = [];
       this.captures = [];
+    } else if (!this.offline && this.mode === 'studio.voice.v2') {
+      this.offset = 0;
+      this.send({ type: 'input_audio.resync' });
     }
   }
 

@@ -209,7 +209,7 @@ function isServerOrigin(origin: string, purpose: PurposeId | null): boolean {
   return origin === 'khal' || (purpose === 'cx' && origin !== 'github');
 }
 
-export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
+export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySoul?: string | null) {
   const boot = useMemo(() => {
     const cached = readCachedSession();
     if (!cached) return null;
@@ -233,6 +233,9 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
     connect,
     model,
     room,
+    identitySoul: identitySoul?.trim() || null,
+    purposeOffered: Boolean(boot?.turns?.some((t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes))),
+    voiceBrainTurns: new Map<string, { turnId: string; prose: string; tools: Array<{ name: string; status: 'running' | 'done' | 'error' }> }>(),
     notes: new Set<AbortController>(),
     originChosen: boot?.originChosen ?? false,
     origin: boot?.origin ?? null as string | null,
@@ -251,6 +254,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
   live.current.connect = connect;
   live.current.model = model;
   live.current.room = room;
+  live.current.identitySoul = identitySoul?.trim() || null;
 
   const runner = useMemo(createRunner, []);
   const initialChannels = useMemo(() => {
@@ -421,6 +425,9 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
       sessionMeta.current.rev = s.rev;
 
       live.current.turns = normalizedTurns;
+      live.current.purposeOffered = normalizedTurns.some(
+        (t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes),
+      );
       live.current.purpose = s.purpose;
       live.current.origin = s.origin;
       live.current.originChosen = s.originChosen;
@@ -535,6 +542,8 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
           channels.current.clear();
           live.current.turns = [];
           live.current.purpose = null;
+    live.current.purposeOffered = false;
+    live.current.voiceBrainTurns.clear();
           live.current.origin = null;
           live.current.originChosen = false;
           live.current.stepTwo = 'none';
@@ -1049,7 +1058,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
       }
       const reply = alexTurn(chosen.thinking);
       await answer(run, reply, [
-        { role: 'system', content: `${SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
+        { role: 'system', content: `${live.current.identitySoul || SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
         ...past,
         { role: 'user', content: `Quero que você atue como ${chosen.label.toLowerCase()}.` },
       ]);
@@ -1353,12 +1362,27 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
       const state = live.current.connect.current();
       const wantsConnect = CONNECT_INTENT.test(message) && live.current.stepTwo !== 'open';
       const reply = alexTurn('Alcançando meu motor');
-      const systemPrompt = `${SYSTEM_NOTE}${liveTopologyContext(state)}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`;
-      await answer(run, reply, [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]);
+      const customSoul = live.current.identitySoul;
+      const systemPrompt = customSoul
+        ? wantsConnect
+          ? `${customSoul}${liveTopologyContext(state)} ${CONNECT_NOTE}`
+          : `${customSoul}${liveTopologyContext(state)}`
+        : wantsConnect
+          ? `${SYSTEM_NOTE}${liveTopologyContext(state)} ${CONNECT_NOTE}`
+          : null;
+      const chatMessages: ChatMessage[] = systemPrompt
+        ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
+        : [...past, { role: 'user', content: message }];
+      await answer(run, reply, chatMessages);
+      const alreadyOfferedPurpose =
+        live.current.purposeOffered ||
+        past.length > 0 ||
+        live.current.turns.some((t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes));
       if (wantsConnect) {
         await draw(run, reply, connectChipPatches(reply));
         live.current.invites.set(reply, chipTakenPatches());
-      } else if (!live.current.purpose) {
+      } else if (!live.current.purpose && !alreadyOfferedPurpose) {
+        live.current.purposeOffered = true;
         await draw(run, reply, purposeChoicesPatches());
       }
     });
@@ -1393,6 +1417,8 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
     counters.current.turn = 0;
     counters.current.wire = 0;
     live.current.purpose = null;
+    live.current.purposeOffered = false;
+    live.current.voiceBrainTurns.clear();
     live.current.originChosen = false;
     live.current.origin = null;
     live.current.stepTwo = 'none';
@@ -1464,5 +1490,125 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi) {
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);
 
-  return { turns, presence, purpose, wire, shimmer, model, setModel, room, setRoom, actions, choosePurpose, openConnect: openStepTwo, send, stop, stopVoice, startOver };
+  const recordVoiceUser = useCallback((text: string): string => {
+    const trimmed = text.trim();
+    const id = `user-${++counters.current.turn}`;
+    if (!trimmed) return id;
+    push({ id, role: 'user', text: trimmed });
+    return id;
+  }, [push]);
+
+  const recordVoiceMouth = useCallback((text: string, opts?: { ack?: boolean }): string => {
+    const trimmed = text.trim();
+    const id = `alex-${++counters.current.turn}`;
+    if (!trimmed) return id;
+    push({
+      id,
+      role: 'alex',
+      wait: null,
+      prose: trimmed,
+      typing: false,
+      spec: null,
+      drawing: false,
+      meta: opts?.ack ? ['Voz · delegando'] : ['Voz'],
+    });
+    return id;
+  }, [push]);
+
+  const startVoiceBrain = useCallback((jobId: string): string => {
+    const existing = live.current.voiceBrainTurns.get(jobId);
+    if (existing) return existing.turnId;
+    const id = `alex-${++counters.current.turn}`;
+    live.current.voiceBrainTurns.set(jobId, { turnId: id, prose: '', tools: [] });
+    push({
+      id,
+      role: 'alex',
+      wait: 'Executando em segundo plano…',
+      prose: '',
+      typing: true,
+      spec: null,
+      drawing: false,
+      meta: ['Cérebro · pensando'],
+    });
+    return id;
+  }, [push]);
+
+  const updateVoiceBrainTool = useCallback((jobId: string, name: string, status: 'running' | 'done' | 'error') => {
+    let entry = live.current.voiceBrainTurns.get(jobId);
+    if (!entry) {
+      const id = startVoiceBrain(jobId);
+      entry = live.current.voiceBrainTurns.get(jobId) ?? { turnId: id, prose: '', tools: [] };
+    }
+    const idx = entry.tools.findIndex((t) => t.name === name && t.status === 'running');
+    if (status === 'running' || idx === -1) entry.tools.push({ name, status });
+    else entry.tools[idx] = { name, status };
+    const toolMeta = entry.tools.slice(-4).map((t) =>
+      t.status === 'running' ? `⚙ ${t.name}…` : t.status === 'done' ? `✓ ${t.name}` : `✕ ${t.name}`,
+    );
+    patch(entry.turnId, {
+      wait: entry.prose ? null : `Executando ${name}…`,
+      meta: ['Cérebro', ...toolMeta],
+    });
+  }, [patch, startVoiceBrain]);
+
+  const appendVoiceBrainDelta = useCallback((jobId: string, delta: string) => {
+    if (!delta) return;
+    let entry = live.current.voiceBrainTurns.get(jobId);
+    if (!entry) {
+      const id = startVoiceBrain(jobId);
+      entry = live.current.voiceBrainTurns.get(jobId) ?? { turnId: id, prose: '', tools: [] };
+    }
+    entry.prose += delta;
+    patch(entry.turnId, { wait: null, prose: entry.prose, typing: true });
+  }, [patch, startVoiceBrain]);
+
+  const finishVoiceBrain = useCallback((jobId: string, status: string, content: string, error?: string | null) => {
+    const entry = live.current.voiceBrainTurns.get(jobId);
+    if (!entry) return;
+    live.current.voiceBrainTurns.delete(jobId);
+    const finalText = content.trim() || entry.prose.trim() || (status === 'cancelled' ? 'Tarefa interrompida.' : error || '');
+    const toolMeta = entry.tools.slice(-4).map((t) => (t.status === 'done' ? `✓ ${t.name}` : `✕ ${t.name}`));
+    const badge = status === 'cancelled' ? 'Interrompido' : status === 'failed' ? 'Falhou' : 'Concluído';
+    patch(entry.turnId, {
+      wait: null,
+      prose: finalText,
+      typing: false,
+      meta: ['Cérebro', ...toolMeta, badge],
+    });
+  }, [patch]);
+
+  const recentHistory = useCallback((): Array<{ role: 'user' | 'assistant'; content: string }> => {
+    const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const t of live.current.turns.slice(-HISTORY_LIMIT)) {
+      if (t.role === 'user' && t.text.trim()) out.push({ role: 'user', content: t.text.trim() });
+      else if (t.role === 'alex' && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
+    }
+    return out;
+  }, []);
+
+  return {
+    turns,
+    presence,
+    purpose,
+    wire,
+    shimmer,
+    model,
+    setModel,
+    room,
+    setRoom,
+    actions,
+    choosePurpose,
+    openConnect: openStepTwo,
+    send,
+    stop,
+    stopVoice,
+    startOver,
+    recordVoiceUser,
+    recordVoiceMouth,
+    startVoiceBrain,
+    updateVoiceBrainTool,
+    appendVoiceBrainDelta,
+    finishVoiceBrain,
+    recentHistory,
+  };
 }

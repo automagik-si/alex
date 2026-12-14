@@ -15,10 +15,12 @@ import { PatchStream } from './components/PatchStream';
 import { ScorecardView } from './components/ScorecardView';
 import { SimWorldView } from './components/SimWorldView';
 import { TopChrome, type Theme } from './components/TopChrome';
+import { InlineOwlBar } from './components/InlineOwlBar';
 import { VoiceStage, type VoicePhase } from './components/VoiceStage';
 import { PURPOSES, type PurposeId } from './data/purposes';
 import { useAlex } from './flow/useAlex';
 import { ConnectContext, useConnect } from './flow/useConnect';
+import { useInlineVoice } from './flow/useInlineVoice';
 import { createAlexRegistry } from './jsonRender/registry';
 import {
   applyIdentityToDocument,
@@ -34,7 +36,7 @@ import { fetchOntologyState } from './lib/ontologyApi';
 import { createPersonalStateCoordinator, type PersonalAuthState } from './lib/personalState';
 import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
-import { VoiceFeedback, type Vote } from './components/VoiceFeedback';
+import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
 
 const THEME_KEY = 'alex.theme';
@@ -172,7 +174,8 @@ const VOICE_ORB: Record<VoicePhase, OrbState> = {
 export function App() {
   const runtime = useRuntime();
   const connect = useConnect();
-  const alex = useAlex(runtime, connect);
+  const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
+  const alex = useAlex(runtime, connect, identitySnap?.soul);
   const [route, setRoute] = useState<RouteState>(parseRouteFromLocation);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [streamOpen, setStreamOpen] = useState(initialStream);
@@ -187,7 +190,6 @@ export function App() {
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('speaking');
   const [authState, setAuthState] = useState<PersonalAuthState>('checking');
   const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
-  const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
   const [identityOpen, setIdentityOpen] = useState(false);
   const [jobsOpen, setJobsOpen] = useState(false);
@@ -360,15 +362,31 @@ export function App() {
   const toggleMenu = useCallback(() => setMenuOpen((v) => !v), []);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const toggleTheme = useCallback(() => setTheme((t) => (t === 'day' ? 'night' : 'day')), []);
+  const inlineVoice = useInlineVoice({
+    instructions: identitySnap?.soul ?? null,
+    level,
+    recentHistory: alex.recentHistory,
+    onUserWords: alex.recordVoiceUser,
+    onMouthReply: alex.recordVoiceMouth,
+    onBrainStarted: (jobId) => alex.startVoiceBrain(jobId),
+    onBrainTool: alex.updateVoiceBrainTool,
+    onBrainDelta: alex.appendVoiceBrainDelta,
+    onBrainDone: alex.finishVoiceBrain,
+  });
+
   const [votes, setVotes] = useState<Record<string, Vote>>({});
   const onVote = (id: string, vote: Vote) => setVotes(prev => ({...prev, [id]:vote}));
   useEffect(() => { if (!alex.turns.length) setVotes({}); }, [alex.turns.length]);
   const openVoice = useCallback(() => {
     if (dictating || !inConversation) return;
+    if (inlineVoice.open) {
+      inlineVoice.end();
+      return;
+    }
     setMicCheck(false);
-    setVoicePhase('ready');
-    setVoiceOpen(true);
-  }, [dictating, inConversation]);
+    setVoiceOpen(false);
+    inlineVoice.start();
+  }, [dictating, inConversation, inlineVoice]);
   const closeVoice = useCallback(() => setVoiceOpen(false), []);
 
   useEffect(() => {
@@ -383,17 +401,18 @@ export function App() {
     return () => document.removeEventListener('keydown', onKey);
   }, [inConversation, toggleStream, openVoice]);
 
-  const orbState: OrbState = voiceOpen ? VOICE_ORB[voicePhase]
+  const orbState: OrbState = inlineVoice.open ? VOICE_ORB[inlineVoice.phase]
+    : voiceOpen ? VOICE_ORB[voicePhase]
     : dictating ? 'listening'
     : alex.presence.phase === 'thinking' ? 'thinking'
     : alex.presence.phase === 'streaming' ? 'speaking'
     : connect.activity ? 'thinking'
     : 'rest';
-  const doing = dictating ? 'Ouvindo' : alex.presence.label || connect.activity || '';
+  const doing = dictating ? 'Ouvindo' : inlineVoice.open ? (inlineVoice.muted ? 'Voz pausada' : inlineVoice.spoken ? 'Falando' : 'Ouvindo') : alex.presence.label || connect.activity || '';
 
   return (
     <div className="stage" data-stream={inConversation && streamOpen ? '' : undefined} data-room={activeRoom}>
-      <div className="room" data-started={docked ? '' : undefined} inert={voiceOpen}>
+      <div className="room" data-started={docked ? '' : undefined} inert={voiceOpen && micCheck}>
         <TopChrome
           runtime={runtime}
           started={docked}
@@ -472,10 +491,11 @@ export function App() {
 
             <JSONUIProvider registry={registry} handlers={handlers}>
               <ConnectContext.Provider value={connect}>
-                <Conversation turns={alex.turns} registry={registry}
-                  feedback={id => votes[id] && <VoiceFeedback vote={votes[id]} change={v=>onVote(id,v)} />} />
+                <Conversation turns={alex.turns} registry={registry} />
               </ConnectContext.Provider>
             </JSONUIProvider>
+
+            <InlineOwlBar voice={inlineVoice} identityName={activeIdentityName} />
 
             <Composer
               started={started}
@@ -542,7 +562,7 @@ export function App() {
       />
 
       <PatchStream open={inConversation && streamOpen} wire={alex.wire} />
-      {voiceOpen && (
+      {voiceOpen && micCheck && (
         <VoiceStage
           initialCheck={micCheck}
           turns={alex.turns}
@@ -556,7 +576,7 @@ export function App() {
           onVote={onVote}
         />
       )}
-      {inConversation && !voiceOpen && (
+      {inConversation && !(voiceOpen && micCheck) && (
         <AlexOrb
           state={orbState}
           anchor={voiceOpen ? 'voice' : docked ? 'dock' : 'hero'}

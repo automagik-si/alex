@@ -21,7 +21,9 @@
 //!    true barge-in cancellation + speech endpointing, wrapping utterances in RIFF/WAV for
 //!    `POST /v1/audio/transcriptions` when configured.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +55,40 @@ const VAD_SAMPLE_RATE: u32 = 16_000;
 const OUTPUT_CHUNK_MS: usize = 100;
 const MAX_HISTORY_MESSAGES: usize = 24;
 const MAX_STT_UTT_SAMPLES: usize = VAD_SAMPLE_RATE as usize * 30; // 30 s safety cap
+
+/// Redacted progress events emitted by the delegated High Brain (`thinking=high`, full tools)
+/// back to the `studio.voice.v2` session. Never contains raw tool arguments or raw tool outputs.
+#[derive(Debug, Clone)]
+pub(crate) enum VoiceBrainEvent {
+    ContentDelta(String),
+    ToolStarted { name: String },
+    ToolFinished { name: String, ok: bool },
+    Finished {
+        ok: bool,
+        cancelled: bool,
+        content: String,
+        error: Option<String>,
+    },
+}
+
+pub(crate) type VoiceBrainStartFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (
+                        String,
+                        mpsc::UnboundedReceiver<VoiceBrainEvent>,
+                        watch::Sender<bool>,
+                    ),
+                    String,
+                >,
+            > + Send,
+    >,
+>;
+
+/// Factory closure admitting a High Brain turn (`prompt`, `history`, `system_prompt`).
+pub(crate) type VoiceBrainStarter =
+    Arc<dyn Fn(String, Vec<(String, String)>, Option<String>) -> VoiceBrainStartFuture + Send + Sync>;
 
 /// Configuration for the native FramelessBidi `/v1/live` realtime engine.
 #[derive(Debug, Clone)]
@@ -920,6 +956,20 @@ fn spawn_voice_brain_turn(
                 }
             }
             VoiceBrainDecision::Delegate { prompt, ack } => {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                // Admit the delegated High Brain turn IMMEDIATELY before speaking the ack
+                // so deep work runs in parallel with Mouth speech instead of waiting behind TTS.
+                let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
+                let _ = out_tx.send(json!({
+                    "type": "delegation.created",
+                    "item": {
+                        "id": del_id,
+                        "type": "delegation",
+                        "content": [{ "type": "input_text", "text": prompt }],
+                    }
+                }));
                 if ack_filler
                     && let Some(ack_text) = ack.as_deref()
                     && !looks_unspeakable_raw_output(ack_text)
@@ -941,18 +991,6 @@ fn spawn_voice_brain_turn(
                         push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
                     }
                 }
-                if *cancel_rx.borrow() {
-                    return;
-                }
-                let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
-                let _ = out_tx.send(json!({
-                    "type": "delegation.created",
-                    "item": {
-                        "id": del_id,
-                        "type": "delegation",
-                        "content": [{ "type": "input_text", "text": prompt }],
-                    }
-                }));
             }
         }
     });
@@ -965,6 +1003,15 @@ fn spawn_voice_brain_turn(
 /// Drives both WebSocket `/v1/live` and in-process `codex_rpc` realtime threads identically.
 pub async fn run_live_voice_session(
     cfg: LiveVoiceConfig,
+    in_rx: mpsc::UnboundedReceiver<Value>,
+    out_tx: mpsc::UnboundedSender<Value>,
+) {
+    run_live_voice_session_with_brain(cfg, None, in_rx, out_tx).await;
+}
+
+pub(crate) async fn run_live_voice_session_with_brain(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
     mut in_rx: mpsc::UnboundedReceiver<Value>,
     out_tx: mpsc::UnboundedSender<Value>,
 ) {
@@ -998,10 +1045,26 @@ pub async fn run_live_voice_session(
         let ev_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
             "session.update" => {
-                if frame.pointer("/session/mode").and_then(Value::as_str) == Some("studio.audio.v1") {
-                    state.cancel_active_speech(&out_tx, false);
-                    studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
-                    return;
+                match frame.pointer("/session/mode").and_then(Value::as_str) {
+                    Some("studio.audio.v1") => {
+                        state.cancel_active_speech(&out_tx, false);
+                        studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
+                        return;
+                    }
+                    Some("studio.voice.v2") => {
+                        state.cancel_active_speech(&out_tx, false);
+                        studio::run_v2(
+                            &cfg,
+                            api_key.as_deref(),
+                            brain_starter,
+                            frame.get("session"),
+                            in_rx,
+                            out_tx,
+                        )
+                        .await;
+                        return;
+                    }
+                    _ => {}
                 }
                 if let Some(sess) = frame.get("session") {
                     if let Some(inst) = sess.get("instructions").and_then(Value::as_str)
@@ -1249,8 +1312,19 @@ pub async fn run_live_voice_session(
 }
 
 /// Upgrade an HTTP request on `/v1/live` to a FramelessBidi WebSocket session.
-pub async fn serve_live_voice_websocket<S>(cfg: LiveVoiceConfig, mut stream: S, sec_ws_key: &str)
+pub async fn serve_live_voice_websocket<S>(cfg: LiveVoiceConfig, stream: S, sec_ws_key: &str)
 where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_live_voice_websocket_with_brain(cfg, None, stream, sec_ws_key).await;
+}
+
+pub(crate) async fn serve_live_voice_websocket_with_brain<S>(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
+    mut stream: S,
+    sec_ws_key: &str,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let accept = ws_accept_key(sec_ws_key);
@@ -1270,7 +1344,12 @@ where
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Value>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
 
-    let engine_task = tokio::spawn(run_live_voice_session(cfg, in_rx, out_tx));
+    let engine_task = tokio::spawn(run_live_voice_session_with_brain(
+        cfg,
+        brain_starter,
+        in_rx,
+        out_tx,
+    ));
     let writer_task = tokio::spawn(async move {
         while let Some(ev) = out_rx.recv().await {
             if let Ok(text) = serde_json::to_string(&ev)

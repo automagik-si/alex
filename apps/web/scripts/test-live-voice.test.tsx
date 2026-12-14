@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { unzipSync, strFromU8 } from 'fflate';
+import { InlineOwlBar } from '../src/components/InlineOwlBar';
 import { VoiceFeedback } from '../src/components/VoiceFeedback';
 import { AudioSequence, LiveVoice, reading, type ReviewWindow } from '../src/lib/liveVoice';
 import { feedbackFence, speakerGuard } from '../src/lib/voiceEcho';
@@ -262,4 +263,136 @@ test('completed synthesis cannot establish playback; stopping drops the queued s
   });
   expect([voice.completedPrefix, stopped, scheduled, driver.pending.length]).toEqual(['Primeira.', 1, 2, 0]);
   voice.close();
+});
+
+test('live call resyncs cleanly on mute/unmute and AudioWorklet hop gaps without failing', () => {
+  const failures: string[] = [];
+  const events: string[] = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure: (m) => failures.push(m),
+      started() {},
+      playback() {},
+      words() {},
+      event: (stage) => events.push(stage),
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  const mic = new Int16Array(400);
+  const ref = new Int16Array(400);
+  // Normal hops
+  driver.hop({ mic, ref, end: 400 });
+  driver.hop({ mic, ref, end: 800 });
+  // Simulate 16ms Chrome AudioWorklet jitter / dropped hop (800 -> 1600)
+  driver.hop({ mic, ref, end: 1600 });
+  // Simulate mute -> unmute with advancing worklet frame clock
+  call.mute(true);
+  call.mute(false);
+  driver.hop({ mic, ref, end: 4400 });
+  driver.hop({ mic, ref, end: 4800 });
+  expect(failures).toHaveLength(0);
+  expect(events).toContain('Ressincronizado');
+  call.close();
+});
+
+test('studio.voice.v2 handles server-pushed Mouth/Brain events and separates barge-in from stop-work', () => {
+  const sent: any[] = [];
+  const mouthReplies: string[] = [];
+  const brainEvents: string[] = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback() {},
+      words() {},
+      event() {},
+      mouthReply: (text, meta) => mouthReplies.push(`${meta?.ack ? 'ack:' : ''}${text}`),
+      brainStarted: (id) => brainEvents.push(`start:${id}`),
+      brainTool: (id, name, status) => brainEvents.push(`tool:${id}:${name}:${status}`),
+      brainDelta: (id, delta) => brainEvents.push(`delta:${id}:${delta}`),
+      brainDone: (id, status) => brainEvents.push(`done:${id}:${status}`),
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  driver.offline = false;
+  driver.ws = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sent.push(JSON.parse(raw)),
+    close() {},
+  };
+  (globalThis as any).WebSocket = { OPEN: 1 };
+  driver.ctx = {
+    currentTime: 0,
+    state: 'running',
+    close() {},
+    createBuffer: () => ({ duration: 0.1, getChannelData: () => new Float32Array(2400) }),
+    createBufferSource: () => ({ connect() {}, disconnect() {}, start() {}, stop() {} }),
+  };
+
+  driver.receive({ type: 'brain.started', job_id: 'j1', prompt: 'inspect' });
+  driver.receive({ type: 'voice.mouth.ack', epoch: 0, job_id: 'j1', text: 'Já estou olhando.' });
+  driver.receive({ type: 'turn.start', epoch: 0, turn_id: 1, text: 'Já estou olhando.' });
+  driver.receive({ type: 'output_audio.delta', epoch: 0, turn_id: 1, sample_rate: 24000, audio: btoa('aa'), seq: 0 });
+  driver.receive({ type: 'turn.done', epoch: 0, turn_id: 1, samples: 1 });
+
+  // Local barge-in cancels Mouth ONLY (`cancel_brain: false`)
+  call.cancel(false, false);
+  expect(sent.at(-1)).toEqual({ type: 'response.cancel', reset_input: false, cancel_brain: false });
+
+  // Brain continues streaming redacted tool progress & result
+  driver.receive({ type: 'brain.tool', job_id: 'j1', name: 'git_status', status: 'running' });
+  driver.receive({ type: 'brain.tool', job_id: 'j1', name: 'git_status', status: 'done' });
+  driver.receive({ type: 'brain.delta', job_id: 'j1', delta: 'Clean.' });
+  driver.receive({ type: 'brain.done', job_id: 'j1', status: 'completed', content: 'Clean.' });
+
+  // Explicit stop-work sends `cancel_brain: true`
+  call.cancel(false, true);
+  expect(sent.at(-1)).toEqual({ type: 'response.cancel', reset_input: false, cancel_brain: true });
+  expect(mouthReplies).toEqual(['ack:Já estou olhando.']);
+  expect(brainEvents).toEqual([
+    'start:j1',
+    'tool:j1:git_status:running',
+    'tool:j1:git_status:done',
+    'delta:j1:Clean.',
+    'done:j1:completed',
+  ]);
+  call.close();
+});
+
+test('InlineOwlBar renders minimal single-screen live controls without pre-call or rating bureaucracy', () => {
+  const html = renderToStaticMarkup(
+    <InlineOwlBar
+      identityName="Alex"
+      voice={{
+        open: true,
+        status: 'live',
+        phase: 'speaking',
+        muted: false,
+        spoken: 'Estou acompanhando.',
+        brainRunning: true,
+        error: null,
+        barRef: { current: null },
+        start() {},
+        end() {},
+        retry() {},
+        toggleMute() {},
+        interrupt() {},
+        stopBrain() {},
+      }}
+    />,
+  );
+  expect(html).toContain('Silenciar');
+  expect(html).toContain('Interromper');
+  expect(html).toContain('Parar tarefa');
+  expect(html).toContain('Encerrar');
+  expect(html).not.toContain('Testar microfone');
+  expect(html).not.toContain('Guardar os últimos 30');
+  expect(html).not.toContain('Microfone fechado');
 });

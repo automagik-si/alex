@@ -66,7 +66,9 @@ use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
-use crate::live_voice::{LiveVoiceConfig, serve_live_voice_websocket};
+use crate::live_voice::{
+    LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, serve_live_voice_websocket_with_brain,
+};
 use crate::web_auth::{
     OwnerSessionStore, SESSION_COOKIE_NAME, SpaAssetOutcome, build_clear_cookie_header,
     build_set_cookie_header, check_safe_read_same_site, check_same_origin, extract_cookie,
@@ -225,6 +227,8 @@ fn detect_sandbox_boundary() -> &'static str {
 enum LiveTurnEvent {
     ReasoningDelta(String),
     ContentDelta(String),
+    ToolStarted { name: String },
+    ToolFinished { name: String, ok: bool },
     Finished {
         status: ResponseStatus,
         content: String,
@@ -1116,6 +1120,11 @@ impl Daemon {
                     },
                     Some(decision_env_id.clone()),
                 );
+                if let Some(tx) = &live_tx {
+                    let _ = tx.send(LiveTurnEvent::ToolStarted {
+                        name: tc.name.clone(),
+                    });
+                }
                 let exec = tokio::select! {
                     out = self.execute_tool_call(&tc.name, &tc.arguments, &turn_id) => Some(out),
                     _ = wait_cancelled(&mut cancel_rx) => None,
@@ -1124,6 +1133,12 @@ impl Daemon {
                     cancelled_mid_tools = true;
                     break;
                 };
+                if let Some(tx) = &live_tx {
+                    let _ = tx.send(LiveTurnEvent::ToolFinished {
+                        name: tc.name.clone(),
+                        ok: outcome.ok,
+                    });
+                }
                 self.stamp_and_publish(
                     Event::Log {
                         level: if outcome.ok { "info" } else { "warn" }.into(),
@@ -1955,12 +1970,82 @@ where
             return;
         }
         if path == "/v1/live" {
-            let live_cfg = LiveVoiceConfig::from_env_with_base(
+            let mut live_cfg = LiveVoiceConfig::from_env_with_base(
                 &daemon.cfg.base_url,
                 daemon.cfg.api_key_env.clone(),
                 daemon.cfg.allow_unauthenticated,
             );
-            serve_live_voice_websocket(live_cfg, stream, ws_key).await;
+            if std::env::var("ALEX_LIVE_LLM_MODEL")
+                .ok()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+                && !daemon.cfg.model.trim().is_empty()
+            {
+                live_cfg.llm_model = daemon.cfg.model.clone();
+            }
+            let daemon_for_brain = Arc::clone(&daemon);
+            let brain_starter: VoiceBrainStarter = Arc::new(move |prompt, history, system| {
+                let daemon_c = Arc::clone(&daemon_for_brain);
+                Box::pin(async move {
+                    let mut msgs = Vec::with_capacity(history.len() + 2);
+                    if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
+                        msgs.push(ChatMessage::System(sys));
+                    }
+                    for (role, text) in history {
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        match role.as_str() {
+                            "assistant" => msgs.push(ChatMessage::Assistant {
+                                content: Some(text),
+                                reasoning_content: None,
+                                tool_calls: Vec::new(),
+                            }),
+                            "system" => msgs.push(ChatMessage::System(text)),
+                            _ => msgs.push(ChatMessage::user_text(text)),
+                        }
+                    }
+                    msgs.push(ChatMessage::user_text(prompt));
+                    let (turn_id, _resp_id, mut live_rx, cancel_tx) = daemon_c
+                        .start_openai_turn(None, Some("high"), None, msgs, false)
+                        .await
+                        .map_err(|(_, msg)| msg.to_string())?;
+                    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        while let Some(ev) = live_rx.recv().await {
+                            let mapped = match ev {
+                                LiveTurnEvent::ReasoningDelta(_) => continue,
+                                LiveTurnEvent::ContentDelta(delta) => {
+                                    VoiceBrainEvent::ContentDelta(delta)
+                                }
+                                LiveTurnEvent::ToolStarted { name } => {
+                                    VoiceBrainEvent::ToolStarted { name }
+                                }
+                                LiveTurnEvent::ToolFinished { name, ok } => {
+                                    VoiceBrainEvent::ToolFinished { name, ok }
+                                }
+                                LiveTurnEvent::Finished {
+                                    status,
+                                    content,
+                                    error,
+                                    ..
+                                } => VoiceBrainEvent::Finished {
+                                    ok: status == ResponseStatus::Completed,
+                                    cancelled: status == ResponseStatus::Cancelled,
+                                    content,
+                                    error,
+                                },
+                            };
+                            if ev_tx.send(mapped).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Ok((turn_id, ev_rx, cancel_tx))
+                })
+            });
+            serve_live_voice_websocket_with_brain(live_cfg, Some(brain_starter), stream, ws_key)
+                .await;
             return;
         }
         serve_upgraded_websocket(Arc::clone(&daemon.codex_rpc), stream, ws_key).await;
@@ -3097,6 +3182,7 @@ where
                         return;
                     }
                 }
+                LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, usage, .. } => {
                     let finish_reason = match status {
                         ResponseStatus::Completed => "stop",
@@ -3256,6 +3342,7 @@ where
                         return;
                     }
                 }
+                LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
                     let status_str = match status {
                         ResponseStatus::Completed => "completed",
