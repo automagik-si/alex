@@ -101,6 +101,7 @@ fn print_help() {
            alex-simworld validate [--dir PATH] [--json]\n  \
            alex-simworld serve-rpc [--dir PATH]\n  \
            alex-simworld serve-api --bundle FILE [--bind 127.0.0.1:8095] [--allow-non-loopback]\n                          \
+                                   [--control-bind 127.0.0.1:PORT] [--operator-token-env VAR | --operator-token-file FILE]\n                          \
                                    [--expected-bundle-sha256 sha256:...] [--holdout-lock FILE]\n                          \
                                    [--router-url URL] [--model MODEL] [--effort off|low|high|xhigh|adaptive]\n                          \
                                    [--temperature 0.0] [--telescope-mode d0|t0|t1_static|telescope_sk256deep]\n                          \
@@ -707,6 +708,9 @@ async fn run_serve_api(args: &[String]) -> Result<()> {
     };
     let mut bind_addr = "127.0.0.1:8095".to_string();
     let mut allow_non_loopback = false;
+    let mut control_bind_addr: Option<String> = None;
+    let mut operator_token_env: Option<String> = None;
+    let mut operator_token_file: Option<PathBuf> = None;
     let mut holdout_lock: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -728,6 +732,29 @@ async fn run_serve_api(args: &[String]) -> Result<()> {
                     .clone();
             }
             "--allow-non-loopback" => allow_non_loopback = true,
+            "--control-bind" => {
+                i += 1;
+                control_bind_addr = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--control-bind needs 127.0.0.1:port"))?
+                        .clone(),
+                );
+            }
+            "--operator-token-env" => {
+                i += 1;
+                operator_token_env = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--operator-token-env needs an env var name"))?
+                        .clone(),
+                );
+            }
+            "--operator-token-file" => {
+                i += 1;
+                operator_token_file = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| anyhow!("--operator-token-file needs a path"))?,
+                ));
+            }
             "--expected-bundle-sha256" => {
                 i += 1;
                 cfg.expected_bundle_sha256 = Some(
@@ -835,6 +862,29 @@ async fn run_serve_api(args: &[String]) -> Result<()> {
         i += 1;
     }
 
+    if operator_token_env.is_some() && operator_token_file.is_some() {
+        bail!("specify at most one of --operator-token-env or --operator-token-file");
+    }
+    let operator_token = if let Some(path) = operator_token_file {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("reading --operator-token-file {}", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("--operator-token-file {} is empty", path.display());
+        }
+        Some(trimmed)
+    } else if let Some(var) = operator_token_env {
+        let raw = std::env::var(&var)
+            .with_context(|| format!("reading --operator-token-env `{var}`"))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("--operator-token-env `{var}` is empty");
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
     let cwd = std::env::current_dir().context("failed determining cwd")?;
     let holdout_ids = load_holdout_ids_from_lock(holdout_lock.as_deref())?;
     let runtime = std::sync::Arc::new(crate::sim_api::SimulatedApiRuntime::new(
@@ -842,16 +892,34 @@ async fn run_serve_api(args: &[String]) -> Result<()> {
         &cwd,
         &holdout_ids,
     )?);
-    let server =
-        crate::sim_api_server::SimApiHttpServer::bind(&bind_addr, allow_non_loopback, runtime.clone())
-            .await?;
-    eprintln!(
-        "alex-simworld serve-api listening on http://{} bundle={} telescope={} k={}",
-        server.local_addr(),
-        runtime.bundle_sha256,
-        runtime.config.telescope_mode.receipt_label(),
-        runtime.config.telescope_k
-    );
+    let server = crate::sim_api_server::SimApiHttpServer::bind_with_options(
+        &bind_addr,
+        crate::sim_api_server::SimApiServerOptions {
+            allow_non_loopback,
+            operator_token,
+            control_bind_addr,
+        },
+        runtime.clone(),
+    )
+    .await?;
+    if let Some(ctrl_addr) = server.control_local_addr() {
+        eprintln!(
+            "alex-simworld serve-api listening on http://{} control=http://{} bundle={} telescope={} k={}",
+            server.local_addr(),
+            ctrl_addr,
+            runtime.bundle_sha256,
+            runtime.config.telescope_mode.receipt_label(),
+            runtime.config.telescope_k
+        );
+    } else {
+        eprintln!(
+            "alex-simworld serve-api listening on http://{} bundle={} telescope={} k={}",
+            server.local_addr(),
+            runtime.bundle_sha256,
+            runtime.config.telescope_mode.receipt_label(),
+            runtime.config.telescope_k
+        );
+    }
     server.serve().await
 }
 

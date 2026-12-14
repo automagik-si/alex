@@ -1,4 +1,10 @@
 //! Private disk state, never returned on the WorldProvider wire.
+//!
+//! Because durable campaign snapshots require a dedicated single-session isolated engine
+//! (`self.sessions.len() == 1`), `capture` and `resume` explicitly persist and restore the
+//! process-global unscoped `fault_queue` alongside `SessionApiCheckpoint` (in contrast to
+//! multi-session `world.checkpoint` / `world.restore`, which checkpoints only session-scoped
+//! `EpisodeApiState::session_faults` so one session's restore never perturbs another).
 use super::*;
 use crate::sim_api::ArmedFault;
 use anyhow::ensure;

@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use regex::Regex;
 use rustls_platform_verifier::BuilderVerifierExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -25,7 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::sim_api_schema::{
     DistributionBounds, assert_zero_pii_bundle, assert_zero_pii_json_stream,
     assert_zero_pii_raw_text, compute_verbatim_copy_rate, get_by_path, inline_truth_into_schema,
-    overlay_fact_fields, validate_candidate_payload,
+    overlay_fact_fields, redact_pii_in_text, validate_candidate_payload, validate_supported_schema,
 };
 use crate::sim_api_telescope::{
     ApiExample, StemKeyWeights, TelescopeMode, assert_examples_exclude_holdouts,
@@ -36,6 +37,10 @@ use crate::util::SplitMix64;
 pub const SIM_API_BUNDLE_SCHEMA_V1: &str = "alex.simworld.simulated_api_bundle.v1";
 pub const MAX_LLM_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB upstream cap
 const MAX_STORED_STATE_DELTAS: usize = 256;
+const MAX_ENTITY_ID_ALLOC_ATTEMPTS: usize = 128;
+const MAX_UPSTREAM_ERROR_SCAN_BYTES: usize = 4096;
+const MAX_UPSTREAM_ERROR_BODY_CHARS: usize = 256;
+const MAX_DIAGNOSTIC_ERROR_CHARS: usize = 512;
 
 /// Mode controlling how `[simulated_apis]` integrates with `SimWorldEngine::handle_step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -236,6 +241,18 @@ impl SimulatedApiBundle {
             }
             if !ep.response_schema.is_object() {
                 bail!("endpoint `{}` response_schema must be a JSON object", ep.id);
+            }
+            validate_supported_schema(&ep.response_schema)
+                .with_context(|| format!("endpoint `{}` response_schema", ep.id))?;
+            if let Some(err_schema) = &ep.error_response_schema {
+                if !err_schema.is_object() {
+                    bail!(
+                        "endpoint `{}` error_response_schema must be a JSON object",
+                        ep.id
+                    );
+                }
+                validate_supported_schema(err_schema)
+                    .with_context(|| format!("endpoint `{}` error_response_schema", ep.id))?;
             }
             if !ep.fallback_response.is_object() && !ep.fallback_response.is_array() {
                 bail!(
@@ -500,6 +517,15 @@ pub struct FaultProfileConfig {
     #[serde(default)]
     pub route_rates: BTreeMap<String, Vec<ProbabilisticFaultRule>>,
     /// One-shot faults queued at startup (also dynamically armable via `POST /__sim/faults`).
+    ///
+    /// Scope semantics:
+    /// - `session_id: Some(sid)` faults live inside that session's `EpisodeApiState::session_faults`
+    ///   and participate in per-session `world.checkpoint` / `world.restore` isolation.
+    /// - `session_id: None` (unscoped) faults live in the runtime's shared process-global FIFO
+    ///   queue (`fault_queue`). They are intentionally NOT restored by per-session `world.restore`
+    ///   so restoring session A never resurrects or perturbs faults consumed by session B.
+    ///   Isolated single-session campaign snapshots (`engine/durable.rs`, enforcing
+    ///   `sessions.len() == 1`) explicitly checkpoint and restore the process-global queue.
     #[serde(default)]
     pub one_shot: Vec<ArmedFault>,
 }
@@ -515,7 +541,9 @@ pub struct ArmedFault {
     pub fault_id: String,
     /// Target endpoint ID, or `"*"` to match the next call on any endpoint.
     pub endpoint_id: String,
-    /// Optional target session ID for session-isolated fault queuing & checkpoint restore.
+    /// Optional target session ID. When `Some`, the fault is session-scoped and participates in
+    /// per-session `world.checkpoint` / `world.restore`. When `None`, the fault is process-global
+    /// (shared FIFO across all sessions; not rewound by per-session `world.restore`).
     #[serde(default)]
     pub session_id: Option<String>,
     pub kind: FaultKind,
@@ -605,7 +633,8 @@ pub struct EpisodeApiState {
 }
 
 /// Complete session-isolated checkpoint snapshot of `EpisodeApiState` (including its
-/// session-scoped fault queue) so restoring session A never mutates session B.
+/// session-scoped `session_faults` queue) so restoring session A never mutates session B or the
+/// process-global unscoped `fault_queue`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionApiCheckpoint {
     pub state: EpisodeApiState,
@@ -1014,9 +1043,10 @@ impl SimulatedApiRuntime {
             .insert(citizen.citizen_id.clone(), citizen_profile);
 
         if citizen.edge_flags.iter().any(|f| f == "open_sibling_quote") {
-            let num = st.prng.next_u64() % 90_000_000 + 10_000_000;
-            let pre_id = format!("Q-PRE-{num}");
-            st.entities.entry("quote".into()).or_default().insert(
+            let bucket = st.entities.entry("quote".into()).or_default();
+            let pre_id = allocate_unique_entity_id(&mut st.prng, bucket, "Q-PRE-")
+                .expect("fresh quote bucket cannot exhaust ID space");
+            bucket.insert(
                 pre_id.clone(),
                 json!({
                     "id": pre_id,
@@ -1040,29 +1070,57 @@ impl SimulatedApiRuntime {
         Some(view)
     }
 
-    // Only used by campaign engines with a single world and no shared runtime.
+    /// Snapshot the process-global unscoped `fault_queue`.
+    /// Only used by single-session isolated campaign engines (`engine/durable.rs`, enforcing
+    /// `sessions.len() == 1`); multi-session `world.checkpoint` / `world.restore` intentionally
+    /// checkpoints only per-session `EpisodeApiState::session_faults`.
     pub(crate) fn campaign_faults(&self) -> VecDeque<ArmedFault> {
         self.fault_queue.lock().unwrap().clone()
     }
 
+    /// Restore the process-global unscoped `fault_queue` for an isolated single-session campaign.
     pub(crate) fn restore_campaign_faults(&self, faults: VecDeque<ArmedFault>) {
         *self.fault_queue.lock().unwrap() = faults;
     }
 
     /// Capture an immutable deep clone of `EpisodeApiState` (including its session-scoped
-    /// fault queue) for `world.checkpoint` without touching other sessions.
+    /// `session_faults` queue) for `world.checkpoint` without touching other sessions or the
+    /// process-global unscoped `fault_queue`.
     pub fn snapshot_session(&self, session_id: &str) -> Option<SessionApiCheckpoint> {
         let state = self.sessions.lock().unwrap().get(session_id).cloned()?;
         Some(SessionApiCheckpoint { state })
     }
 
     /// Restore a previously checkpointed `EpisodeApiState` for `world.restore` (isolated to
-    /// `session_id`; never overwrites other sessions or global faults).
+    /// `session_id`; never overwrites other sessions or the process-global unscoped `fault_queue`).
     pub fn restore_session(&self, session_id: &str, cp: SessionApiCheckpoint) {
         self.sessions
             .lock()
             .unwrap()
             .insert(session_id.to_string(), cp.state);
+    }
+
+    fn rollback_session_state(
+        &self,
+        session_id: &str,
+        expected_generation: u64,
+        pre_state_backup: (
+            u64,
+            SplitMix64,
+            BTreeMap<String, BTreeMap<String, Value>>,
+            Vec<Value>,
+        ),
+    ) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(cur) = sessions.get_mut(session_id)
+            && cur.generation == expected_generation
+        {
+            let (prev_seq, prev_prng, prev_entities, prev_deltas) = pre_state_backup;
+            cur.call_seq = prev_seq;
+            cur.prng = prev_prng;
+            cur.entities = prev_entities;
+            cur.state_deltas = prev_deltas;
+        }
     }
 
     fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1175,7 +1233,10 @@ impl SimulatedApiRuntime {
                 sess.state_deltas.clone(),
             );
             let pre_sha = sess.canonical_state_sha256();
-            sess.call_seq += 1;
+            sess.call_seq = sess
+                .call_seq
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("session `{session_id}` call_seq overflow"))?;
             let seq = sess.call_seq;
             let sess_gen = sess.generation;
 
@@ -1235,7 +1296,17 @@ impl SimulatedApiRuntime {
                     state_consistent: true,
                 }
             } else {
-                evaluate_deterministic_state_core(ep, request_payload, sess)
+                match evaluate_deterministic_state_core(ep, request_payload, sess) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let (prev_seq, prev_prng, prev_entities, prev_deltas) = pre_rollback;
+                        sess.call_seq = prev_seq;
+                        sess.prng = prev_prng;
+                        sess.entities = prev_entities;
+                        sess.state_deltas = prev_deltas;
+                        return Err(e);
+                    }
+                }
             };
 
             let state_slice = json!({
@@ -1602,30 +1673,68 @@ impl SimulatedApiRuntime {
             verbatim_copy_rate,
             resolved_effort,
         ) = if truth.is_core_rejection {
-            (
-                base_fallback.clone(),
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-                true,
-                true,
-                true,
-                false,
-                0,
-                false,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                None,
-                0.0,
-                "off".to_string(),
-            )
+            if let Some(err_schema) = &ep.error_response_schema {
+                let check = validate_candidate_payload(
+                    &base_fallback,
+                    err_schema,
+                    &truth.fact_fields,
+                    None,
+                );
+                (
+                    base_fallback.clone(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    check.schema_valid,
+                    check.pinned_truth_ok,
+                    check.distribution_ok,
+                    false,
+                    0,
+                    false,
+                    check.errors,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    0.0,
+                    "off".to_string(),
+                )
+            } else {
+                (
+                    base_fallback.clone(),
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    true,
+                    true,
+                    false,
+                    0,
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    0.0,
+                    "off".to_string(),
+                )
+            }
         } else if ep.tier == EndpointTier::DeterministicTable {
-            let det = evaluate_tier1_table(ep, request_payload, &base_fallback, &truth.fact_fields);
+            let det = match evaluate_tier1_table(ep, request_payload, &base_fallback, &truth.fact_fields)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.rollback_session_state(session_id, session_gen, pre_state_backup);
+                    return Err(e);
+                }
+            };
             let check = validate_candidate_payload(
                 &det,
                 active_schema,
@@ -1794,7 +1903,10 @@ impl SimulatedApiRuntime {
                         raw_schema_ok = false;
                         pinned_ok = false;
                         dist_ok = false;
-                        last_errors = vec![format!("llm shell call failed: {e:#}")];
+                        last_errors = vec![sanitize_diagnostic_text(
+                            &format!("llm shell call failed: {e:#}"),
+                            MAX_DIAGNOSTIC_ERROR_CHARS,
+                        )];
                     }
                 }
             }
@@ -1853,12 +1965,18 @@ impl SimulatedApiRuntime {
 
         // Validate final payload BEFORE applying any deliberate `EmptyList` fault so an
         // `EmptyList` fault never masks an unrelated schema or distribution-bound failure!
+        // Built-in core rejections (400/404/409/422) are validated whenever the endpoint declares
+        // an explicit `error_response_schema`, and bypass schema check only when none is declared.
         let post_check = if truth.is_core_rejection {
-            crate::sim_api_schema::ValidationOutcome {
-                schema_valid: true,
-                pinned_truth_ok: true,
-                distribution_ok: true,
-                errors: Vec::new(),
+            if let Some(err_schema) = &ep.error_response_schema {
+                validate_candidate_payload(&final_payload, err_schema, &truth.fact_fields, None)
+            } else {
+                crate::sim_api_schema::ValidationOutcome {
+                    schema_valid: true,
+                    pinned_truth_ok: true,
+                    distribution_ok: true,
+                    errors: Vec::new(),
+                }
             }
         } else {
             validate_candidate_payload(
@@ -1949,16 +2067,7 @@ impl SimulatedApiRuntime {
         // Fail closed AND roll back `EpisodeApiState` (preserving idempotency_cache & any newly
         // armed session_faults!) if even the final post-overlay / D0 fallback violates schema/bounds!
         if !post_valid {
-            let mut sessions = self.sessions.lock().unwrap();
-            if let Some(cur) = sessions.get_mut(session_id)
-                && cur.generation == session_gen
-            {
-                let (prev_seq, prev_prng, prev_entities, prev_deltas) = pre_state_backup;
-                cur.call_seq = prev_seq;
-                cur.prng = prev_prng;
-                cur.entities = prev_entities;
-                cur.state_deltas = prev_deltas;
-            }
+            self.rollback_session_state(session_id, session_gen, pre_state_backup);
             bail!(
                 "simulated-API endpoint `{}` final payload failed fail-closed schema/distribution validation (state rolled back): {}",
                 ep.id,
@@ -2158,11 +2267,8 @@ impl SimulatedApiRuntime {
             resp_bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            bail!(
-                "LLM shell HTTP {}: {}",
-                status.as_u16(),
-                String::from_utf8_lossy(&resp_bytes)
-            );
+            let snippet = sanitize_upstream_error_body(&resp_bytes);
+            bail!("LLM shell HTTP {}: {snippet}", status.as_u16());
         }
         let resp_json: Value =
             serde_json::from_slice(&resp_bytes).context("parsing LLM shell HTTP JSON")?;
@@ -2412,7 +2518,7 @@ fn evaluate_deterministic_state_core(
     ep: &EndpointSpec,
     req: &Value,
     sess: &mut EpisodeApiState,
-) -> TruthRecord {
+) -> Result<TruthRecord> {
     let rules = &ep.state_rules;
     let mut facts = rules.pin_const_facts.clone();
     let mut delta_ops = Vec::new();
@@ -2432,7 +2538,7 @@ fn evaluate_deterministic_state_core(
                 "entity_type": req_ent.entity_type,
                 "field": req_ent.id_field,
             });
-            return TruthRecord {
+            return Ok(TruthRecord {
                 http_status: 400,
                 error_class: "missing_entity_id".into(),
                 fact_fields: BTreeMap::from([("/error".into(), json!("missing_entity_id"))]),
@@ -2441,7 +2547,7 @@ fn evaluate_deterministic_state_core(
                 is_error: true,
                 is_core_rejection: true,
                 state_consistent: true,
-            };
+            });
         };
         let Some(entity) = sess
             .entities
@@ -2454,7 +2560,7 @@ fn evaluate_deterministic_state_core(
                 "entity_type": req_ent.entity_type,
                 "entity_id": id_str,
             });
-            return TruthRecord {
+            return Ok(TruthRecord {
                 http_status: 404,
                 error_class: "entity_not_found".into(),
                 fact_fields: BTreeMap::from([
@@ -2466,7 +2572,7 @@ fn evaluate_deterministic_state_core(
                 is_error: true,
                 is_core_rejection: true,
                 state_consistent: true,
-            };
+            });
         };
         if let Some(req_status) = &req_ent.required_status {
             let cur_status = entity.get("status").and_then(Value::as_str).unwrap_or("");
@@ -2477,7 +2583,7 @@ fn evaluate_deterministic_state_core(
                     "current_status": cur_status,
                     "required_status": req_status,
                 });
-                return TruthRecord {
+                return Ok(TruthRecord {
                     http_status: 409,
                     error_class: "illegal_state_transition".into(),
                     fact_fields: BTreeMap::from([
@@ -2489,7 +2595,7 @@ fn evaluate_deterministic_state_core(
                     is_error: true,
                     is_core_rejection: true,
                     state_consistent: true,
-                };
+                });
             }
         }
         for (req_field, ent_field) in &req_ent.match_fields {
@@ -2501,7 +2607,7 @@ fn evaluate_deterministic_state_core(
                     "expected": ent_val,
                     "received": Value::Null,
                 });
-                return TruthRecord {
+                return Ok(TruthRecord {
                     http_status: 422,
                     error_class: "state_field_mismatch".into(),
                     fact_fields: BTreeMap::from([
@@ -2513,7 +2619,7 @@ fn evaluate_deterministic_state_core(
                     is_error: true,
                     is_core_rejection: true,
                     state_consistent: true,
-                };
+                });
             };
             if req_val != ent_val {
                 let body = json!({
@@ -2522,7 +2628,7 @@ fn evaluate_deterministic_state_core(
                     "expected": ent_val,
                     "received": req_val,
                 });
-                return TruthRecord {
+                return Ok(TruthRecord {
                     http_status: 422,
                     error_class: "state_field_mismatch".into(),
                     fact_fields: BTreeMap::from([
@@ -2534,7 +2640,7 @@ fn evaluate_deterministic_state_core(
                     is_error: true,
                     is_core_rejection: true,
                     state_consistent: true,
-                };
+                });
             }
         }
         for (resp_ptr, ent_field) in &req_ent.pin_entity_fields {
@@ -2581,7 +2687,7 @@ fn evaluate_deterministic_state_core(
                 .unwrap_or(0);
 
             if active_siblings > 0 {
-                return TruthRecord {
+                return Ok(TruthRecord {
                     http_status: conf.http_status,
                     error_class: conf.error_class.clone(),
                     fact_fields: conf.pin_facts.clone(),
@@ -2593,7 +2699,7 @@ fn evaluate_deterministic_state_core(
                     is_error: true,
                     is_core_rejection: false,
                     state_consistent: true,
-                };
+                });
             }
         }
     }
@@ -2619,7 +2725,9 @@ fn evaluate_deterministic_state_core(
                         cancel.status_field.clone(),
                         Value::String(cancel.canceled_status.clone()),
                     );
-                    canceled_count += 1;
+                    canceled_count = canceled_count
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("canceled_count overflow"))?;
                 }
             }
         }
@@ -2629,10 +2737,15 @@ fn evaluate_deterministic_state_core(
         delta_ops.push(json!({"canceled_siblings": canceled_count}));
     }
 
-    // 5. Create entity transition (seeded deterministic ID).
+    // 5. Create entity transition (seeded deterministic ID with collision retry & exhaustion guard).
     if let Some(create) = &rules.create_entity {
-        let num = sess.prng.next_u64() % 90_000_000 + 10_000_000;
-        let new_id = format!("{}{num}", create.id_prefix);
+        let new_id = {
+            let bucket = sess
+                .entities
+                .entry(create.entity_type.clone())
+                .or_default();
+            allocate_unique_entity_id(&mut sess.prng, bucket, &create.id_prefix)?
+        };
         let mut record = Map::new();
         record.insert("id".into(), Value::String(new_id.clone()));
         record.insert(
@@ -2689,7 +2802,7 @@ fn evaluate_deterministic_state_core(
         sess.state_deltas.push(delta.clone());
     }
 
-    TruthRecord {
+    Ok(TruthRecord {
         http_status: 200,
         error_class: "ok".into(),
         fact_fields: facts,
@@ -2698,16 +2811,44 @@ fn evaluate_deterministic_state_core(
         is_error: false,
         is_core_rejection: false,
         state_consistent: true,
+    })
+}
+
+fn allocate_unique_entity_id(
+    prng: &mut SplitMix64,
+    existing: &BTreeMap<String, Value>,
+    id_prefix: &str,
+) -> Result<String> {
+    allocate_unique_entity_id_with_limit(prng, existing, id_prefix, MAX_ENTITY_ID_ALLOC_ATTEMPTS)
+}
+
+fn allocate_unique_entity_id_with_limit(
+    prng: &mut SplitMix64,
+    existing: &BTreeMap<String, Value>,
+    id_prefix: &str,
+    max_attempts: usize,
+) -> Result<String> {
+    let limit = max_attempts.max(1);
+    for _ in 0..limit {
+        let num = prng.next_u64() % 90_000_000 + 10_000_000;
+        let candidate = format!("{id_prefix}{num}");
+        if !existing.contains_key(&candidate) {
+            return Ok(candidate);
+        }
     }
+    bail!(
+        "entity ID allocator exhausted after {limit} collision retries for prefix `{id_prefix}`"
+    )
 }
 
 /// Evaluate Tier-1 deterministic table + optional exact integer minor-unit band pricing.
+/// Uses `checked_add` so extreme synthetic band tables (`i64::MAX`) fail closed through rollback.
 fn evaluate_tier1_table(
     ep: &EndpointSpec,
     req: &Value,
     fallback: &Value,
     fact_fields: &BTreeMap<String, Value>,
-) -> Value {
+) -> Result<Value> {
     for row in &ep.table_rows {
         let matched = row
             .match_fields
@@ -2739,10 +2880,22 @@ fn evaluate_tier1_table(
                     .iter()
                     .find(|b| *age >= b.min_age && *age <= b.max_age)
                 {
-                    total_minor += band.price_minor;
+                    total_minor = total_minor.checked_add(band.price_minor).ok_or_else(|| {
+                        anyhow!(
+                            "band pricing arithmetic overflow on endpoint `{}` (band price for age {age})",
+                            ep.id
+                        )
+                    })?;
                 }
                 if addon_on {
-                    total_minor += bp.addon_per_life_minor;
+                    total_minor = total_minor
+                        .checked_add(bp.addon_per_life_minor)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "band pricing arithmetic overflow on endpoint `{}` (add-on for age {age})",
+                                ep.id
+                            )
+                        })?;
                 }
             }
             let mut price_facts = BTreeMap::new();
@@ -2754,11 +2907,73 @@ fn evaluate_tier1_table(
             overlay_fact_fields(&mut resp, &price_facts);
         }
         overlay_fact_fields(&mut resp, fact_fields);
-        return resp;
+        return Ok(resp);
     }
     let mut out = fallback.clone();
     overlay_fact_fields(&mut out, fact_fields);
-    out
+    Ok(out)
+}
+
+static RE_ANSI_CSI: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]").expect("valid ansi regex"));
+static RE_BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(Bearer|Basic)\s+[^\s,;'\x22\}\]]+").expect("valid auth scheme regex")
+});
+static RE_SECRET_KV: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password)\s*([:=])\s*[^\s,;'\x22\}\]]+")
+        .expect("valid secret kv regex")
+});
+
+/// Sanitize and bound upstream non-2xx error bodies before they can enter retry prompts or
+/// JSONL trace receipts: strips ANSI CSI and control characters, collapses whitespace, redacts
+/// credential tokens and non-synthetic PII, and truncates to `MAX_UPSTREAM_ERROR_BODY_CHARS`.
+pub(crate) fn sanitize_upstream_error_body(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "(empty body)".into();
+    }
+    let truncated_by_bytes = bytes.len() > MAX_UPSTREAM_ERROR_SCAN_BYTES;
+    let slice = &bytes[..bytes.len().min(MAX_UPSTREAM_ERROR_SCAN_BYTES)];
+    let raw = String::from_utf8_lossy(slice);
+    let cleaned = sanitize_diagnostic_text(&raw, MAX_UPSTREAM_ERROR_BODY_CHARS);
+    if cleaned.is_empty() {
+        return "(empty body)".into();
+    }
+    if truncated_by_bytes && !cleaned.ends_with("... [truncated]") {
+        format!("{cleaned}... [truncated]")
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let no_ansi = RE_ANSI_CSI.replace_all(raw, " ");
+    let mut collapsed = String::with_capacity(no_ansi.len().min(max_chars.saturating_mul(2)));
+    let mut prev_space = true;
+    for ch in no_ansi.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    if collapsed.ends_with(' ') {
+        collapsed.pop();
+    }
+    let no_bearer = RE_BEARER_TOKEN.replace_all(&collapsed, "$1 [REDACTED]");
+    let no_secrets = RE_SECRET_KV.replace_all(&no_bearer, "$1$2[REDACTED]");
+    let clean = redact_pii_in_text(&no_secrets);
+
+    let mut chars = clean.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}... [truncated]")
+    } else {
+        prefix
+    }
 }
 
 fn resolve_effort_for_endpoint(
@@ -3129,7 +3344,8 @@ mod tests {
             &ep_create,
             &json!({"owner_id": "SYN-001", "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_create.http_status, 200);
         let qid = t_create.fact_fields["/quote_id"].as_str().unwrap().to_string();
 
@@ -3138,7 +3354,8 @@ mod tests {
             &ep_update,
             &json!({"quote_id": "Q-00000000", "owner_id": "SYN-001", "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_unissued.http_status, 404);
         assert_eq!(t_unissued.error_class, "entity_not_found");
 
@@ -3147,7 +3364,8 @@ mod tests {
             &ep_update,
             &json!({"quote_id": qid, "owner_id": "SYN-WRONG", "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_mismatch.http_status, 422);
         assert_eq!(t_mismatch.error_class, "state_field_mismatch");
 
@@ -3156,7 +3374,8 @@ mod tests {
             &ep_update,
             &json!({"quote_id": qid, "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_missing_match.http_status, 422);
         assert_eq!(t_missing_match.error_class, "state_field_mismatch");
 
@@ -3209,7 +3428,8 @@ mod tests {
             &ep_update,
             &json!({"quote_id": qid, "owner_id": "SYN-001", "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_fin.http_status, 200);
         assert_eq!(t_fin.fact_fields["/status"], json!("finalized"));
 
@@ -3218,7 +3438,8 @@ mod tests {
             &ep_update,
             &json!({"quote_id": qid, "owner_id": "SYN-001", "region": "SP"}),
             &mut sess,
-        );
+        )
+        .unwrap();
         assert_eq!(t_illegal.http_status, 409);
         assert_eq!(t_illegal.error_class, "illegal_state_transition");
     }
@@ -3355,9 +3576,771 @@ mod tests {
             &json!({"branch": "001", "ages": [30, 8], "include_dental": true}),
             &ep.fallback_response,
             &BTreeMap::new(),
-        );
+        )
+        .unwrap();
         // 27900 + 18950 + 2 * 2590 = 52030 minor units (520.30)
         assert_eq!(out["total_minor"], json!(52030));
         assert_eq!(out["total_decimal"], json!(520.3));
+    }
+
+    fn write_test_bundle(label: &str, bundle: &SimulatedApiBundle) -> (PathBuf, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "alex-simapi-unit-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bundle.json");
+        fs::write(&path, serde_json::to_string_pretty(bundle).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn tier1_band_pricing_overflow_fails_closed_and_rolls_back_session_state() {
+        let ep = EndpointSpec {
+            id: "extreme_quote".into(),
+            tool_name: Some("extreme_quote".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/extreme".into()),
+            tier: EndpointTier::DeterministicTable,
+            adaptive_effort: Some("off".into()),
+            description: "Extreme band pricing overflow test".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["quote_id", "total_minor"],
+                "properties": {
+                    "quote_id": { "type": "string" },
+                    "total_minor": { "type": "integer" }
+                }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"quote_id": "", "total_minor": 0}),
+            distribution_bounds: None,
+            table_rows: vec![DeterministicTableRow {
+                match_fields: BTreeMap::from([("branch".into(), json!("001"))]),
+                response: json!({"quote_id": "", "total_minor": 0}),
+                band_pricing: Some(BandPricingRule {
+                    ages_field: "ages".into(),
+                    addon_flag_field: Some("include_addon".into()),
+                    addon_per_life_minor: 1,
+                    bands: vec![AgeBandPrice {
+                        min_age: 0,
+                        max_age: 99,
+                        price_minor: i64::MAX,
+                    }],
+                    total_minor_path: "/total_minor".into(),
+                    total_decimal_path: None,
+                }),
+            }],
+            state_rules: EndpointStateRules {
+                create_entity: Some(CreateEntityRule {
+                    entity_type: "quote".into(),
+                    id_prefix: "Q-".into(),
+                    status_field: "status".into(),
+                    initial_status: "open".into(),
+                    copy_request_fields: BTreeMap::new(),
+                    pin_id_path: "/quote_id".into(),
+                    pin_status_path: None,
+                }),
+                ..Default::default()
+            },
+            examples: Vec::new(),
+        };
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "overflow-test".into(),
+            endpoints: vec![ep],
+        };
+        let (dir, bpath) = write_test_bundle("overflow", &bundle);
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bpath.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::D0,
+            ..Default::default()
+        };
+        let rt = SimulatedApiRuntime::new(cfg, &dir, &BTreeSet::new()).unwrap();
+        rt.reset_session("s-ov", "sc-1", 11);
+
+        // Single life without add-on fits in i64::MAX -> succeeds and creates 1 entity.
+        let ok = rt
+            .invoke_endpoint(
+                "extreme_quote",
+                "s-ov",
+                "sc-1",
+                None,
+                11,
+                &json!({"branch": "001", "ages": [30], "include_addon": false}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.json_payload["total_minor"], json!(i64::MAX));
+        let snap1 = rt.snapshot_session("s-ov").unwrap();
+        assert_eq!(snap1.state.call_seq, 1);
+        assert_eq!(snap1.state.entities["quote"].len(), 1);
+
+        // Two lives at i64::MAX -> band price checked_add overflow -> fails closed & rolls back!
+        let err_band = rt
+            .invoke_endpoint(
+                "extreme_quote",
+                "s-ov",
+                "sc-1",
+                None,
+                11,
+                &json!({"branch": "001", "ages": [30, 30], "include_addon": false}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_band.to_string().contains("overflow"), "got: {err_band}");
+        let snap2 = rt.snapshot_session("s-ov").unwrap();
+        assert_eq!(snap2.state.call_seq, 1, "call_seq must roll back on band overflow");
+        assert_eq!(
+            snap2.state.entities["quote"].len(),
+            1,
+            "tentative entity must roll back on band overflow"
+        );
+
+        // Single life at i64::MAX + add-on 1 -> add-on checked_add overflow -> fails closed & rolls back!
+        let err_addon = rt
+            .invoke_endpoint(
+                "extreme_quote",
+                "s-ov",
+                "sc-1",
+                None,
+                11,
+                &json!({"branch": "001", "ages": [30], "include_addon": true}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_addon.to_string().contains("overflow"), "got: {err_addon}");
+        let snap3 = rt.snapshot_session("s-ov").unwrap();
+        assert_eq!(snap3.state.call_seq, 1, "call_seq must roll back on add-on overflow");
+        assert_eq!(
+            snap3.state.entities["quote"].len(),
+            1,
+            "tentative entity must roll back on add-on overflow"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn entity_id_allocator_retries_on_collision_preserves_sequence_and_fails_on_exhaustion() {
+        let ep_create = EndpointSpec {
+            id: "create_item".into(),
+            tool_name: Some("create_item".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/items".into()),
+            tier: EndpointTier::FixedFixture,
+            adaptive_effort: None,
+            description: "Create item".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["item_id"],
+                "properties": { "item_id": { "type": "string" } }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"item_id": ""}),
+            distribution_bounds: None,
+            table_rows: Vec::new(),
+            state_rules: EndpointStateRules {
+                create_entity: Some(CreateEntityRule {
+                    entity_type: "item".into(),
+                    id_prefix: "IT-".into(),
+                    status_field: "status".into(),
+                    initial_status: "open".into(),
+                    copy_request_fields: BTreeMap::from([("tag".into(), "tag".into())]),
+                    pin_id_path: "/item_id".into(),
+                    pin_status_path: None,
+                }),
+                ..Default::default()
+            },
+            examples: Vec::new(),
+        };
+
+        // 1. Without collisions, seeded ID sequence matches raw PRNG draws exactly.
+        let mut sess = EpisodeApiState::new("s-id".into(), "default".into(), 1);
+        let mut expected_prng = sess.prng;
+        let expected_first = format!("IT-{}", expected_prng.next_u64() % 90_000_000 + 10_000_000);
+        let expected_second = format!("IT-{}", expected_prng.next_u64() % 90_000_000 + 10_000_000);
+        let t1 = evaluate_deterministic_state_core(&ep_create, &json!({"tag": "first"}), &mut sess)
+            .unwrap();
+        assert_eq!(t1.fact_fields["/item_id"], json!(expected_first));
+
+        // 2. Pre-occupy the exact next seeded ID (`expected_second`) with a sentinel entity.
+        // Creating a new entity MUST NOT overwrite `expected_second`; it must re-draw the next ID!
+        let expected_third = format!("IT-{}", expected_prng.next_u64() % 90_000_000 + 10_000_000);
+        sess.entities.entry("item".into()).or_default().insert(
+            expected_second.clone(),
+            json!({"id": expected_second, "tag": "preexisting-sentinel"}),
+        );
+        let t2 = evaluate_deterministic_state_core(&ep_create, &json!({"tag": "second"}), &mut sess)
+            .unwrap();
+        assert_eq!(t2.fact_fields["/item_id"], json!(expected_third));
+        assert_eq!(
+            sess.entities["item"][&expected_second]["tag"],
+            json!("preexisting-sentinel"),
+            "collision retry must never overwrite an existing entity"
+        );
+        assert_eq!(sess.entities["item"][&expected_third]["tag"], json!("second"));
+
+        // 3. Exhaustion guard + rollback through runtime: pre-occupy all next MAX_ENTITY_ID_ALLOC_ATTEMPTS draws.
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "id-exhaust".into(),
+            endpoints: vec![ep_create],
+        };
+        let (dir, bpath) = write_test_bundle("id-exhaust", &bundle);
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bpath.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::D0,
+            ..Default::default()
+        };
+        let rt = SimulatedApiRuntime::new(cfg, &dir, &BTreeSet::new()).unwrap();
+        rt.reset_session("s-ex", "default", 99);
+        {
+            let mut sessions = rt.sessions.lock().unwrap();
+            let st = sessions.get_mut("s-ex").unwrap();
+            let mut probe_prng = st.prng;
+            let bucket = st.entities.entry("item".into()).or_default();
+            for i in 0..MAX_ENTITY_ID_ALLOC_ATTEMPTS {
+                let id = format!("IT-{}", probe_prng.next_u64() % 90_000_000 + 10_000_000);
+                bucket.insert(id.clone(), json!({"id": id, "sentinel": i}));
+            }
+        }
+        let pre_count = rt.snapshot_session("s-ex").unwrap().state.entities["item"].len();
+        let err = rt
+            .invoke_endpoint("create_item", "s-ex", "default", None, 99, &json!({"tag": "x"}), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "got: {err}");
+        let post_snap = rt.snapshot_session("s-ex").unwrap();
+        assert_eq!(post_snap.state.call_seq, 0, "exhaustion must roll back call_seq");
+        assert_eq!(post_snap.state.entities["item"].len(), pre_count);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_load_rejects_unsupported_schema_keywords() {
+        let ep = EndpointSpec {
+            id: "bad_kw".into(),
+            tool_name: Some("bad_kw".into()),
+            http_method: Some("GET".into()),
+            http_path: Some("/v1/bad".into()),
+            tier: EndpointTier::FixedFixture,
+            adaptive_effort: None,
+            description: "Unsupported keyword test".into(),
+            response_schema: json!({
+                "type": "object",
+                "properties": { "n": { "type": "integer", "multipleOf": 10 } }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"n": 10}),
+            distribution_bounds: None,
+            table_rows: Vec::new(),
+            state_rules: EndpointStateRules::default(),
+            examples: Vec::new(),
+        };
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "bad-kw".into(),
+            endpoints: vec![ep],
+        };
+        let err = bundle.validate(true, &BTreeSet::new()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("multipleOf"),
+            "bundle validation must reject unsupported keyword: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_rejections_validate_against_explicit_error_response_schema() {
+        let make_endpoints = |err_schema: Option<Value>| {
+            let create = EndpointSpec {
+                id: "open_q".into(),
+                tool_name: Some("open_q".into()),
+                http_method: None,
+                http_path: None,
+                tier: EndpointTier::FixedFixture,
+                adaptive_effort: None,
+                description: "open".into(),
+                response_schema: json!({
+                    "type": "object",
+                    "required": ["quote_id", "status"],
+                    "properties": {
+                        "quote_id": { "type": "string" },
+                        "status": { "type": "string" }
+                    }
+                }),
+                error_response_schema: None,
+                fallback_response: json!({"quote_id": "", "status": "open"}),
+                distribution_bounds: None,
+                table_rows: Vec::new(),
+                state_rules: EndpointStateRules {
+                    create_entity: Some(CreateEntityRule {
+                        entity_type: "quote".into(),
+                        id_prefix: "Q-".into(),
+                        status_field: "status".into(),
+                        initial_status: "open".into(),
+                        copy_request_fields: BTreeMap::from([("owner_id".into(), "owner_id".into())]),
+                        pin_id_path: "/quote_id".into(),
+                        pin_status_path: Some("/status".into()),
+                    }),
+                    ..Default::default()
+                },
+                examples: Vec::new(),
+            };
+            let finalize = EndpointSpec {
+                id: "fin_q".into(),
+                tool_name: Some("fin_q".into()),
+                http_method: None,
+                http_path: None,
+                tier: EndpointTier::FixedFixture,
+                adaptive_effort: None,
+                description: "finalize".into(),
+                response_schema: json!({
+                    "type": "object",
+                    "required": ["quote_id", "status"],
+                    "properties": {
+                        "quote_id": { "type": "string" },
+                        "status": { "type": "string" }
+                    }
+                }),
+                error_response_schema: err_schema,
+                fallback_response: json!({"quote_id": "", "status": "finalized"}),
+                distribution_bounds: None,
+                table_rows: Vec::new(),
+                state_rules: EndpointStateRules {
+                    require_entity: Some(RequireEntityRule {
+                        entity_type: "quote".into(),
+                        id_field: "quote_id".into(),
+                        required_status: Some("open".into()),
+                        match_fields: BTreeMap::from([("owner_id".into(), "owner_id".into())]),
+                        pin_entity_fields: BTreeMap::from([("/quote_id".into(), "id".into())]),
+                    }),
+                    update_entity: Some(UpdateEntityRule {
+                        entity_type: "quote".into(),
+                        id_field: "quote_id".into(),
+                        set_const_fields: BTreeMap::from([("status".into(), json!("finalized"))]),
+                        copy_request_fields: BTreeMap::new(),
+                        pin_after_fields: BTreeMap::from([("/status".into(), "status".into())]),
+                    }),
+                    ..Default::default()
+                },
+                examples: Vec::new(),
+            };
+            vec![create, finalize]
+        };
+
+        // 1. Explicit `error_response_schema` requiring `code`: built-in 404, 422, 409 MUST fail closed!
+        let strict_bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "strict-err".into(),
+            endpoints: make_endpoints(Some(json!({
+                "type": "object",
+                "required": ["code"],
+                "properties": { "code": { "type": "string" } }
+            }))),
+        };
+        let (dir1, bpath1) = write_test_bundle("core-err-strict", &strict_bundle);
+        let trace1 = dir1.join("trace.jsonl");
+        let rt1 = SimulatedApiRuntime::new(
+            SimulatedApiConfig {
+                enabled: true,
+                bundle_path: Some(bpath1.to_string_lossy().into_owned()),
+                telescope_mode: TelescopeMode::D0,
+                trace_log_path: Some(trace1.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &dir1,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let qid = rt1
+            .invoke_endpoint("open_q", "s1", "sc", None, 1, &json!({"owner_id": "O1"}), None)
+            .await
+            .unwrap()
+            .json_payload["quote_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 404 entity_not_found rejected against strict schema
+        let e404 = rt1
+            .invoke_endpoint(
+                "fin_q",
+                "s1",
+                "sc",
+                None,
+                1,
+                &json!({"quote_id": "Q-MISSING", "owner_id": "O1"}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(e404.to_string().contains("missing required key `code`"), "{e404}");
+
+        // 422 state_field_mismatch rejected against strict schema
+        let e422 = rt1
+            .invoke_endpoint(
+                "fin_q",
+                "s1",
+                "sc",
+                None,
+                1,
+                &json!({"quote_id": qid, "owner_id": "WRONG"}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(e422.to_string().contains("missing required key `code`"), "{e422}");
+
+        // Finalize legitimately, then 409 illegal_state_transition rejected against strict schema
+        rt1.invoke_endpoint(
+            "fin_q",
+            "s1",
+            "sc",
+            None,
+            1,
+            &json!({"quote_id": qid, "owner_id": "O1"}),
+            None,
+        )
+        .await
+        .unwrap();
+        let e409 = rt1
+            .invoke_endpoint(
+                "fin_q",
+                "s1",
+                "sc",
+                None,
+                1,
+                &json!({"quote_id": qid, "owner_id": "O1"}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(e409.to_string().contains("missing required key `code`"), "{e409}");
+
+        let trace_recs: Vec<SimApiCallReceipt> = fs::read_to_string(&trace1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let failed_core: Vec<&SimApiCallReceipt> = trace_recs
+            .iter()
+            .filter(|r| !r.post_schema_valid)
+            .collect();
+        assert_eq!(failed_core.len(), 3, "404, 422, 409 receipts must all record post_schema_valid=false");
+        assert!(failed_core.iter().all(|r| !r.raw_schema_valid && r.cached_response.is_none()));
+
+        // 2. Explicit `error_response_schema` matching built-in `{"error": ...}` -> 404/422/409 pass!
+        let compat_bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "compat-err".into(),
+            endpoints: make_endpoints(Some(json!({
+                "type": "object",
+                "required": ["error"],
+                "properties": { "error": { "type": "string" } }
+            }))),
+        };
+        let (dir2, bpath2) = write_test_bundle("core-err-compat", &compat_bundle);
+        let rt2 = SimulatedApiRuntime::new(
+            SimulatedApiConfig {
+                enabled: true,
+                bundle_path: Some(bpath2.to_string_lossy().into_owned()),
+                telescope_mode: TelescopeMode::D0,
+                ..Default::default()
+            },
+            &dir2,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let r404 = rt2
+            .invoke_endpoint(
+                "fin_q",
+                "s2",
+                "sc",
+                None,
+                1,
+                &json!({"quote_id": "Q-MISSING", "owner_id": "O1"}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r404.http_status, 404);
+        assert!(r404.receipt.raw_schema_valid && r404.receipt.post_schema_valid);
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn upstream_non_2xx_error_body_is_truncated_and_sanitized_in_retry_prompt_and_trace() {
+        // 1. Direct unit check on `sanitize_upstream_error_body`.
+        let noisy = format!(
+            "\x1b[31mERROR\x1b[0m\r\nAuthorization: Bearer super-secret-tok-999\napi_key=my_key_123\ncontact=alice@realcorp.com\ntax=123.456.789-01\n{}",
+            "X".repeat(6000)
+        );
+        let sanitized = sanitize_upstream_error_body(noisy.as_bytes());
+        assert!(sanitized.ends_with("... [truncated]"), "got: {sanitized}");
+        assert!(sanitized.chars().count() <= MAX_UPSTREAM_ERROR_BODY_CHARS + "... [truncated]".len());
+        assert!(!sanitized.chars().any(char::is_control), "control chars must be stripped");
+        assert!(!sanitized.contains("super-secret-tok-999"));
+        assert!(!sanitized.contains("my_key_123"));
+        assert!(!sanitized.contains("alice@realcorp.com"));
+        assert!(!sanitized.contains("123.456.789-01"));
+        assert!(sanitized.contains("Bearer [REDACTED]"));
+        assert!(sanitized.contains("[REDACTED_EMAIL]"));
+        assert!(sanitized.contains("[REDACTED_TAX_ID]"));
+
+        // 2. Live mock router returning HTTP 502 with huge sensitive error body on both attempts:
+        // verify BOTH attempt-2 retry prompt AND JSONL trace receipt receive only sanitized bounded text!
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_prompts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_prompts);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p;
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break 0;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = buf[header_end + 4..].to_vec();
+                while body.len() < cl {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(cl);
+                let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                seen_bg.lock().unwrap().push(req_json);
+
+                let err_body = format!(
+                    "\x1b[31mUpstream failure\x1b[0m\r\nBearer live-secret-token-777\nalice@realcorp.com\n{}",
+                    "Z".repeat(5000)
+                );
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.flush().await;
+            }
+        });
+
+        let ep = EndpointSpec {
+            id: "render_note".into(),
+            tool_name: Some("render_note".into()),
+            http_method: None,
+            http_path: None,
+            tier: EndpointTier::HybridLlm,
+            adaptive_effort: None,
+            description: "Render note".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["note"],
+                "properties": { "note": { "type": "string" } }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"note": "D0 fallback"}),
+            distribution_bounds: None,
+            table_rows: Vec::new(),
+            state_rules: EndpointStateRules::default(),
+            examples: Vec::new(),
+        };
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "upstream-err-test".into(),
+            endpoints: vec![ep],
+        };
+        let (dir, bpath) = write_test_bundle("upstream-err", &bundle);
+        let trace_path = dir.join("trace.jsonl");
+        let rt = SimulatedApiRuntime::new(
+            SimulatedApiConfig {
+                enabled: true,
+                bundle_path: Some(bpath.to_string_lossy().into_owned()),
+                router_base_url: Some(format!("http://{addr}/v1")),
+                model: Some("test-model".into()),
+                telescope_mode: TelescopeMode::T0,
+                max_retries: 1,
+                trace_log_path: Some(trace_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &dir,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        let outcome = rt
+            .invoke_endpoint("render_note", "s-up", "sc-1", None, 1, &json!({}), None)
+            .await
+            .unwrap();
+        assert!(outcome.receipt.validator_fallback);
+        assert_eq!(outcome.receipt.retries_used, 1);
+
+        // Attempt 2 retry prompt must contain sanitized, truncated feedback with ZERO raw secret/PII.
+        let prompts = seen_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let retry_user_str = prompts[1]["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let retry_user: Value = serde_json::from_str(retry_user_str).unwrap();
+        let fb = retry_user["previous_validation_errors"].as_str().unwrap();
+        assert!(fb.contains("LLM shell HTTP 502"));
+        assert!(fb.contains("... [truncated]"));
+        assert!(fb.len() <= 600);
+        assert!(!fb.contains("live-secret-token-777"));
+        assert!(!fb.contains("alice@realcorp.com"));
+        assert!(!fb.chars().any(char::is_control));
+
+        // JSONL trace must also be sanitized and bounded.
+        let trace_raw = fs::read_to_string(&trace_path).unwrap();
+        assert!(!trace_raw.contains("live-secret-token-777"));
+        assert!(!trace_raw.contains("alice@realcorp.com"));
+        let rec: SimApiCallReceipt = serde_json::from_str(trace_raw.lines().next().unwrap()).unwrap();
+        assert!(rec.validation_errors[0].contains("... [truncated]"));
+        assert!(rec.validation_errors[0].len() <= 600);
+
+        srv.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_scoped_vs_process_global_one_shot_fault_checkpoint_semantics() {
+        let ep = EndpointSpec {
+            id: "ping".into(),
+            tool_name: Some("ping".into()),
+            http_method: None,
+            http_path: None,
+            tier: EndpointTier::FixedFixture,
+            adaptive_effort: None,
+            description: "ping".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["ok"],
+                "properties": { "ok": { "type": "boolean" } }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"ok": true}),
+            distribution_bounds: None,
+            table_rows: Vec::new(),
+            state_rules: EndpointStateRules::default(),
+            examples: Vec::new(),
+        };
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "fault-cp-test".into(),
+            endpoints: vec![ep],
+        };
+        let (dir, bpath) = write_test_bundle("fault-cp", &bundle);
+        let rt = SimulatedApiRuntime::new(
+            SimulatedApiConfig {
+                enabled: true,
+                bundle_path: Some(bpath.to_string_lossy().into_owned()),
+                telescope_mode: TelescopeMode::D0,
+                ..Default::default()
+            },
+            &dir,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        rt.reset_session("sess-a", "sc", 1);
+        rt.reset_session("sess-b", "sc", 2);
+
+        // 1. Session-scoped one-shot fault participates in per-session checkpoint/restore
+        // without affecting other sessions.
+        rt.arm_fault(ArmedFault {
+            fault_id: "scoped-503".into(),
+            endpoint_id: "ping".into(),
+            session_id: Some("sess-a".into()),
+            kind: FaultKind::Http5xx { status: 503 },
+        })
+        .unwrap();
+        let cp_a = rt.snapshot_session("sess-a").unwrap();
+
+        let b_ok = rt
+            .invoke_endpoint("ping", "sess-b", "sc", None, 2, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(b_ok.http_status, 200, "sess-a fault must not hit sess-b");
+
+        let a_hit1 = rt
+            .invoke_endpoint("ping", "sess-a", "sc", None, 1, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(a_hit1.http_status, 503);
+        assert_eq!(a_hit1.receipt.fault_id.as_deref(), Some("scoped-503"));
+
+        // Restore sess-a -> scoped fault re-fires on the restored branch!
+        rt.restore_session("sess-a", cp_a);
+        let a_hit2 = rt
+            .invoke_endpoint("ping", "sess-a", "sc", None, 1, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(a_hit2.http_status, 503);
+        assert_eq!(a_hit2.receipt.fault_id.as_deref(), Some("scoped-503"));
+
+        // 2. Process-global (unscoped) one-shot fault is shared FIFO across sessions and NOT
+        // resurrected by per-session restore_session (protecting session B isolation).
+        rt.arm_fault(ArmedFault {
+            fault_id: "global-503".into(),
+            endpoint_id: "ping".into(),
+            session_id: None,
+            kind: FaultKind::Http5xx { status: 503 },
+        })
+        .unwrap();
+        let cp_a2 = rt.snapshot_session("sess-a").unwrap();
+        let a_global = rt
+            .invoke_endpoint("ping", "sess-a", "sc", None, 1, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(a_global.http_status, 503);
+        assert_eq!(a_global.receipt.fault_id.as_deref(), Some("global-503"));
+
+        rt.restore_session("sess-a", cp_a2);
+        let a_after_restore = rt
+            .invoke_endpoint("ping", "sess-a", "sc", None, 1, &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            a_after_restore.http_status, 200,
+            "process-global one-shot fault must stay consumed across per-session restore"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
