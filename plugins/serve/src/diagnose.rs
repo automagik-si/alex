@@ -379,7 +379,8 @@ pub struct DiagnoseReportV1 {
 
 impl DiagnoseReportV1 {
     /// Parse untrusted worker output from EITHER a raw `alex.diagnose_report.v1` JSON file
-    /// OR an `alex --output-json` headless wrapper whose `final_text` contains the JSON object.
+    /// OR an `alex --output-json` headless wrapper whose `final_answer` / `final_text` /
+    /// `output_text` contains the JSON object.
     pub fn parse_worker_output(raw_bytes: &[u8]) -> Result<Self, String> {
         if raw_bytes.len() > MAX_DIAGNOSE_REPORT_BYTES * 2 {
             return Err(format!(
@@ -392,7 +393,8 @@ impl DiagnoseReportV1 {
         }
         if let Ok(wrapper) = serde_json::from_slice::<Value>(raw_bytes)
             && let Some(final_text) = wrapper
-                .get("final_text")
+                .get("final_answer")
+                .or_else(|| wrapper.get("final_text"))
                 .or_else(|| wrapper.get("output_text"))
                 .and_then(Value::as_str)
         {
@@ -630,7 +632,8 @@ impl GitHubIssueTransport for LiveGitHubIssueTransport {
             validate_github_repo_slug("repo", repo).map_err(|e| e.to_string())?;
             let client = Self::build_client()?;
             let marker = fingerprint_marker(fingerprint);
-            const MAX_PAGES: u32 = 10;
+            const MAX_PAGES: u32 = 50;
+            let mut reached_end = false;
             for page in 1..=MAX_PAGES {
                 let url = format!(
                     "{}/repos/{repo}/issues?state=open&labels={DIAGNOSE_LABEL}&per_page=100&page={page}",
@@ -685,8 +688,14 @@ impl GitHubIssueTransport for LiveGitHubIssueTransport {
                     }
                 }
                 if !has_next_link && count < 100 {
+                    reached_end = true;
                     break;
                 }
+            }
+            if !reached_end {
+                return Err(format!(
+                    "github dedup lookup incomplete: exceeded {MAX_PAGES}-page cap with more open issues remaining"
+                ));
             }
             Ok(None)
         })
@@ -1674,13 +1683,15 @@ impl Default for IncidentsLedger {
 }
 
 impl IncidentsLedger {
+    /// Advance UTC day buckets monotonically forward ONLY (YYYY-MM-DD lexicographic order).
+    /// A stale timestamp from an earlier UTC day can NEVER roll counters backwards!
     fn roll_day_buckets(&mut self, now_ms: u64) {
         let today = utc_day_string(now_ms);
-        if self.diagnose_day_utc != today {
+        if self.diagnose_day_utc.is_empty() || today > self.diagnose_day_utc {
             self.diagnose_day_utc = today.clone();
             self.diagnose_runs_today = 0;
         }
-        if self.issues_day_utc != today {
+        if self.issues_day_utc.is_empty() || today > self.issues_day_utc {
             self.issues_day_utc = today;
             self.issues_opened_today = 0;
         }
@@ -1876,32 +1887,44 @@ impl DiagnoseManager {
         let available_frontier = self.worker_runner.select_available_frontier_agents().await;
         let selected_engine = select_diagnose_engine(&policy, &available_frontier);
 
+        // Step 0a (BEFORE admission & `jobs.create`): sweep & finalize any expired `awaiting_approval`
+        // jobs in `JobStore` FIRST so freed global job slots are immediately available at capacity,
+        // and only mark approvals consumed in the ledger once `JobStore` finalization succeeds!
+        let expired_candidates: Vec<(String, String)> = {
+            let ledger = self.ledger.lock().await;
+            ledger
+                .pending_approvals
+                .iter()
+                .filter(|(_, rec)| !rec.consumed && now > rec.expires_at_ms)
+                .map(|(jid, rec)| (jid.clone(), rec.fault_fingerprint.clone()))
+                .collect()
+        };
+        let finalized_expired = self.finalize_expired_approvals(&expired_candidates).await;
+
         // Pre-inference atomic ledger admission check & reservation.
         let job_id: String;
         let cancel_rx: watch::Receiver<bool>;
-        let expired_approval_jobs: Vec<String>;
         {
+            let now = self.now_ms().await;
             let mut ledger = self.ledger.lock().await;
             ledger.roll_day_buckets(now);
 
-            // 0a. Expire any unattended `awaiting_approval` jobs past their 15-min TTL so they
-            //     never permanently occupy single-flight or queue slots without an approval POST!
-            let mut expired_jids = Vec::new();
             let mut ledger_dirty = false;
-            for (jid, rec) in ledger.pending_approvals.iter_mut() {
-                if !rec.consumed && now > rec.expires_at_ms {
+            for (jid, fp) in &finalized_expired {
+                if let Some(rec) = ledger.pending_approvals.get_mut(jid)
+                    && !rec.consumed
+                {
                     rec.consumed = true;
-                    expired_jids.push((jid.clone(), rec.fault_fingerprint.clone()));
+                    ledger_dirty = true;
+                }
+                if remove_active_slot_for_job(&mut ledger, jid, fp) {
                     ledger_dirty = true;
                 }
             }
-            for (jid, fp) in &expired_jids {
-                remove_active_slot_for_job(&mut ledger, jid, fp);
-            }
-            expired_approval_jobs = expired_jids.into_iter().map(|(jid, _)| jid).collect();
 
             // 0b. Reconcile any active slot whose job is already terminal in JobStore AND whose
             //     worker task is NOT still tearing down (keeps single-flight intact through teardown!).
+            //     Lock order EVERYWHERE: `ledger` FIRST, `running_workers` SECOND.
             let running_set = self.running_workers.lock().await.clone();
             let active_keys: Vec<(String, String)> = ledger
                 .active_by_fingerprint
@@ -1930,21 +1953,16 @@ impl DiagnoseManager {
                 .active_by_fingerprint
                 .get(&req.incident.fault_fingerprint)
             {
-                let res = DiagnoseTriggerOutcome::DedupedActive {
+                return Ok(DiagnoseTriggerOutcome::DedupedActive {
                     existing_job_id: existing.job_id.clone(),
                     fault_fingerprint: req.incident.fault_fingerprint.clone(),
-                };
-                drop(ledger);
-                self.finalize_expired_approvals(&expired_approval_jobs).await;
-                return Ok(res);
+                });
             }
 
             // 2. Circuit breaker check (3 consecutive failures -> 30-min cooldown).
             if let Some(until) = ledger.circuit_open_until_ms {
                 if now < until {
                     let _ = self.save_local_snapshot_only(&req.incident);
-                    drop(ledger);
-                    self.finalize_expired_approvals(&expired_approval_jobs).await;
                     return Ok(DiagnoseTriggerOutcome::CircuitBreakerOpen {
                         open_until_ms: until,
                     });
@@ -1956,11 +1974,8 @@ impl DiagnoseManager {
             // 3. Bounded diagnostic queue (<= 4 active jobs).
             if ledger.active_by_fingerprint.len() >= MAX_DIAGNOSE_QUEUE {
                 let _ = self.save_local_snapshot_only(&req.incident);
-                let active_count = ledger.active_by_fingerprint.len();
-                drop(ledger);
-                self.finalize_expired_approvals(&expired_approval_jobs).await;
                 return Ok(DiagnoseTriggerOutcome::QueueFull {
-                    active_count,
+                    active_count: ledger.active_by_fingerprint.len(),
                     max_queue: MAX_DIAGNOSE_QUEUE,
                 });
             }
@@ -1968,16 +1983,14 @@ impl DiagnoseManager {
             // 4. Separate daily diagnostic inference budget.
             if ledger.diagnose_runs_today >= policy.max_diagnose_runs_per_day {
                 let _ = self.save_local_snapshot_only(&req.incident);
-                let runs_today = ledger.diagnose_runs_today;
-                drop(ledger);
-                self.finalize_expired_approvals(&expired_approval_jobs).await;
                 return Ok(DiagnoseTriggerOutcome::DailyBudgetExhausted {
-                    runs_today,
+                    runs_today: ledger.diagnose_runs_today,
                     max_per_day: policy.max_diagnose_runs_per_day,
                 });
             }
 
-            // Admit AlexJob under ledger lock so concurrent duplicates cannot both pass.
+            // Admit AlexJob under ledger lock so concurrent duplicates AND `job.created` cancel
+            // callbacks cannot observe partial state before `running_workers` registration!
             let title = format!(
                 "Diagnose {} ({})",
                 req.incident.subsystem, req.incident.primary_code
@@ -2018,15 +2031,12 @@ impl DiagnoseManager {
                 remove_active_slot_for_job(&mut ledger, &job_id, &req.incident.fault_fingerprint);
                 ledger.diagnose_runs_today = ledger.diagnose_runs_today.saturating_sub(1);
                 let _ = self.jobs.cancel(&job_id).await;
-                drop(ledger);
-                self.finalize_expired_approvals(&expired_approval_jobs).await;
                 return Err(DiagnoseError::Internal(format!(
                     "persisting incidents ledger failed: {e:#}"
                 )));
             }
             self.running_workers.lock().await.insert(job_id.clone());
         }
-        self.finalize_expired_approvals(&expired_approval_jobs).await;
 
         // Spawn asynchronous diagnostic workflow task.
         let mgr = Arc::clone(self);
@@ -2115,21 +2125,30 @@ impl DiagnoseManager {
             max_tokens: policy.max_tokens,
         };
 
+        let cancel_rx_check = cancel_rx.clone();
         let run_outcome = self.worker_runner.run_worker(invocation, cancel_rx).await;
 
-        // Worker subprocess has now exited/cleaned up; remove from `running_workers` BEFORE
-        // releasing the single-flight fingerprint slot!
-        self.running_workers.lock().await.remove(&job_id);
-
-        // Clean up ephemeral scratch dir (best-effort).
+        // Clean up ephemeral scratch dir BEFORE releasing worker ownership so no replacement job
+        // can race with scratch directory teardown!
         let _ = std::fs::remove_dir_all(&scratch_dir);
+
+        // If cancellation arrived right as the worker finished, treat as Cancelled so single-flight
+        // and job status stay consistent.
+        let run_outcome = if *cancel_rx_check.borrow()
+            && matches!(run_outcome, WorkerRunOutcome::Report { .. })
+        {
+            WorkerRunOutcome::Cancelled { terminal_id: None }
+        } else {
+            run_outcome
+        };
 
         let report = match run_outcome {
             WorkerRunOutcome::Report { report, .. } => {
-                // Only reset consecutive_failures when no open 30-min circuit breaker deadline is active!
-                // A late in-flight success MUST NEVER prematurely clear an open breaker.
+                // Release `running_workers` under `ledger` lock AFTER scratch cleanup, and only
+                // reset `consecutive_failures` when no open 30-min circuit breaker deadline is active!
                 let now = self.now_ms().await;
                 let mut ledger = self.ledger.lock().await;
+                self.running_workers.lock().await.remove(&job_id);
                 let breaker_active = ledger
                     .circuit_open_until_ms
                     .is_some_and(|until| now < until);
@@ -2141,7 +2160,13 @@ impl DiagnoseManager {
                 report
             }
             WorkerRunOutcome::Cancelled { .. } => {
-                self.release_active_slot(&job_id, &incident.fault_fingerprint).await;
+                {
+                    let mut ledger = self.ledger.lock().await;
+                    self.running_workers.lock().await.remove(&job_id);
+                    if remove_active_slot_for_job(&mut ledger, &job_id, &incident.fault_fingerprint) {
+                        let _ = persist_ledger(&self.layout, &ledger);
+                    }
+                }
                 let _ = self
                     .jobs
                     .update(
@@ -2172,9 +2197,9 @@ impl DiagnoseManager {
         };
 
         // Always persist local sanitized report copy (`0600`) under `/alex/runtime/incidents/<id>/report.md`.
-        // Propagate write failure cleanly instead of reporting local success on disk error!
+        // Emit strictly the volume-relative path (`runtime/incidents/<id>/report.md`) in job metadata
+        // and HTTP responses so host filesystem paths are NEVER disclosed!
         let local_report_rel = format!("{inc_rel}/report.md");
-        let local_report_path = self.layout.root.join(&local_report_rel);
         let (local_title, local_body, _) =
             render_allowlisted_issue(&incident, &report, RepoVisibility::Private, &policy);
         let local_md = format!("# {local_title}\n\n{local_body}");
@@ -2222,7 +2247,7 @@ impl DiagnoseManager {
                                 "engine": engine.as_str(),
                                 "mode": "off",
                                 "local_only": true,
-                                "local_report_path": local_report_path.display().to_string(),
+                                "local_report_path": local_report_rel,
                                 "suggested_scope": report.suggested_scope.as_str(),
                                 "title": report.title,
                                 "suspected_locations": report.suspected_locations,
@@ -2253,7 +2278,7 @@ impl DiagnoseManager {
                                     "mode": "confirm",
                                     "local_only": true,
                                     "local_fallback_reason": "no_pinned_agent_repo",
-                                    "local_report_path": local_report_path.display().to_string(),
+                                    "local_report_path": local_report_rel,
                                     "suggested_scope": report.suggested_scope.as_str(),
                                     "title": report.title,
                                     "suspected_locations": report.suspected_locations,
@@ -2291,12 +2316,18 @@ impl DiagnoseManager {
                                     "sanitization_passed": false,
                                     "sanitization_hits": hits,
                                     "local_only": true,
-                                    "local_report_path": local_report_path.display().to_string(),
+                                    "local_report_path": local_report_rel,
                                 })).await),
                                 ..Default::default()
                             },
                         )
                         .await;
+                    return;
+                }
+
+                // If job was cancelled while we finished local report rendering, abort cleanly.
+                if *cancel_rx_check.borrow() {
+                    self.release_active_slot(&job_id, &incident.fault_fingerprint).await;
                     return;
                 }
 
@@ -2376,7 +2407,7 @@ impl DiagnoseManager {
                                 "title": sanitized_title,
                                 "has_proposed_diff": has_proposed_diff,
                                 "suspected_locations": report.suspected_locations,
-                                "local_report_path": local_report_path.display().to_string(),
+                                "local_report_path": local_report_rel,
                             })).await),
                             ..Default::default()
                         },
@@ -2393,7 +2424,7 @@ impl DiagnoseManager {
                         &report,
                         engine,
                         &policy,
-                        &local_report_path,
+                        &local_report_rel,
                         None,
                     )
                     .await;
@@ -2568,7 +2599,7 @@ impl DiagnoseManager {
 
         let policy = self.get_policy().await;
         let safe_id = sanitize_incident_dir_name(&approved.incident.incident_id);
-        let local_report_path = self.layout.incidents_dir.join(&safe_id).join("report.md");
+        let local_report_rel = format!("runtime/incidents/{safe_id}/report.md");
 
         let engine = self
             .jobs
@@ -2599,7 +2630,7 @@ impl DiagnoseManager {
             &approved.report,
             engine,
             &policy,
-            &local_report_path,
+            &local_report_rel,
             Some(pinned_approval),
         )
         .await
@@ -2615,7 +2646,7 @@ impl DiagnoseManager {
         report: &DiagnoseReportV1,
         engine: DiagnoseEngine,
         policy: &DiagnosePolicy,
-        local_report_path: &Path,
+        local_report_rel: &str,
         pinned_approval: Option<(String, TargetRepoClass, String, String)>,
     ) -> Result<ApprovalPublishResult, DiagnoseError> {
         let _publish_guard = self.publish_lock.lock().await;
@@ -2631,7 +2662,7 @@ impl DiagnoseManager {
                         .finish_local_only(
                             job_id,
                             engine,
-                            local_report_path,
+                            local_report_rel,
                             Some(approved_repo),
                             None,
                             "policy_target_changed_since_approval",
@@ -2645,7 +2676,7 @@ impl DiagnoseManager {
                         issue_number: None,
                         issue_url: None,
                         local_only: true,
-                        local_report_path: Some(local_report_path.display().to_string()),
+                        local_report_path: Some(local_report_rel.to_string()),
                     });
                 }
                 Some((approved_repo.clone(), *approved_class))
@@ -2657,7 +2688,7 @@ impl DiagnoseManager {
                 .finish_local_only(
                     job_id,
                     engine,
-                    local_report_path,
+                    local_report_rel,
                     None,
                     None,
                     "no_pinned_agent_repo",
@@ -2671,7 +2702,7 @@ impl DiagnoseManager {
                 issue_number: None,
                 issue_url: None,
                 local_only: true,
-                local_report_path: Some(local_report_path.display().to_string()),
+                local_report_path: Some(local_report_rel.to_string()),
             });
         };
 
@@ -2688,7 +2719,7 @@ impl DiagnoseManager {
                 .finish_local_only(
                     job_id,
                     engine,
-                    local_report_path,
+                    local_report_rel,
                     Some(&target_repo),
                     Some(vis),
                     "agent_repo_not_verified_private",
@@ -2702,7 +2733,7 @@ impl DiagnoseManager {
                 issue_number: None,
                 issue_url: None,
                 local_only: true,
-                local_report_path: Some(local_report_path.display().to_string()),
+                local_report_path: Some(local_report_rel.to_string()),
             });
         }
         if vis == RepoVisibility::Unknown {
@@ -2711,7 +2742,7 @@ impl DiagnoseManager {
                 .finish_local_only(
                     job_id,
                     engine,
-                    local_report_path,
+                    local_report_rel,
                     Some(&target_repo),
                     Some(vis),
                     "repo_visibility_unknown",
@@ -2725,7 +2756,7 @@ impl DiagnoseManager {
                 issue_number: None,
                 issue_url: None,
                 local_only: true,
-                local_report_path: Some(local_report_path.display().to_string()),
+                local_report_path: Some(local_report_rel.to_string()),
             });
         }
 
@@ -2759,7 +2790,7 @@ impl DiagnoseManager {
                         "sanitization_passed": false,
                         "sanitization_hits": hits,
                         "local_only": true,
-                        "local_report_path": local_report_path.display().to_string(),
+                        "local_report_path": local_report_rel,
                     }),
                 )
                 .await;
@@ -2788,7 +2819,7 @@ impl DiagnoseManager {
                 issue_number: None,
                 issue_url: None,
                 local_only: true,
-                local_report_path: Some(local_report_path.display().to_string()),
+                local_report_path: Some(local_report_rel.to_string()),
             });
         }
 
@@ -2805,7 +2836,6 @@ impl DiagnoseManager {
             .await;
 
         // GATE 3 — Atomic idempotent dedup & publication under host ledger.
-        let now = self.now_ms().await;
         let existing_res = self
             .github
             .find_open_issue_by_fingerprint(&target_repo, &incident.fault_fingerprint)
@@ -2814,19 +2844,20 @@ impl DiagnoseManager {
             Ok(opt) => opt,
             Err(e) => {
                 return self
-                    .finish_publish_failed(job_id, &incident.fault_fingerprint, &target_repo, vis, local_report_path, &e)
+                    .finish_publish_failed(job_id, &incident.fault_fingerprint, &target_repo, vis, local_report_rel, &e)
                     .await;
             }
         };
 
         if let Some(open_issue) = existing {
+            let comment_now = self.now_ms().await;
             let cooldown_ms = policy.dedup_comment_cooldown_s.saturating_mul(1000);
             let within_cooldown = {
                 let ledger = self.ledger.lock().await;
                 ledger
                     .published_by_fingerprint
                     .get(&incident.fault_fingerprint)
-                    .is_some_and(|rec| now.saturating_sub(rec.last_comment_ms) < cooldown_ms)
+                    .is_some_and(|rec| comment_now.saturating_sub(rec.last_comment_ms) < cooldown_ms)
             };
 
             let (issue_url, occurrences) = if within_cooldown {
@@ -2839,7 +2870,7 @@ impl DiagnoseManager {
                         repo: target_repo.clone(),
                         issue_number: open_issue.number,
                         issue_url: open_issue.html_url.clone(),
-                        last_comment_ms: now,
+                        last_comment_ms: comment_now,
                         occurrences: 1,
                     })
                     .occurrences;
@@ -2861,7 +2892,7 @@ impl DiagnoseManager {
                             &incident.fault_fingerprint,
                             &target_repo,
                             vis,
-                            local_report_path,
+                            local_report_rel,
                             &format!("occurrence comment failed sanitization: {}", hits.join(", ")),
                         )
                         .await;
@@ -2879,25 +2910,26 @@ impl DiagnoseManager {
                                 &incident.fault_fingerprint,
                                 &target_repo,
                                 vis,
-                                local_report_path,
+                                local_report_rel,
                                 &e,
                             )
                             .await;
                     }
                 };
+                let commented_now = self.now_ms().await;
                 let mut ledger = self.ledger.lock().await;
                 let occ = ledger
                     .published_by_fingerprint
                     .entry(incident.fault_fingerprint.clone())
                     .and_modify(|r| {
-                        r.last_comment_ms = now;
+                        r.last_comment_ms = commented_now;
                         r.occurrences = r.occurrences.saturating_add(1);
                     })
                     .or_insert(PublishedIssueRecord {
                         repo: target_repo.clone(),
                         issue_number: open_issue.number,
                         issue_url: open_issue.html_url.clone(),
-                        last_comment_ms: now,
+                        last_comment_ms: commented_now,
                         occurrences: 2,
                     })
                     .occurrences;
@@ -2928,7 +2960,7 @@ impl DiagnoseManager {
                         "deduped_cooldown": within_cooldown,
                         "has_proposed_diff": has_diff,
                         "local_only": false,
-                        "local_report_path": local_report_path.display().to_string(),
+                        "local_report_path": local_report_rel,
                     }),
                 )
                 .await;
@@ -2953,15 +2985,17 @@ impl DiagnoseManager {
                 issue_number: Some(open_issue.number),
                 issue_url: Some(issue_url),
                 local_only: false,
-                local_report_path: Some(local_report_path.display().to_string()),
+                local_report_path: Some(local_report_rel.to_string()),
             });
         }
 
-        // No open issue: durably reserve daily issue quota BEFORE issuing HTTP POST so a lost
-        // GitHub response or restart can NEVER bypass `max_issues_per_day`!
+        // No open issue: durably reserve daily issue quota BEFORE issuing HTTP POST, sampling
+        // the current UTC day under the ledger lock so midnight rollover cannot bypass quota!
+        let reserved_day: String;
         {
             let mut ledger = self.ledger.lock().await;
-            ledger.roll_day_buckets(now);
+            let reserve_now = self.now_ms().await;
+            ledger.roll_day_buckets(reserve_now);
             if ledger.issues_opened_today >= policy.max_issues_per_day {
                 remove_active_slot_for_job(&mut ledger, job_id, &incident.fault_fingerprint);
                 let _ = persist_ledger(&self.layout, &ledger);
@@ -2970,7 +3004,7 @@ impl DiagnoseManager {
                     .finish_local_only(
                         job_id,
                         engine,
-                        local_report_path,
+                        local_report_rel,
                         Some(&target_repo),
                         Some(vis),
                         "daily_issue_quota_exhausted",
@@ -2984,9 +3018,10 @@ impl DiagnoseManager {
                     issue_number: None,
                     issue_url: None,
                     local_only: true,
-                    local_report_path: Some(local_report_path.display().to_string()),
+                    local_report_path: Some(local_report_rel.to_string()),
                 });
             }
+            reserved_day = ledger.issues_day_utc.clone();
             ledger.issues_opened_today = ledger.issues_opened_today.saturating_add(1);
             if let Err(e) = persist_ledger(&self.layout, &ledger) {
                 ledger.issues_opened_today = ledger.issues_opened_today.saturating_sub(1);
@@ -2997,7 +3032,7 @@ impl DiagnoseManager {
                         &incident.fault_fingerprint,
                         &target_repo,
                         vis,
-                        local_report_path,
+                        local_report_rel,
                         &format!("failed to durably reserve daily issue quota before POST: {e:#}"),
                     )
                     .await;
@@ -3008,15 +3043,17 @@ impl DiagnoseManager {
         let created = match self.github.create_issue(&target_repo, &title, &body, &labels).await {
             Ok(c) => c,
             Err(e) => {
-                // Only roll back the reserved quota slot on definite pre-flight errors (zero HTTP sent).
-                // On any transport/timeout/HTTP failure where GitHub may have created the issue, keep
-                // the durable quota reservation intact to prevent bypass across retries/restarts!
+                // Only roll back the reserved quota slot on definite pre-flight errors (zero HTTP sent)
+                // within the same UTC day. On any transport/timeout/HTTP failure where GitHub may have
+                // created the issue, keep the durable quota reservation intact across retries/restarts!
                 let preflight_no_http = e.starts_with("missing host-only")
                     || e.starts_with("invalid GitHub repository slug");
                 if preflight_no_http {
                     let mut ledger = self.ledger.lock().await;
-                    ledger.issues_opened_today = ledger.issues_opened_today.saturating_sub(1);
-                    let _ = persist_ledger(&self.layout, &ledger);
+                    if ledger.issues_day_utc == reserved_day {
+                        ledger.issues_opened_today = ledger.issues_opened_today.saturating_sub(1);
+                        let _ = persist_ledger(&self.layout, &ledger);
+                    }
                 }
                 return self
                     .finish_publish_failed(
@@ -3024,7 +3061,7 @@ impl DiagnoseManager {
                         &incident.fault_fingerprint,
                         &target_repo,
                         vis,
-                        local_report_path,
+                        local_report_rel,
                         &e,
                     )
                     .await;
@@ -3033,14 +3070,15 @@ impl DiagnoseManager {
 
         {
             let mut ledger = self.ledger.lock().await;
-            ledger.roll_day_buckets(now);
+            let commit_now = self.now_ms().await;
+            ledger.roll_day_buckets(commit_now);
             ledger.published_by_fingerprint.insert(
                 incident.fault_fingerprint.clone(),
                 PublishedIssueRecord {
                     repo: target_repo.clone(),
                     issue_number: created.number,
                     issue_url: created.html_url.clone(),
-                    last_comment_ms: now,
+                    last_comment_ms: commit_now,
                     occurrences: 1,
                 },
             );
@@ -3053,7 +3091,7 @@ impl DiagnoseManager {
                         &incident.fault_fingerprint,
                         &target_repo,
                         vis,
-                        local_report_path,
+                        local_report_rel,
                         &format!("issue #{} created but committing ledger failed: {e:#}", created.number),
                     )
                     .await;
@@ -3075,7 +3113,7 @@ impl DiagnoseManager {
                     "occurrences": 1,
                     "has_proposed_diff": has_diff,
                     "local_only": false,
-                    "local_report_path": local_report_path.display().to_string(),
+                    "local_report_path": local_report_rel,
                 }),
             )
             .await;
@@ -3101,7 +3139,7 @@ impl DiagnoseManager {
             issue_number: Some(created.number),
             issue_url: Some(created.html_url),
             local_only: false,
-            local_report_path: Some(local_report_path.display().to_string()),
+            local_report_path: Some(local_report_rel.to_string()),
         })
     }
 
@@ -3109,7 +3147,7 @@ impl DiagnoseManager {
         &self,
         job_id: &str,
         engine: DiagnoseEngine,
-        local_report_path: &Path,
+        local_report_rel: &str,
         target_repo: Option<&str>,
         visibility: Option<RepoVisibility>,
         reason: &str,
@@ -3124,7 +3162,7 @@ impl DiagnoseManager {
                     "visibility": visibility.map(|v| v.as_str()),
                     "local_only": true,
                     "local_fallback_reason": reason,
-                    "local_report_path": local_report_path.display().to_string(),
+                    "local_report_path": local_report_rel,
                 }),
             )
             .await;
@@ -3149,7 +3187,7 @@ impl DiagnoseManager {
         fingerprint: &str,
         target_repo: &str,
         visibility: RepoVisibility,
-        local_report_path: &Path,
+        local_report_rel: &str,
         err_msg: &str,
     ) -> Result<ApprovalPublishResult, DiagnoseError> {
         self.release_active_slot(job_id, fingerprint).await;
@@ -3161,7 +3199,7 @@ impl DiagnoseManager {
                     "target_repo": target_repo,
                     "visibility": visibility.as_str(),
                     "local_only": true,
-                    "local_report_path": local_report_path.display().to_string(),
+                    "local_report_path": local_report_rel,
                 }),
             )
             .await;
@@ -3187,7 +3225,7 @@ impl DiagnoseManager {
             issue_number: None,
             issue_url: None,
             local_only: true,
-            local_report_path: Some(local_report_path.display().to_string()),
+            local_report_path: Some(local_report_rel.to_string()),
         })
     }
 
@@ -3199,9 +3237,9 @@ impl DiagnoseManager {
         max_wall_s: u64,
     ) {
         let now = self.now_ms().await;
-        self.running_workers.lock().await.remove(job_id);
         {
             let mut ledger = self.ledger.lock().await;
+            self.running_workers.lock().await.remove(job_id);
             remove_active_slot_for_job(&mut ledger, job_id, fingerprint);
             ledger.consecutive_failures = ledger.consecutive_failures.saturating_add(1);
             if ledger.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
@@ -3238,9 +3276,9 @@ impl DiagnoseManager {
 
     async fn record_worker_failure(&self, job_id: &str, fingerprint: &str, reason: &str) {
         let now = self.now_ms().await;
-        self.running_workers.lock().await.remove(job_id);
         {
             let mut ledger = self.ledger.lock().await;
+            self.running_workers.lock().await.remove(job_id);
             remove_active_slot_for_job(&mut ledger, job_id, fingerprint);
             ledger.consecutive_failures = ledger.consecutive_failures.saturating_add(1);
             if ledger.consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD {
@@ -3278,13 +3316,21 @@ impl DiagnoseManager {
         }
     }
 
-    async fn finalize_expired_approvals(&self, expired_job_ids: &[String]) {
-        for jid in expired_job_ids {
+    /// Transition expired `awaiting_approval` jobs to `Failed` in `JobStore` BEFORE new admission
+    /// so freed global job slots are immediately available at capacity (`MAX_ACTIVE_JOBS`), and
+    /// return ONLY those pairs whose `JobStore` finalization succeeded (or were already terminal /
+    /// absent), keeping any transient failure retryable on the next trigger!
+    async fn finalize_expired_approvals(
+        &self,
+        expired: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let mut finalized = Vec::with_capacity(expired.len());
+        for (jid, fp) in expired {
             self.live_tokens.lock().await.remove(jid);
             let meta = self
                 .merge_job_metadata(jid, json!({ "outcome": "approval_expired" }))
                 .await;
-            let _ = self
+            match self
                 .jobs
                 .update(
                     jid,
@@ -3298,18 +3344,27 @@ impl DiagnoseManager {
                         ..Default::default()
                     },
                 )
-                .await;
+                .await
+            {
+                Ok(_) | Err(JobError::NotFound(_)) | Err(JobError::Conflict(_)) => {
+                    finalized.push((jid.clone(), fp.clone()));
+                }
+                Err(_) => {
+                    // Transient persistence error: keep unconsumed so next trigger retries!
+                }
+            }
         }
+        finalized
     }
 
     /// Release pending approval & active slot when a diagnostic job is cancelled via
-    /// `POST /_alex/jobs/:id/cancel`. If a worker subprocess is still actively tearing down,
-    /// retain the single-flight slot until `run_diagnose_job` completes teardown so a replacement
-    /// job cannot overlap the still-running worker!
+    /// `POST /_alex/jobs/:id/cancel`. Checks `running_workers` strictly UNDER the `ledger` lock
+    /// (consistent `ledger -> running_workers` lock order) so a `job.created` cancel event can
+    /// NEVER observe a stale "not running" state while a worker is being registered or tearing down!
     pub async fn on_job_cancelled(&self, job_id: &str) {
         self.live_tokens.lock().await.remove(job_id);
-        let worker_still_running = self.running_workers.lock().await.contains(job_id);
         let mut ledger = self.ledger.lock().await;
+        let worker_still_running = self.running_workers.lock().await.contains(job_id);
         let mut changed = false;
         if let Some(rec) = ledger.pending_approvals.get_mut(job_id)
             && !rec.consumed
@@ -4885,15 +4940,278 @@ mod tests {
         let prompt_contents = std::fs::read_to_string(&argv[prompt_idx]).unwrap();
         assert!(prompt_contents.contains("inc-cli-1"), "prompt file must embed snapshot JSON for --no-tools");
 
-        // Parse an `alex --output-json` headless wrapper containing fenced alex.diagnose_report.v1 JSON in `final_text`!
+        // Parse an `alex --output-json` headless wrapper containing fenced alex.diagnose_report.v1 JSON
+        // in the real `final_answer` field (plus backwards-compat `final_text`).
         let inner_report = serde_json::to_string(&mk_clean_report(SuggestedScope::Harness, None)).unwrap();
-        let wrapper = json!({
+        let real_cli_wrapper = json!({
+            "run_id": "run-headless-01",
+            "model": "alex-fast",
+            "final_answer": format!("```json\n{inner_report}\n```"),
+            "visual_qc_passed": true,
+        });
+        let parsed =
+            DiagnoseReportV1::parse_worker_output(&serde_json::to_vec(&real_cli_wrapper).unwrap())
+                .unwrap();
+        assert_eq!(parsed.schema, DIAGNOSE_REPORT_SCHEMA_V1);
+        assert_eq!(parsed.suggested_scope, SuggestedScope::Harness);
+
+        let legacy_wrapper = json!({
             "status": "completed",
             "final_text": format!("```json\n{inner_report}\n```"),
         });
-        let parsed = DiagnoseReportV1::parse_worker_output(&serde_json::to_vec(&wrapper).unwrap()).unwrap();
-        assert_eq!(parsed.schema, DIAGNOSE_REPORT_SCHEMA_V1);
-        assert_eq!(parsed.suggested_scope, SuggestedScope::Harness);
+        let parsed2 =
+            DiagnoseReportV1::parse_worker_output(&serde_json::to_vec(&legacy_wrapper).unwrap())
+                .unwrap();
+        assert_eq!(parsed2.schema, DIAGNOSE_REPORT_SCHEMA_V1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // R3 Regression: (a) monotonic UTC day bucket prevents stale timestamp rollback,
+    // (b) global MAX_ACTIVE_JOBS=64 capacity freed by pre-admission expired-approval sweep,
+    // (c) job.created cancel race cannot let a duplicate start before worker teardown,
+    // (d) runtime PRIVACY_CLEAN relative local_report_path, and
+    // (e) GitHub dedup finds page 11 AND fails closed on >50 truncated pages.
+    #[tokio::test]
+    async fn r3_expired_sweep_at_global_cap_relative_path_and_utc_monotonic_quota() {
+        let layout = mk_temp_layout("r3-cap-utc");
+        let jobs = JobStore::open_and_reconcile_in_layout(&layout).unwrap();
+        let worker = MockWorker::succeeding(vec![], mk_clean_report(SuggestedScope::Harness, None));
+        let gh = MockGitHub::new();
+        let mgr = DiagnoseManager::open(layout.clone(), Arc::clone(&jobs), worker, gh).unwrap();
+
+        let t0 = 1_734_220_799_000u64; // 2024-12-14T23:59:59Z
+        mgr.set_test_clock_ms(Some(t0)).await;
+
+        let mut p = mgr.get_policy().await;
+        p.mode = DiagnoseMode::Confirm;
+        p.max_diagnose_runs_per_day = 20;
+        mgr.update_policy(&owner_scope(), p).await.unwrap();
+
+        // Fill 4 awaiting_approval diagnostic jobs + 60 other active jobs = 64 global cap.
+        let mut expired_ids = Vec::new();
+        for i in 0..4 {
+            let DiagnoseTriggerOutcome::Started { job_id, .. } = mgr
+                .trigger_diagnose(DiagnoseTriggerRequest {
+                    incident: mk_incident(
+                        &format!("inc-cap-{i}"),
+                        &format!("fp-cap-{i}"),
+                        "owner:primary",
+                        "sess:main",
+                    ),
+                    provenance: SpanProvenance::UserTurn,
+                    scope: owner_scope(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Started");
+            };
+            let job = wait_for_job_stage_or_terminal(&jobs, &job_id, "awaiting_approval").await;
+            let rel_path = job
+                .metadata
+                .get("local_report_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(
+                rel_path.starts_with("runtime/incidents/") && !rel_path.starts_with('/'),
+                "local_report_path must be volume-relative, got `{rel_path}`"
+            );
+            expired_ids.push(job_id);
+        }
+        for i in 0..60 {
+            let _ = jobs
+                .create(CreateJobRequest {
+                    kind: JobKind::CodeDelegate,
+                    title: format!("bg-{i}"),
+                    stage: None,
+                    external_job_id: None,
+                    terminal_id: None,
+                    metadata: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Advance past 15-min approval TTL (and across UTC midnight!).
+        mgr.set_test_clock_ms(Some(t0 + APPROVAL_TOKEN_TTL_MS + 5_000)).await;
+
+        // Trigger a new diagnostic job at global cap 64 -> pre-admission sweep MUST finalize the
+        // 4 expired approvals FIRST so jobs.create succeeds!
+        let DiagnoseTriggerOutcome::Started { job_id: j5, .. } = mgr
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-cap-5", "fp-cap-5", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Started after pre-admission TTL sweep freed global job slots");
+        };
+        let _ = wait_for_job_stage_or_terminal(&jobs, &j5, "awaiting_approval").await;
+        for old_id in &expired_ids {
+            assert_eq!(jobs.get(old_id).await.unwrap().status, JobStatus::Failed);
+        }
+
+        // Verify IncidentsLedger::roll_day_buckets is strictly forward-monotonic.
+        let mut ledger = IncidentsLedger::default();
+        ledger.diagnose_day_utc.clear();
+        ledger.issues_day_utc.clear();
+        ledger.roll_day_buckets(1_734_220_805_000); // 2024-12-15
+        ledger.issues_opened_today = 1;
+        ledger.roll_day_buckets(1_734_220_799_000); // stale 2024-12-14 timestamp
+        assert_eq!(ledger.issues_opened_today, 1, "stale pre-midnight timestamp must NEVER reset quota");
+        assert_eq!(ledger.issues_day_utc, "2024-12-15");
+
+        let _ = std::fs::remove_dir_all(&layout.root);
+    }
+
+    #[tokio::test]
+    async fn r3_job_created_cancel_race_preserves_single_flight_until_worker_teardown() {
+        let layout = mk_temp_layout("r3-cancel-race");
+        let jobs = JobStore::open_and_reconcile_in_layout(&layout).unwrap();
+        let (gate_tx, gate_rx) = watch::channel(false);
+        let worker = MockWorker::gated(
+            vec![],
+            mk_clean_report(SuggestedScope::Harness, None),
+            gate_rx,
+        );
+        let gh = MockGitHub::new();
+        let mgr = DiagnoseManager::open(layout.clone(), Arc::clone(&jobs), worker, gh).unwrap();
+
+        // Spawn a listener that calls `on_job_cancelled` immediately on `job.created`!
+        let mut ev_rx = jobs.subscribe();
+        let mgr_c = Arc::clone(&mgr);
+        let jobs_c = Arc::clone(&jobs);
+        let cancel_hook = tokio::spawn(async move {
+            if let Ok(ev) = ev_rx.recv().await
+                && ev.event == "job.created"
+            {
+                let _ = jobs_c.cancel(&ev.job.id).await;
+                mgr_c.on_job_cancelled(&ev.job.id).await;
+            }
+        });
+
+        let DiagnoseTriggerOutcome::Started { job_id: j1, .. } = mgr
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-race-1", "fp-race-1", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Started");
+        };
+        let _ = cancel_hook.await;
+
+        // While worker A is STILL gated, a second trigger for the same fingerprint MUST be deduped!
+        let second = mgr
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-race-2", "fp-race-1", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, DiagnoseTriggerOutcome::DedupedActive { ref existing_job_id, .. } if existing_job_id == &j1),
+            "expected DedupedActive while cancelled worker A is still tearing down, got {second:?}"
+        );
+
+        let _ = gate_tx.send(true);
+        let _ = wait_for_job_stage_or_terminal(&jobs, &j1, "cancelled").await;
+        let _ = std::fs::remove_dir_all(&layout.root);
+    }
+
+    #[tokio::test]
+    async fn r3_github_dedup_finds_page_11_and_fails_closed_when_truncated() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let fp = "fp-page11-dedup";
+        let marker = fingerprint_marker(fp);
+
+        // Server 1: returns 10 empty pages with Link: rel="next", then finds marker on page 11!
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let marker_c = marker.clone();
+        let srv1 = tokio::spawn(async move {
+            for _ in 0..15 {
+                let Ok((mut s, _)) = listener1.accept().await else { break };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let page: u32 = first
+                    .split("page=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(1);
+                let (link_hdr, body) = if page < 11 {
+                    (
+                        format!(
+                            "Link: <http://{addr1}/repos/automagik-si/alex/issues?page={}>; rel=\"next\"\r\n",
+                            page + 1
+                        ),
+                        "[]".to_string(),
+                    )
+                } else {
+                    (
+                        String::new(),
+                        json!([{
+                            "number": 911,
+                            "html_url": "https://github.com/automagik-si/alex/issues/911",
+                            "body": format!("Existing\n{marker_c}"),
+                        }])
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{link_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                if page >= 11 {
+                    break;
+                }
+            }
+        });
+
+        let client1 = LiveGitHubIssueTransport::with_base_and_token(format!("http://{addr1}"), None);
+        let found = client1
+            .find_open_issue_by_fingerprint("automagik-si/alex", fp)
+            .await
+            .unwrap();
+        assert_eq!(found.as_ref().map(|i| i.number), Some(911));
+        srv1.abort();
+
+        // Server 2: always returns Link: rel="next" with no match -> MUST fail closed (Err), never Ok(None)!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..60 {
+                let Ok((mut s, _)) = listener2.accept().await else { break };
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = "[]";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nLink: <http://{addr2}/repos/automagik-si/alex/issues?page=99>; rel=\"next\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client2 = LiveGitHubIssueTransport::with_base_and_token(format!("http://{addr2}"), None);
+        let err = client2
+            .find_open_issue_by_fingerprint("automagik-si/alex", fp)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("incomplete"),
+            "truncated dedup pagination must fail closed, got `{err}`"
+        );
+        srv2.abort();
     }
 }

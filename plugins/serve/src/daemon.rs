@@ -2034,10 +2034,20 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
                         principal_id: ev.principal_id.clone(),
                         session_id: ev.session_id.clone(),
                     };
-                    let inc_id = ev.payload.get("incident_id").and_then(Value::as_str);
+                    let Some(inc_id) = ev
+                        .payload
+                        .get("incident")
+                        .and_then(|v| v.get("incident_id"))
+                        .or_else(|| ev.payload.get("incident_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
                     if let Some(inc) = d_auto
                         .flight_recorder
-                        .get_incident_for_scope(&scope, inc_id)
+                        .get_incident_for_scope(&scope, Some(inc_id))
                         .await
                     {
                         let _ = d_auto
