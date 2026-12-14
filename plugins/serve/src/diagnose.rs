@@ -3263,7 +3263,8 @@ impl DiagnoseManager {
         err_msg: &str,
     ) -> Result<ApprovalPublishResult, DiagnoseError> {
         self.release_active_slot(job_id, fingerprint).await;
-        let safe_err = sanitize_job_error_message(err_msg, &self.layout.root);
+        eprintln!("alex-serve diagnose: publish failed for {job_id}: {err_msg}");
+        let safe_err = public_publish_error_summary(err_msg).to_string();
         let meta = self
             .merge_job_metadata(
                 job_id,
@@ -3367,7 +3368,8 @@ impl DiagnoseManager {
                 }),
             )
             .await;
-        let safe_reason = sanitize_job_error_message(reason, &self.layout.root);
+        eprintln!("alex-serve diagnose: worker failed for {job_id}: {reason}");
+        let safe_reason = public_worker_error_summary(reason).to_string();
         let _ = self
             .jobs
             .update(
@@ -3601,38 +3603,57 @@ fn clean_single_line(raw: &str, max_chars: usize) -> String {
         .to_string()
 }
 
-/// Redact absolute host filesystem paths (including `volume_root` and `/tmp/...` / `/var/...` /
-/// `/home/...` / `/Users/...` segments) before serializing an error message into `AlexJob.error`
-/// so runtime job JSON remains strictly `PRIVACY_CLEAN`.
-fn sanitize_job_error_message(raw: &str, volume_root: &Path) -> String {
-    let mut cleaned = clean_single_line(raw, 320);
-    let root_str = volume_root.display().to_string();
-    if !root_str.is_empty() && cleaned.contains(&root_str) {
-        cleaned = cleaned.replace(&root_str, "<alex-volume>");
+/// Map raw internal worker errors strictly to a closed allowlist of public summaries for
+/// `AlexJob.error` and `jobs.jsonl` so host filesystem paths, internal URLs, and raw parser
+/// snippets can NEVER leak into serialized job state (full detail stays in host logs only).
+fn public_worker_error_summary(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("incident directory") || lower.contains("incident dir") {
+        "creating incident directory failed"
+    } else if lower.contains("snapshot") {
+        "writing incident snapshot failed"
+    } else if lower.contains("scratch") {
+        "creating ephemeral scratch directory failed"
+    } else if lower.contains("report.md") {
+        "persisting local report.md failed"
+    } else if lower.contains("invalid alex.diagnose_report.v1")
+        || lower.contains("unexpected diagnose report schema")
+        || lower.contains("diagnose report")
+        || lower.contains("report.json")
+        || lower.contains("worker output")
+    {
+        "diagnose worker produced an invalid report"
+    } else if lower.contains("exceeded") || lower.contains("timed out") {
+        "diagnose worker exceeded wall-clock limit"
+    } else {
+        "diagnose worker failed"
     }
-    if let Ok(canon) = std::fs::canonicalize(volume_root) {
-        let canon_str = canon.display().to_string();
-        if !canon_str.is_empty() && cleaned.contains(&canon_str) {
-            cleaned = cleaned.replace(&canon_str, "<alex-volume>");
-        }
+}
+
+/// Map raw internal GitHub/publish errors strictly to a closed allowlist of public summaries for
+/// `AlexJob.error` and `jobs.jsonl` so configured endpoint URLs, hosts, and filesystem paths can
+/// NEVER leak into serialized job state (full detail stays in host logs only).
+fn public_publish_error_summary(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("missing host-only") {
+        "github publication token not configured"
+    } else if lower.contains("invalid github repository slug") {
+        "invalid github repository target"
+    } else if lower.contains("sanitization") {
+        "github occurrence comment blocked by sanitization gate"
+    } else if lower.contains("incomplete") || lower.contains("pagination") {
+        "github dedup lookup incomplete"
+    } else if lower.contains("dedup") {
+        "github dedup lookup failed"
+    } else if lower.contains("comment_issue") || lower.contains("comment") {
+        "github issue comment failed"
+    } else if lower.contains("quota") || lower.contains("ledger") {
+        "persisting incident ledger failed"
+    } else if lower.contains("create_issue") || lower.contains("http ") || lower.contains("transport") {
+        "github issue publication transport failed"
+    } else {
+        "github issue publication failed"
     }
-    // Redact any remaining absolute Unix path token (e.g. `/tmp/foo/bar`, `/home/u/x`, `/var/lib/...`).
-    let redacted_tokens: Vec<String> = cleaned
-        .split_whitespace()
-        .map(|tok| {
-            let trimmed = tok.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ';'));
-            let looks_abs_unix = trimmed.starts_with('/')
-                && trimmed.len() > 2
-                && !trimmed.starts_with("/_alex/")
-                && trimmed[1..].contains('/');
-            if looks_abs_unix {
-                "<path>".to_string()
-            } else {
-                tok.to_string()
-            }
-        })
-        .collect();
-    redacted_tokens.join(" ")
 }
 
 fn clean_multiline(raw: &str, max_chars: usize) -> String {
@@ -5432,6 +5453,19 @@ mod tests {
             !serialized.contains(&root_str),
             "serialized AlexJob must NEVER disclose host volume root `{root_str}`: {serialized}"
         );
+        // Also assert persisted jobs.jsonl has zero host root AND closed public summaries strip
+        // embedded `path=/...` and `http://...` transport URLs!
+        let jsonl = std::fs::read_to_string(layout.root.join("runtime/jobs.jsonl")).unwrap_or_default();
+        assert!(
+            !jsonl.contains(&root_str),
+            "persisted jobs.jsonl must NEVER disclose host volume root `{root_str}`"
+        );
+        let pub_w = public_worker_error_summary("invalid JSON at path=/tmp/r4-fixture/report.json");
+        assert!(!pub_w.contains("/tmp") && !pub_w.contains("r4-fixture"));
+        let pub_p = public_publish_error_summary(
+            "github create_issue transport error: error sending request for url (http://127.0.0.1:38203/internal-r4-fixture/api/v3/repos/automagik-si/alex/issues)",
+        );
+        assert!(!pub_p.contains("http://") && !pub_p.contains("127.0.0.1") && !pub_p.contains("internal-r4-fixture"));
         let _ = std::fs::remove_dir_all(&layout.root);
     }
 }
