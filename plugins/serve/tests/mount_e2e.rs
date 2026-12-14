@@ -3237,3 +3237,212 @@ export default async function run(args, ctx) {
     let _ = stop_tx.send(true);
     let _ = sup.await;
 }
+
+#[tokio::test]
+async fn http_write_js_tool_strips_host_idempotency_key_for_strict_schema_and_replays_cleanly() {
+    use alex_serve::mount::{DualToolDispatcher, ToolsJsExecutor};
+    use alex_tools_js::contract::{
+        ToolAttestPayload, ToolAttestationRecord, ToolMeta, parse_tool_source,
+    };
+    use alex_tools_js::transport::{HttpRequestSpec, HttpResponseData, HttpTransport};
+
+    struct NoopTransport;
+    impl HttpTransport for NoopTransport {
+        fn execute<'a>(
+            &'a self,
+            _req: &'a HttpRequestSpec,
+            _meta: &'a ToolMeta,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<HttpResponseData>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(HttpResponseData {
+                    status: 200,
+                    ok: true,
+                    text: "{}".into(),
+                    json: json!({}),
+                })
+            })
+        }
+    }
+
+    let write_attested_tool = |dir: &std::path::Path, name: &str, src: &str| {
+        let rel = format!("tools/{name}.js");
+        std::fs::write(dir.join(&rel), src).unwrap();
+        let parsed = parse_tool_source(&rel, src).unwrap();
+        if parsed.meta.requires_passkey_attestation() {
+            let payload = ToolAttestPayload::build(
+                "abcdefgh",
+                "svc-test",
+                &rel,
+                &parsed.sha256_raw,
+                &parsed.meta,
+            )
+            .unwrap();
+            let rec = ToolAttestationRecord {
+                args_digest: payload.args_digest(),
+                payload,
+                passkey_receipt: Some("passkey-test-receipt".into()),
+            };
+            let att_dir = dir.join(".alex/attestations");
+            std::fs::create_dir_all(&att_dir).unwrap();
+            std::fs::write(
+                att_dir.join(format!("{name}.tool_attest.json")),
+                serde_json::to_string_pretty(&rec).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+
+    let tmp = TempDir::new("js-idem-strip");
+    let tools_dir = tmp.path().join("tools");
+    std::fs::create_dir_all(&tools_dir).unwrap();
+
+    // 1. Strict `httpWrite: true` JS tool with `additionalProperties: false` and NO `idempotency_key` in schema.
+    write_attested_tool(
+        tmp.path(),
+        "strict_write",
+        r#"
+let invocations = 0;
+export const meta = {
+  name: "strict_write",
+  description: "Strict mutating tool that rejects any unknown argument key",
+  httpWrite: true,
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["amount"],
+    properties: {
+      amount: { type: "number" }
+    }
+  }
+};
+export default async function run(args, _ctx) {
+  const keys = Object.keys(args).sort();
+  if (keys.length !== 1 || keys[0] !== "amount") {
+    return { ok: false, code: "invalid_input", message: "unexpected keys: " + keys.join(",") };
+  }
+  invocations += 1;
+  return { charged: args.amount, seen_keys: keys, invocations };
+}
+"#,
+    );
+
+    // 2. `httpWrite: true` JS tool that explicitly declares `idempotency_key` in its own schema.
+    write_attested_tool(
+        tmp.path(),
+        "explicit_idem_write",
+        r#"
+export const meta = {
+  name: "explicit_idem_write",
+  description: "Mutating tool that explicitly consumes idempotency_key",
+  httpWrite: true,
+  parameters: {
+    type: "object",
+    additionalProperties: false,
+    required: ["amount", "idempotency_key"],
+    properties: {
+      amount: { type: "number" },
+      idempotency_key: { type: "string" }
+    }
+  }
+};
+export default async function run(args, _ctx) {
+  return { charged: args.amount, received_key: args.idempotency_key || null };
+}
+"#,
+    );
+
+    let js_exec =
+        ToolsJsExecutor::load_with_transport(tmp.path(), false, Arc::new(NoopTransport)).unwrap();
+
+    // Advertised schema for `strict_write` MUST expose `idempotency_key` in properties & required
+    // so LLMs supply it on the first attempt without hitting IDEMPOTENCY_KEY_REQUIRED.
+    let defs = js_exec.list_js_tools();
+    let strict_def = defs.iter().find(|d| d.name == "strict_write").unwrap();
+    assert!(
+        strict_def.parameters["properties"]
+            .get("idempotency_key")
+            .is_some(),
+        "httpWrite JS tool must advertise idempotency_key in parameters.properties"
+    );
+    assert!(
+        strict_def.parameters["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("idempotency_key")),
+        "httpWrite JS tool must advertise idempotency_key in parameters.required"
+    );
+
+    let reg = MountRegistry::new(MountHostConfig {
+        data_dir: tmp.path().join("state"),
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    reg.set_js_executor(js_exec);
+    let dispatcher = DualToolDispatcher::new(Arc::clone(&reg));
+    let tool_ctx =
+        ToolContext::new(tmp.path().to_path_buf(), tmp.path().join("spill"), None).unwrap();
+    let id = alex_mount_abi::HostIdentity::default();
+
+    // Missing `idempotency_key` still fails closed.
+    let missing = dispatcher
+        .execute(&tool_ctx, "strict_write", r#"{"amount":42}"#, &id, Some("t1"))
+        .await;
+    assert!(!missing.ok && missing.output.contains("IDEMPOTENCY_KEY_REQUIRED"));
+
+    // Providing `idempotency_key` MUST succeed: host consumes it for WriteIntentLedger and strips
+    // it before QuickJS `run(args, ctx)` so `additionalProperties: false` / strict validation passes!
+    let first = dispatcher
+        .execute(
+            &tool_ctx,
+            "strict_write",
+            r#"{"amount":42,"idempotency_key":"idem-strict-1"}"#,
+            &id,
+            Some("t2"),
+        )
+        .await;
+    assert!(
+        first.ok,
+        "strict_write MUST succeed after host strips idempotency_key, got: {}",
+        first.output
+    );
+    let first_val: Value = serde_json::from_str(&first.output).unwrap();
+    assert_eq!(first_val["charged"], json!(42));
+    assert_eq!(first_val["seen_keys"], json!(["amount"]));
+
+    // Replaying the same `idempotency_key` MUST return the durable cached receipt from WriteIntentLedger
+    // without re-running QuickJS!
+    let replay = dispatcher
+        .execute(
+            &tool_ctx,
+            "strict_write",
+            r#"{"amount":999,"idempotency_key":"idem-strict-1"}"#,
+            &id,
+            Some("t3"),
+        )
+        .await;
+    assert!(replay.ok, "idempotent replay MUST succeed: {}", replay.output);
+    let replay_val: Value = serde_json::from_str(&replay.output).unwrap();
+    assert_eq!(
+        replay_val["charged"],
+        json!(42),
+        "replay MUST return original receipt (42), not re-execute (999)"
+    );
+
+    // Explicitly declared `idempotency_key` MUST be preserved for tools that expect it in `args`.
+    let explicit = dispatcher
+        .execute(
+            &tool_ctx,
+            "explicit_idem_write",
+            r#"{"amount":7,"idempotency_key":"idem-keep-7"}"#,
+            &id,
+            Some("t4"),
+        )
+        .await;
+    assert!(explicit.ok, "explicit_idem_write failed: {}", explicit.output);
+    let explicit_val: Value = serde_json::from_str(&explicit.output).unwrap();
+    assert_eq!(explicit_val["received_key"], json!("idem-keep-7"));
+}

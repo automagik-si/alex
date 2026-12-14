@@ -1575,10 +1575,22 @@ impl SimulatedApiRuntime {
             .unwrap_or_else(|| ep.fallback_response.clone());
         overlay_fact_fields(&mut base_fallback, &truth.fact_fields);
 
-        let use_llm_shell = !truth.is_core_rejection
-            && ep.tier == EndpointTier::HybridLlm
+        let slm_available = !truth.is_core_rejection
             && self.config.telescope_mode != TelescopeMode::D0
-            && self.config.router_base_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+            && self
+                .config
+                .router_base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let tier1_match = if !truth.is_core_rejection && ep.tier == EndpointTier::DeterministicTable
+        {
+            evaluate_tier1_table_match(ep, request_payload, &truth.fact_fields)
+        } else {
+            None
+        };
+        let use_llm_shell = slm_available
+            && (ep.tier == EndpointTier::HybridLlm
+                || (ep.tier == EndpointTier::DeterministicTable && tier1_match.is_none()));
 
         let (
             mut final_payload,
@@ -1624,8 +1636,7 @@ impl SimulatedApiRuntime {
                 0.0,
                 "off".to_string(),
             )
-        } else if ep.tier == EndpointTier::DeterministicTable {
-            let det = evaluate_tier1_table(ep, request_payload, &base_fallback, &truth.fact_fields);
+        } else if let Some(det) = tier1_match {
             let check = validate_candidate_payload(
                 &det,
                 active_schema,
@@ -2702,12 +2713,13 @@ fn evaluate_deterministic_state_core(
 }
 
 /// Evaluate Tier-1 deterministic table + optional exact integer minor-unit band pricing.
-fn evaluate_tier1_table(
+/// Returns `Some(payload)` on a deterministic row match, or `None` on table miss so callers
+/// with an active SLM Telescope backend can fall through cleanly to dynamic generation.
+fn evaluate_tier1_table_match(
     ep: &EndpointSpec,
     req: &Value,
-    fallback: &Value,
     fact_fields: &BTreeMap<String, Value>,
-) -> Value {
+) -> Option<Value> {
     for row in &ep.table_rows {
         let matched = row
             .match_fields
@@ -2754,11 +2766,25 @@ fn evaluate_tier1_table(
             overlay_fact_fields(&mut resp, &price_facts);
         }
         overlay_fact_fields(&mut resp, fact_fields);
-        return resp;
+        return Some(resp);
     }
-    let mut out = fallback.clone();
-    overlay_fact_fields(&mut out, fact_fields);
-    out
+    None
+}
+
+/// Evaluate Tier-1 deterministic table + optional exact integer minor-unit band pricing,
+/// falling back to `fallback` with overlaid facts when no table row matches.
+#[cfg_attr(not(test), allow(dead_code))]
+fn evaluate_tier1_table(
+    ep: &EndpointSpec,
+    req: &Value,
+    fallback: &Value,
+    fact_fields: &BTreeMap<String, Value>,
+) -> Value {
+    evaluate_tier1_table_match(ep, req, fact_fields).unwrap_or_else(|| {
+        let mut out = fallback.clone();
+        overlay_fact_fields(&mut out, fact_fields);
+        out
+    })
 }
 
 fn resolve_effort_for_endpoint(
@@ -3359,5 +3385,190 @@ mod tests {
         // 27900 + 18950 + 2 * 2590 = 52030 minor units (520.30)
         assert_eq!(out["total_minor"], json!(52030));
         assert_eq!(out["total_decimal"], json!(520.3));
+    }
+
+    #[tokio::test]
+    async fn tier1_table_miss_falls_through_to_slm_telescope_while_hit_stays_deterministic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let slm_calls = Arc::new(AtomicUsize::new(0));
+        let slm_calls_srv = Arc::clone(&slm_calls);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&slm_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let _ = sock.read(&mut buf).await;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "content": "{\"branch\":\"216\",\"total_minor\":34500,\"total_decimal\":345.0}"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "completion_tokens": 24
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ep = EndpointSpec {
+            id: "quote_plans".into(),
+            tool_name: Some("quote".into()),
+            http_method: Some("POST".into()),
+            http_path: Some("/v1/plans/quote".into()),
+            tier: EndpointTier::DeterministicTable,
+            adaptive_effort: Some("off".into()),
+            description: "Deterministic age-band pricing with SLM long-tail fallback".into(),
+            response_schema: json!({
+                "type": "object",
+                "required": ["branch", "total_minor", "total_decimal"],
+                "properties": {
+                    "branch": { "type": "string" },
+                    "total_minor": { "type": "integer" },
+                    "total_decimal": { "type": "number" }
+                }
+            }),
+            error_response_schema: None,
+            fallback_response: json!({"branch": "000", "total_minor": 0, "total_decimal": 0.0}),
+            distribution_bounds: None,
+            table_rows: vec![DeterministicTableRow {
+                match_fields: BTreeMap::from([("branch".into(), json!("001"))]),
+                response: json!({"branch": "001", "total_minor": 0, "total_decimal": 0.0}),
+                band_pricing: Some(BandPricingRule {
+                    ages_field: "ages".into(),
+                    addon_flag_field: Some("include_dental".into()),
+                    addon_per_life_minor: 2590,
+                    bands: vec![
+                        AgeBandPrice { min_age: 0, max_age: 18, price_minor: 18950 },
+                        AgeBandPrice { min_age: 19, max_age: 35, price_minor: 27900 },
+                    ],
+                    total_minor_path: "/total_minor".into(),
+                    total_decimal_path: Some("/total_decimal".into()),
+                }),
+            }],
+            state_rules: EndpointStateRules::default(),
+            examples: vec![ApiExample {
+                example_id: "ex-quote-1".into(),
+                source_scenario_id: None,
+                source_family: None,
+                latent_key: None,
+                request: json!({"branch": "001", "ages": [30]}),
+                response: json!({"branch": "001", "total_minor": 27900, "total_decimal": 279.0}),
+                error_class: Some("ok".into()),
+            }],
+        };
+
+        let bundle = SimulatedApiBundle {
+            schema_version: SIM_API_BUNDLE_SCHEMA_V1.into(),
+            bundle_id: "test-tier1-slm-fallback".into(),
+            endpoints: vec![ep],
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "simworld-tier1-slm-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let bundle_path = tmp_dir.join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        // 1. Live Telescope mode (`t1_static`) + router_base_url:
+        let cfg = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime = SimulatedApiRuntime::new(cfg, &tmp_dir, &BTreeSet::new()).unwrap();
+
+        // Hit on known branch "001" MUST stay deterministic (0ms, 0 SLM calls, model=None).
+        let hit = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-1",
+                "sc-1",
+                None,
+                1,
+                &json!({"branch": "001", "ages": [30, 8], "include_dental": true}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit.http_status, 200);
+        assert_eq!(hit.json_payload["total_minor"], json!(52030));
+        assert!(hit.receipt.model.is_none());
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 0);
+
+        // Miss on unknown branch "216" MUST fall through to dynamic SLM Telescope!
+        let miss = runtime
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-1",
+                "sc-1",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss.http_status, 200);
+        assert_eq!(miss.json_payload["branch"], json!("216"));
+        assert_eq!(miss.json_payload["total_minor"], json!(34500));
+        assert_eq!(miss.receipt.model.as_deref(), Some("mock-slm"));
+        assert!(miss.receipt.raw_schema_valid);
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 1);
+
+        // 2. D0 mode MUST NOT invoke SLM on table miss (returns static fallback_response).
+        let cfg_d0 = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::D0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: Some("mock-slm".into()),
+            ..SimulatedApiConfig::default()
+        };
+        let runtime_d0 = SimulatedApiRuntime::new(cfg_d0, &tmp_dir, &BTreeSet::new()).unwrap();
+        let d0 = runtime_d0
+            .invoke_endpoint(
+                "quote_plans",
+                "sess-2",
+                "sc-2",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(d0.http_status, 200);
+        assert_eq!(d0.json_payload["branch"], json!("000"));
+        assert!(d0.receipt.model.is_none());
+        assert_eq!(slm_calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
