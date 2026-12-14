@@ -71,6 +71,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut token_file: Option<PathBuf> = None;
     let mut observer_file: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut alex_dir: Option<PathBuf> = None;
     let mut evolution_dir: Option<PathBuf> = None;
     let mut work_cwd: Option<PathBuf> = None;
     let mut base_url: Option<String> = None;
@@ -129,6 +130,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --token-file <PATH>    Bearer token file path (0600/0400; default: <runtime-dir>/token)\n  \
                        --observer-file <PATH> Published protocol v2 loopback address file (default: <runtime-dir>/observer.addr)\n  \
                        --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
+                       --alex-dir <DIR>       Persistent /alex volume root containing repo/ & runtime/ (or ALEX_DIR)\n  \
                        --evolution-dir <DIR>  Living Box evolution state dir containing active.json/transition.json\n  \
                        --fractal-cx-arca <EP> Enable live per-person FractalCx Firecracker dispatcher (unix:///run/arca/services.sock or https://...)\n  \
                        --fractal-cx-arca-token-file <PATH> Arca Bearer token file (0400/0600, e.g. /run/arca-secrets/arca_api_token)\n  \
@@ -189,6 +191,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--token-file" => token_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--observer-file" => observer_file = Some(PathBuf::from(next(&mut i, arg)?)),
             "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--alex-dir" => alex_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--evolution-dir" => evolution_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--fractal-cx-arca" => fcx_arca = Some(next(&mut i, arg)?),
             "--fractal-cx-arca-token-file" => fcx_arca_token_file = Some(PathBuf::from(next(&mut i, arg)?)),
@@ -256,6 +259,9 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     }
     if let Some(p) = data_dir {
         cfg.data_dir = p;
+    }
+    if let Some(p) = alex_dir {
+        cfg.alex_dir = p;
     }
     if let Some(p) = evolution_dir {
         cfg.evolution_dir = Some(p);
