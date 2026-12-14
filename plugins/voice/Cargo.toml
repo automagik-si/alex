@@ -25,14 +25,19 @@ audio-devices = ["dep:cpal"]
 alex-harness = { path = "../../crates/alex-harness" }
 alex-agentd = { path = "../../crates/alex-agentd" }
 alex-protocol.workspace = true
-alex-voice = { path = "../../crates/alex-voice" }
+alex-voice = { path = "../../crates/alex-voice", features = ["serde"] }
 anyhow.workspace = true
 base64 = "0.22"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "charset", "json"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["signal", "process", "io-std"] }
 cpal = { version = "=0.18.2", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { version = "=0.14.2", default-features = false, features = ["core_audio", "audio_toolbox"] }
