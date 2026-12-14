@@ -915,3 +915,73 @@ test('R5 regressions: 45% render coupling still triggers 20/20 -22dBFS barge-ins
   expect(words).toEqual([]);
   call.close();
 });
+
+test('R6 doubleTalkDetector catches -3 dB quiet near-end barge-in (<100ms) with 0/20 pure-echo false triggers', () => {
+  // Pure echo trials (rho >= 0.96, cancelled residual around -72..-58 dBFS): MUST produce 0/20 triggers.
+  let echoFalse = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const dt = doubleTalkDetector();
+    const render = new Int16Array(400).fill(3200); // ~ -20 dBFS render
+    const cancelledResidual = new Int16Array(400);
+    for (let i = 0; i < 400; i++) {
+      cancelledResidual[i] = Math.round(Math.sin(i * 0.2 + trial) * 16); // ~ -69 dBFS
+    }
+    for (let h = 0; h < 20; h++) {
+      const d = dt.step({
+        residual: cancelledResidual,
+        rendered: render,
+        estimate: { correlation: 0.985, suppressed: true, removed: true },
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        echoFalse++;
+        break;
+      }
+    }
+  }
+  expect(echoFalse).toBe(0);
+
+  // Quiet -3 dB double-talk trials (-42 dBFS residual over -74 dBFS cancelled echo):
+  // MUST trigger 20/20 within 3 hops (~50 ms) without floor poisoning!
+  let triggers = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const dt = doubleTalkDetector();
+    const render = new Int16Array(400).fill(3200);
+    const echoOnly = new Int16Array(400).fill(8); // ~ -72 dBFS
+    const quietNearEnd = new Int16Array(400);
+    for (let i = 0; i < 400; i++) {
+      quietNearEnd[i] = Math.round(Math.sin(i * 0.13 + trial) * 360); // ~ -42 dBFS
+    }
+    // Warm up 6 hops on pure echo
+    for (let h = 0; h < 6; h++) {
+      const d = dt.step({
+        residual: echoOnly,
+        rendered: render,
+        estimate: { correlation: 0.99, suppressed: true, removed: true },
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      expect(d.bargeIn).toBe(false);
+    }
+    // Inject quiet -3 dB double-talk (rho drops to ~0.82)
+    let hitHop = -1;
+    for (let h = 6; h < 16; h++) {
+      const d = dt.step({
+        residual: quietNearEnd,
+        rendered: render,
+        estimate: { correlation: 0.82, suppressed: true, removed: true },
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        hitHop = h - 6;
+        triggers++;
+        break;
+      }
+    }
+    expect(hitHop).toBeGreaterThanOrEqual(0);
+    expect(hitHop).toBeLessThanOrEqual(3);
+  }
+  expect(triggers).toBe(20);
+});

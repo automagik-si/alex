@@ -734,6 +734,59 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
     false
 }
 
+/// Strips residual inline HTML/XML tags (`<div>`, `</p>`, `<br/>`, `<tool_call>`) while
+/// preserving math comparisons (`x < 5`, `a < b > c`) so raw markup never reaches TTS.
+fn strip_inline_html_xml_tags(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b':'))
+                {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && (bytes[j] == b'>'
+                        || bytes[j] == b'/'
+                        || bytes[j].is_ascii_whitespace())
+                {
+                    let mut close = j;
+                    let limit = (i + 220).min(bytes.len());
+                    let mut found = None;
+                    while close < limit {
+                        if bytes[close] == b'<' {
+                            break;
+                        }
+                        if bytes[close] == b'>' {
+                            found = Some(close);
+                            break;
+                        }
+                        close += 1;
+                    }
+                    if let Some(end_idx) = found {
+                        if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                            out.push(' ');
+                        }
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Deterministic `SpokenText` normalizer applied strictly BEFORE every TTS synthesis call:
 /// - Strips fenced/inline code, bare URLs, Markdown links (`[label](url)` -> `label`),
 ///   contextual list/heading markers, emphasis delimiters, emojis, and keycap selectors.
@@ -746,7 +799,8 @@ pub fn normalize_spoken_text_for_tts(text: &str) -> String {
     //    and CommonMark N-backtick inline code spans (with exact escaped-backslash parity `\\`!).
     let without_fences = strip_fenced_code_blocks(text);
     let without_tool_markup = strip_tool_call_markup(&without_fences);
-    let without_code = strip_inline_code_spans(&without_tool_markup);
+    let without_tags = strip_inline_html_xml_tags(&without_tool_markup);
+    let without_code = strip_inline_code_spans(&without_tags);
 
     // 2. Replace Markdown links `[label](url)` with just `label`.
     let without_md_links = strip_markdown_links(&without_code);
@@ -1382,7 +1436,7 @@ async fn decide_voice_action_detailed(
     }
 
     let url = format!("{}/chat/completions", cfg.llm_base_url.trim_end_matches('/'));
-    let payload = build_voice_decision_payload(cfg, messages, allow_delegation);
+    let payload = build_voice_decision_payload(cfg, messages.clone(), allow_delegation);
 
     let mut last_err = None;
     let mut resp_opt = None;
@@ -1409,7 +1463,7 @@ async fn decide_voice_action_detailed(
             }
         }
     }
-    let resp = match resp_opt {
+    let mut resp = match resp_opt {
         Some(r) => r,
         None => {
             let reason = last_err
@@ -1419,10 +1473,59 @@ async fn decide_voice_action_detailed(
             return (Err(format!("voice LLM request failed: {reason}")), None, retries);
         }
     };
-    let status_u16 = resp.status().as_u16();
+    let mut status_u16 = resp.status().as_u16();
+    // Upstream tool-call parsers (e.g. SGLang qwen4) can return HTTP 500 when adversarial
+    // markup causes malformed `<tool_call>` output. Retry once cleanly WITHOUT `tools` in
+    // plain spoken-only mode so a live voice call never aborts with `mouth_failed`.
+    if resp.status().is_server_error() {
+        let first_err = resp.text().await.unwrap_or_default();
+        eprintln!(
+            "[alex-serve] live_voice mouth HTTP {status_u16} with tools (retrying plain spoken mode): {}",
+            truncate_utf8(&first_err, 180)
+        );
+        retries = retries.saturating_add(1);
+        let fallback_payload = json!({
+            "model": cfg.llm_model,
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": 256,
+            "stream": false,
+            "chat_template_kwargs": {
+                "enable_thinking": false,
+            },
+        });
+        let mut req = http
+            .post(&url)
+            .json(&fallback_payload)
+            .header(reqwest::header::CONNECTION, "close")
+            .timeout(Duration::from_secs(25));
+        if let Some(k) = api_key {
+            req = req.bearer_auth(k);
+        }
+        match req.send().await {
+            Ok(retry_resp) => {
+                status_u16 = retry_resp.status().as_u16();
+                resp = retry_resp;
+            }
+            Err(e) => {
+                return (
+                    Err(format!(
+                        "voice LLM HTTP 5xx retry failed: {}",
+                        describe_transport_error(&e)
+                    )),
+                    Some(status_u16),
+                    retries,
+                );
+            }
+        }
+    }
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
+        eprintln!(
+            "[alex-serve] live_voice mouth HTTP {code}: {}",
+            truncate_utf8(&err_txt, 180)
+        );
         return (
             Err(format!(
                 "voice LLM HTTP {code}: {}",
@@ -3724,5 +3827,100 @@ mod tests {
             assert!(loaded_dir.is_none(), "symlinked intermediate dir inside .alex/ MUST be rejected by openat(O_NOFOLLOW)");
             let _ = std::fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[tokio::test]
+    async fn r6_html_xml_tag_stripping_and_mouth_http_500_plain_spoken_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Inline HTML/XML tags stripped cleanly while preserving math inequalities (`x < 5`).
+        let raw_tags = "Aqui esta <div>o resultado</div><br/> e x < 5 com <tool_call>foo</tool_call> pronto.";
+        let cleaned = normalize_spoken_text_for_tts(raw_tags);
+        assert!(
+            !cleaned.contains("<div>")
+                && !cleaned.contains("</div>")
+                && !cleaned.contains("<br/>")
+                && !cleaned.contains("<tool_call>"),
+            "HTML/XML tags must never reach TTS: {cleaned}"
+        );
+        assert!(cleaned.contains("x < 5"), "math comparison must be preserved: {cleaned}");
+        assert!(cleaned.contains("o resultado") && cleaned.contains("pronto."), "got: {cleaned}");
+
+        // 2. Upstream HTTP 500 on tool-enabled Mouth call (e.g. malformed Qwen4 tool_call)
+        //    MUST retry once cleanly WITHOUT `tools` in plain spoken mode and succeed!
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_no_tools_retry = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls_srv = Arc::clone(&calls);
+        let no_tools_srv = Arc::clone(&saw_no_tools_retry);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&calls_srv);
+                let nt = Arc::clone(&no_tools_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let attempt = c.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let body = r#"{"error":"Malformed Qwen4 tool call: text outside a parameter"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        if !req_txt.contains("\"tools\"") {
+                            nt.store(true, Ordering::SeqCst);
+                        }
+                        let body = json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": "Sure, I put the details in chat for you." }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = LiveVoiceConfig::from_env_with_base(&format!("http://{addr}/v1"), None, true);
+        cfg.llm_model = "mock-mouth".into();
+        let http = reqwest::Client::new();
+        let history = vec![json!({"role": "user", "content": "Print a <div> table"})];
+        let (res, status, retries) = decide_voice_action_detailed(
+            &http,
+            &cfg,
+            "You are helpful.",
+            &history,
+            (None, 0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status, Some(200));
+        assert_eq!(retries, 1);
+        assert!(saw_no_tools_retry.load(Ordering::SeqCst), "500 retry MUST omit tools");
+        match res.expect("plain spoken retry must recover from 500") {
+            VoiceBrainDecision::Speak { text, .. } => {
+                assert!(text.contains("details in chat"), "got: {text}");
+            }
+            other => panic!("expected Speak decision after 500 retry, got {other:?}"),
+        }
+        srv.abort();
     }
 }

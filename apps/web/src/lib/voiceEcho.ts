@@ -230,19 +230,19 @@ export function doubleTalkDetector(opts?: {
   confirmHops?: number;
   tailMs?: number;
 }) {
-  const minSpeechDb = opts?.minSpeechDb ?? -36;
-  const echoMarginDb = opts?.echoMarginDb ?? 6;
+  const minSpeechDb = opts?.minSpeechDb ?? -46;
+  const echoMarginDb = opts?.echoMarginDb ?? 8;
   const confirmHops = opts?.confirmHops ?? 3; // 3 * 16.67ms ~= 50ms
   const tailMs = opts?.tailMs ?? 200;
 
-  let residualEchoFloorDb = -52;
+  let residualEchoFloorDb = -62;
   let lastRenderMs = -1e9;
   let streak = 0;
   let bargeInLatched = false;
 
   return {
     reset() {
-      residualEchoFloorDb = -52;
+      residualEchoFloorDb = -62;
       lastRenderMs = -1e9;
       streak = 0;
       bargeInLatched = false;
@@ -259,13 +259,13 @@ export function doubleTalkDetector(opts?: {
       if (refDb > -65) {
         lastRenderMs = input.nowMs;
       } else if (input.nowMs - lastRenderMs >= tailMs) {
-        residualEchoFloorDb = -52;
+        residualEchoFloorDb = -62;
       }
 
       if (!input.playbackActive) {
         streak = 0;
         bargeInLatched = false;
-        const vadTriggerSource = residualDb >= -42 ? 'near_end' : 'silence';
+        const vadTriggerSource = residualDb >= -46 ? 'near_end' : 'silence';
         return {
           suppressed: false,
           bargeIn: false,
@@ -276,17 +276,20 @@ export function doubleTalkDetector(opts?: {
       }
 
       const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
-      const clearlyNearEnd = residualDb >= thresholdDb;
+      const rho = input.estimate?.correlation ?? 0;
+      const pureEcho = !!input.estimate?.suppressed && rho >= 0.96;
+      const clearlyNearEnd = residualDb >= thresholdDb && !pureEcho;
 
-      // Strongly correlated hops (where FIR echo cancellation explained >=78% of mic energy or
-      // rho >= 0.72) are confirmed self-echo ONLY when the post-cancellation residual does NOT
-      // carry strong near-end speech above the adaptive threshold! Evaluating residual speech
-      // independently prevents high render coupling (e.g. 45%) from masking a -22 dBFS caller.
-      const stronglyCorrelated =
-        !!input.estimate?.suppressed || (input.estimate?.correlation ?? 0) >= 0.72;
+      // Only adapt the residual echo floor from high-confidence echo hops (`rho >= 0.92` and
+      // cancelled energy) so borderline near-end speech (e.g. -3 dB double-talk) can never
+      // poison the echo floor upward and mask subsequent speech hops.
+      const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
       if (stronglyCorrelated && !clearlyNearEnd) {
-        if (residualDb > -80) {
-          residualEchoFloorDb = Math.max(-56, Math.min(-24, residualEchoFloorDb * 0.75 + residualDb * 0.25));
+        if (residualDb > -88 && (pureEcho || (!!input.estimate?.suppressed && rho >= 0.92))) {
+          residualEchoFloorDb = Math.max(
+            -72,
+            Math.min(-28, residualEchoFloorDb * 0.75 + residualDb * 0.25),
+          );
         }
         streak = 0;
         return {
@@ -319,9 +322,9 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
-      // Quiet uncorrelated residual during playback: gently adapt floor down toward ambient residual.
-      if (residualDb > -80) {
-        residualEchoFloorDb = Math.max(-56, residualEchoFloorDb * 0.9 + residualDb * 0.1);
+      // Quiet uncorrelated residual during playback: gently adapt floor toward ambient residual.
+      if (residualDb > -88 && residualDb < minSpeechDb) {
+        residualEchoFloorDb = Math.max(-72, residualEchoFloorDb * 0.9 + residualDb * 0.1);
       }
       streak = 0;
       const isEcho = refDb > -65 || !!input.estimate?.removed;

@@ -740,7 +740,11 @@ async fn stream_cue_incremental(
                     }
                 }
 
-                while pcm_carry.len() >= FRAME_BYTES {
+                // Keep a 5ms (120-sample = 240-byte @ 24 kHz) lookback buffer so the final
+                // EOF flush can apply a smooth cosine fade-out ramp and eliminate abrupt
+                // mid-word/end-of-stream PCM steps on any streaming TTS backend.
+                const EOF_FADE_BYTES: usize = 240;
+                while pcm_carry.len() >= FRAME_BYTES + EOF_FADE_BYTES {
                     let frame: Vec<u8> = pcm_carry.drain(..FRAME_BYTES).collect();
                     if dispatch_guard.is_none() {
                         let Some(g) = out.begin_first_pcm_frame(
@@ -825,42 +829,57 @@ async fn stream_cue_incremental(
             }
             let tail_usable = pcm_carry.len() & !1;
             if tail_usable > 0 {
-                let tail_slice = &pcm_carry[..tail_usable];
-                if dispatch_guard.is_none() {
-                    let Some(g) = out.begin_first_pcm_frame(
-                        epoch,
-                        cue,
-                        text,
-                        true,
-                        ttfa_claim,
-                        is_first_sentence,
-                        tail_slice,
-                    ) else {
-                        return false;
-                    };
-                    dispatch_guard = Some(g);
-                    total_samples += tail_usable / 2;
-                } else {
-                    if !out.send_if_epoch(
-                        epoch,
-                        json!({
-                            "type": "output_audio.delta",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "seq": seq,
-                            "audio": B64.encode(tail_slice),
-                            "sample_rate": RATE,
-                        }),
-                    ) {
-                        if let Some(g) = dispatch_guard.take() {
-                            g.finish(true);
+                // Apply a smooth 5ms (up to 120 samples @ 24 kHz) raised-cosine fade-out ramp
+                // on the final flushed PCM samples so streaming cues never terminate abruptly.
+                let mut tail_samples = samples_from_le(&pcm_carry[..tail_usable]);
+                let fade_n = tail_samples.len().min(120);
+                let start_fade = tail_samples.len() - fade_n;
+                for k in 0..fade_n {
+                    let denom = (fade_n.saturating_sub(1)).max(1) as f32;
+                    let gain = 0.5 * (1.0 + (std::f32::consts::PI * (k as f32) / denom).cos());
+                    tail_samples[start_fade + k] =
+                        ((tail_samples[start_fade + k] as f32) * gain).round() as i16;
+                }
+                let tail_bytes = le_from_samples(&tail_samples);
+                for chunk_slice in tail_bytes.chunks(FRAME_BYTES) {
+                    if dispatch_guard.is_none() {
+                        let Some(g) = out.begin_first_pcm_frame(
+                            epoch,
+                            cue,
+                            text,
+                            true,
+                            ttfa_claim,
+                            is_first_sentence,
+                            chunk_slice,
+                        ) else {
+                            return false;
+                        };
+                        dispatch_guard = Some(g);
+                        seq = 1;
+                        total_samples += chunk_slice.len() / 2;
+                    } else {
+                        if !out.send_if_epoch(
+                            epoch,
+                            json!({
+                                "type": "output_audio.delta",
+                                "epoch": epoch,
+                                "turn_id": cue,
+                                "seq": seq,
+                                "audio": B64.encode(chunk_slice),
+                                "sample_rate": RATE,
+                            }),
+                        ) {
+                            if let Some(g) = dispatch_guard.take() {
+                                g.finish(true);
+                            }
+                            return false;
                         }
-                        return false;
-                    }
-                    let n = tail_usable / 2;
-                    total_samples += n;
-                    if let Some(g) = dispatch_guard.as_mut() {
-                        g.record_samples(n);
+                        seq += 1;
+                        let n = chunk_slice.len() / 2;
+                        total_samples += n;
+                        if let Some(g) = dispatch_guard.as_mut() {
+                            g.record_samples(n);
+                        }
                     }
                 }
             }
@@ -1532,15 +1551,35 @@ async fn serve_v2(
                         }));
                     }
                     Ok(VoiceBrainDecision::Speak { text, expression, intensity }) => {
-                        let clean_spoken = sanitize_spoken_prose_for_tts(&text);
+                        let mut clean_spoken = sanitize_spoken_prose_for_tts(&text);
                         let job_id_ref = for_job.as_ref().map(|j| j.job_id.as_str());
                         if clean_spoken.is_empty() {
-                            let _ = out.send(json!({
-                                "type": "voice.mouth.silence",
-                                "epoch": epoch,
-                                "job_id": job_id_ref,
-                            }));
-                            continue;
+                            if !text.trim().is_empty() {
+                                // Mouth answered with code/table/markup that normalized away;
+                                // never leave the caller with zero audio frames.
+                                let last_user = history
+                                    .iter()
+                                    .rev()
+                                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                                    .and_then(|m| m.get("content").and_then(Value::as_str))
+                                    .unwrap_or("");
+                                let looks_pt = last_user.chars().any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c))
+                                    || last_user.to_ascii_lowercase().contains("você")
+                                    || last_user.to_ascii_lowercase().contains("por favor")
+                                    || last_user.to_ascii_lowercase().contains("tabela");
+                                clean_spoken = if looks_pt {
+                                    "Deixei os detalhes escritos no chat para você acompanhar.".to_string()
+                                } else {
+                                    "I put those exact details in the chat for you.".to_string()
+                                };
+                            } else {
+                                let _ = out.send(json!({
+                                    "type": "voice.mouth.silence",
+                                    "epoch": epoch,
+                                    "job_id": job_id_ref,
+                                }));
+                                continue;
+                            }
                         }
                         // Scope turn metrics strictly to the originating turn / Brain job so an
                         // overlapping Turn 2 never inherits Turn 1's `delegated_brain_survived`
@@ -1750,6 +1789,7 @@ async fn serve_v2(
                         }
                     }
                     Err(err) => {
+                        eprintln!("[alex-serve] live_voice mouth_failed (epoch={epoch}): {err}");
                         let _ = out.send(json!({
                             "type": "error",
                             "code": "mouth_failed",
