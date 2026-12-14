@@ -1751,37 +1751,26 @@ where
         return;
     }
 
-    // Host-owned public mounted webhook ingress (ONLY for routes explicitly declaring `require_auth: false`).
+    // Host-owned public mounted webhook ingress (ONLY for routes under `/webhooks/` or
+    // `/v1/webhooks/` explicitly declaring `require_auth: false`). Authorization, size limit,
+    // and dispatch resolve atomically against ONE snapshot!
     #[cfg(feature = "mounts")]
     {
-        let snap = daemon.mount_registry.snapshot();
-        let route_key = (req.method.to_ascii_uppercase(), path.to_string());
-        if let Some(mid) = snap.webhook_routes.get(&route_key)
-            && let Some(entry) = snap.mounts.get(mid)
-            && entry
-                .spec
-                .routes
-                .iter()
-                .any(|r| r.method.eq_ignore_ascii_case(&req.method) && r.path == path && !r.require_auth)
+        let query = req.path.split_once('?').map(|(_, q)| q.to_string());
+        match daemon
+            .mount_registry
+            .dispatch_webhook_checked(&req.method, path, query, req.headers.clone(), &req.body, false)
+            .await
         {
-            let query = req.path.split_once('?').map(|(_, q)| q.to_string());
-            let body_utf8 = String::from_utf8_lossy(&req.body).into_owned();
-            match daemon
-                .mount_registry
-                .dispatch_webhook(&req.method, path, query, req.headers.clone(), body_utf8)
-                .await
-            {
-                Ok(Some(resp)) => {
-                    let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
-                }
-                Ok(None) => {
-                    let _ = write_http_json(&mut stream, 404, &json!({ "refused": "not_found" })).await;
-                }
-                Err(e) => {
-                    let _ = write_http_json(&mut stream, 502, &json!({ "error": format!("{e:#}") })).await;
-                }
+            Ok(Some(resp)) => {
+                let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
+                return;
             }
-            return;
+            Ok(None) => {}
+            Err(e) => {
+                let _ = write_http_json(&mut stream, 502, &json!({ "error": format!("{e:#}") })).await;
+                return;
+            }
         }
     }
 
@@ -2016,6 +2005,55 @@ where
             let _ = write_http_json(&mut stream, 200, &payload).await;
         }
         #[cfg(feature = "mounts")]
+        ("POST", "/v1/mounts/mount") | ("POST", "/v1/mounts/reload") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let (Some(organ_dir), Some(organ_id), Some(publisher), Some(tenant), Some(service)) = (
+                parsed.get("organ_dir").and_then(Value::as_str),
+                parsed.get("organ_id").and_then(Value::as_str),
+                parsed.get("publisher").and_then(Value::as_str),
+                parsed.get("tenant").and_then(Value::as_str),
+                parsed.get("service").and_then(Value::as_str),
+            ) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let caps_vec: Vec<String> = parsed
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let caps = alex_organ::lifecycle::CoeffectSnapshot::from_iter(caps_vec);
+            let atts: std::collections::BTreeMap<String, alex_mount_abi::NativeToolAttestationRecord> =
+                parsed
+                    .get("attestations")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+            match daemon
+                .mount_registry
+                .mount_verified_organ_dir(
+                    Path::new(organ_dir),
+                    organ_id,
+                    publisher,
+                    tenant,
+                    service,
+                    &caps,
+                    atts,
+                    &crate::mount::MountLaunchConfig::default(),
+                )
+                .await
+            {
+                Ok(gen_id) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "generation": gen_id })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("{e:#}") })).await;
+                }
+            }
+        }
+        #[cfg(feature = "mounts")]
         ("POST", "/v1/mounts/drain") => {
             let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
                 let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
@@ -2057,10 +2095,9 @@ where
             #[cfg(feature = "mounts")]
             {
                 let query = req.path.split_once('?').map(|(_, q)| q.to_string());
-                let body_utf8 = String::from_utf8_lossy(&req.body).into_owned();
                 match daemon
                     .mount_registry
-                    .dispatch_webhook(&req.method, path, query, req.headers.clone(), body_utf8)
+                    .dispatch_webhook_checked(&req.method, path, query, req.headers.clone(), &req.body, true)
                     .await
                 {
                     Ok(Some(resp)) => {
@@ -2550,6 +2587,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let path = parts.next().ok_or((400, "request"))?.to_string();
 
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
     let mut authorization: Option<String> = None;
     let mut x_api_key: Option<String> = None;
     let mut person_key: Option<String> = None;
@@ -2561,8 +2599,16 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse().map_err(|_| (400, "request"))?;
+            if key == "transfer-encoding" {
+                // Reject chunked/ambiguous HTTP framing fail-closed (RFC 9112 §6.3).
+                return Err((400, "request"));
+            } else if key == "content-length" {
+                let parsed_len: usize = val.parse().map_err(|_| (400, "request"))?;
+                if seen_content_length && parsed_len != content_length {
+                    return Err((400, "request"));
+                }
+                seen_content_length = true;
+                content_length = parsed_len;
                 if content_length > MAX_HTTP_BODY_BYTES {
                     return Err((400, "body"));
                 }

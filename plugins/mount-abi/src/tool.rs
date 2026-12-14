@@ -334,56 +334,83 @@ pub struct WorkerTickResult {
     pub detail: Option<String>,
 }
 
-/// Validate a JSON Schema 2020-12 definition statically, strictly rejecting remote `$ref`.
+/// Supported local JSON Schema 2020-12 vocabulary (fail-closed on any unsupported assertion
+/// keyword such as `pattern`, `if`/`then`/`else`, `patternProperties`, or `dependentSchemas`
+/// so schemas are never silently ignored).
+const SUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$defs",
+    "definitions",
+    "$ref",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "type",
+    "const",
+    "enum",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+];
+
+/// Validate a JSON Schema 2020-12 definition statically, strictly rejecting remote `$ref`
+/// and any unsupported assertion keyword (fail-closed).
 pub fn validate_json_schema_definition(schema: &Value) -> Result<()> {
-    fn walk(node: &Value, depth: usize) -> Result<()> {
+    fn walk(root: &Value, node: &Value, depth: usize) -> Result<()> {
         if depth > 32 {
             bail!("JSON Schema exceeds max nesting depth (32)");
         }
         match node {
             Value::Bool(_) => Ok(()),
             Value::Object(map) => {
-                if let Some(ref_val) = map.get("$ref") {
-                    let Some(s) = ref_val.as_str() else {
-                        bail!("JSON Schema `$ref` must be a string");
-                    };
-                    if !s.starts_with('#') {
-                        bail!("remote JSON Schema `$ref` (`{s}`) is forbidden (fail-closed)");
-                    }
-                }
-                if let Some(id_val) = map.get("$id").and_then(Value::as_str)
-                    && (id_val.starts_with("http://")
-                        || id_val.starts_with("https://")
-                        || id_val.starts_with("file://"))
-                {
-                    // `$id` is an identifier, not fetched, but disallow file:// schemes.
-                    if id_val.starts_with("file://") {
-                        bail!("file:// JSON Schema `$id` (`{id_val}`) is forbidden");
-                    }
-                }
                 for (k, v) in map {
-                    if k == "$dynamicRef" {
-                        bail!("JSON Schema `$dynamicRef` is forbidden (fail-closed)");
+                    if !SUPPORTED_SCHEMA_KEYWORDS.contains(&k.as_str()) {
+                        bail!(
+                            "unsupported JSON Schema keyword `{k}` rejected fail-closed (not in enforced local 2020-12 subset)"
+                        );
                     }
-                    if matches!(
-                        k.as_str(),
-                        "properties" | "$defs" | "definitions" | "patternProperties"
-                    ) {
-                        if let Value::Object(sub) = v {
-                            for child in sub.values() {
-                                walk(child, depth + 1)?;
-                            }
+                    if k == "$ref" {
+                        let Some(s) = v.as_str() else {
+                            bail!("JSON Schema `$ref` must be a string");
+                        };
+                        if !s.starts_with('#') {
+                            bail!("remote JSON Schema `$ref` (`{s}`) is forbidden (fail-closed)");
                         }
-                    } else if matches!(
-                        k.as_str(),
-                        "items" | "additionalProperties" | "not" | "contains"
-                    ) {
-                        walk(v, depth + 1)?;
-                    } else if matches!(k.as_str(), "allOf" | "anyOf" | "oneOf" | "prefixItems")
-                        && let Value::Array(arr) = v
+                        // Ensure local pointer resolves at registration time!
+                        let _ = resolve_local_ref(root, s)?;
+                    } else if k == "$id"
+                        && let Some(id_val) = v.as_str()
+                        && id_val.starts_with("file://")
                     {
+                        bail!("file:// JSON Schema `$id` (`{id_val}`) is forbidden");
+                    } else if matches!(k.as_str(), "properties" | "$defs" | "definitions") {
+                        let Some(sub) = v.as_object() else {
+                            bail!("JSON Schema `{k}` must be an object");
+                        };
+                        for child in sub.values() {
+                            walk(root, child, depth + 1)?;
+                        }
+                    } else if matches!(k.as_str(), "items" | "additionalProperties" | "not") {
+                        walk(root, v, depth + 1)?;
+                    } else if matches!(k.as_str(), "allOf" | "anyOf" | "oneOf") {
+                        let Some(arr) = v.as_array() else {
+                            bail!("JSON Schema `{k}` must be an array");
+                        };
                         for child in arr {
-                            walk(child, depth + 1)?;
+                            walk(root, child, depth + 1)?;
                         }
                     }
                 }
@@ -392,7 +419,7 @@ pub fn validate_json_schema_definition(schema: &Value) -> Result<()> {
             _ => bail!("JSON Schema node must be an object or boolean"),
         }
     }
-    walk(schema, 0)
+    walk(schema, schema, 0)
 }
 
 /// Validate a JSON instance against a local JSON Schema 2020-12 definition (both directions:
@@ -560,6 +587,11 @@ fn validate_node(
         if count != 1 {
             bail!("value at `{path}` matched {count} `oneOf` branches (expected 1)");
         }
+    }
+    if let Some(not_schema) = obj.get("not")
+        && validate_node(root, not_schema, instance, path, depth + 1).is_ok()
+    {
+        bail!("value at `{path}` matched forbidden `not` schema");
     }
 
     Ok(())

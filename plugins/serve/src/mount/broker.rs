@@ -41,28 +41,46 @@ pub struct CanonicalEgressRequest {
     pub canonical_url: String,
 }
 
-/// Percent-decode ASCII path bytes once and collapse dot-segments so egress guards cannot be
-/// bypassed via `%2f`, `/../`, or mixed-case paths.
-fn normalize_canonical_path(raw_path: &str) -> String {
+/// Percent-decode ASCII path bytes once, reject ambiguous/injection-prone encodings
+/// (`%3f` `?`, `%23` `#`, `%25` `%`, `%5c` `\`, whitespace, control bytes), and collapse
+/// dot-segments so egress guards cannot be bypassed via path-to-query injection or double-encoding.
+fn normalize_canonical_path(raw_path: &str) -> Result<String> {
     let bytes = raw_path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                bail!("malformed percent-encoding in outbound URL path `{raw_path}`");
+            }
+            let (Some(hi), Some(lo)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            decoded.push(((hi << 4) | lo) as u8);
+            ) else {
+                bail!("invalid hex percent-encoding in outbound URL path `{raw_path}`");
+            };
+            let b = ((hi << 4) | lo) as u8;
+            // Reject control bytes, NUL, double-encoding (`%25`), query/fragment/backslash injection.
+            if b < 0x21 || b == 0x7f || matches!(b, b'?' | b'#' | b'%' | b'\\') {
+                bail!(
+                    "forbidden percent-encoded byte 0x{b:02x} in outbound URL path `{raw_path}` (fail-closed)"
+                );
+            }
+            decoded.push(b);
             i += 3;
             continue;
         }
-        decoded.push(bytes[i]);
+        let b = bytes[i];
+        if b < 0x21 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\') {
+            bail!(
+                "forbidden byte 0x{b:02x} in outbound URL path `{raw_path}` (fail-closed)"
+            );
+        }
+        decoded.push(b);
         i += 1;
     }
-    let decoded_str = String::from_utf8_lossy(&decoded);
+    let decoded_str = std::str::from_utf8(&decoded)
+        .map_err(|_| anyhow!("non-UTF8 percent-decoded outbound URL path"))?;
     let mut stack: Vec<&str> = Vec::new();
     for seg in decoded_str.split('/') {
         match seg {
@@ -74,9 +92,9 @@ fn normalize_canonical_path(raw_path: &str) -> String {
         }
     }
     if stack.is_empty() {
-        "/".into()
+        Ok("/".into())
     } else {
-        format!("/{}", stack.join("/"))
+        Ok(format!("/{}", stack.join("/")))
     }
 }
 
@@ -108,7 +126,7 @@ pub fn canonicalize_egress_request(
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| anyhow!("outbound URL missing port"))?;
-    let normalized_path = normalize_canonical_path(parsed.path());
+    let normalized_path = normalize_canonical_path(parsed.path())?;
     let query = parsed.query().map(str::to_string);
     let has_body = body_bytes.is_some_and(|b| !b.is_empty());
     let body_sha256 = body_bytes.map(sha256_prefixed);
@@ -384,7 +402,7 @@ impl HostEgressBroker {
         }
 
         self.dispatched_count.fetch_add(1, Ordering::Relaxed);
-        let resp = rb
+        let mut resp = rb
             .send()
             .await
             .map_err(|e| anyhow!("{}", scrub_secrets(e.to_string(), &resolved_secrets)))?;
@@ -397,14 +415,17 @@ impl HostEgressBroker {
             );
         }
 
-        let raw_bytes = resp
-            .bytes()
+        // Stream chunks under MAX_BROKER_RESPONSE_BYTES (2 MiB) so an upstream cannot OOM the host.
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| anyhow!("{}", scrub_secrets(e.to_string(), &resolved_secrets)))?;
-        if raw_bytes.len() > MAX_BROKER_RESPONSE_BYTES {
-            bail!(
-                "egress response exceeded {MAX_BROKER_RESPONSE_BYTES} bytes"
-            );
+            .map_err(|e| anyhow!("{}", scrub_secrets(e.to_string(), &resolved_secrets)))?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_BROKER_RESPONSE_BYTES {
+                bail!("egress response exceeded {MAX_BROKER_RESPONSE_BYTES} bytes");
+            }
+            raw_bytes.extend_from_slice(&chunk);
         }
         let text = scrub_secrets(
             String::from_utf8_lossy(&raw_bytes).into_owned(),
@@ -482,6 +503,13 @@ impl<T: HttpTransport + 'static> HttpTransport for LogicalDestinationTransport<T
                 .await?;
 
             // Signed logical internal destination -> direct local IPC handler (0 sockets!).
+            // If a host is declared in `grants.logical_destinations`, it MUST have an active local
+            // handler and NEVER fall through to external `inner` transport (fail-closed!).
+            let declared_logical = self
+                .grants
+                .logical_destinations
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&canon.host));
             if let Some(handler) = self.logical_handlers.get(&canon.host) {
                 let mut plain_headers = BTreeMap::new();
                 for (k, v) in &req.headers {
@@ -507,9 +535,26 @@ impl<T: HttpTransport + 'static> HttpTransport for LogicalDestinationTransport<T
                     json: lresp.body,
                 });
             }
+            if declared_logical {
+                bail!(
+                    "EGRESS_DENIED: logical destination `{}` has no active local native handler (fail-closed; refusing external fallback)",
+                    canon.host
+                );
+            }
 
-            // External destination -> delegate to inner HttpTransport (e.g. PQ TLS 1.3 LiveHttpTransport).
-            self.inner.execute(req, meta).await
+            // External destination -> delegate the exact verified canonical method/URL to inner
+            // HttpTransport and enforce `redirects = off` fail-closed on 3xx responses.
+            let mut canonical_req = req.clone();
+            canonical_req.method = canon.method;
+            canonical_req.url = canon.canonical_url;
+            let resp = self.inner.execute(&canonical_req, meta).await?;
+            if (300..400).contains(&resp.status) {
+                bail!(
+                    "EGRESS_DENIED: inner transport returned HTTP {} redirect and redirects are disabled (fail-closed)",
+                    resp.status
+                );
+            }
+            Ok(resp)
         })
     }
 }

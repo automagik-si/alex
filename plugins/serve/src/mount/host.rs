@@ -117,6 +117,7 @@ impl MountRpcClient {
         let reader_alive = Arc::clone(&alive);
         let reader_writer = Arc::clone(&writer_arc);
         let reader_mount = mount_id_str.clone();
+        let cb_sem = Arc::new(Semaphore::new(max_inflight.max(1)));
 
         let task = tokio::spawn(async move {
             let mut r = reader;
@@ -128,7 +129,15 @@ impl MountRpcClient {
                             if let Some(id) = env.id.clone()
                                 && let Some(tx) = reader_pending.lock().await.remove(&id)
                             {
-                                let res = if let Some(err) = env.error {
+                                let res = if env.generation != generation {
+                                    Err(RpcError::new(
+                                        error_codes::STALE_GENERATION,
+                                        format!(
+                                            "reply generation {} != expected mount generation {generation}",
+                                            env.generation
+                                        ),
+                                    ))
+                                } else if let Some(err) = env.error {
                                     Err(err)
                                 } else {
                                     Ok(env.result.unwrap_or(Value::Null))
@@ -136,59 +145,80 @@ impl MountRpcClient {
                                 let _ = tx.send(res);
                             }
                         } else if env.is_request() {
-                            // Plugin-initiated `p:` request (currently strictly `host.http.send`).
+                            // Plugin-initiated `p:` request: dispatch on a bounded spawned task so
+                            // the stdout reader loop never deadlocks or HOL-blocks `h:` responses!
                             let req_id = env.id.clone().unwrap_or_default();
                             let method = env.method.clone().unwrap_or_default();
                             let req_gen = env.generation;
                             let params = env.params.clone().unwrap_or_else(|| json!({}));
-                            let resp = if method == "host.http.send" {
-                                if let Some(cb) = &host_http_cb {
-                                    match serde_json::from_value::<HostHttpRequest>(params) {
-                                        Ok(hreq) => match cb(reader_mount.clone(), req_gen, hreq).await
-                                        {
-                                            Ok(hresp) => RpcEnvelope::response_ok(
+                            let Ok(permit) = Arc::clone(&cb_sem).try_acquire_owned() else {
+                                let resp = RpcEnvelope::response_err(
+                                    req_id,
+                                    generation,
+                                    RpcError::new(
+                                        error_codes::QUEUE_FULL,
+                                        "host plugin-callback queue full",
+                                    ),
+                                );
+                                let mut w = reader_writer.lock().await;
+                                if write_rpc_frame(&mut *w, &resp).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            };
+                            let cb_opt = host_http_cb.clone();
+                            let writer_c = Arc::clone(&reader_writer);
+                            let mount_c = reader_mount.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let resp = if method == "host.http.send" {
+                                    if let Some(cb) = &cb_opt {
+                                        match serde_json::from_value::<HostHttpRequest>(params) {
+                                            Ok(hreq) => match cb(mount_c, req_gen, hreq).await {
+                                                Ok(hresp) => RpcEnvelope::response_ok(
+                                                    req_id,
+                                                    generation,
+                                                    serde_json::to_value(hresp)
+                                                        .unwrap_or_else(|_| json!({})),
+                                                ),
+                                                Err(err) => RpcEnvelope::response_err(
+                                                    req_id,
+                                                    generation,
+                                                    err,
+                                                ),
+                                            },
+                                            Err(e) => RpcEnvelope::response_err(
                                                 req_id,
                                                 generation,
-                                                serde_json::to_value(hresp)
-                                                    .unwrap_or_else(|_| json!({})),
+                                                RpcError::new(
+                                                    error_codes::INVALID_PARAMS,
+                                                    format!("invalid host.http.send params: {e}"),
+                                                ),
                                             ),
-                                            Err(err) => {
-                                                RpcEnvelope::response_err(req_id, generation, err)
-                                            }
-                                        },
-                                        Err(e) => RpcEnvelope::response_err(
+                                        }
+                                    } else {
+                                        RpcEnvelope::response_err(
                                             req_id,
                                             generation,
                                             RpcError::new(
-                                                error_codes::INVALID_PARAMS,
-                                                format!("invalid host.http.send params: {e}"),
+                                                error_codes::EGRESS_DENIED,
+                                                "host egress broker not configured (fail-closed)",
                                             ),
-                                        ),
+                                        )
                                     }
                                 } else {
                                     RpcEnvelope::response_err(
                                         req_id,
                                         generation,
                                         RpcError::new(
-                                            error_codes::EGRESS_DENIED,
-                                            "host egress broker not configured (fail-closed)",
+                                            error_codes::METHOD_NOT_FOUND,
+                                            format!("unsupported plugin->host method `{method}`"),
                                         ),
                                     )
-                                }
-                            } else {
-                                RpcEnvelope::response_err(
-                                    req_id,
-                                    generation,
-                                    RpcError::new(
-                                        error_codes::METHOD_NOT_FOUND,
-                                        format!("unsupported plugin->host method `{method}`"),
-                                    ),
-                                )
-                            };
-                            let mut w = reader_writer.lock().await;
-                            if write_rpc_frame(&mut *w, &resp).await.is_err() {
-                                break;
-                            }
+                                };
+                                let mut w = writer_c.lock().await;
+                                let _ = write_rpc_frame(&mut *w, &resp).await;
+                            });
                         }
                     }
                     Ok(None) | Err(_) => break,
@@ -246,6 +276,10 @@ impl MountRpcClient {
     }
 
     /// Execute a JSON-RPC request with an explicit generation header (also used for stale-fence tests).
+    ///
+    /// Bounds the ENTIRE call lifecycle (pipe write + response wait) under one absolute deadline
+    /// and installs a Drop-safe `PendingCallGuard` so turn cancellation never leaks pending state
+    /// or blocks the caller waiting on a slow `rpc.cancel` write.
     pub async fn call_with_generation(
         &self,
         method: &str,
@@ -266,50 +300,95 @@ impl MountRpcClient {
             )
         })?;
 
+        struct PendingCallGuard {
+            id_str: String,
+            generation: u64,
+            pending: Arc<Mutex<PendingMap>>,
+            writer: Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+            inflight: Arc<AtomicUsize>,
+            completed: bool,
+            cancel_reason: Option<&'static str>,
+        }
+        impl Drop for PendingCallGuard {
+            fn drop(&mut self) {
+                self.inflight.fetch_sub(1, Ordering::SeqCst);
+                if !self.completed {
+                    let id = self.id_str.clone();
+                    let gen_val = self.generation;
+                    let pending = Arc::clone(&self.pending);
+                    let writer = Arc::clone(&self.writer);
+                    let reason = self.cancel_reason.unwrap_or("caller_future_dropped");
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn(async move {
+                            pending.lock().await.remove(&id);
+                            let cancel_env = RpcEnvelope::notification(
+                                gen_val,
+                                "rpc.cancel",
+                                serde_json::to_value(CancelParams {
+                                    id,
+                                    reason: Some(reason.into()),
+                                })
+                                .unwrap_or_else(|_| json!({})),
+                            );
+                            let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                                let mut w = writer.lock().await;
+                                let _ = write_rpc_frame(&mut *w, &cancel_env).await;
+                            })
+                            .await;
+                        });
+                    }
+                }
+            }
+        }
+
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let rpc_id = RpcId::host(seq);
         let id_str = rpc_id.to_string();
+        let deadline_instant = tokio::time::Instant::now() + timeout;
         let deadline_ms = now_unix_ms().saturating_add(timeout.as_millis() as u64);
 
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id_str.clone(), tx);
         self.inflight.fetch_add(1, Ordering::SeqCst);
 
-        let env = RpcEnvelope::request(rpc_id, generation_override, Some(deadline_ms), method, params);
-        let send_res = {
-            let mut w = self.writer.lock().await;
-            write_rpc_frame(&mut *w, &env).await
+        let mut guard = PendingCallGuard {
+            id_str: id_str.clone(),
+            generation: self.generation,
+            pending: Arc::clone(&self.pending),
+            writer: Arc::clone(&self.writer),
+            inflight: Arc::clone(&self.inflight),
+            completed: false,
+            cancel_reason: None,
         };
-        if let Err(err) = send_res {
-            self.pending.lock().await.remove(&id_str);
-            self.inflight.fetch_sub(1, Ordering::SeqCst);
-            drop(permit);
-            return Err(RpcError::new(
-                error_codes::INTERNAL_ERROR,
-                format!("failed to write RPC frame: {err:#}"),
-            ));
-        }
 
-        let res = match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(inner)) => inner,
-            Ok(Err(_)) => Err(RpcError::new(
-                error_codes::INTERNAL_ERROR,
-                "mount child closed pipe before replying",
-            )),
-            Err(_) => {
-                self.pending.lock().await.remove(&id_str);
-                // Best-effort `rpc.cancel` notification on timeout.
-                let cancel_env = RpcEnvelope::notification(
-                    self.generation,
-                    "rpc.cancel",
-                    serde_json::to_value(CancelParams {
-                        id: id_str,
-                        reason: Some("host_deadline_exceeded".into()),
-                    })
-                    .unwrap_or_else(|_| json!({})),
-                );
+        let env = RpcEnvelope::request(rpc_id, generation_override, Some(deadline_ms), method, params);
+        let full_call = async {
+            {
                 let mut w = self.writer.lock().await;
-                let _ = write_rpc_frame(&mut *w, &cancel_env).await;
+                write_rpc_frame(&mut *w, &env).await.map_err(|err| {
+                    RpcError::new(
+                        error_codes::INTERNAL_ERROR,
+                        format!("failed to write RPC frame: {err:#}"),
+                    )
+                })?;
+            }
+            match rx.await {
+                Ok(inner) => inner,
+                Err(_) => Err(RpcError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "mount child closed pipe before replying",
+                )),
+            }
+        };
+
+        let res = match tokio::time::timeout_at(deadline_instant, full_call).await {
+            Ok(inner) => {
+                guard.completed = true;
+                self.pending.lock().await.remove(&id_str);
+                inner
+            }
+            Err(_) => {
+                guard.cancel_reason = Some("host_deadline_exceeded");
                 Err(RpcError::new(
                     error_codes::DEADLINE_EXCEEDED,
                     format!("RPC `{method}` timed out after {}ms", timeout.as_millis()),
@@ -317,7 +396,7 @@ impl MountRpcClient {
             }
         };
 
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        drop(guard);
         drop(permit);
         res
     }
@@ -583,10 +662,11 @@ pub fn launch_verified_mount_binary(
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         unsafe {
-            libc::close(stdin_fds[0]);
-            libc::close(stdin_fds[1]);
-            libc::close(stdout_fds[0]);
-            libc::close(stdout_fds[1]);
+            for fd in [stdin_fds[0], stdin_fds[1], stdout_fds[0], stdout_fds[1]] {
+                if fd > 2 {
+                    libc::close(fd);
+                }
+            }
         }
         bail!("fork() failed: {}", std::io::Error::last_os_error());
     }
@@ -607,10 +687,11 @@ pub fn launch_verified_mount_binary(
                     libc::close(devnull);
                 }
             }
-            libc::close(stdin_fds[0]);
-            libc::close(stdin_fds[1]);
-            libc::close(stdout_fds[0]);
-            libc::close(stdout_fds[1]);
+            for fd in [stdin_fds[0], stdin_fds[1], stdout_fds[0], stdout_fds[1]] {
+                if fd > 2 {
+                    libc::close(fd);
+                }
+            }
 
             let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             if deny_sockets && !install_seccomp_deny_network_sockets() {
@@ -628,7 +709,21 @@ pub fn launch_verified_mount_binary(
         }
     }
 
-    // Parent process: close child ends & sealed memfd, wrap parent pipe ends into Tokio async pipes.
+    // Parent process: immediately install RAII PID reap guard before any fallible setup!
+    struct ChildPidGuard(Option<i32>);
+    impl Drop for ChildPidGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                unsafe {
+                    let _ = libc::kill(p, libc::SIGKILL);
+                    let mut st: libc::c_int = 0;
+                    let _ = libc::waitpid(p, &mut st, 0);
+                }
+            }
+        }
+    }
+    let mut pid_guard = ChildPidGuard(Some(pid));
+
     unsafe {
         libc::close(stdin_fds[0]);
         libc::close(stdout_fds[1]);
@@ -646,12 +741,13 @@ pub fn launch_verified_mount_binary(
     let rx = tokio::net::unix::pipe::Receiver::from_owned_fd(parent_stdout)
         .map_err(|e| anyhow!("wrapping mount stdout pipe: {e}"))?;
 
+    let owned_pid = pid_guard.0.take();
     let client = MountRpcClient::from_streams(
         mount_id,
         generation,
         BufReader::new(rx),
         tx,
-        Some(pid),
+        owned_pid,
         cfg.max_inflight,
         host_http_cb,
     );
@@ -679,9 +775,12 @@ fn set_nonblocking(fd: libc::c_int) -> Result<()> {
     Ok(())
 }
 
-/// Kernel seccomp-BPF filter installed in the child before `execveat`: denies direct network
-/// `socket(domain, ...)` syscalls (`AF_INET`, `AF_INET6`, `AF_NETLINK`, `AF_PACKET`) with `EACCES`
-/// while preserving stdio pipes and `AF_UNIX` only if never opened directly.
+/// Kernel seccomp-BPF filter installed in the child before `execveat`:
+/// 1. Validates `seccomp_data.arch` (offset 4) strictly against `AUDIT_ARCH_X86_64` /
+///    `AUDIT_ARCH_AARCH64` (killing foreign/compat ABIs such as 32-bit `ia32` `SYS_socketcall`).
+/// 2. Denies `SYS_socket` unconditionally with `EACCES` across ALL address families (`AF_INET`,
+///    `AF_INET6`, `AF_UNIX`, `AF_VSOCK`, `AF_NETLINK`, `AF_PACKET`, etc.) because `serve-rpc`
+///    communicates strictly over pre-inherited stdio pipes.
 #[cfg(target_os = "linux")]
 unsafe fn install_seccomp_deny_network_sockets() -> bool {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -707,26 +806,36 @@ unsafe fn install_seccomp_deny_network_sockets() -> bool {
         const BPF_K: u16 = 0x00;
         const BPF_RET: u16 = 0x06;
 
+        const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
         const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
         const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
         const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
 
+        #[cfg(target_arch = "x86_64")]
+        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+        #[cfg(target_arch = "aarch64")]
+        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
         let nr_socket: u32 = libc::SYS_socket as u32;
+        let nr_connect: u32 = libc::SYS_connect as u32;
         let deny_eacces: u32 = SECCOMP_RET_ERRNO | (libc::EACCES as u32);
-        // `struct seccomp_data`: offset 0 = nr (u32), offset 16 = args[0] low u32 (domain)
+        // `struct seccomp_data`: offset 0 = nr (u32), offset 4 = arch (u32)
         let mut prog_filters = [
-            // Load syscall nr
+            // 0: Load arch (offset 4)
+            SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 4 },
+            // 1: If arch == EXPECTED_AUDIT_ARCH -> jump to 3, else fall through to 2 (KILL)
+            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: EXPECTED_AUDIT_ARCH },
+            // 2: Kill foreign / compat ABI (prevents 32-bit ia32 SYS_socketcall bypass)
+            SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS },
+            // 3: Load syscall nr (offset 0)
             SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 0 },
-            // If nr != SYS_socket -> allow
-            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 0, jf: 6, k: nr_socket },
-            // Load args[0] (socket domain)
-            SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: 16 },
-            // Deny AF_INET (2), AF_INET6 (10), AF_NETLINK (16), AF_PACKET (17)
-            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 4, jf: 0, k: libc::AF_INET as u32 },
-            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 3, jf: 0, k: libc::AF_INET6 as u32 },
-            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 2, jf: 0, k: libc::AF_NETLINK as u32 },
-            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: libc::AF_PACKET as u32 },
+            // 4: If nr == SYS_socket -> jump to 7 (EACCES), else fall through to 5
+            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 2, jf: 0, k: nr_socket },
+            // 5: If nr == SYS_connect -> jump to 7 (EACCES), else fall through to 6 (ALLOW)
+            SockFilter { code: BPF_JMP | BPF_JEQ | BPF_K, jt: 1, jf: 0, k: nr_connect },
+            // 6: Allow non-socket/non-connect syscalls
             SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+            // 7: Deny SYS_socket and SYS_connect unconditionally across all address families
             SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: deny_eacces },
         ];
         let prog = SockFprog {

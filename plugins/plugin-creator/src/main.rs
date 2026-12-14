@@ -12,10 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use alex_mount_abi::{
-    MOUNT_ABI_VERSION, MOUNT_TRANSPORT_STDIO_NDJSON, MountCapability, MountManifestExtension,
-    compute_catalog_sha256,
-};
+use alex_mount_abi::MOUNT_ABI_VERSION;
 use alex_plugin_creator::draft::{CREATOR_PLAYBOOK_MD, draft_tool_source};
 use alex_plugin_creator::verify::{
     VerifyOptions, scaffold_native_mount, verify_mount_dir, verify_tool_path, verify_tool_source,
@@ -42,12 +39,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("--alex-manifest") => {
-            let mount_ext = MountManifestExtension {
-                abi: MOUNT_ABI_VERSION.into(),
-                transport: MOUNT_TRANSPORT_STDIO_NDJSON.into(),
-                caps: vec![MountCapability::Tools],
-                catalog_sha256: compute_catalog_sha256(&[]),
-            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -56,7 +47,6 @@ async fn main() -> Result<()> {
                     "version": env!("CARGO_PKG_VERSION"),
                     "operator_only": true,
                     "subcommands": ["plugin-creator"],
-                    "mount": mount_ext,
                     "description": "Operator-only Cordis creator mode: draft, offline 5-gate shadow-verify, Arca tool_attest v1, lock tools/*.js, and scaffold/verify alex.mount.v1 native Rust plugins (NEVER loaded on customer turns)"
                 }))?
             );
@@ -87,8 +77,8 @@ fn print_help() {
            alex-plugin-creator verify <TOOL_PATH> [--tenant <8-base32>] [--service <slug>] [--dataguard-bin PATH] [--json]\n  \
            alex-plugin-creator attest <TOOL_PATH> --tenant <8-base32> --service <slug> [--json]\n  \
            alex-plugin-creator load <TOOL_PATH> [--dir PATH] [--attestation FILE] [--dataguard-bin PATH] [--json]\n  \
-           alex-plugin-creator scaffold-native <NAME> [--dir PATH] [--organ-id ID] [--publisher PUB] [--force] [--json]\n  \
-           alex-plugin-creator verify-mount <DIR> [--json]",
+           alex-plugin-creator scaffold-native <NAME> [--dir PATH] [--organ-id ID] [--publisher PUB] [--abi-path PATH] [--force] [--json]\n  \
+           alex-plugin-creator verify-mount <DIR> [--draft] [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -457,6 +447,7 @@ fn run_scaffold_native(args: &[String]) -> Result<()> {
     let mut name: Option<String> = None;
     let mut organ_id: Option<String> = None;
     let mut publisher = "local-dev".to_string();
+    let mut abi_path: Option<PathBuf> = None;
     let mut force = false;
     let mut json_out = false;
 
@@ -475,6 +466,12 @@ fn run_scaffold_native(args: &[String]) -> Result<()> {
                 i += 1;
                 publisher = args.get(i).context("--publisher requires a slug")?.clone();
             }
+            "--abi-path" => {
+                i += 1;
+                abi_path = Some(PathBuf::from(
+                    args.get(i).context("--abi-path requires a path")?,
+                ));
+            }
             "--force" => force = true,
             "--json" => json_out = true,
             other if other.starts_with('-') => bail!("unknown flag `{other}`"),
@@ -491,7 +488,14 @@ fn run_scaffold_native(args: &[String]) -> Result<()> {
 
     let plugin_name = name.context("scaffold-native requires <NAME>")?;
     let organ = organ_id.unwrap_or_else(|| plugin_name.clone());
-    let created = scaffold_native_mount(&dir, &plugin_name, &organ, &publisher, force)?;
+    let created = scaffold_native_mount(
+        &dir,
+        &plugin_name,
+        &organ,
+        &publisher,
+        abi_path.as_deref(),
+        force,
+    )?;
     if json_out {
         println!(
             "{}",
@@ -512,10 +516,13 @@ fn run_scaffold_native(args: &[String]) -> Result<()> {
 
 fn run_verify_mount(args: &[String]) -> Result<()> {
     let mut dir: Option<PathBuf> = None;
+    let mut draft_mode = false;
     let mut json_out = false;
     for arg in args {
         if arg == "--json" {
             json_out = true;
+        } else if arg == "--draft" {
+            draft_mode = true;
         } else if arg.starts_with('-') {
             bail!("unknown flag `{arg}`");
         } else if dir.is_none() {
@@ -525,7 +532,7 @@ fn run_verify_mount(args: &[String]) -> Result<()> {
         }
     }
     let dir = dir.context("verify-mount requires <DIR>")?;
-    let report = verify_mount_dir(&dir)?;
+    let report = verify_mount_dir(&dir, draft_mode)?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

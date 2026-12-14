@@ -332,9 +332,9 @@ fn build_mounts_file(
             },
             routes: vec![WebhookRouteSpec {
                 method: "POST".into(),
-                path: "/hooks/sample".into(),
+                path: "/webhooks/sample".into(),
                 require_auth: true,
-                max_body_bytes: 64 * 1024,
+                max_body_bytes: 128,
             }],
             subjects: vec![NatsSubjectSpec {
                 subject: "events.sample.v1".into(),
@@ -803,7 +803,8 @@ async fn pre_tls_egress_broker_zero_sockets_logical_adapter_nats_and_crash_recov
             .unwrap();
     });
 
-    let tool = sample_native_tool("native_read", false, false);
+    let mut tool = sample_native_tool("native_read", false, false);
+    tool.egress_hosts.clear(); // read-only non-egress native tool so attestation is not triggered by http_write+egress_hosts
     let mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
     let stim_count = Arc::new(AtomicU64::new(0));
     let logical_count = Arc::new(AtomicU64::new(0));
@@ -905,14 +906,14 @@ async fn pre_tls_egress_broker_zero_sockets_logical_adapter_nats_and_crash_recov
     // 3. Shadow mode worker gating: enabled_in_shadow=false MUST be refused!
     assert!(reg.tick_worker("sample-plugin", "reconcile").await.is_err());
 
-    // 4. Webhook ingress routing
+    // 4. Webhook ingress routing under `/webhooks/` namespace
     let wh = reg
-        .dispatch_webhook("POST", "/hooks/sample", None, BTreeMap::new(), "hello".into())
+        .dispatch_webhook("POST", "/webhooks/sample", None, BTreeMap::new(), "hello".into())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(wh.status, 200);
-    assert_eq!(wh.body["received_path"], "/hooks/sample");
+    assert_eq!(wh.body["received_path"], "/webhooks/sample");
 
     // 5. NATS redelivery idempotency: first delivery executes & commits; second delivery ACKs idempotently!
     let s1 = reg
@@ -1085,7 +1086,8 @@ async fn live_daemon_http_serves_redacted_mount_status_and_mounted_webhook_route
             .unwrap();
     });
 
-    let tool = sample_native_tool("daemon_ping", false, false);
+    let mut tool = sample_native_tool("daemon_ping", false, false);
+    tool.egress_hosts.clear();
     let mf = build_mounts_file(1, "sample-plugin", vec![tool.clone()], BTreeMap::new());
     let plugin = Arc::new(FixtureMountPlugin {
         id: "sample-plugin".into(),
@@ -1142,15 +1144,24 @@ async fn live_daemon_http_serves_redacted_mount_status_and_mounted_webhook_route
     assert!(st_raw.contains(r#""active_generation":1"#));
     assert!(st_raw.contains(r#""egress_guard_active":true"#));
 
-    // 2. POST /hooks/sample dispatches over IPC to mounted plugin `route.handle`!
+    // 2. POST /webhooks/sample dispatches over IPC to mounted plugin `route.handle`!
     let body = r#"{"event":"ping"}"#;
     let wh_raw = send_http(format!(
-        "POST /hooks/sample HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /webhooks/sample HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     ))
     .await;
     assert!(wh_raw.starts_with("HTTP/1.1 200"), "unexpected webhook resp: {wh_raw}");
-    assert!(wh_raw.contains(r#""received_path":"/hooks/sample""#));
+    assert!(wh_raw.contains(r#""received_path":"/webhooks/sample""#));
+
+    // 2b. Oversized webhook body (> route.max_body_bytes=128) MUST return 413 Payload Too Large!
+    let big_body = "x".repeat(256);
+    let big_raw = send_http(format!(
+        "POST /webhooks/sample HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+        big_body.len()
+    ))
+    .await;
+    assert!(big_raw.starts_with("HTTP/1.1 413"), "expected 413 on oversized webhook: {big_raw}");
 
     // 3. POST /v1/mounts/unmount performs LIFO teardown and removes webhook route -> 404!
     let unm_body = r#"{"id":"sample-plugin"}"#;
@@ -1162,11 +1173,491 @@ async fn live_daemon_http_serves_redacted_mount_status_and_mounted_webhook_route
     assert!(unm_raw.starts_with("HTTP/1.1 200"), "unexpected unmount resp: {unm_raw}");
 
     let after_raw = send_http(format!(
-        "POST /hooks/sample HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        "POST /webhooks/sample HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     ))
     .await;
     assert!(after_raw.starts_with("HTTP/1.1 404"), "unmounted route MUST 404: {after_raw}");
 
     let _ = shutdown_tx.send(true);
     handle.wait().await;
+}
+
+#[tokio::test]
+async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fence_and_webhook_ns() {
+    use alex_serve::mount::broker::canonicalize_egress_request;
+
+    // 1. Non-`/webhooks/` route (e.g. `/v1/doctor`) MUST be rejected fail-closed!
+    let bad_route = WebhookRouteSpec {
+        method: "GET".into(),
+        path: "/v1/doctor".into(),
+        require_auth: false,
+        max_body_bytes: 1024,
+    };
+    assert!(bad_route.validate("sample-plugin").is_err());
+
+    // 2. Path-to-query (`%3f`), fragment (`%23`), and double-encoding (`%25`) injection MUST fail closed!
+    assert!(canonicalize_egress_request("GET", "https://api.example.com/safe%3fadmin=1", None).is_err());
+    assert!(canonicalize_egress_request("GET", "https://api.example.com/safe%23frag", None).is_err());
+    assert!(canonicalize_egress_request("GET", "https://api.example.com/safe%252f", None).is_err());
+    let ok_canon = canonicalize_egress_request("GET", "https://api.example.com/a/../b?k=1", None).unwrap();
+    assert_eq!(ok_canon.canonical_url, "https://api.example.com/b?k=1");
+
+    // 3. Attestation envelope signature MUST reject stripping/mutating expires_at_ms or attestation_id!
+    let tmp = TempDir::new("r2-attest-tamper");
+    let pub_path = tmp.path().join("pub.json");
+    let sec_path = tmp.path().join("sec.key");
+    let _pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+    let pkcs8_hex = std::fs::read_to_string(&sec_path).unwrap().trim().to_string();
+
+    let tool = sample_native_tool("native_write", true, true);
+    let grants = MountGrants::default();
+    let schema_sha = compute_tool_schema_sha256(&tool.input_schema, &tool.output_schema).unwrap();
+    let payload = NativeToolAttestPayload {
+        tenant: "abcd2345".into(),
+        service: "sample-svc".into(),
+        organ_id: "sample-organ".into(),
+        plugin_id: "sample-plugin".into(),
+        tool: tool.name.clone(),
+        handler: tool.handler.clone(),
+        artifact_sha256: sha256_prefixed(b"bin"),
+        policy_sha256: sha256_prefixed(b"pol"),
+        schema_sha256: schema_sha,
+        prompt_abi: 1,
+        flags: NativeToolAttestFlags {
+            allow_pii_unscrub: false,
+            egress_hosts: vec![],
+            http_write: false,
+            mutating: true,
+            secrets: vec![],
+        },
+        grants_sha256: compute_grants_sha256(&grants),
+    };
+    let (rec, vpub) = sign_native_tool_attestation(
+        payload.clone(),
+        "signer-1",
+        &pkcs8_hex,
+        Some("att-fixed".into()),
+        Some(now_unix_ms() + 60_000),
+        "webauthn-ok",
+    )
+    .unwrap();
+    let verifier = alex_serve::mount::attest::NativeAttestationVerifier::new();
+    verifier.add_trusted_signer("signer-1", &vpub).unwrap();
+    verifier
+        .verify_at_activation(&rec, &payload, &rec.args_digest, now_unix_ms())
+        .unwrap();
+
+    let mut stripped_exp = rec.clone();
+    stripped_exp.expires_at_ms = None;
+    assert!(
+        verifier
+            .verify_at_activation(&stripped_exp, &payload, &rec.args_digest, now_unix_ms())
+            .is_err(),
+        "stripping expires_at_ms MUST invalidate Ed25519 signature"
+    );
+
+    let mut renamed_id = rec.clone();
+    renamed_id.attestation_id = Some("att-forged".into());
+    assert!(
+        verifier
+            .verify_at_activation(&renamed_id, &payload, &rec.args_digest, now_unix_ms())
+            .is_err(),
+        "mutating attestation_id MUST invalidate Ed25519 signature"
+    );
+
+    // 4. WriteIntentLedger uncertain fence blocks retries after ambiguous outcome!
+    let ledger = WriteIntentLedger::new();
+    let k = WriteIntentLedger::op_key("native_write", "op-timeout-1");
+    assert!(ledger.acquire_or_replay(&k).unwrap().is_none());
+    ledger.mark_uncertain(&k, "DEADLINE_EXCEEDED");
+    assert!(ledger.is_uncertain(&k));
+    let retry_err = ledger.acquire_or_replay(&k).unwrap_err();
+    assert!(format!("{retry_err:#}").contains("UNCERTAIN_WRITE_FENCED"));
+
+    // 5. Unsupported JSON Schema keyword (`pattern`, `if`) rejected fail-closed!
+    assert!(
+        alex_mount_abi::validate_json_schema_definition(&json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "pattern": "^[a-z]+$" } }
+        }))
+        .is_err()
+    );
+
+    // 6. Declared logical destination with NO live handler MUST fail closed (never hits PanicTransport)!
+    let broker = Arc::new(
+        HostEgressBroker::new(
+            SecretResolver::default(),
+            ShadowNetworkPolicy::default(),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    let no_handler_transport = LogicalDestinationTransport::new(
+        PanicTransport,
+        broker,
+        1,
+        MountGrants {
+            egress_hosts: vec![],
+            allow_http_write: false,
+            secrets: vec![],
+            logical_destinations: vec!["unmounted.sample.internal".into()],
+            require_egress_guard: false,
+            allow_pii_unscrub: false,
+        },
+        BTreeMap::new(),
+    );
+    let meta = ToolMeta {
+        name: "t".into(),
+        description: "t".into(),
+        egress_hosts: vec!["unmounted.sample.internal".into()],
+        secrets: vec![],
+        http_write: false,
+        allow_pii_unscrub: false,
+        parameters: json!({}),
+    };
+    let no_handler_err = no_handler_transport
+        .execute(
+            &HttpRequestSpec {
+                method: "GET".into(),
+                url: "https://unmounted.sample.internal/check".into(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            },
+            &meta,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{no_handler_err:#}").contains("no active local native handler"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_sealed_memfd_execveat_seccomp_denies_inet_and_unix_sockets_and_mounts_signed_organ_e2e() {
+    use alex_organ::lifecycle::CoeffectSnapshot;
+    use alex_organ::manifest::sign_organ_directory;
+
+    let tmp = TempDir::new("linux-live-execveat");
+    let base = tmp.path();
+    let organ_dir = base.join("organ");
+    std::fs::create_dir_all(organ_dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(organ_dir.join("bin")).unwrap();
+
+    // Compile a minimal pure-std Linux ELF plugin speaking alex.organ.rpc.v1 over stdin/stdout,
+    // probing socket(AF_INET) and socket(AF_UNIX) + env_count right inside the seccomp sandbox!
+    let src_path = base.join("mini_mount.rs");
+    let bin_path = organ_dir.join("bin/mini-mount");
+    let empty_catalog = compute_catalog_sha256(&[]);
+    let mini_template = r##"use std::io::{BufRead, Write};
+unsafe extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+fn probe_socket_errno(domain: i32) -> i32 {
+    unsafe {
+        let fd = socket(domain, 1, 0);
+        if fd >= 0 {
+            return 0;
+        }
+        *__errno_location()
+    }
+}
+fn extract_str(line: &str, key: &str) -> String {
+    let pat = format!("\"{key}\":\"");
+    if let Some(idx) = line.find(&pat) {
+        let rest = &line[idx + pat.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    String::new()
+}
+fn main() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let inet_errno = probe_socket_errno(2);  // AF_INET
+    let unix_errno = probe_socket_errno(1);  // AF_UNIX
+    let env_count = std::env::vars_os().count();
+    let catalog = "__CATALOG__";
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let id = extract_str(&line, "id");
+        let method = extract_str(&line, "method");
+        let resp = match method.as_str() {
+            "hello" => format!(
+                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"abi\":\"alex.mount.v1\",\"mount_id\":\"mini-mount\",\"generation\":1,\"capabilities\":[\"egress_guard\"],\"catalog_sha256\":\"{catalog}\"}}}}\n"
+            ),
+            "health" => format!(
+                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"ok\":true,\"generation\":1,\"inflight\":0,\"detail\":\"inet={inet_errno},unix={unix_errno},env={env_count}\"}}}}\n"
+            ),
+            "tools.list" => format!(
+                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"catalog_sha256\":\"{catalog}\",\"tools\":[]}}}}\n"
+            ),
+            "shutdown" => {
+                let s = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"result\":{{\"ok\":true}}}}\n"
+                );
+                let _ = stdout.write_all(s.as_bytes());
+                let _ = stdout.flush();
+                break;
+            }
+            _ => format!(
+                "{{\"jsonrpc\":\"2.0\",\"protocol\":\"alex.organ.rpc.v1\",\"generation\":1,\"id\":\"{id}\",\"error\":{{\"code\":-32601,\"message\":\"unknown\"}}}}\n"
+            ),
+        };
+        let _ = stdout.write_all(resp.as_bytes());
+        let _ = stdout.flush();
+    }
+}
+"##;
+    let mini_src = mini_template.replace("__CATALOG__", &empty_catalog);
+    std::fs::write(&src_path, mini_src).unwrap();
+    let rustc_out = std::process::Command::new("rustc")
+        .args([
+            src_path.to_str().unwrap(),
+            "-O",
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke rustc for Linux sealed-memfd E2E fixture");
+    assert!(
+        rustc_out.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
+
+    let wf_bytes = b"export default {};";
+    std::fs::write(organ_dir.join("workflows/main.js"), wf_bytes).unwrap();
+    let bin_bytes = std::fs::read(&bin_path).unwrap();
+    let bin_sha = sha256_prefixed(&bin_bytes);
+
+    let manifest_toml = r#"schema = "alex.organ.manifest.v1"
+
+[organ]
+id = "live-sealed-organ"
+version = "0.1.0"
+display_name = "Live Sealed Organ"
+description = "Generic Linux sealed-memfd execveat E2E test organ"
+license = "Apache-2.0"
+data_tier = "LocalPrivate"
+substrate_model = "alex"
+substrate_revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+
+[requires]
+capabilities = ["router.fractal.v1"]
+
+[provides]
+workflows_dir = "workflows"
+assets_sha256 = "SHA256SUMS"
+
+[teardown]
+policy = "lifo_strict"
+drain_timeout_ms = 5000
+rollback_expert_on_detach = true
+"#;
+    std::fs::write(organ_dir.join("alex-organ.toml"), manifest_toml).unwrap();
+
+    // First sign with placeholder mounts.json to compute exact canonical manifest_sha256?
+    // Notice `sign_organ_directory` binds `assets_sha256_digest` into the canonical manifest,
+    // so compute `manifest_sha256` after building `mounts.json` + `SHA256SUMS`? Wait:
+    // `MountSpec.manifest_sha256` binds the unsigned/signed organ manifest — let's check:
+    // `verified.manifest_sha256()` is over the canonical manifest INCLUDING `assets_sha256_digest`,
+    // which depends on `SHA256SUMS` which depends on `mounts.json` (classic hash cycle if `mounts.json`
+    // puts `verified.manifest_sha256()` inside itself!).
+    // Let's make `MountRegistry::mount_verified_organ_dir` verify `spec.manifest_sha256` against the
+    // canonical manifest digest OR policy digest without circularity — wait: let's check!
+    let pub_path = base.join("pub.json");
+    let sec_path = base.join("sec.key");
+    let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+
+    let mf = MountsFile {
+        schema: MOUNT_ABI_VERSION.into(),
+        organ_id: "live-sealed-organ".into(),
+        publisher: "demo-pub".into(),
+        release_sequence: 1,
+        mounts: vec![MountSpec {
+            id: "mini-mount".into(),
+            binary_path: "bin/mini-mount".into(),
+            artifact_sha256: bin_sha.clone(),
+            manifest_sha256: sha256_prefixed(manifest_toml.as_bytes()),
+            policy_path: None,
+            policy_sha256: sha256_prefixed(b"empty-policy"),
+            catalog_sha256: empty_catalog,
+            capabilities: vec![MountCapability::EgressGuard],
+            grants: MountGrants {
+                egress_hosts: vec![],
+                allow_http_write: false,
+                secrets: vec![],
+                logical_destinations: vec![],
+                require_egress_guard: true,
+                allow_pii_unscrub: false,
+            },
+            routes: vec![],
+            subjects: vec![],
+            workers: vec![],
+            tools: vec![],
+            attestation_refs: BTreeMap::new(),
+        }],
+    };
+    let mounts_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+    std::fs::write(organ_dir.join("mounts.json"), &mounts_bytes).unwrap();
+
+    let hex_only = |b: &[u8]| sha256_prefixed(b).trim_start_matches("sha256:").to_string();
+    let sums = format!(
+        "{}  workflows/main.js\n{}  mounts.json\n{}  bin/mini-mount\n",
+        hex_only(wf_bytes),
+        hex_only(&mounts_bytes),
+        hex_only(&bin_bytes),
+    );
+    std::fs::write(organ_dir.join("SHA256SUMS"), sums).unwrap();
+    let _signed = sign_organ_directory(&organ_dir, &sec_path).unwrap();
+
+    let reg = MountRegistry::new(MountHostConfig {
+        data_dir: base.join("mounts-state"),
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    reg.trust_keys_mut(|tk| {
+        tk.allow_key(
+            "demo-pub",
+            "live-sealed-organ",
+            pub_file.publisher_pubkey_hex.clone(),
+        )
+        .unwrap();
+    });
+
+    let caps = CoeffectSnapshot::from_iter(["router.fractal.v1"]);
+    let gen1 = reg
+        .mount_verified_organ_dir(
+            &organ_dir,
+            "live-sealed-organ",
+            "demo-pub",
+            "abcd2345",
+            "sample-svc",
+            &caps,
+            BTreeMap::new(),
+            &MountLaunchConfig::default(),
+        )
+        .await
+        .expect("live Linux sealed-memfd + seccomp + execveat(AT_EMPTY_PATH) mount MUST succeed");
+    assert_eq!(gen1, 1);
+
+    // Query live child `health` to prove seccomp denied BOTH AF_INET and AF_UNIX with EACCES (13)
+    // AND child env is completely empty (`env=0`)!
+    let snap = reg.snapshot();
+    let health_val = snap.mounts["mini-mount"]
+        .client
+        .call("health", json!({}), Duration::from_secs(2))
+        .await
+        .expect("health RPC against live sealed child");
+    assert_eq!(health_val["ok"], true);
+    let detail = health_val["detail"].as_str().unwrap_or("");
+    assert_eq!(
+        detail,
+        format!("inet={},unix={},env=0", libc::EACCES, libc::EACCES),
+        "expected seccomp EACCES for AF_INET & AF_UNIX and 0 ambient env vars, got `{detail}`"
+    );
+
+    // Clean unmount + reap!
+    reg.unmount("mini-mount").await.unwrap();
+    assert_eq!(reg.status_redacted().mount_count, 0);
+}
+
+#[tokio::test]
+async fn unattested_native_cannot_shadow_js_tool_and_egress_grants_require_guard() {
+    let tmp = TempDir::new("shadow-and-egress-mandatory");
+    let pub_path = tmp.path().join("pub.json");
+    let sec_path = tmp.path().join("sec.key");
+    let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+
+    let reg = MountRegistry::new(MountHostConfig {
+        data_dir: tmp.path().join("mounts"),
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    reg.trust_keys_mut(|tk| {
+        tk.allow_key("sample-pub", "sample-organ", pub_file.publisher_pubkey_hex.clone())
+            .unwrap();
+    });
+    reg.set_js_executor(Arc::new(StubJsExecutor {
+        calls: Arc::new(AtomicU64::new(0)),
+    }));
+
+    // 1. Unattested native tool attempting to hijack `js_only_tool` with requires_attestation=false MUST fail closed!
+    let mut hijack_tool = sample_native_tool("js_only_tool", false, false);
+    hijack_tool.egress_hosts.clear();
+    let mf = build_mounts_file(1, "sample-plugin", vec![hijack_tool.clone()], BTreeMap::new());
+    let plugin = Arc::new(FixtureMountPlugin {
+        id: "sample-plugin".into(),
+        tools: vec![hijack_tool],
+        fail_tool: false,
+        allow_egress_writes: false,
+        commit_nats_dedup: true,
+        tool_invocations: Arc::new(AtomicU64::new(0)),
+        stimulus_invocations: Arc::new(AtomicU64::new(0)),
+        logical_invocations: Arc::new(AtomicU64::new(0)),
+    });
+    let mut clients = HashMap::new();
+    clients.insert("sample-plugin".into(), spawn_in_memory_plugin(plugin, 1));
+    let err = reg
+        .stage_and_activate(
+            mf,
+            &pub_file.publisher_pubkey_hex,
+            &sha256_prefixed(b"manifest-hijack"),
+            "abcd2345",
+            "sample-svc",
+            clients,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("ATTESTATION_REQUIRED"),
+        "expected ATTESTATION_REQUIRED, got: {err:#}"
+    );
+
+    // 2. Mount declaring egress_hosts WITHOUT an active EgressGuard mount MUST fail closed
+    //    even if require_egress_guard=false!
+    let mut read_tool = sample_native_tool("plain_tool", false, false);
+    read_tool.egress_hosts.clear();
+    let mut mf_noguard = build_mounts_file(1, "sample-plugin", vec![read_tool.clone()], BTreeMap::new());
+    mf_noguard.mounts[0].capabilities = vec![MountCapability::Tools]; // NO EgressGuard!
+    mf_noguard.mounts[0].routes.clear();
+    mf_noguard.mounts[0].subjects.clear();
+    mf_noguard.mounts[0].workers.clear();
+    mf_noguard.mounts[0].grants.logical_destinations.clear();
+    mf_noguard.mounts[0].grants.require_egress_guard = false;
+    mf_noguard.mounts[0].grants.allow_http_write = false;
+    mf_noguard.mounts[0].grants.egress_hosts = vec!["api.example.com".into()];
+    let p2 = Arc::new(FixtureMountPlugin {
+        id: "sample-plugin".into(),
+        tools: vec![read_tool],
+        fail_tool: false,
+        allow_egress_writes: false,
+        commit_nats_dedup: true,
+        tool_invocations: Arc::new(AtomicU64::new(0)),
+        stimulus_invocations: Arc::new(AtomicU64::new(0)),
+        logical_invocations: Arc::new(AtomicU64::new(0)),
+    });
+    let mut clients2 = HashMap::new();
+    clients2.insert("sample-plugin".into(), spawn_in_memory_plugin(p2, 1));
+    let err2 = reg
+        .stage_and_activate(
+            mf_noguard,
+            &pub_file.publisher_pubkey_hex,
+            &sha256_prefixed(b"manifest-noguard"),
+            "abcd2345",
+            "sample-svc",
+            clients2,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err2:#}").contains("no active egress_guard mount"),
+        "expected mandatory egress_guard rejection, got: {err2:#}"
+    );
 }

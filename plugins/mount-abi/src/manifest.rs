@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::tool::{NativeToolDescriptor, validate_json_schema_definition};
@@ -472,24 +472,13 @@ impl WebhookRouteSpec {
                 self.path
             );
         }
-        // Protect built-in host liveness & OpenAI/Codex core routes from mount hijacking.
-        if self.path == "/_alex/healthz"
-            || self.path == "/health"
-            || self.path.starts_with("/v1/mounts")
-            || self.path.starts_with("/v1/chat/")
-            || self.path.starts_with("/v1/responses")
-            || self.path.starts_with("/v1/messages")
-            || self.path.starts_with("/v1/models")
-            || self.path.starts_with("/v1/live")
-            || self.path.starts_with("/v1/status")
-            || self.path.starts_with("/v1/cancel")
-            || self.path.starts_with("/v1/answer-with")
-            || self.path.starts_with("/v1/fractal-cx")
-            || self.path == "/submit"
-            || self.path == "/cancel"
-        {
+        // Restrict mounted webhook routes strictly to dedicated `/webhooks/` or `/v1/webhooks/`
+        // namespaces so mounts cannot shadow existing or future host `/v1/*` or `/_alex/*` routes.
+        let in_webhook_ns = (self.path.starts_with("/webhooks/") && self.path.len() > "/webhooks/".len())
+            || (self.path.starts_with("/v1/webhooks/") && self.path.len() > "/v1/webhooks/".len());
+        if !in_webhook_ns {
             bail!(
-                "mount `{mount_id}` cannot shadow reserved host route `{}`",
+                "mount `{mount_id}` webhook route `{}` must live under `/webhooks/<...>` or `/v1/webhooks/<...>`",
                 self.path
             );
         }
@@ -685,26 +674,90 @@ pub struct NativeToolAttestationRecord {
     pub webauthn_receipt: Option<String>,
 }
 
-/// Deterministic recursive sorted-key compact JSON serialization.
+impl NativeToolAttestationRecord {
+    /// Domain-separated canonical envelope bytes covered by the Ed25519 signature.
+    ///
+    /// Cryptographically binds `domain`, `payload` (via canonical JCS), `args_digest`,
+    /// `signer_key_id`, `attestation_id`, `expires_at_ms`, and `webauthn_receipt` so none of
+    /// expiry, revocation ID, signer ID, or WebAuthn receipt can be stripped or mutated.
+    pub fn envelope_signing_bytes(&self) -> Vec<u8> {
+        let payload_val: Value =
+            serde_json::from_str(&self.payload.canonical_json()).expect("canonical payload JSON");
+        let env = json!({
+            "args_digest": self.args_digest,
+            "attestation_id": self.attestation_id,
+            "domain": self.domain,
+            "expires_at_ms": self.expires_at_ms,
+            "payload": payload_val,
+            "signer_key_id": self.signer_key_id,
+            "webauthn_receipt": self.webauthn_receipt,
+        });
+        let canon = canonical_json_value(&env);
+        let mut out = Vec::with_capacity(NATIVE_TOOL_ATTEST_DOMAIN.len() + 1 + canon.len());
+        out.extend_from_slice(NATIVE_TOOL_ATTEST_DOMAIN.as_bytes());
+        out.push(0);
+        out.extend_from_slice(canon.as_bytes());
+        out
+    }
+}
+
+/// Deterministic recursive sorted-key compact JSON serialization following RFC 8785 (JCS)
+/// UTF-16 code-unit key ordering.
 pub fn canonical_json_value(value: &Value) -> String {
-    fn normalize(v: &Value) -> Value {
+    fn write_canonical(v: &Value, out: &mut String) {
         match v {
-            Value::Object(map) => {
-                let mut sorted: BTreeMap<&String, Value> = BTreeMap::new();
-                for (k, val) in map {
-                    sorted.insert(k, normalize(val));
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    out.push_str(&i.to_string());
+                } else if let Some(u) = n.as_u64() {
+                    out.push_str(&u.to_string());
+                } else if let Some(f) = n.as_f64() {
+                    if f == 0.0 {
+                        out.push('0');
+                    } else if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 {
+                        out.push_str(&(f as i64).to_string());
+                    } else {
+                        out.push_str(&serde_json::to_string(n).expect("finite json number"));
+                    }
+                } else {
+                    out.push_str(&n.to_string());
                 }
-                let mut out = Map::new();
-                for (k, val) in sorted {
-                    out.insert(k.clone(), val);
-                }
-                Value::Object(out)
             }
-            Value::Array(arr) => Value::Array(arr.iter().map(normalize).collect()),
-            other => other.clone(),
+            Value::String(_) => {
+                out.push_str(&serde_json::to_string(v).expect("string serializes"));
+            }
+            Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                // RFC 8785 §3.2.3: sort property names by UTF-16 code units.
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                out.push('{');
+                for (i, (k, val)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).expect("key serializes"));
+                    out.push(':');
+                    write_canonical(val, out);
+                }
+                out.push('}');
+            }
         }
     }
-    serde_json::to_string(&normalize(value)).expect("canonical JSON value serializes cleanly")
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
 }
 
 /// Lowercase `sha256:<64-hex>` digest.

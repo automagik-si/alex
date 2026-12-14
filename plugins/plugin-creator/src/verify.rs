@@ -608,8 +608,12 @@ pub struct MountVerificationReport {
 }
 
 /// Offline verifier for `mounts.json` (`alex.mount.v1`), catalog digests, local JSON Schemas,
-/// and optional on-disk artifact/policy digests.
-pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
+/// and release artifact/policy/manifest digests.
+///
+/// When `draft_mode == false` (strict release verification), `binary_path`, declared `policy_path`,
+/// and `alex-organ.toml` (`manifest_sha256`) MUST exist on disk and match their pinned SHA-256
+/// digests fail-closed. Pass `draft_mode == true` only for pre-build scaffold checks.
+pub fn verify_mount_dir(dir: &Path, draft_mode: bool) -> Result<MountVerificationReport> {
     use alex_mount_abi::{MountsFile, compute_catalog_sha256, sha256_prefixed};
 
     let mounts_path = dir.join("mounts.json");
@@ -641,6 +645,14 @@ pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
 
     let mut digest_errors = Vec::new();
     let mut tool_count = 0usize;
+    let organ_toml_path = dir.join("alex-organ.toml");
+    if !draft_mode && !organ_toml_path.is_file() {
+        digest_errors.push(format!(
+            "missing required alex-organ.toml at {} in release verification mode",
+            organ_toml_path.display()
+        ));
+    }
+
     for m in &parsed.mounts {
         tool_count += m.tools.len();
         let computed = compute_catalog_sha256(&m.tools);
@@ -661,6 +673,11 @@ pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
                     m.id, m.binary_path, m.artifact_sha256
                 ));
             }
+        } else if !draft_mode {
+            digest_errors.push(format!(
+                "{}: missing required binary `{}` in release verification mode",
+                m.id, m.binary_path
+            ));
         }
         if let Some(pp) = m.policy_path.as_deref() {
             let policy_file = dir.join(pp);
@@ -674,6 +691,11 @@ pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
                         m.id, m.policy_sha256
                     ));
                 }
+            } else if !draft_mode {
+                digest_errors.push(format!(
+                    "{}: missing required policy `{pp}` in release verification mode",
+                    m.id
+                ));
             }
         }
     }
@@ -681,7 +703,10 @@ pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
         gate: "mount_catalog_and_digests".into(),
         passed: digest_errors.is_empty(),
         detail: if digest_errors.is_empty() {
-            format!("verified {} mounts and {tool_count} native tool schemas/digests", parsed.mounts.len())
+            format!(
+                "verified {} mounts and {tool_count} native tool schemas/digests (draft_mode={draft_mode})",
+                parsed.mounts.len()
+            )
         } else {
             digest_errors.join(" | ")
         },
@@ -705,6 +730,7 @@ pub fn scaffold_native_mount(
     plugin_name: &str,
     organ_id: &str,
     publisher: &str,
+    abi_path: Option<&Path>,
     force: bool,
 ) -> Result<Vec<PathBuf>> {
     use alex_mount_abi::{
@@ -733,6 +759,10 @@ pub fn scaffold_native_mount(
 
     std::fs::create_dir_all(&src_dir)?;
 
+    let abi_dep = match abi_path {
+        Some(p) => format!("path = \"{}\"", p.display()),
+        None => "git = \"https://github.com/automagik-si/alex\", branch = \"dev\"".to_string(),
+    };
     let cargo_contents = format!(
         r#"[package]
 name = "{plugin_name}"
@@ -741,7 +771,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
-alex-mount-abi = {{ path = "../../mount-abi" }}
+alex-mount-abi = {{ {abi_dep} }}
 anyhow = "1"
 serde_json = "1"
 tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
@@ -919,17 +949,26 @@ mod mount_verify_tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let created = scaffold_native_mount(&tmp, "demo-organ", "demo-organ", "demo-pub", true).unwrap();
+        let created =
+            scaffold_native_mount(&tmp, "demo-organ", "demo-organ", "demo-pub", None, true).unwrap();
         assert_eq!(created.len(), 4);
 
         let pkg_dir = tmp.join("demo-organ");
-        let report = verify_mount_dir(&pkg_dir).unwrap();
-        assert!(report.passed, "expected scaffolded mount to verify: {report:?}");
+        // Strict release verification MUST fail closed when binary & alex-organ.toml are missing!
+        let release_missing = verify_mount_dir(&pkg_dir, false).unwrap();
+        assert!(
+            !release_missing.passed,
+            "release verification must reject missing binary/manifest"
+        );
+
+        // Draft verification passes on scaffolded package.
+        let report = verify_mount_dir(&pkg_dir, true).unwrap();
+        assert!(report.passed, "expected scaffolded mount to verify in draft mode: {report:?}");
         assert_eq!(report.tool_count, 1);
 
-        // Tamper policy.json -> fail closed!
+        // Tamper policy.json -> fail closed even in draft mode!
         std::fs::write(pkg_dir.join("policy.json"), b"{\"tampered\":true}").unwrap();
-        let tampered = verify_mount_dir(&pkg_dir).unwrap();
+        let tampered = verify_mount_dir(&pkg_dir, true).unwrap();
         assert!(!tampered.passed, "tampered policy.json must fail verification");
 
         let _ = std::fs::remove_dir_all(&tmp);

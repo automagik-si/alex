@@ -162,7 +162,8 @@ impl RollbackGuard {
         Ok(())
     }
 
-    /// Commit an accepted release sequence + manifest digest after activation succeeds.
+    /// Commit an accepted release sequence + manifest digest transactionally:
+    /// writes and renames the durable file BEFORE mutating in-memory state.
     pub fn commit_accepted(
         &self,
         publisher: &str,
@@ -188,8 +189,9 @@ impl RollbackGuard {
                 "concurrent manifest replay rejected for ({publisher}, {organ_id})"
             );
         }
-        guard.last_sequence.insert(scope.clone(), release_sequence);
-        guard
+        let mut candidate = guard.clone();
+        candidate.last_sequence.insert(scope.clone(), release_sequence);
+        candidate
             .seen_manifest_digests
             .entry(scope)
             .or_default()
@@ -199,7 +201,7 @@ impl RollbackGuard {
                 fs::create_dir_all(parent)?;
             }
             let tmp = path.with_extension("json.tmp");
-            let bytes = serde_json::to_vec_pretty(&*guard)?;
+            let bytes = serde_json::to_vec_pretty(&candidate)?;
             fs::write(&tmp, &bytes)?;
             #[cfg(unix)]
             {
@@ -208,6 +210,7 @@ impl RollbackGuard {
             }
             fs::rename(&tmp, path)?;
         }
+        *guard = candidate;
         Ok(())
     }
 }
@@ -310,19 +313,19 @@ impl NativeAttestationVerifier {
             })?
         };
         let sig_bytes = decode_hex_64(&record.signature_hex)?;
-        let signing_bytes = expected_payload.signing_bytes();
+        let signing_bytes = record.envelope_signing_bytes();
         UnparsedPublicKey::new(&ED25519, &pubkey)
             .verify(&signing_bytes, &sig_bytes)
             .map_err(|_| {
                 anyhow!(
-                    "invalid Ed25519 signature on alex.native_tool_attest.v1 for `{}`",
+                    "invalid Ed25519 signature on alex.native_tool_attest.v1 envelope for `{}`",
                     expected_payload.tool
                 )
             })?;
         Ok(())
     }
 
-    /// Fast fail-closed expiry & revocation check re-run at EVERY native tool invocation.
+    /// Fast fail-closed trust, expiry & revocation check re-run at EVERY native tool invocation.
     pub fn recheck_at_invocation(
         &self,
         record: &NativeToolAttestationRecord,
@@ -330,6 +333,17 @@ impl NativeAttestationVerifier {
     ) -> Result<()> {
         if record.domain != NATIVE_TOOL_ATTEST_DOMAIN {
             bail!("invalid native attestation domain `{}`", record.domain);
+        }
+        if !self
+            .verifier_keys
+            .lock()
+            .expect("verifier keys lock")
+            .contains_key(&record.signer_key_id)
+        {
+            bail!(
+                "native attestation signer `{}` is no longer in the trusted verifier key store",
+                record.signer_key_id
+            );
         }
         if self
             .revoked_key_ids
@@ -376,19 +390,20 @@ pub fn sign_native_tool_attestation(
     let keypair = Ed25519KeyPair::from_pkcs8(&pkcs8)
         .map_err(|_| anyhow!("invalid Ed25519 PKCS#8 private key"))?;
     let pubkey_hex = encode_hex(keypair.public_key().as_ref());
-    let signing_bytes = payload.signing_bytes();
-    let sig = keypair.sign(&signing_bytes);
     let args_digest = payload.args_digest();
-    let record = NativeToolAttestationRecord {
+    let mut record = NativeToolAttestationRecord {
         domain: NATIVE_TOOL_ATTEST_DOMAIN.into(),
         payload,
         args_digest,
         signer_key_id: signer_key_id.into(),
-        signature_hex: encode_hex(sig.as_ref()),
+        signature_hex: String::new(),
         attestation_id,
         expires_at_ms,
         webauthn_receipt: Some(webauthn_receipt.into()),
     };
+    let signing_bytes = record.envelope_signing_bytes();
+    let sig = keypair.sign(&signing_bytes);
+    record.signature_hex = encode_hex(sig.as_ref());
     Ok((record, pubkey_hex))
 }
 

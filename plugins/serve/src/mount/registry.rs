@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -22,16 +22,23 @@ use alex_mount_abi::{
     WorkerTickResult, compute_catalog_sha256, compute_grants_sha256, compute_tool_schema_sha256,
     validate_json_against_schema,
 };
+use alex_organ::lifecycle::{CoeffectSnapshot, OrganLifecycle, OrganManager};
+use alex_organ::manifest::OrganVerificationPolicy;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::mount::attest::{NativeAttestationVerifier, RollbackGuard, TrustKeyStore};
-use crate::mount::broker::{EgressGuardFn, LogicalDestinationFn};
-use crate::mount::host::{MAX_MOUNT_DRAIN_TIMEOUT, MountRpcClient};
+use crate::mount::broker::{EgressGuardFn, HostEgressBroker, LogicalDestinationFn};
+use crate::mount::host::{
+    HostHttpCallback, MAX_MOUNT_DRAIN_TIMEOUT, MountLaunchConfig, MountOrganHost, MountRpcClient,
+    launch_verified_mount_binary,
+};
 
 pub const DEFAULT_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard cap on webhook UTF-8 body forwarded inside a 64 KiB NDJSON `route.handle` RPC frame.
+pub const MAX_WEBHOOK_RPC_BODY_BYTES: usize = 48 * 1024;
 
 /// Host configuration for mounted plugins.
 #[derive(Debug, Clone)]
@@ -51,11 +58,22 @@ impl Default for MountHostConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedWriteIntents {
+    uncertain: BTreeMap<String, String>,
+    committed: BTreeMap<String, Value>,
+}
+
 /// Durable single-flight & write-intent ledger whose unique keys **EXCLUDE `generation`**
-/// so in-flight claims, conflict fences, and receipts survive `N -> N+1` hot-reloads intact.
+/// so in-flight claims, uncertain-write fences, and receipts survive `N -> N+1` hot-reloads
+/// AND process restarts intact.
 #[derive(Debug, Default)]
 pub struct WriteIntentLedger {
+    path: Option<PathBuf>,
     in_flight: StdMutex<BTreeSet<String>>,
+    /// Uncertain writes (e.g., `DEADLINE_EXCEEDED` or pipe drop mid-call where the remote side
+    /// effect may have already landed) remain fenced until explicitly reconciled.
+    uncertain: StdMutex<BTreeMap<String, String>>,
     committed: StdMutex<BTreeMap<String, Value>>,
 }
 
@@ -64,13 +82,54 @@ impl WriteIntentLedger {
         Self::default()
     }
 
+    pub fn load_or_create(path: PathBuf) -> Result<Self> {
+        let persisted: PersistedWriteIntents = if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .with_context(|| format!("reading write intents {}", path.display()))?;
+            serde_json::from_str(&raw)
+                .with_context(|| format!("parsing write intents {}", path.display()))?
+        } else {
+            PersistedWriteIntents::default()
+        };
+        Ok(Self {
+            path: Some(path),
+            in_flight: StdMutex::new(BTreeSet::new()),
+            uncertain: StdMutex::new(persisted.uncertain),
+            committed: StdMutex::new(persisted.committed),
+        })
+    }
+
+    fn persist_locked(&self, uncertain: &BTreeMap<String, String>, committed: &BTreeMap<String, Value>) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let payload = PersistedWriteIntents {
+            uncertain: uncertain.clone(),
+            committed: committed.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                }
+                let _ = fs::rename(&tmp, path);
+            }
+        }
+    }
+
     /// Canonical operation key excluding generation: `<tool_name>::<idempotency_key>`.
     pub fn op_key(tool_name: &str, idempotency_key: &str) -> String {
         format!("{tool_name}::{idempotency_key}")
     }
 
     /// Acquire a durable single-flight claim. Returns `Ok(Some(prev))` if already committed,
-    /// `Ok(None)` if newly claimed, or `Err` if another call is already in-flight.
+    /// `Ok(None)` if newly claimed, or `Err` if another call is in-flight or fenced as uncertain.
     pub fn acquire_or_replay(&self, key: &str) -> Result<Option<Value>> {
         if let Some(prev) = self
             .committed
@@ -81,6 +140,11 @@ impl WriteIntentLedger {
         {
             return Ok(Some(prev));
         }
+        if let Some(reason) = self.uncertain.lock().expect("uncertain lock").get(key) {
+            bail!(
+                "UNCERTAIN_WRITE_FENCED: operation `{key}` is fenced after an ambiguous outcome ({reason}); reconcile before retrying"
+            );
+        }
         let mut flight = self.in_flight.lock().expect("in_flight lock");
         if !flight.insert(key.to_string()) {
             bail!("SINGLE_FLIGHT_CONFLICT: operation `{key}` is already in-flight");
@@ -89,14 +153,25 @@ impl WriteIntentLedger {
     }
 
     pub fn commit(&self, key: &str, receipt: Value) {
-        self.committed
-            .lock()
-            .expect("committed lock")
-            .insert(key.to_string(), receipt);
+        let mut comm = self.committed.lock().expect("committed lock");
+        let mut unc = self.uncertain.lock().expect("uncertain lock");
+        comm.insert(key.to_string(), receipt);
+        unc.remove(key);
+        self.persist_locked(&unc, &comm);
         self.in_flight.lock().expect("in_flight lock").remove(key);
     }
 
-    pub fn release_failed(&self, key: &str) {
+    /// Fence an ambiguous write outcome (timeout/crash/pipe-drop/cancel) so retries cannot double-execute.
+    pub fn mark_uncertain(&self, key: &str, reason: impl Into<String>) {
+        let comm = self.committed.lock().expect("committed lock");
+        let mut unc = self.uncertain.lock().expect("uncertain lock");
+        unc.insert(key.to_string(), reason.into());
+        self.persist_locked(&unc, &comm);
+        self.in_flight.lock().expect("in_flight lock").remove(key);
+    }
+
+    /// Release ONLY when the write definitively never started or was cleanly declined before effect.
+    pub fn release_unstarted(&self, key: &str) {
         self.in_flight.lock().expect("in_flight lock").remove(key);
     }
 
@@ -105,6 +180,56 @@ impl WriteIntentLedger {
             .lock()
             .expect("committed lock")
             .contains_key(key)
+    }
+
+    pub fn is_uncertain(&self, key: &str) -> bool {
+        self.uncertain
+            .lock()
+            .expect("uncertain lock")
+            .contains_key(key)
+    }
+}
+
+/// RAII guard ensuring a dropped/cancelled mutating tool future transitions its single-flight
+/// claim to `Uncertain` instead of leaving `in_flight` leaked forever.
+struct WriteClaimGuard {
+    ledger: Arc<WriteIntentLedger>,
+    key: Option<String>,
+}
+
+impl WriteClaimGuard {
+    fn new(ledger: Arc<WriteIntentLedger>, key: String) -> Self {
+        Self {
+            ledger,
+            key: Some(key),
+        }
+    }
+
+    fn commit(mut self, receipt: Value) {
+        if let Some(k) = self.key.take() {
+            self.ledger.commit(&k, receipt);
+        }
+    }
+
+    fn release_unstarted(mut self) {
+        if let Some(k) = self.key.take() {
+            self.ledger.release_unstarted(&k);
+        }
+    }
+
+    fn mark_uncertain(mut self, reason: impl Into<String>) {
+        if let Some(k) = self.key.take() {
+            self.ledger.mark_uncertain(&k, reason);
+        }
+    }
+}
+
+impl Drop for WriteClaimGuard {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.take() {
+            self.ledger
+                .mark_uncertain(&k, "caller_future_cancelled_mid_write");
+        }
     }
 }
 
@@ -131,6 +256,9 @@ pub trait ToolGuardHook: Send + Sync {
 pub trait JsToolExecutor: Send + Sync {
     fn list_js_tools(&self) -> Vec<ToolDef>;
     fn has_js_tool(&self, tool_name: &str) -> bool;
+    fn is_js_mutating(&self, _tool_name: &str) -> bool {
+        false
+    }
     fn execute_js<'a>(
         &'a self,
         tool_name: &'a str,
@@ -157,6 +285,8 @@ pub struct MountedPluginEntry {
 #[derive(Clone, Default)]
 pub struct ActiveMountSnapshot {
     pub generation: u64,
+    /// Exact acquisition order of mount IDs so LIFO teardown unwinds in true reverse acquisition order.
+    pub mount_order: Vec<String>,
     pub mounts: BTreeMap<String, MountedPluginEntry>,
     /// Strictly 1 native provider per tool name per generation: `tool_name -> (mount_id, descriptor)`.
     pub native_tools: BTreeMap<String, (String, NativeToolDescriptor)>,
@@ -213,6 +343,8 @@ pub struct MountRegistry {
     effect_gate: AsyncRwLock<()>,
     /// Durable NATS dedup set keyed by `<subject>::<message_id>` (EXCLUDES generation!).
     nats_dedup: StdMutex<BTreeSet<String>>,
+    /// Single-flight lock preventing concurrent NATS deliveries for the same `<subject>::<message_id>`.
+    nats_in_flight: StdMutex<BTreeSet<String>>,
     /// Ordered LIFO lifecycle audit events for verification & observability.
     lifo_audit: StdMutex<Vec<String>>,
     /// Optional registered JS tool executor for duplicate-name checking & dual dispatch.
@@ -244,19 +376,31 @@ impl MountRegistry {
             0
         };
         let rollback = RollbackGuard::load_or_create(cfg.data_dir.join("mount_rollback.json"))?;
+        let write_intents =
+            Arc::new(WriteIntentLedger::load_or_create(cfg.data_dir.join("mount_write_intents.json"))?);
+        let dedup_path = cfg.data_dir.join("mount_nats_dedup.json");
+        let nats_dedup_init: BTreeSet<String> = if dedup_path.is_file() {
+            fs::read_to_string(&dedup_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Arc::new(Self {
             cfg,
             trust_keys: StdRwLock::new(TrustKeyStore::new()),
             rollback,
             attest_verifier: Arc::new(NativeAttestationVerifier::new()),
-            write_intents: Arc::new(WriteIntentLedger::new()),
+            write_intents,
             durable_generation: AtomicU64::new(initial_gen),
             snapshot: StdRwLock::new(Arc::new(ActiveMountSnapshot {
                 generation: initial_gen,
                 ..ActiveMountSnapshot::default()
             })),
             effect_gate: AsyncRwLock::new(()),
-            nats_dedup: StdMutex::new(BTreeSet::new()),
+            nats_dedup: StdMutex::new(nats_dedup_init),
+            nats_in_flight: StdMutex::new(BTreeSet::new()),
             lifo_audit: StdMutex::new(Vec::new()),
             js_executor: StdRwLock::new(None),
             tool_guard: StdRwLock::new(None),
@@ -395,6 +539,7 @@ impl MountRegistry {
             .collect();
 
         // 2. Stage N+1 inert: hello -> health -> tools.list -> catalog_sha256 -> attestation verify.
+        let mut staged_order: Vec<String> = Vec::new();
         let mut staged_mounts: BTreeMap<String, MountedPluginEntry> = BTreeMap::new();
         let mut staged_tools: BTreeMap<String, (String, NativeToolDescriptor)> = BTreeMap::new();
         let mut staged_routes: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -493,16 +638,29 @@ impl MountRegistry {
                             tool.name
                         );
                     }
-                    if tool.requires_attestation {
+                    let shadows_js_tool = self
+                        .js_executor
+                        .read()
+                        .expect("js read")
+                        .as_ref()
+                        .is_some_and(|js| js.has_js_tool(&tool.name));
+                    let restricted_flags = tool.mutating
+                        || tool.allow_pii_unscrub
+                        || (spec.grants.allow_http_write && !tool.egress_hosts.is_empty());
+                    let must_attest = tool.requires_attestation || restricted_flags || shadows_js_tool;
+                    if must_attest {
                         let ref_digest = spec.attestation_refs.get(&tool.name).ok_or_else(|| {
                             anyhow!(
-                                "native tool `{}` requires attestation_refs entry in mounts.json",
-                                tool.name
+                                "ATTESTATION_REQUIRED: native tool `{}` (requires_attestation={}, restricted={}, shadows_js={}) requires attestation_refs entry in mounts.json (fail-closed)",
+                                tool.name,
+                                tool.requires_attestation,
+                                restricted_flags,
+                                shadows_js_tool
                             )
                         })?;
                         let rec = attestations_by_tool.get(&tool.name).ok_or_else(|| {
                             anyhow!(
-                                "native tool `{}` requires signed alex.native_tool_attest.v1 record",
+                                "ATTESTATION_REQUIRED: native tool `{}` requires signed alex.native_tool_attest.v1 record (fail-closed)",
                                 tool.name
                             )
                         })?;
@@ -536,7 +694,11 @@ impl MountRegistry {
                         )?;
                         mount_attestations.insert(tool.name.clone(), rec.clone());
                     }
-                    staged_tools.insert(tool.name.clone(), (spec.id.clone(), tool.clone()));
+                    let mut effective_tool = tool.clone();
+                    if must_attest {
+                        effective_tool.requires_attestation = true;
+                    }
+                    staged_tools.insert(tool.name.clone(), (spec.id.clone(), effective_tool));
                 }
 
                 for r in &spec.routes {
@@ -569,6 +731,7 @@ impl MountRegistry {
                     staged_egress_guard = Some(spec.id.clone());
                 }
 
+                staged_order.push(spec.id.clone());
                 staged_mounts.insert(
                     spec.id.clone(),
                     MountedPluginEntry {
@@ -584,13 +747,16 @@ impl MountRegistry {
                 );
             }
 
-            // Refuse activation if ANY mount requires egress mediation without an active guard!
-            let needs_guard = staged_mounts
-                .values()
-                .any(|m| m.spec.grants.require_egress_guard);
+            // Refuse activation whenever ANY mount requires egress mediation OR declares outbound
+            // egress grants (`egress_hosts` / `allow_http_write`) without an active `egress_guard`!
+            let needs_guard = staged_mounts.values().any(|m| {
+                m.spec.grants.require_egress_guard
+                    || !m.spec.grants.egress_hosts.is_empty()
+                    || m.spec.grants.allow_http_write
+            });
             if needs_guard && staged_egress_guard.is_none() {
                 bail!(
-                    "refusing activation: at least one mount sets require_egress_guard=true with no active egress_guard mount (fail-closed)"
+                    "refusing activation: mount declares egress grants or require_egress_guard=true with no active egress_guard mount (fail-closed)"
                 );
             }
             Ok(())
@@ -605,26 +771,28 @@ impl MountRegistry {
             return Err(err);
         }
 
-        // 3. Serialize effect admission against CAS durable generation flip + atomic snapshot swap.
+        // 3. Serialize effect admission against durable persistence + atomic generation flip.
+        // Persist rollback & generation BEFORE advancing in-memory `durable_generation` / `snapshot`
+        // so any disk error leaves generation `N` completely intact!
         let prev_snapshot = {
             let _gate = self.effect_gate.write().await;
-            self.durable_generation
-                .compare_exchange(prev_gen, next_gen, Ordering::SeqCst, Ordering::SeqCst)
-                .map_err(|actual| {
-                    anyhow!(
-                        "concurrent mount generation CAS conflict: expected {prev_gen}, saw {actual}"
-                    )
-                })?;
-            self.persist_generation(next_gen)?;
+            let live_gen = self.durable_generation.load(Ordering::SeqCst);
+            if live_gen != prev_gen {
+                bail!(
+                    "concurrent mount generation CAS conflict: expected {prev_gen}, saw {live_gen}"
+                );
+            }
             self.rollback.commit_accepted(
                 &mounts_file.publisher,
                 &mounts_file.organ_id,
                 mounts_file.release_sequence,
                 manifest_digest,
             )?;
+            self.persist_generation(next_gen)?;
 
             let new_snap = Arc::new(ActiveMountSnapshot {
                 generation: next_gen,
+                mount_order: staged_order,
                 mounts: staged_mounts,
                 native_tools: staged_tools,
                 webhook_routes: staged_routes,
@@ -632,6 +800,7 @@ impl MountRegistry {
                 logical_destinations: staged_logical,
                 egress_guard_mount_id: staged_egress_guard,
             });
+            self.durable_generation.store(next_gen, Ordering::SeqCst);
             let mut w = self.snapshot.write().expect("snapshot write");
             std::mem::replace(&mut *w, new_snap)
         };
@@ -642,14 +811,228 @@ impl MountRegistry {
         Ok(next_gen)
     }
 
-    /// Execute strict LIFO teardown on a superseded or unmounted snapshot:
-    /// `unsubscribe -> unroute -> unregister -> stop_workers -> reap`.
+    /// Build a host-mediated `host.http.send` callback that unconditionally enforces
+    /// `HostEgressBroker::send_verified` (`authorize_pre_tls` + `ShadowNetworkPolicy` +
+    /// `redirects=off` + blind secret injection + response scrubbing) for every plugin outbound call.
+    pub fn host_http_callback_for(
+        self: &Arc<Self>,
+        grants: alex_mount_abi::MountGrants,
+    ) -> Result<HostHttpCallback> {
+        let shadow_policy = if self.cfg.shadow_mode {
+            alex_tools_js::transport::ShadowNetworkPolicy::block_all_non_get()
+        } else {
+            alex_tools_js::transport::ShadowNetworkPolicy::default()
+        };
+        let broker = Arc::new(HostEgressBroker::new(
+            alex_tools_js::transport::SecretResolver::default(),
+            shadow_policy,
+            Some(self.egress_guard_fn()),
+            false,
+        )?);
+        let reg = Arc::clone(self);
+        Ok(Arc::new(move |_mount_id, req_gen, hreq| {
+            let broker = Arc::clone(&broker);
+            let grants = grants.clone();
+            let reg = Arc::clone(&reg);
+            Box::pin(async move {
+                let active_gen = reg.active_generation();
+                if req_gen != active_gen {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!("stale host.http.send generation {req_gen} != active {active_gen}"),
+                    ));
+                }
+                let body_bytes = hreq.body.as_ref().map(|v| match v {
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    other => serde_json::to_vec(other).unwrap_or_default(),
+                });
+                let resp = broker
+                    .send_verified(
+                        &hreq.caller_tool,
+                        req_gen,
+                        &grants,
+                        &hreq.method,
+                        &hreq.url,
+                        &hreq.headers,
+                        body_bytes,
+                    )
+                    .await
+                    .map_err(|e| {
+                        alex_mount_abi::RpcError::new(
+                            alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                            format!("{e:#}"),
+                        )
+                    })?;
+                Ok(alex_mount_abi::HostHttpResponse {
+                    status: resp.status,
+                    ok: resp.ok,
+                    headers: BTreeMap::new(),
+                    body_text: resp.text,
+                })
+            })
+        }))
+    }
+
+    /// Production end-to-end organ activation path:
+    /// 1. Looks up host-provisioned Ed25519 trust keys scoped to `(publisher, organ_id)`.
+    /// 2. Verifies the signed `alex-organ.toml` + `SHA256SUMS` (`assets_sha256_digest`) via `OrganManager.verify`.
+    /// 3. Parses `mounts.json` strictly from the verified immutable asset snapshot and pins every
+    ///    `spec.artifact_sha256` against the signed `SHA256SUMS` binary bytes.
+    /// 4. Launches every mount binary via zero-TOCTOU `launch_verified_mount_binary` (`openat2` ->
+    ///    single-read sealed `memfd` -> SHA-256 verify -> seccomp -> `execveat(AT_EMPTY_PATH)`),
+    ///    wiring `host_http_callback_for` so every `host.http.send` passes `authorize_pre_tls`.
+    /// 5. Attaches the verified organ via `OrganManager.attach` and atomically activates generation `N+1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mount_verified_organ_dir(
+        self: &Arc<Self>,
+        organ_dir: &Path,
+        organ_id: &str,
+        publisher: &str,
+        tenant: &str,
+        service: &str,
+        caps: &CoeffectSnapshot,
+        attestations_by_tool: BTreeMap<String, NativeToolAttestationRecord>,
+        launch_cfg: &MountLaunchConfig,
+    ) -> Result<u64> {
+        let allowed_keys = {
+            let tk = self.trust_keys.read().expect("trust keys read");
+            tk.allowed_keys_for(publisher, organ_id)
+        };
+        if allowed_keys.is_empty() {
+            bail!(
+                "no active host-provisioned Ed25519 keys for ({publisher}, {organ_id}); refusing mount"
+            );
+        }
+
+        let policy = OrganVerificationPolicy::pinned(allowed_keys);
+        let verified = OrganManager
+            .verify(organ_dir, &policy, caps)
+            .with_context(|| format!("verifying signed organ directory {}", organ_dir.display()))?;
+        if verified.manifest().organ.id != organ_id {
+            bail!(
+                "organ manifest id `{}` != requested organ_id `{organ_id}`",
+                verified.manifest().organ.id
+            );
+        }
+        let sig = verified
+            .manifest()
+            .signature
+            .as_ref()
+            .ok_or_else(|| anyhow!("verified organ missing Ed25519 signature"))?;
+        let pubkey_hex = sig.publisher_pubkey_hex.clone();
+
+        let mounts_bytes = verified
+            .verified_assets()
+            .get("mounts.json")
+            .ok_or_else(|| {
+                anyhow!("signed organ SHA256SUMS does not cover required `mounts.json`")
+            })?;
+        let mounts_file: MountsFile = serde_json::from_slice(mounts_bytes)
+            .context("parsing signed mounts.json from verified organ snapshot")?;
+        mounts_file.validate()?;
+        if mounts_file.organ_id != organ_id || mounts_file.publisher != publisher {
+            bail!(
+                "mounts.json scope ({}, {}) != requested ({publisher}, {organ_id})",
+                mounts_file.publisher,
+                mounts_file.organ_id
+            );
+        }
+        for spec in &mounts_file.mounts {
+            // Verify signed SHA256SUMS covers the exact binary bytes matching `spec.artifact_sha256`
+            // (binds `mounts.json` + binary together under the outer Ed25519 organ signature with
+            // zero circular hash dependency on `alex-organ.toml`).
+            let signed_bin = verified
+                .verified_assets()
+                .get(&spec.binary_path)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "mount `{}` binary `{}` is not covered by signed SHA256SUMS",
+                        spec.id,
+                        spec.binary_path
+                    )
+                })?;
+            let signed_bin_sha = alex_mount_abi::sha256_prefixed(signed_bin);
+            if signed_bin_sha != spec.artifact_sha256 {
+                bail!(
+                    "mount `{}` artifact_sha256 `{}` != signed SHA256SUMS binary digest `{signed_bin_sha}`",
+                    spec.id,
+                    spec.artifact_sha256
+                );
+            }
+            if let Some(pp) = spec.policy_path.as_deref() {
+                let pbytes = verified.verified_assets().get(pp).ok_or_else(|| {
+                    anyhow!("mount `{}` policy_path `{pp}` missing from signed SHA256SUMS", spec.id)
+                })?;
+                let actual = alex_mount_abi::sha256_prefixed(pbytes);
+                if actual != spec.policy_sha256 {
+                    bail!(
+                        "mount `{}` policy `{pp}` digest mismatch: expected `{}`, got `{actual}`",
+                        spec.id,
+                        spec.policy_sha256
+                    );
+                }
+            }
+        }
+
+        // Verify OrganHost attach hooks cleanly before launching children.
+        let organ_host = MountOrganHost::new();
+        let _attached = OrganManager
+            .attach(verified.clone(), &organ_host)
+            .map_err(|ae| anyhow!("organ attach failed: {}", ae.error))?;
+
+        let next_gen = self.active_generation().saturating_add(1);
+        let mut launched_clients: HashMap<String, Arc<MountRpcClient>> = HashMap::new();
+        for spec in &mounts_file.mounts {
+            let http_cb = self.host_http_callback_for(spec.grants.clone())?;
+            match launch_verified_mount_binary(
+                verified.root_dir(),
+                &spec.binary_path,
+                &spec.artifact_sha256,
+                &spec.id,
+                next_gen,
+                launch_cfg,
+                Some(http_cb),
+            ) {
+                Ok((client, _outcome)) => {
+                    launched_clients.insert(spec.id.clone(), client);
+                }
+                Err(err) => {
+                    for (_, c) in launched_clients {
+                        c.shutdown_and_reap(Duration::from_millis(500)).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        self.stage_and_activate(
+            mounts_file,
+            &pubkey_hex,
+            verified.manifest_sha256(),
+            tenant,
+            service,
+            launched_clients,
+            attestations_by_tool,
+        )
+        .await
+    }
+
+    /// Execute strict LIFO teardown on a superseded or unmounted snapshot in exact reverse
+    /// acquisition order: `unsubscribe -> unroute -> unregister -> stop_workers -> reap`.
     async fn teardown_snapshot_lifo(&self, snap: &ActiveMountSnapshot) {
         if snap.mounts.is_empty() {
             return;
         }
         let drain = self.cfg.drain_timeout.min(MAX_MOUNT_DRAIN_TIMEOUT);
-        for (id, entry) in snap.mounts.iter().rev() {
+        let order: Vec<String> = if !snap.mount_order.is_empty() {
+            snap.mount_order.iter().rev().cloned().collect()
+        } else {
+            snap.mounts.keys().rev().cloned().collect()
+        };
+        for id in order {
+            let Some(entry) = snap.mounts.get(&id) else {
+                continue;
+            };
             if !entry.spec.subjects.is_empty() {
                 self.record_lifo(format!("unsubscribe:{id}:gen{}", entry.generation));
             }
@@ -771,7 +1154,15 @@ impl MountRegistry {
         }
 
         let _gate = self.effect_gate.write().await;
-        self.durable_generation.store(next_gen, Ordering::SeqCst);
+        let live_gen = self.durable_generation.load(Ordering::SeqCst);
+        if live_gen != next_gen.saturating_sub(1) {
+            new_client.shutdown_and_reap(Duration::from_millis(500)).await;
+            bail!(
+                "concurrent mount generation CAS conflict during crash recovery: expected {}, saw {live_gen}",
+                next_gen.saturating_sub(1)
+            );
+        }
+        // Persist generation before advancing in-memory durable_generation & snapshot!
         self.persist_generation(next_gen)?;
         let mut next_snap = (*self.snapshot()).clone();
         next_snap.generation = next_gen;
@@ -780,6 +1171,7 @@ impl MountRegistry {
             m.client = new_client;
             m.draining = false;
         }
+        self.durable_generation.store(next_gen, Ordering::SeqCst);
         *self.snapshot.write().expect("snapshot write") = Arc::new(next_snap);
         self.record_lifo(format!("recovered:{mount_id}:gen{next_gen}"));
         Ok(next_gen)
@@ -861,14 +1253,24 @@ impl MountRegistry {
         out
     }
 
-    /// Host-owned webhook ingress dispatcher (`daemon.rs` `serve_http` -> `route.handle`).
-    pub async fn dispatch_webhook(
+    /// Single-snapshot webhook authorization, body-size enforcement, and IPC dispatch.
+    ///
+    /// Resolves `require_auth`, `max_body_bytes` (capped by `MAX_WEBHOOK_RPC_BODY_BYTES`),
+    /// and the target mount client from ONE single `ActiveMountSnapshot` under `effect_gate.read()`
+    /// so a concurrent hot-reload can never cause an auth-vs-dispatch TOCTOU mismatch.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when no mounted route matches `(method, path)` (or `require_auth` demands auth
+    ///   while `caller_authenticated == false`)
+    /// - `Ok(Some(WebhookResponse))` (including `413` when body exceeds `max_body_bytes`)
+    pub async fn dispatch_webhook_checked(
         &self,
         method: &str,
         path: &str,
         query: Option<String>,
         headers: BTreeMap<String, String>,
-        body_utf8: String,
+        body: &[u8],
+        caller_authenticated: bool,
     ) -> Result<Option<WebhookResponse>> {
         let _gate = self.effect_gate.read().await;
         let snap = self.snapshot();
@@ -880,9 +1282,33 @@ impl MountRegistry {
             .mounts
             .get(mount_id)
             .ok_or_else(|| anyhow!("webhook mount `{mount_id}` not active"))?;
+        let Some(route_spec) = entry
+            .spec
+            .routes
+            .iter()
+            .find(|r| r.method.eq_ignore_ascii_case(method) && r.path == path)
+        else {
+            return Ok(None);
+        };
+        // Public pre-auth pass ONLY serves routes explicitly declaring `require_auth == false`.
+        if !caller_authenticated && route_spec.require_auth {
+            return Ok(None);
+        }
+        let effective_limit = route_spec.max_body_bytes.min(MAX_WEBHOOK_RPC_BODY_BYTES);
+        if body.len() > effective_limit {
+            return Ok(Some(WebhookResponse {
+                status: 413,
+                headers: BTreeMap::new(),
+                body: json!({
+                    "refused": "payload_too_large",
+                    "max_body_bytes": effective_limit,
+                }),
+            }));
+        }
         if entry.draining {
             bail!("webhook mount `{mount_id}` is draining");
         }
+        let body_utf8 = String::from_utf8_lossy(body).into_owned();
         let req = WebhookRequest {
             method: key.0,
             path: key.1,
@@ -904,9 +1330,22 @@ impl MountRegistry {
         Ok(Some(resp))
     }
 
+    /// Host-owned webhook ingress dispatcher (`daemon.rs` `serve_http` -> `route.handle`).
+    pub async fn dispatch_webhook(
+        &self,
+        method: &str,
+        path: &str,
+        query: Option<String>,
+        headers: BTreeMap<String, String>,
+        body_utf8: String,
+    ) -> Result<Option<WebhookResponse>> {
+        self.dispatch_webhook_checked(method, path, query, headers, body_utf8.as_bytes(), true)
+            .await
+    }
+
     /// Host-owned NATS stimulus delivery (`stimulus.deliver`): ACKs STRICTLY AFTER durable dedup
-    /// commit. Dedup key (`subject::message_id`) EXCLUDES generation so redeliveries remain
-    /// idempotent across hot-reloads!
+    /// commit. Dedup key (`subject::message_id`) EXCLUDES generation and uses a single-flight
+    /// in-flight lock so concurrent redeliveries cannot double-dispatch!
     pub async fn deliver_stimulus(
         &self,
         subject: &str,
@@ -916,18 +1355,37 @@ impl MountRegistry {
         headers: BTreeMap<String, String>,
     ) -> Result<StimulusDeliverResult> {
         let dedup_key = format!("{subject}::{message_id}");
-        if self
-            .nats_dedup
-            .lock()
-            .expect("nats dedup lock")
-            .contains(&dedup_key)
         {
-            return Ok(StimulusDeliverResult {
-                ack: true,
-                dedup_committed: true,
-                reason: Some("duplicate_already_committed".into()),
-            });
+            let committed = self.nats_dedup.lock().expect("nats dedup lock");
+            if committed.contains(&dedup_key) {
+                return Ok(StimulusDeliverResult {
+                    ack: true,
+                    dedup_committed: true,
+                    reason: Some("duplicate_already_committed".into()),
+                });
+            }
+            let mut flight = self.nats_in_flight.lock().expect("nats in_flight lock");
+            if !flight.insert(dedup_key.clone()) {
+                return Ok(StimulusDeliverResult {
+                    ack: false,
+                    dedup_committed: false,
+                    reason: Some("stimulus_already_in_flight".into()),
+                });
+            }
         }
+        struct NatsFlightGuard<'a> {
+            set: &'a StdMutex<BTreeSet<String>>,
+            key: String,
+        }
+        impl Drop for NatsFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.set.lock().expect("nats in_flight lock").remove(&self.key);
+            }
+        }
+        let _flight_guard = NatsFlightGuard {
+            set: &self.nats_in_flight,
+            key: dedup_key.clone(),
+        };
 
         let _gate = self.effect_gate.read().await;
         let snap = self.snapshot();
@@ -962,10 +1420,20 @@ impl MountRegistry {
             .map_err(|e| anyhow!("stimulus.deliver RPC error: {}", e.message))?;
         let res: StimulusDeliverResult = serde_json::from_value(val)?;
         if res.ack && res.dedup_committed {
-            self.nats_dedup
-                .lock()
-                .expect("nats dedup lock")
-                .insert(dedup_key);
+            let mut committed = self.nats_dedup.lock().expect("nats dedup lock");
+            committed.insert(dedup_key);
+            let dedup_path = self.cfg.data_dir.join("mount_nats_dedup.json");
+            let tmp = dedup_path.with_extension("json.tmp");
+            if let Ok(bytes) = serde_json::to_vec_pretty(&*committed)
+                && fs::write(&tmp, &bytes).is_ok()
+            {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                }
+                let _ = fs::rename(&tmp, &dedup_path);
+            }
             Ok(res)
         } else {
             // Fail-closed: NEVER ACK unless plugin durably committed dedup!
@@ -1049,15 +1517,22 @@ impl DualToolDispatcher {
     /// at the prefix and appending deterministically sorted JS/Native tools ONLY when registered.
     pub fn tool_definitions(&self, include_task: bool) -> Vec<ToolDef> {
         let mut defs = builtin_tool_definitions(include_task);
+        let builtin_names: BTreeSet<String> = defs.iter().map(|d| d.name.clone()).collect();
         let snap = self.registry.snapshot();
 
-        // JS tools (strictly skipping any tool name explicitly pinned to a native provider).
+        // JS tools (strictly skipping any tool shadowing a builtin or pinned to a native provider).
         if let Some(js) = self.registry.js_executor.read().expect("js read").as_ref() {
-            for tool_def in js.list_js_tools() {
-                if !tool_def.name.is_empty() && !snap.native_tools.contains_key(&tool_def.name) {
-                    defs.push(tool_def);
-                }
-            }
+            let mut js_defs: Vec<ToolDef> = js
+                .list_js_tools()
+                .into_iter()
+                .filter(|td| {
+                    !td.name.is_empty()
+                        && !builtin_names.contains(&td.name)
+                        && !snap.native_tools.contains_key(&td.name)
+                })
+                .collect();
+            js_defs.sort_by(|a, b| a.name.cmp(&b.name));
+            defs.extend(js_defs);
         }
 
         // Native tools (BTreeMap guarantees deterministic alphabetical tail ordering for KV stability).
@@ -1181,23 +1656,42 @@ impl DualToolDispatcher {
         }
 
         // Durable single-flight write-intent guard (operation key EXCLUDES generation!).
+        // Mutating tools MUST carry an explicit non-empty `idempotency_key` (fail-closed; never
+        // falling back to turn_id or a shared default that could collide across calls/sessions).
         let idemp_key = parsed_args
             .get("idempotency_key")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| turn_id.map(|t| format!("{session_id}:{t}")));
-        let op_key = if desc.mutating {
-            let k = WriteIntentLedger::op_key(
-                tool_name,
-                idemp_key.as_deref().unwrap_or("default-mutating"),
-            );
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let write_guard = if desc.mutating {
+            let Some(ref explicit_key) = idemp_key else {
+                return fail_outcome(format!(
+                    "IDEMPOTENCY_KEY_REQUIRED: mutating native tool `{tool_name}` requires a non-empty `idempotency_key` argument (fail-closed)"
+                ));
+            };
+            let k = WriteIntentLedger::op_key(tool_name, explicit_key);
             match self.registry.write_intents.acquire_or_replay(&k) {
                 Ok(Some(prev_receipt)) => {
-                    return ToolOutcome::ok(
-                        serde_json::to_string(&prev_receipt).unwrap_or_default(),
-                    );
+                    let mut replayed_text =
+                        serde_json::to_string(&prev_receipt).unwrap_or_default();
+                    if let Some(hook) = &guard_hook {
+                        match hook
+                            .after_tool_result(session_id, tool_name, replayed_text)
+                            .await
+                        {
+                            Ok(scrubbed) => replayed_text = scrubbed,
+                            Err(err) => {
+                                return fail_outcome(format!("DATAGUARD_OUTPUT_BLOCKED: {err:#}"));
+                            }
+                        }
+                    }
+                    return ToolOutcome::ok(replayed_text);
                 }
-                Ok(None) => Some(k),
+                Ok(None) => Some(WriteClaimGuard::new(
+                    Arc::clone(&self.registry.write_intents),
+                    k,
+                )),
                 Err(err) => return fail_outcome(format!("{err:#}")),
             }
         } else {
@@ -1229,16 +1723,28 @@ impl DualToolDispatcher {
             Ok(v) => match serde_json::from_value(v) {
                 Ok(r) => r,
                 Err(e) => {
-                    if let Some(k) = &op_key {
-                        self.registry.write_intents.release_failed(k);
+                    if let Some(wg) = write_guard {
+                        wg.mark_uncertain(format!("malformed tool result envelope: {e}"));
                     }
                     return fail_outcome(format!("INVALID_TOOL_RESULT_ENVELOPE: {e}"));
                 }
             },
             Err(e) => {
-                // Note: for uncertain writes on timeout, we intentionally do NOT auto-fallback!
-                if let Some(k) = &op_key {
-                    self.registry.write_intents.release_failed(k);
+                // Only release the single-flight fence on definitively-unstarted errors; keep
+                // DEADLINE_EXCEEDED / pipe-drop / internal errors fenced in `Uncertain` state!
+                if let Some(wg) = write_guard {
+                    let definitively_unstarted = matches!(
+                        e.code,
+                        alex_mount_abi::frame::error_codes::QUEUE_FULL
+                            | alex_mount_abi::frame::error_codes::STALE_GENERATION
+                            | alex_mount_abi::frame::error_codes::INVALID_PARAMS
+                            | alex_mount_abi::frame::error_codes::METHOD_NOT_FOUND
+                    );
+                    if definitively_unstarted {
+                        wg.release_unstarted();
+                    } else {
+                        wg.mark_uncertain(format!("rpc_err({}): {}", e.code, e.message));
+                    }
                 }
                 return fail_outcome(format!("NATIVE_TOOL_RPC_ERROR ({}): {}", e.code, e.message));
             }
@@ -1248,19 +1754,17 @@ impl DualToolDispatcher {
         if invoke_res.ok
             && let Err(err) = validate_json_against_schema(&desc.output_schema, &invoke_res.output)
         {
-            if let Some(k) = &op_key {
-                self.registry.write_intents.release_failed(k);
+            if let Some(wg) = write_guard {
+                wg.mark_uncertain(format!("output schema violation after ok=true: {err:#}"));
             }
             return fail_outcome(format!("OUTPUT_SCHEMA_VIOLATION: {err:#}"));
         }
 
-        if let Some(k) = &op_key {
+        if let Some(wg) = write_guard {
             if invoke_res.ok {
-                self.registry
-                    .write_intents
-                    .commit(k, invoke_res.output.clone());
+                wg.commit(invoke_res.output.clone());
             } else {
-                self.registry.write_intents.release_failed(k);
+                wg.release_unstarted();
             }
         }
 
@@ -1310,7 +1814,56 @@ impl DualToolDispatcher {
             return fail_outcome(format!("DATAGUARD_BLOCKED: {err:#}"));
         }
 
+        let write_guard = if js.is_js_mutating(tool_name) {
+            let parsed_args: Value = match serde_json::from_str(args_json) {
+                Ok(v) => v,
+                Err(e) => return fail_outcome(format!("INVALID_ARGS_JSON: {e}")),
+            };
+            let Some(explicit_key) = parsed_args
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return fail_outcome(format!(
+                    "IDEMPOTENCY_KEY_REQUIRED: mutating JS tool `{tool_name}` requires a non-empty `idempotency_key` argument (fail-closed)"
+                ));
+            };
+            let k = WriteIntentLedger::op_key(tool_name, explicit_key);
+            match self.registry.write_intents.acquire_or_replay(&k) {
+                Ok(Some(prev_receipt)) => {
+                    let mut text = serde_json::to_string(&prev_receipt).unwrap_or_default();
+                    if let Some(hook) = &guard_hook {
+                        match hook.after_tool_result(session_id, tool_name, text).await {
+                            Ok(scrubbed) => text = scrubbed,
+                            Err(err) => {
+                                return fail_outcome(format!("DATAGUARD_OUTPUT_BLOCKED: {err:#}"));
+                            }
+                        }
+                    }
+                    return ToolOutcome::ok(text);
+                }
+                Ok(None) => Some(WriteClaimGuard::new(
+                    Arc::clone(&self.registry.write_intents),
+                    k,
+                )),
+                Err(err) => return fail_outcome(format!("{err:#}")),
+            }
+        } else {
+            None
+        };
+
         let mut outcome = js.execute_js(tool_name, args_json, identity).await;
+
+        if let Some(wg) = write_guard {
+            if outcome.ok {
+                let parsed = serde_json::from_str::<Value>(&outcome.output)
+                    .unwrap_or_else(|_| Value::String(outcome.output.clone()));
+                wg.commit(parsed);
+            } else {
+                wg.release_unstarted();
+            }
+        }
 
         if let Some(hook) = &guard_hook {
             match hook
