@@ -4648,4 +4648,167 @@ deterministic_precheck = "contains:exfil.example"
         }
         srv2.abort();
     }
+
+    #[tokio::test]
+    async fn after_tool_result_chunks_100kb_catalog_masks_pii_and_preserves_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_person = "Beatriz Vasconcelos";
+        let mut items = Vec::new();
+        for i in 0..1100usize {
+            if i == 110 {
+                items.push(format!(
+                    r#"{{"code":"M-{i:04}","name":"São José do Rio Preto","contact":"{target_person}"}}"#
+                ));
+            } else {
+                items.push(format!(
+                    r#"{{"code":"M-{i:04}","name":"Município {i} — Goiânia / Florianópolis / Belém","active":true}}"#
+                ));
+            }
+        }
+        let catalog_json = format!("[{}]", items.join(","));
+        assert!(catalog_json.len() > 95_000);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let h = String::from_utf8_lossy(&raw[..pos]);
+                            for line in h.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            header_end = Some(pos + 4);
+                        }
+                        if let Some(hend) = header_end
+                            && raw.len() >= hend + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let hend = header_end.unwrap();
+                    let body = &raw[hend..hend + content_len];
+                    // Enforce strict 32K context cap (fails with HTTP 400 if unchunked!).
+                    if body.len() > 24 * 1024 {
+                        let err = r#"{"error":{"message":"input_tokens=32769 > 32768"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                            err.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let req_json: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    let user_msg = req_json["messages"][1]["content"].as_str().unwrap_or("");
+                    let content = if user_msg.contains(target_person) {
+                        serde_json::json!({
+                            "verdict": "MASK",
+                            "spans": [{"type": "person_name", "text": target_person}]
+                        })
+                        .to_string()
+                    } else {
+                        "OK".to_string()
+                    };
+                    let payload = serde_json::json!({
+                        "choices": [{ "message": { "content": content } }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "tier2_ext".into(),
+            mk_http_model(format!("http://{addr}/v1"), 5000),
+        );
+        let cfg = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                enforcement: Some(EnforcementMode::Block),
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![WaveConfig {
+                        name: "wave1".into(),
+                        blocks: vec![mk_block(
+                            "tier2-extract",
+                            BlockKind::Extract,
+                            Some("tier2_ext"),
+                            None,
+                        )],
+                    }],
+                },
+                outbound: DirectionWaves::default(),
+                tool: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+            guard_packs: Vec::new(),
+        };
+        let eng = PipelineEngine::new(cfg).unwrap();
+        let resp = eng
+            .eval_after_tool_result("s-catalog", "list_locations", &catalog_json)
+            .await;
+        match resp {
+            DataGuardRpcResponse::ToolResult {
+                text,
+                modified,
+                blocked,
+                tag_count,
+                ..
+            } => {
+                assert!(!blocked, "100 KB catalog must NOT fail closed on 32K context");
+                assert!(modified, "embedded PII in 100 KB catalog must be masked");
+                assert_eq!(tag_count, 1);
+                assert!(
+                    !text.contains(target_person),
+                    "raw PII must be scrubbed out of scrubbed catalog"
+                );
+                assert!(
+                    text.contains(r#""name":"São José do Rio Preto","contact":"[PII_PERSON_NAME_"#),
+                    "masked placeholder must replace the exact Unicode span"
+                );
+                assert!(
+                    text.contains("São José do Rio Preto")
+                        && text.contains("Município 899 — Goiânia / Florianópolis / Belém"),
+                    "surrounding accented catalog entries must remain 100% intact"
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+        srv.abort();
+    }
 }
