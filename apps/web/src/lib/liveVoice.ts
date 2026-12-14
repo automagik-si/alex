@@ -90,8 +90,9 @@ export class LiveVoice {
   private guard = speakerGuard();
   private doubleTalk = doubleTalkDetector();
   private fence = feedbackFence();
-  /** Sample offset where confirmed near-end double-talk began (bound to sample range, never consumed by stale pre-barge-in transcripts). */
-  private bargeInAnchorSample: number | null = null;
+  /** Exact captured sample inside the confirmed near-end double-talk hop (invalidated on resync or consumption). */
+  private bargeInSample: number | null = null;
+  private studioStarted = false;
   private pending: string[] = [];
   private active?: Spoken;
   private v2Cues = new Map<number, Spoken>();
@@ -282,6 +283,7 @@ export class LiveVoice {
       // jitter or mute/unmute instead of fatally terminating the voice session.
       this.guard = speakerGuard();
       this.doubleTalk.reset();
+      this.bargeInSample = null;
       this.origin = (end - 400) / rate - this.captured / rate;
       this.lastEnd = end;
       if (!this.offline) {
@@ -321,13 +323,14 @@ export class LiveVoice {
       vadTriggerSource = dt.vadTriggerSource;
       if (dt.bargeIn) {
         const detectedMs = nowMs;
-        // Anchor confirmation to the captured sample offset where near-end double-talk began
-        // so an earlier in-flight pre-barge-in transcript can NEVER consume this bypass!
-        this.bargeInAnchorSample = Math.max(0, this.offset - 3 * 400);
+        // Anchor confirmation strictly to an actual confirmed double-talk sample (`this.offset`,
+        // inside the confirming hop) so a delayed `[0, onset)` transcript can NEVER consume it!
+        this.bargeInSample = this.offset;
         this.clear();
         const stoppedMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        const isConnecting = !!this.ws && this.ws.readyState !== WebSocket.OPEN;
-        if (!isConnecting) {
+        const canNotifyServer =
+          this.offline || !this.ws || (this.studioStarted && this.ws.readyState === WebSocket.OPEN);
+        if (canNotifyServer) {
           this.epoch++;
           if (!this.offline) {
             this.send({
@@ -376,10 +379,13 @@ export class LiveVoice {
       window.clearTimeout(this.timer);
       this.local = event.local;
       this.hooks.ready(event.local);
-    } else if (event.type === 'studio.started' && this.mic) {
-      window.clearTimeout(this.timer);
-      this.work!.connect(this.ctx!.destination);
-      this.hooks.started(this.mic.getAudioTracks()[0].getSettings());
+    } else if (event.type === 'studio.started') {
+      this.studioStarted = true;
+      if (this.mic) {
+        window.clearTimeout(this.timer);
+        this.work!.connect(this.ctx!.destination);
+        this.hooks.started(this.mic.getAudioTracks()[0].getSettings());
+      }
     } else if (event.type === 'output_audio.cleared') {
       if (typeof event.epoch === 'number' && event.epoch > this.epoch) {
         this.epoch = event.epoch;
@@ -450,11 +456,18 @@ export class LiveVoice {
       }
       const onset = this.fence.onset(this.origin + Number(event.s_start) / rate + 0.25);
       const until = this.origin + Number(event.s_end) / rate;
+      const sStart = Number(event.s_start);
       const sEnd = Number(event.s_end);
+      // Server transcript end `s_end` is exclusive (`[s_start, s_end)`): require the confirmed
+      // double-talk sample to lie strictly inside the transcript span!
       const bargeInConfirmed =
-        this.bargeInAnchorSample !== null && Number.isFinite(sEnd) && sEnd >= this.bargeInAnchorSample;
+        this.bargeInSample !== null &&
+        Number.isFinite(sStart) &&
+        Number.isFinite(sEnd) &&
+        sStart <= this.bargeInSample &&
+        this.bargeInSample < sEnd;
       const verdict = this.fence.assess(onset, until, event.text, true, until - 0.56, bargeInConfirmed);
-      if (bargeInConfirmed) this.bargeInAnchorSample = null;
+      if (bargeInConfirmed) this.bargeInSample = null;
       if (verdict !== 'caller') {
         this.hooks.event('Retorno ignorado', this.captured);
         return;
@@ -660,11 +673,13 @@ export class LiveVoice {
     this.clear();
     if (reset) {
       this.offset = this.lastEnd = 0;
-      this.bargeInAnchorSample = null;
+      this.bargeInSample = null;
     }
-    const isConnecting = !!this.ws && this.ws.readyState !== WebSocket.OPEN;
-    if (!isConnecting) {
-      // Only advance client epoch when not waiting on an unestablished CONNECTING WebSocket!
+    const canNotifyServer =
+      this.offline || !this.ws || (this.studioStarted && this.ws.readyState === WebSocket.OPEN);
+    if (canNotifyServer) {
+      // Only advance client epoch once Studio is started and WS is OPEN (matching server `enabled`),
+      // preventing epoch desync during CONNECTING or OPEN-before-studio.started!
       this.epoch++;
       if (!this.offline) {
         this.send({
@@ -691,7 +706,11 @@ export class LiveVoice {
       this.cancel(true, false);
       this.spans = [];
       this.captures = [];
-    } else if (!this.offline && this.mode === 'studio.voice.v2' && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
+    } else if (
+      !this.offline &&
+      this.mode === 'studio.voice.v2' &&
+      (!this.ws || (this.studioStarted && this.ws.readyState === WebSocket.OPEN))
+    ) {
       this.offset = 0;
       this.send({ type: 'input_audio.resync' });
     }

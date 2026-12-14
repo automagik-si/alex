@@ -174,17 +174,18 @@ const MAX_VOICE_PERSONA_BYTES: usize = 32 * 1024;
 
 /// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
 /// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
-/// strictly confined inside `workspace_root` or `alex_dir` (regular file, <= 32 KiB).
+/// strictly confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/` (regular file, <= 32 KiB).
+/// Never allows reading arbitrary files from `<alex_dir>/runtime/` or outside those two prompt subtrees.
 pub fn load_confined_voice_persona_prompt(
     workspace_root: &Path,
     alex_dir: Option<&Path>,
 ) -> Option<String> {
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(c) = std::fs::canonicalize(workspace_root) {
+    if let Ok(c) = std::fs::canonicalize(workspace_root.join(".alex")) {
         allowed_roots.push(c);
     }
     if let Some(ad) = alex_dir
-        && let Ok(c) = std::fs::canonicalize(ad)
+        && let Ok(c) = std::fs::canonicalize(ad.join("repo"))
     {
         allowed_roots.push(c);
     }
@@ -200,7 +201,7 @@ pub fn load_confined_voice_persona_prompt(
         } else {
             candidates.push(workspace_root.join(&p));
             if let Some(ad) = alex_dir {
-                candidates.push(ad.join(&p));
+                candidates.push(ad.join("repo").join(&p));
             }
         }
     }
@@ -715,16 +716,39 @@ fn strip_inline_code_spans(input: &str) -> String {
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '`' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
-                // Drop entire inline code span (e.g., `` `npm test` ``) while preserving spacing.
+            // CommonMark inline code spans: count opening backtick run length `run_len`
+            // and drop up to the matching closing run of EXACT length `run_len`
+            // (handles single `` `x` ``, double `` ``npm test`` ``, etc.).
+            let mut run_len = 1usize;
+            while i + run_len < chars.len() && chars[i + run_len] == '`' {
+                run_len += 1;
+            }
+            let mut j = i + run_len;
+            let mut matched_end: Option<usize> = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let mut close_len = 1usize;
+                    while j + close_len < chars.len() && chars[j + close_len] == '`' {
+                        close_len += 1;
+                    }
+                    if close_len == run_len {
+                        matched_end = Some(j + close_len);
+                        break;
+                    }
+                    j += close_len;
+                    continue;
+                }
+                j += 1;
+            }
+            if let Some(end) = matched_end {
                 if !out.ends_with(char::is_whitespace) && !out.is_empty() {
                     out.push(' ');
                 }
-                i += rel_end + 2;
+                i = end;
                 continue;
             }
-            // Unmatched single backtick: drop the delimiter only.
-            i += 1;
+            // Unmatched backtick run: drop delimiters only.
+            i += run_len;
             continue;
         }
         out.push(chars[i]);
@@ -2743,32 +2767,47 @@ mod tests {
         let loaded = load_confined_voice_persona_prompt(&tmp, None);
         assert_eq!(loaded.as_deref(), Some("Custom organ voice persona."));
 
-        // Symlink escaping workspace MUST be rejected by canonical-root confinement!
+        // Symlink escaping workspace/.alex OR pointing into alex_dir/runtime MUST be rejected!
         #[cfg(unix)]
         {
             let outside = std::env::temp_dir().join(format!("alv-outside-{}.md", uuid::Uuid::new_v4().simple()));
             std::fs::write(&outside, "ESCAPED_SECRET_PROMPT").unwrap();
             let escape_ws = std::env::temp_dir().join(format!("alv-esc-ws-{}", uuid::Uuid::new_v4().simple()));
+            let alex_dir = std::env::temp_dir().join(format!("alv-alex-dir-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(escape_ws.join(".alex")).unwrap();
+            std::fs::create_dir_all(alex_dir.join("runtime")).unwrap();
+            std::fs::create_dir_all(alex_dir.join("repo")).unwrap();
+            let runtime_secret = alex_dir.join("runtime/secret.md");
+            std::fs::write(&runtime_secret, "RUNTIME_TOKEN_SECRET").unwrap();
             std::os::unix::fs::symlink(&outside, escape_ws.join(".alex/voice-persona.md")).unwrap();
             assert_eq!(
-                load_confined_voice_persona_prompt(&escape_ws, None),
+                load_confined_voice_persona_prompt(&escape_ws, Some(&alex_dir)),
                 None,
-                "symlink escaping workspace root must be rejected"
+                "symlink escaping workspace/.alex must be rejected"
+            );
+            let _ = std::fs::remove_file(escape_ws.join(".alex/voice-persona.md"));
+            std::os::unix::fs::symlink(&runtime_secret, escape_ws.join(".alex/voice-persona.md")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&escape_ws, Some(&alex_dir)),
+                None,
+                "symlink targeting alex_dir/runtime must be rejected (only workspace/.alex and alex_dir/repo allowed)"
             );
             let _ = std::fs::remove_dir_all(&escape_ws);
+            let _ = std::fs::remove_dir_all(&alex_dir);
             let _ = std::fs::remove_file(&outside);
         }
         let _ = std::fs::remove_dir_all(&tmp);
 
-        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips inline code spans,
-        // adjacent URLs (`Link:https://...`), code fences, markdown & emojis, and preserves units (`1 TB`)!
+        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips single AND
+        // double-backtick inline code spans, adjacent URLs (`Link:https://...`), code fences,
+        // markdown & emojis, and preserves units (`1 TB`)!
         let normalized = normalize_spoken_text_for_tts(
             "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou Link:https://example.org/x.\n\
-             Rode `npm test` no disco de 1 TB (ou 2 tb).\n\
+             Rode `npm test` ou ``cargo test`` no disco de 1 TB (ou 2 tb).\n\
              Temperatura -3,5 °C, fila +3, ticket #123, >5 min.\n\
              Olá😊mundo! ```json\n{\"secret\":1}\n``` thx pls!",
         );
+        assert!(!normalized.contains("cargo test"), "double-backtick inline code must be stripped: {normalized}");
         assert!(normalized.contains("você"), "vc must expand: {normalized}");
         assert!(normalized.contains("também"), "tb must expand: {normalized}");
         assert!(normalized.contains("porque"), "pq must expand: {normalized}");

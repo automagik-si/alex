@@ -340,6 +340,7 @@ test('studio.voice.v2 handles server-pushed Mouth/Brain events and separates bar
     createBufferSource: () => ({ connect() {}, disconnect() {}, start() {}, stop() {} }),
   };
 
+  driver.receive({ type: 'studio.started' });
   driver.receive({ type: 'brain.started', job_id: 'j1', prompt: 'inspect' });
   driver.receive({ type: 'voice.mouth.ack', epoch: 0, job_id: 'j1', text: 'Já estou olhando.' });
   driver.receive({ type: 'turn.start', epoch: 0, turn_id: 1, text: 'Já estou olhando.' });
@@ -639,25 +640,48 @@ test('LiveVoice close() on CONNECTING WebSocket defers close cleanly without err
   const driver = call as any;
   let closedEarly = false;
   let closedOnOpen = false;
+  const sentFrames: Array<Record<string, unknown>> = [];
   const fakeWs: any = {
     readyState: 0, // WebSocket.CONNECTING
+    bufferedAmount: 0,
     onopen: null,
     onmessage: null,
     onerror: null,
     onclose: null,
+    send(raw: string) {
+      sentFrames.push(JSON.parse(raw));
+    },
     close() {
       if (this.readyState === 0) closedEarly = true;
       else closedOnOpen = true;
     },
   };
   (globalThis as any).WebSocket = { CONNECTING: 0, OPEN: 1 };
+  driver.offline = false;
   driver.ws = fakeWs;
 
   call.mute(true);
   expect(taps.some((t) => t.type === 'voice.tap.mute_state' && t.muted === true)).toBe(true);
-  // CONNECTING mute MUST NOT advance client epoch (stays synced with server epoch 0!).
+  // 1) CONNECTING mute MUST NOT advance client epoch or send response.cancel!
   expect(driver.epoch).toBe(0);
+  expect(sentFrames.length).toBe(0);
 
+  // 2) OPEN before `studio.started` MUST ALSO NOT advance client epoch or send response.cancel!
+  call.mute(false);
+  fakeWs.readyState = 1; // WebSocket.OPEN (before studio.started)
+  call.mute(true);
+  expect(driver.epoch).toBe(0);
+  expect(sentFrames.some((f) => f.type === 'response.cancel')).toBe(false);
+  expect(sentFrames.some((f) => f.type === 'input_audio.resync')).toBe(false);
+
+  // 3) Once `studio.started` arrives, mute cleanly advances epoch in lockstep with server!
+  call.mute(false);
+  driver.receive({ type: 'studio.started' });
+  call.mute(true);
+  expect(driver.epoch).toBe(1);
+  expect(sentFrames.some((f) => f.type === 'response.cancel')).toBe(true);
+
+  fakeWs.readyState = 0; // test deferred close on CONNECTING too
   call.close();
   expect(closedEarly).toBe(false);
   expect(failures).toEqual([]);
@@ -719,7 +743,7 @@ test('DoubleTalkDetector triggers 20/20 <300ms on -22dBFS caller mixed with 5% r
   expect(maxLatencyMs).toBeLessThan(300);
 });
 
-test('stale pre-barge-in transcript does not consume sample-bound barge-in feedback bypass', () => {
+test('stale pre-barge-in transcript at onset boundary does not consume hop-confirmed barge-in bypass', () => {
   const words: string[] = [];
   const call = new LiveVoice(
     {
@@ -737,35 +761,57 @@ test('stale pre-barge-in transcript does not consume sample-bound barge-in feedb
   driver.offline = false;
   driver.send = () => {};
   driver.origin = 0;
+  driver.ctx = { currentTime: 2.0, close() {} };
+  driver.sources.add({ stop() {}, disconnect() {}, onended: null });
   // Schedule playback cue from 0..4s matching the text
   driver.fence.schedule({ text: 'Pode continuar falando', start: 0, end: 4 });
-  // Simulate barge-in occurring at sample offset 48000 (2.0s)
-  driver.bargeInAnchorSample = 48000;
 
-  // 1. Stale pre-barge-in transcript ending at sample 24000 (< 48000) MUST NOT consume anchor!
+  // Drive real `hop()` calls: 10 echo-only hops calibrating floor, then 3 caller double-talk hops
+  // starting at sample offset 48,000 -> confirmed sample lands strictly inside `[48000, 64000)`!
+  driver.offset = 44000;
+  driver.lastEnd = 44000;
+  for (let h = 0; h < 10; h++) {
+    const ref = Int16Array.from({ length: 400 }, (_, j) => Math.round(Math.sin((h * 400 + j) * 0.11) * 11500));
+    const mic = Int16Array.from({ length: 400 }, (_, j) => Math.round(ref[j] * 0.05));
+    driver.hop({ mic, ref, end: 44000 + (h + 1) * 400 });
+  }
+  expect(driver.offset).toBe(48000);
+  for (let h = 0; h < 3; h++) {
+    const ref = Int16Array.from({ length: 400 }, (_, j) => Math.round(Math.sin(((10 + h) * 400 + j) * 0.11) * 11500));
+    const caller = Int16Array.from({ length: 400 }, (_, j) =>
+      Math.round((Math.sin((h * 400 + j) * 0.043) + 0.5 * Math.cos((h * 400 + j) * 0.19)) * 2600),
+    );
+    const mic = Int16Array.from({ length: 400 }, (_, j) =>
+      Math.max(-32768, Math.min(32767, Math.round(ref[j] * 0.05) + caller[j])),
+    );
+    driver.hop({ mic, ref, end: 48000 + (h + 1) * 400 });
+  }
+  expect(driver.bargeInSample).toBe(48800);
+
+  // 1. Stale pre-barge-in transcript `[0, 48000)` right at onset boundary MUST NOT consume bypass!
   driver.receive({
     type: 'input_transcript.added',
-    candidate_id: 'cand-stale',
+    candidate_id: 'cand-stale-boundary',
     text: 'Pode continuar falando',
     epoch: driver.epoch,
     s_start: 0,
-    s_end: 24000,
+    s_end: 48000,
     overlap: true,
   });
   expect(words).toEqual([]);
-  expect(driver.bargeInAnchorSample).toBe(48000);
+  expect(driver.bargeInSample).toBe(48800);
 
-  // 2. Actual post-barge-in transcript ending at sample 60000 (>= 48000) uses & consumes anchor!
+  // 2. Real post-barge-in transcript `[48000, 64000)` containing confirmed sample 48800 uses & consumes it!
   driver.receive({
     type: 'input_transcript.added',
     candidate_id: 'cand-real',
     text: 'Pode continuar falando',
     epoch: driver.epoch,
     s_start: 48000,
-    s_end: 60000,
+    s_end: 64000,
     overlap: true,
   });
   expect(words).toEqual(['Pode continuar falando']);
-  expect(driver.bargeInAnchorSample).toBeNull();
+  expect(driver.bargeInSample).toBeNull();
   call.close();
 });

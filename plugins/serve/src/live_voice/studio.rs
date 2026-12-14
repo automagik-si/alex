@@ -989,8 +989,20 @@ struct ActiveBrain {
     job_id: String,
     origin_turn_seq: u64,
     survived_barge_in: bool,
+    brain_call_count: u64,
+    workspace_tool_count: u64,
+    summary_count: u64,
     cancel_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct JobSummaryContext {
+    job_id: String,
+    origin_turn_seq: u64,
+    survived_barge_in: bool,
+    brain_call_count: u64,
+    workspace_tool_count: u64,
 }
 
 async fn serve_v2(
@@ -1038,6 +1050,7 @@ async fn serve_v2(
     let mut next_cue = 1u64;
     let mut next_candidate_seq = 0u64;
     let mut utterance_started_at: Option<Instant> = None;
+    let mut utterance_ttfa_emitted = false;
     let mut brain_call_count = 0u64;
     let mut workspace_tool_count = 0u64;
     let mut summary_count = 0u64;
@@ -1053,7 +1066,7 @@ async fn serve_v2(
 
     let (mouth_tx, mut mouth_rx) = mpsc::unbounded_channel::<(
         u64,
-        Option<(String, bool)>,
+        Option<JobSummaryContext>,
         Result<VoiceBrainDecision, String>,
     )>();
     let (brain_ev_tx, mut brain_ev_rx) = mpsc::unbounded_channel::<(String, VoiceBrainEvent)>();
@@ -1064,7 +1077,7 @@ async fn serve_v2(
     let mut active_brain: Option<ActiveBrain> = None;
     // Queues at most ONE same-turn Brain completion summary when Brain finishes while its own
     // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
-    let mut pending_summary: Option<(u64, String, bool, String)> = None;
+    let mut pending_summary: Option<(JobSummaryContext, String)> = None;
 
     let cancel_mouth = |epoch: &mut u64,
                         mouth_cancel: &mut Option<watch::Sender<bool>>,
@@ -1320,6 +1333,7 @@ async fn serve_v2(
                         // invalidates any pending summary, and cancels stale Mouth speech — NEVER Brain!
                         turn_seq += 1;
                         utterance_started_at = Some(Instant::now());
+                        utterance_ttfa_emitted = false;
                         brain_call_count = 0;
                         workspace_tool_count = 0;
                         summary_count = 0;
@@ -1354,7 +1368,13 @@ async fn serve_v2(
                     "studio.speak" if enabled && event["epoch"] == epoch => {
                         let text = event["text"].as_str().unwrap_or("").trim().to_owned();
                         if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
-                            spawn_tts(text, &mut epoch, &mut next_cue, utterance_started_at, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                            let ttfa_origin = if !utterance_ttfa_emitted {
+                                utterance_ttfa_emitted = true;
+                                utterance_started_at
+                            } else {
+                                None
+                            };
+                            spawn_tts(text, &mut epoch, &mut next_cue, ttfa_origin, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                         }
                     }
                     _ => {}
@@ -1400,16 +1420,12 @@ async fn serve_v2(
                         let _ = out.send(json!({
                             "type": "voice.mouth.silence",
                             "epoch": epoch,
-                            "job_id": for_job.as_ref().map(|(id, _)| id.as_str()),
+                            "job_id": for_job.as_ref().map(|j| j.job_id.as_str()),
                         }));
                     }
                     Ok(VoiceBrainDecision::Speak { text, expression, intensity }) => {
                         let clean_spoken = sanitize_spoken_prose_for_tts(&text);
-                        let job_id_ref = for_job.as_ref().map(|(id, _)| id.as_str());
-                        let survived_flag = for_job
-                            .as_ref()
-                            .map(|(_, s)| *s)
-                            .unwrap_or_else(|| active_brain.as_ref().is_some_and(|b| b.survived_barge_in));
+                        let job_id_ref = for_job.as_ref().map(|j| j.job_id.as_str());
                         if clean_spoken.is_empty() {
                             let _ = out.send(json!({
                                 "type": "voice.mouth.silence",
@@ -1418,9 +1434,45 @@ async fn serve_v2(
                             }));
                             continue;
                         }
-                        if for_job.is_some() {
-                            summary_count += 1;
-                        }
+                        // Scope turn metrics strictly to the originating turn / Brain job so an
+                        // overlapping Turn 2 never inherits Turn 1's `delegated_brain_survived`
+                        // or overwrites Turn 1's Brain counters!
+                        let (emit_brain_calls, emit_tools, emit_summaries, survived_flag, ttfa_origin) =
+                            if let Some(ref jctx) = for_job {
+                                if jctx.origin_turn_seq == turn_seq {
+                                    summary_count += 1;
+                                }
+                                let ttfa = if !utterance_ttfa_emitted && jctx.origin_turn_seq == turn_seq {
+                                    utterance_ttfa_emitted = true;
+                                    utterance_started_at
+                                } else {
+                                    None
+                                };
+                                (
+                                    jctx.brain_call_count,
+                                    jctx.workspace_tool_count,
+                                    1u64,
+                                    jctx.survived_barge_in,
+                                    ttfa,
+                                )
+                            } else {
+                                let ttfa = if !utterance_ttfa_emitted {
+                                    utterance_ttfa_emitted = true;
+                                    utterance_started_at
+                                } else {
+                                    None
+                                };
+                                let same_turn_survived = active_brain
+                                    .as_ref()
+                                    .is_some_and(|b| b.origin_turn_seq == turn_seq && b.survived_barge_in);
+                                (
+                                    brain_call_count,
+                                    workspace_tool_count,
+                                    summary_count,
+                                    same_turn_survived,
+                                    ttfa,
+                                )
+                            };
                         if let Some(expr) = expression {
                             inertia.record_settled(Some(expr));
                         }
@@ -1433,20 +1485,20 @@ async fn serve_v2(
                             "expression": expression.map(Expression::as_str),
                             "intensity": intensity,
                         }));
-                        // Note: `mouth_ttfa_ms` is measured strictly at first PCM audio dispatch
-                        // (`voice.tap.tts_dispatch`), never before TTS synthesis!
+                        // Note: `mouth_ttfa_ms` is measured strictly ONCE per caller turn at first
+                        // PCM audio dispatch (`voice.tap.tts_dispatch`), never before TTS synthesis!
                         let _ = out.send(json!({
                             "type": "voice.tap.turn_metrics",
                             "epoch": epoch,
                             "job_id": job_id_ref,
                             "mouth_ttfa_ms": Value::Null,
                             "brain_admitted_ms": Value::Null,
-                            "brain_call_count": brain_call_count,
-                            "workspace_tool_count": workspace_tool_count,
-                            "summary_count": summary_count,
+                            "brain_call_count": emit_brain_calls,
+                            "workspace_tool_count": emit_tools,
+                            "summary_count": emit_summaries,
                             "delegated_brain_survived": survived_flag,
                         }));
-                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, utterance_started_at, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
+                        spawn_tts(clean_spoken, &mut epoch, &mut next_cue, ttfa_origin, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                     }
                     Ok(VoiceBrainDecision::Delegate { prompt, ack }) => {
                         // 1. Check admission BEFORE mutating any active job or speaking a working ack!
@@ -1463,11 +1515,17 @@ async fn serve_v2(
                                 "epoch": epoch,
                                 "text": busy_msg,
                             }));
+                            let ttfa_origin = if !utterance_ttfa_emitted {
+                                utterance_ttfa_emitted = true;
+                                utterance_started_at
+                            } else {
+                                None
+                            };
                             spawn_tts(
                                 busy_msg.to_string(),
                                 &mut epoch,
                                 &mut next_cue,
-                                utterance_started_at,
+                                ttfa_origin,
                                 &mut mouth_cancel,
                                 &mut tts_task,
                                 &http,
@@ -1515,6 +1573,9 @@ async fn serve_v2(
                                     job_id: job_id.clone(),
                                     origin_turn_seq: turn_seq,
                                     survived_barge_in: false,
+                                    brain_call_count,
+                                    workspace_tool_count: 0,
+                                    summary_count: 0,
                                     cancel_tx,
                                     task,
                                 });
@@ -1549,11 +1610,17 @@ async fn serve_v2(
                                     "text": clean_ack,
                                     "expression": Expression::Focused.as_str(),
                                 }));
+                                let ttfa_origin = if !utterance_ttfa_emitted {
+                                    utterance_ttfa_emitted = true;
+                                    utterance_started_at
+                                } else {
+                                    None
+                                };
                                 spawn_tts(
                                     clean_ack,
                                     &mut epoch,
                                     &mut next_cue,
-                                    utterance_started_at,
+                                    ttfa_origin,
                                     &mut mouth_cancel,
                                     &mut tts_task,
                                     &http,
@@ -1574,8 +1641,8 @@ async fn serve_v2(
                 }
                 if tts_task.is_none()
                     && mouth_llm_task.is_none()
-                    && let Some((orig, jid, survived, raw_summary)) = pending_summary.take()
-                    && orig == turn_seq
+                    && let Some((jctx, raw_summary)) = pending_summary.take()
+                    && jctx.origin_turn_seq == turn_seq
                 {
                     let mut summary_history = history.clone();
                     let bounded_summary = truncate_utf8(&raw_summary, 3000);
@@ -1604,20 +1671,29 @@ async fn serve_v2(
                             key_c.as_deref(),
                         )
                         .await;
-                        let _ = m_tx.send((cur_epoch, Some((jid, survived)), res));
+                        let _ = m_tx.send((cur_epoch, Some(jctx), res));
                     }));
                 }
             }
             Some((job_id, ev)) = brain_ev_rx.recv() => {
-                let (origin_turn, brain_survived) = match active_brain.as_ref() {
-                    Some(b) if b.job_id == job_id => (b.origin_turn_seq, b.survived_barge_in),
-                    _ => continue,
-                };
+                if active_brain.as_ref().is_none_or(|b| b.job_id != job_id) {
+                    continue;
+                }
                 match ev {
                     VoiceBrainEvent::ToolStarted { name } => {
-                        if origin_turn == turn_seq {
-                            workspace_tool_count += 1;
-                        }
+                        let (j_calls, j_tools, j_summaries, brain_survived) = {
+                            let b = active_brain.as_mut().unwrap();
+                            b.workspace_tool_count += 1;
+                            if b.origin_turn_seq == turn_seq {
+                                workspace_tool_count = b.workspace_tool_count;
+                            }
+                            (
+                                b.brain_call_count,
+                                b.workspace_tool_count,
+                                b.summary_count,
+                                b.survived_barge_in,
+                            )
+                        };
                         let _ = out.send(json!({
                             "type": "brain.tool",
                             "job_id": job_id,
@@ -1630,9 +1706,9 @@ async fn serve_v2(
                             "job_id": job_id,
                             "mouth_ttfa_ms": Value::Null,
                             "brain_admitted_ms": Value::Null,
-                            "brain_call_count": brain_call_count,
-                            "workspace_tool_count": workspace_tool_count,
-                            "summary_count": summary_count,
+                            "brain_call_count": j_calls,
+                            "workspace_tool_count": j_tools,
+                            "summary_count": j_summaries,
                             "delegated_brain_survived": brain_survived,
                         }));
                     }
@@ -1652,9 +1728,9 @@ async fn serve_v2(
                         }));
                     }
                     VoiceBrainEvent::Finished { ok, cancelled, content, error } => {
-                        let finished_survived = active_brain
-                            .take()
-                            .is_some_and(|b| b.survived_barge_in);
+                        let Some(finished_brain) = active_brain.take() else {
+                            continue;
+                        };
                         let status = if cancelled {
                             "cancelled"
                         } else if ok {
@@ -1674,7 +1750,7 @@ async fn serve_v2(
                         }
                         // If a newer user/Mouth turn superseded this Brain job, keep the result
                         // visible in chat without aborting or interrupting the newer Mouth turn!
-                        if origin_turn != turn_seq {
+                        if finished_brain.origin_turn_seq != turn_seq {
                             continue;
                         }
                         let raw_summary = if !content.trim().is_empty() {
@@ -1684,12 +1760,19 @@ async fn serve_v2(
                         } else {
                             continue;
                         };
+                        let jctx = JobSummaryContext {
+                            job_id: job_id.clone(),
+                            origin_turn_seq: finished_brain.origin_turn_seq,
+                            survived_barge_in: finished_brain.survived_barge_in,
+                            brain_call_count: finished_brain.brain_call_count,
+                            workspace_tool_count: finished_brain.workspace_tool_count,
+                        };
                         let mouth_busy = mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
                             || tts_task.as_ref().is_some_and(|h| !h.is_finished());
                         if mouth_busy {
                             // Brain finished while its own same-turn ack TTS is still playing:
                             // queue ONE pending summary to speak the instant speech goes idle!
-                            pending_summary = Some((origin_turn, job_id, finished_survived, raw_summary));
+                            pending_summary = Some((jctx, raw_summary));
                             continue;
                         }
                         // Ask the fast off-thinking Mouth for ONE clean spoken takeaway
@@ -1710,7 +1793,6 @@ async fn serve_v2(
                         let expr_state = inertia.snapshot();
                         let key_c = api_key.clone();
                         let m_tx = mouth_tx.clone();
-                        let jid_c = job_id.clone();
                         mouth_llm_task = Some(tokio::spawn(async move {
                             let res = decide_voice_action(
                                 &http_c,
@@ -1722,7 +1804,7 @@ async fn serve_v2(
                                 key_c.as_deref(),
                             )
                             .await;
-                            let _ = m_tx.send((cur_epoch, Some((jid_c, finished_survived)), res));
+                            let _ = m_tx.send((cur_epoch, Some(jctx), res));
                         }));
                     }
                 }
@@ -1733,8 +1815,8 @@ async fn serve_v2(
                 }
             }, if tts_task.is_some() => {
                 tts_task = None;
-                if let Some((orig, jid, survived, raw_summary)) = pending_summary.take()
-                    && orig == turn_seq
+                if let Some((jctx, raw_summary)) = pending_summary.take()
+                    && jctx.origin_turn_seq == turn_seq
                     && !mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
                 {
                     let mut summary_history = history.clone();
@@ -1764,7 +1846,7 @@ async fn serve_v2(
                             key_c.as_deref(),
                         )
                         .await;
-                        let _ = m_tx.send((cur_epoch, Some((jid, survived)), res));
+                        let _ = m_tx.send((cur_epoch, Some(jctx), res));
                     }));
                 }
             }
@@ -2753,14 +2835,22 @@ mod gateway_tests {
             }).unwrap();
 
             let mut saw_summary_metric = false;
+            let mut saw_summary_dispatch = false;
             let mut saw_complete = false;
-            while !(saw_summary_metric && saw_complete) {
+            while !(saw_summary_metric && saw_summary_dispatch && saw_complete) {
                 let ev = events.recv().await.unwrap();
                 if ev["type"] == "voice.tap.turn_metrics" && ev["summary_count"] == 1 {
                     assert_eq!(ev["workspace_tool_count"], 1);
                     assert_eq!(ev["delegated_brain_survived"], true, "summary must preserve delegated_brain_survived=true");
                     assert!(ev["mouth_ttfa_ms"].is_null(), "mouth_ttfa_ms must be measured at tts_dispatch, not pre-TTS");
                     saw_summary_metric = true;
+                }
+                if ev["type"] == "voice.tap.tts_dispatch" && saw_summary_metric {
+                    assert!(
+                        ev["mouth_ttfa_ms"].is_null(),
+                        "delayed Brain summary MUST NOT emit a duplicate mouth_ttfa_ms after ack already emitted Turn 1 TTFA"
+                    );
+                    saw_summary_dispatch = true;
                 }
                 if ev["type"] == "voice.tap.tts_complete" && ev["tts_truncated"] == false && saw_summary_metric {
                     saw_complete = true;
@@ -2809,6 +2899,146 @@ mod gateway_tests {
             let tts_inputs = seen_tts.lock().unwrap().clone();
             assert!(tts_inputs.iter().any(|s| s.contains("Pronto você, tudo certo também!")));
             assert!(tts_inputs.iter().all(|s| !s.contains(" vc") && !s.contains("**") && !s.contains("https://")));
+
+            tx.send(json!({"type": "session.close"})).unwrap();
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn voice_v2_overlapping_turn2_isolates_turn1_brain_metrics_and_survival_flag() {
+        let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_calls_c = Arc::clone(&llm_calls);
+        let origin = super::super::tests::spawn_mock_http_server(move |header, _body| {
+            if header.starts_with("POST /v1/chat/completions") {
+                let n = llm_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = if n == 0 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_ov_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "delegate",
+                                        "arguments": "{\"prompt\":\"check repo\",\"ack\":\"Verificando.\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_ov_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "speak",
+                                        "arguments": "{\"text\":\"Tudo bem por aqui.\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                };
+                return (200, "application/json", resp.to_string().into_bytes());
+            }
+            if header.starts_with("POST /say ") {
+                return (200, "audio/wav", encode_mono_wav_16bit(&[0i16; 480], RATE));
+            }
+            (404, "text/plain", b"not found".to_vec())
+        })
+        .await;
+
+        let cfg = config(&origin, &format!("{origin}/asr"), &format!("{origin}/say"));
+        let prof = Profile {
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None).unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None).unwrap(),
+            voice: None,
+            tts_model: None,
+            model: "fixture".into(),
+            language: "pt".into(),
+            local: true,
+            stream_tts: false,
+            stream_pcm_rate: RATE,
+        };
+
+        let (brain_ev_tx_slot, brain_ev_tx_rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(brain_ev_tx_slot)));
+        let brain_starter: VoiceBrainStarter = Arc::new(move |_prompt, _hist, _sys| {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move {
+                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                let (c_tx, _c_rx) = watch::channel(false);
+                if let Some(s) = slot.lock().await.take() {
+                    let _ = s.send(ev_tx);
+                }
+                Ok(("job-ov-1".to_string(), ev_rx, c_tx))
+            })
+        });
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (out, mut events) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_v2(cfg, None, prof, Some(brain_starter), None, rx, out));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(events.recv().await.unwrap()["type"], "studio.ready");
+            tx.send(json!({"type": "studio.start"})).unwrap();
+            assert_eq!(events.recv().await.unwrap()["type"], "studio.started");
+
+            // Turn 1 delegates job-ov-1 + barge-in while job-ov-1 is still running.
+            tx.send(json!({"type": "voice.utterance", "utterance_id": "ov-1", "epoch": 0, "text": "Verifica"})).unwrap();
+            let brain_tx = brain_ev_tx_rx.await.unwrap();
+            let mut ep_after_turn1 = 0u64;
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "output_audio.cleared" {
+                    ep_after_turn1 = ev["epoch"].as_u64().unwrap();
+                }
+                if ev["type"] == "brain.started" {
+                    break;
+                }
+            }
+            tx.send(json!({"type": "response.cancel", "barge_in": true, "cancel_brain": false})).unwrap();
+            let ep_after_barge = loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "output_audio.cleared" {
+                    break ev["epoch"].as_u64().unwrap();
+                }
+            };
+            assert!(ep_after_barge > ep_after_turn1);
+
+            // Turn 2 arrives BEFORE job-ov-1 finishes -> unrelated reply must have job_id=null & delegated_brain_survived=false!
+            tx.send(json!({"type": "voice.utterance", "utterance_id": "ov-2", "epoch": ep_after_barge, "text": "Oi"})).unwrap();
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "voice.tap.turn_metrics" && ev["job_id"].is_null() {
+                    assert_eq!(ev["brain_call_count"], 0);
+                    assert_eq!(ev["workspace_tool_count"], 0);
+                    assert_eq!(ev["delegated_brain_survived"], false, "Turn 2 reply must NOT inherit Turn 1 Brain survival");
+                    break;
+                }
+            }
+
+            // Now Turn 1's still-running Brain emits a tool -> MUST carry Turn 1's job-scoped counters (1/1), NOT Turn 2's 0/0!
+            brain_tx.send(VoiceBrainEvent::ToolStarted { name: "grep".into() }).unwrap();
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "voice.tap.turn_metrics" && ev["job_id"] == "job-ov-1" {
+                    assert_eq!(ev["brain_call_count"], 1);
+                    assert_eq!(ev["workspace_tool_count"], 1);
+                    assert_eq!(ev["delegated_brain_survived"], true);
+                    break;
+                }
+            }
 
             tx.send(json!({"type": "session.close"})).unwrap();
             task.await.unwrap();
