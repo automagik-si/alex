@@ -269,10 +269,12 @@ export function App() {
   const allowSupervise = Boolean(authMe?.capabilities?.supervise);
   const allowTrainingXray = Boolean(authMe?.capabilities?.training_xray);
   const allowDiagnose = Boolean(authMe?.capabilities?.diagnose);
-  const allowOwnerIdentity = !authMe || authMe.role === 'owner';
+  // Fail strictly CLOSED whenever `authMe` is null/loading/revoked so auth revocation can NEVER
+  // re-enable Owner identity editing, technical chrome, Studio rooms, or `/_alex/jobs/events`!
+  const allowOwnerIdentity = Boolean(authMe && authMe.role === 'owner');
   // RFC 0009 §6 Gate 1: Curators (no training_xray / no diagnose) see ZERO technical chrome
   // (no JSON stream button/shortcut, no Jobs drawer/SSE, no Studio rooms).
-  const allowTechnicalChrome = !authMe || allowDiagnose || allowTrainingXray;
+  const allowTechnicalChrome = Boolean(authMe && (allowDiagnose || allowTrainingXray));
 
   useEffect(() => {
     if (authState !== 'ready' || !allowTechnicalChrome) return;
@@ -388,8 +390,9 @@ export function App() {
     };
   }, [allowSupervise, allowTrainingXray, applyRevalidatedAuthMe, revokeSupervisionSession]);
 
-  // Fetch & reconcile conversation history whenever selection OR server `bootUtcMs` changes
-  // (prevents delayed GET from overwriting newer SSE messages AND recovers selected thread on reboot).
+  // Fetch & reconcile conversation history whenever selection, server `bootUtcMs`, OR same-boot
+  // SSE reconnect `snapshotGen` changes (prevents delayed GET from overwriting newer SSE messages
+  // AND refetches missed messages on every reconnect!).
   useEffect(() => {
     if (!allowSupervise || selectedConvId === 'mother') return;
     const reqEpoch = ++historyFetchEpochRef.current;
@@ -397,11 +400,16 @@ export function App() {
     let cancelled = false;
     setSupError(null);
     void fetchConversationMessages(selectedConvId).then((res) => {
-      if (cancelled || reqEpoch !== historyFetchEpochRef.current || sessionEpoch !== supEpochRef.current) {
+      if (cancelled || sessionEpoch !== supEpochRef.current) {
         return;
       }
+      // Check 401/403 revocation BEFORE `reqEpoch` staleness so switching threads or reconnects
+      // can NEVER swallow a session revocation response!
       if (res.status === 401 || res.status === 403) {
         revokeSupervisionSession();
+        return;
+      }
+      if (reqEpoch !== historyFetchEpochRef.current) {
         return;
       }
       if (res.ok && res.data) {
@@ -414,7 +422,14 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [allowSupervise, allowTrainingXray, selectedConvId, supState.bootUtcMs, revokeSupervisionSession]);
+  }, [
+    allowSupervise,
+    allowTrainingXray,
+    selectedConvId,
+    supState.bootUtcMs,
+    supState.snapshotGen,
+    revokeSupervisionSession,
+  ]);
 
   const selectedSupervisionConv: ConversationSummary | null = useMemo(() => {
     if (selectedConvId === 'mother') return null;
@@ -583,14 +598,16 @@ export function App() {
   }, [route.frozen]);
 
   const activeRoom: RoomId = route.explicitRoom ?? alex.room;
+  const effectiveRoom: RoomId = allowTechnicalChrome ? activeRoom : 'conversation';
   const started = alex.turns.length > 0;
-  const inConversation = activeRoom === 'conversation';
+  const inConversation = effectiveRoom === 'conversation';
   const docked = started || !inConversation;
   const busy = alex.presence.phase !== 'ready';
   const up = runtime.state === 'live' || runtime.state === 'degraded';
   const whisper = started || !inConversation ? null : PURPOSES.find((p) => p.id === considering) ?? null;
 
   useEffect(() => {
+    if (!allowTechnicalChrome) return;
     void fetchDatasets().then((d) => setDatasetCount(d.datasets.length)).catch(() => {});
     void fetchOntologyState()
       .then((s) => {
@@ -606,7 +623,7 @@ export function App() {
         if (latest) setScoreVersion(latest.version);
       })
       .catch(() => {});
-  }, []);
+  }, [allowTechnicalChrome]);
 
   const pushUrl = useCallback(
     (nextPath: string, persistRoom?: RoomId) => {
@@ -623,6 +640,10 @@ export function App() {
 
   const selectRoom = useCallback(
     (next: RoomId) => {
+      if (!allowTechnicalChrome && next !== 'conversation') {
+        pushUrl('/', 'conversation');
+        return;
+      }
       if (next === 'conversation') {
         pushUrl('/', 'conversation');
       } else if (next === 'guardiao') {
@@ -636,7 +657,7 @@ export function App() {
         pushUrl(`/scorecard${vParam}`, 'scorecard');
       }
     },
-    [pushUrl, route.runId, route.version],
+    [allowTechnicalChrome, pushUrl, route.runId, route.version],
   );
 
   const navigateSimRun = useCallback(
@@ -736,14 +757,14 @@ export function App() {
   const doing = dictating ? 'Ouvindo' : inlineVoice.open ? (inlineVoice.muted ? 'Voz pausada' : inlineVoice.spoken ? 'Falando' : 'Ouvindo') : alex.presence.label || connect.activity || '';
 
   return (
-    <div className="stage" data-stream={allowTechnicalChrome && inConversation && streamOpen ? '' : undefined} data-room={activeRoom}>
+    <div className="stage" data-stream={allowTechnicalChrome && inConversation && streamOpen ? '' : undefined} data-room={effectiveRoom}>
       <div className="room" data-started={docked ? '' : undefined} inert={voiceOpen && micCheck}>
         <TopChrome
           runtime={runtime}
           started={docked}
           doing={doing}
           identityName={activeIdentityName}
-          room={activeRoom}
+          room={effectiveRoom}
           activeVersion={scoreVersion}
           menuOpen={menuOpen}
           onToggleMenu={toggleMenu}
@@ -886,14 +907,14 @@ export function App() {
           </div>
         ) : (
           <main className="studio-main">
-            {activeRoom === 'guardiao' && <GuardiaoView />}
-            {activeRoom === 'datasets' && (
+            {effectiveRoom === 'guardiao' && <GuardiaoView />}
+            {effectiveRoom === 'datasets' && (
               <DatasetsView
                 onCountChange={setDatasetCount}
                 onPracticeRun={(runId, epId) => navigateSimRun(runId, { focus: null, ep: epId ?? null, turn: null })}
               />
             )}
-            {activeRoom === 'simworld' && (
+            {effectiveRoom === 'simworld' && (
               <SimWorldView
                 runId={route.runId}
                 focusMetricId={route.focus}
@@ -905,7 +926,7 @@ export function App() {
                 onNavigateRun={navigateSimRun}
               />
             )}
-            {activeRoom === 'scorecard' && (
+            {effectiveRoom === 'scorecard' && (
               <ScorecardView
                 selectedVersionParam={route.version}
                 highlightedMetricId={route.metric}
@@ -924,7 +945,7 @@ export function App() {
       {allowTechnicalChrome && (
         <AlexandriaDrawer
           open={menuOpen}
-          room={activeRoom}
+          room={effectiveRoom}
           datasetCount={datasetCount}
           guardPendingCount={guardPendingCount}
           activeVersion={scoreVersion}

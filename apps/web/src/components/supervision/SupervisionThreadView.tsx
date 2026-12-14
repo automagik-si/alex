@@ -64,6 +64,7 @@ export function SupervisionThreadView({
   const [rewriteText, setRewriteText] = useState('');
   const [feedbackSent, setFeedbackSent] = useState<Record<string, 'good' | 'rewrite'>>({});
   const [sendingLocal, setSendingLocal] = useState(false);
+  const [submittingRewrite, setSubmittingRewrite] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => nowMsOverride ?? Date.now());
 
   // Defense-in-depth alongside parent `key={conversation.id}`: NEVER leak unsent drafts,
@@ -110,15 +111,16 @@ export function SupervisionThreadView({
   const showXray = Boolean(me?.capabilities?.training_xray && trainingXrayOn);
 
   const handleSend = async () => {
-    const trimmed = draft.trim();
+    const submitted = draft;
+    const trimmed = submitted.trim();
     if (!trimmed || !canCompose || busy || sendingLocal) return;
     const targetConvId = conversation.id;
     setSendingLocal(true);
     try {
       const ok = await onSendMessage(targetConvId, trimmed);
-      // Retain draft if the server rejected the send!
+      // Retain draft if the server rejected the send OR if the supervisor kept typing!
       if (ok) {
-        setDraft('');
+        setDraft((cur) => (cur === submitted ? '' : cur));
       }
     } finally {
       setSendingLocal(false);
@@ -133,17 +135,28 @@ export function SupervisionThreadView({
   };
 
   const handleRewriteSubmit = async (msgId: string) => {
-    const trimmed = rewriteText.trim();
-    if (!trimmed) return;
-    const ok = await onSubmitFeedback(conversation.id, {
-      message_id: msgId,
-      verdict: 'rewrite',
-      suggested_reply: trimmed,
-    });
-    if (ok) {
-      setFeedbackSent((prev) => ({ ...prev, [msgId]: 'rewrite' }));
-      setRewriteMsgId(null);
-      setRewriteText('');
+    const submitted = rewriteText;
+    const trimmed = submitted.trim();
+    if (!trimmed || submittingRewrite) return;
+    setSubmittingRewrite(true);
+    try {
+      const ok = await onSubmitFeedback(conversation.id, {
+        message_id: msgId,
+        verdict: 'rewrite',
+        suggested_reply: trimmed,
+      });
+      if (ok) {
+        setFeedbackSent((prev) => ({ ...prev, [msgId]: 'rewrite' }));
+        setRewriteText((cur) => {
+          if (cur === submitted) {
+            setRewriteMsgId((openId) => (openId === msgId ? null : openId));
+            return '';
+          }
+          return cur;
+        });
+      }
+    } finally {
+      setSubmittingRewrite(false);
     }
   };
 
@@ -278,6 +291,7 @@ export function SupervisionThreadView({
                       className="sup-rewrite-input"
                       rows={2}
                       value={rewriteText}
+                      disabled={submittingRewrite}
                       onChange={(e) => setRewriteText(e.target.value)}
                       placeholder="Type how you would have answered this customer."
                       aria-label="How I would have answered this customer"
@@ -286,10 +300,10 @@ export function SupervisionThreadView({
                       <button
                         type="button"
                         className="sup-btn-primary"
-                        disabled={!rewriteText.trim()}
+                        disabled={submittingRewrite || !rewriteText.trim()}
                         onClick={() => void handleRewriteSubmit(msg.id)}
                       >
-                        Save suggestion
+                        {submittingRewrite ? 'Saving...' : 'Save suggestion'}
                       </button>
                       <button
                         type="button"
@@ -320,6 +334,7 @@ export function SupervisionThreadView({
               type="text"
               className="sup-composer-input"
               value={draft}
+              disabled={busy || sendingLocal}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {

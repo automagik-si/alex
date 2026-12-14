@@ -126,6 +126,8 @@ export interface CurationImpactResponse {
 export interface SupervisionState {
   bootUtcMs: number | null;
   lastSeq: number;
+  /** Monotonic counter incremented on EVERY applied snapshot (including same-boot reconnects). */
+  snapshotGen: number;
   connected: boolean;
   authRevoked: boolean;
   mother: ConversationSummary | null;
@@ -140,6 +142,7 @@ export function createSupervisionState(): SupervisionState {
   return {
     bootUtcMs: null,
     lastSeq: 0,
+    snapshotGen: 0,
     connected: false,
     authRevoked: false,
     mother: null,
@@ -160,6 +163,7 @@ export function applySupervisionSnapshot(
     ...prev,
     bootUtcMs: snap.boot_utc_ms,
     lastSeq: rebooted ? snap.seq : Math.max(prev.lastSeq, snap.seq),
+    snapshotGen: prev.snapshotGen + 1,
     connected: true,
     authRevoked: false,
     mother: snap.mother,
@@ -258,9 +262,21 @@ export function reconcileConversationHistory(
     }
   }
   const merged = Array.from(byId.values()).sort((a, b) => a.ts_ms - b.ts_ms);
+  const existingSummary =
+    (prev.mother?.id === conversation.id ? prev.mother : null) ??
+    prev.needsHelp.find((c) => c.id === conversation.id) ??
+    prev.active.find((c) => c.id === conversation.id) ??
+    prev.practice.find((c) => c.id === conversation.id) ??
+    null;
+  // Preserve newer in-memory summary/lease state delivered by SSE so a delayed GET response
+  // can NEVER roll back a fresher takeover lease, handback, or updated preview!
+  const winningSummary =
+    existingSummary && existingSummary.updated_at_ms >= conversation.updated_at_ms
+      ? existingSummary
+      : conversation;
   return {
     ...prev,
-    ...upsertSummaryInBuckets(prev, conversation),
+    ...upsertSummaryInBuckets(prev, winningSummary),
     messagesByConv: {
       ...prev.messagesByConv,
       [conversation.id]: merged,

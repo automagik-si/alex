@@ -77,7 +77,7 @@ export function ConversationRail({
 
   const handleSelect = (convId: string) => {
     onSelectConversation(convId);
-    if (typeof window !== 'undefined' && window.innerWidth <= 900 && open) {
+    if (typeof window !== 'undefined' && window.innerWidth <= 760 && open) {
       onToggleOpen();
     }
   };
@@ -257,17 +257,17 @@ export function ConversationRail({
                 </button>
               );
             })}
-            {nextCursor && onLoadMore && (
-              <button
-                type="button"
-                className="sup-load-more"
-                disabled={loadingMore}
-                onClick={onLoadMore}
-              >
-                {loadingMore ? 'Loading...' : 'Load more'}
-              </button>
-            )}
           </div>
+        )}
+        {nextCursor && onLoadMore && (
+          <button
+            type="button"
+            className="sup-load-more"
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? 'Loading...' : 'Load more'}
+          </button>
         )}
       </section>
 

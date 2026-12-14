@@ -668,4 +668,79 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
     expect(curatorChromeHtml).not.toContain('rfc-jobs-pill');
     expect(curatorChromeHtml).not.toContain('Identidade');
   });
+
+  test('R3: snapshotGen increments on same-boot reconnect, reconcileConversationHistory preserves newer SSE lease/summary, and Load more renders even when active list is empty', () => {
+    // 1. Same-boot SSE reconnect increments snapshotGen every time so selected thread refetches!
+    let st = createSupervisionState();
+    st = applySupervisionSnapshot(st, {
+      boot_utc_ms: 4200,
+      seq: 10,
+      mother: motherConv,
+      needs_help: [liveNeedsHelp],
+      active: [],
+      practice: [],
+    });
+    expect(st.snapshotGen).toBe(1);
+    st = applySupervisionSnapshot(st, {
+      boot_utc_ms: 4200,
+      seq: 12,
+      mother: motherConv,
+      needs_help: [liveNeedsHelp],
+      active: [],
+      practice: [],
+    });
+    expect(st.snapshotGen).toBe(2);
+
+    // 2. Delayed GET response with older `updated_at_ms` MUST NOT clobber newer SSE lease state!
+    const newerLeased: ConversationSummary = {
+      ...liveNeedsHelp,
+      updated_at_ms: 9000,
+      ai_paused: true,
+      lease: {
+        holder_principal_id: 'curator:alice',
+        holder_display_name: 'Alice',
+        acquired_at_ms: 8900,
+        expires_at_ms: 900_000,
+      },
+    };
+    const staleFetched: ConversationSummary = {
+      ...liveNeedsHelp,
+      updated_at_ms: 5000,
+      ai_paused: false,
+      lease: null,
+    };
+    st = applySupervisionSnapshot(st, {
+      boot_utc_ms: 4200,
+      seq: 13,
+      mother: motherConv,
+      needs_help: [newerLeased],
+      active: [],
+      practice: [],
+    });
+    const reconciled = reconcileConversationHistory(st, staleFetched, sampleMessages, false);
+    expect(reconciled.needsHelp[0]?.ai_paused).toBe(true);
+    expect(reconciled.needsHelp[0]?.lease?.holder_display_name).toBe('Alice');
+    expect(reconciled.messagesByConv[liveNeedsHelp.id]?.length).toBe(sampleMessages.length);
+
+    // 3. ConversationRail renders Load more whenever `nextCursor && onLoadMore` even if `active` is empty!
+    const emptyActiveWithCursor = renderToStaticMarkup(
+      <ConversationRail
+        open
+        me={curatorMe}
+        channels={[]}
+        mother={motherConv}
+        needsHelp={[]}
+        active={[]}
+        practice={[]}
+        selectedId="mother"
+        trainingXrayOn={false}
+        nextCursor="50"
+        onLoadMore={() => {}}
+        onSelectConversation={() => {}}
+        onStartPractice={() => {}}
+        onToggleOpen={() => {}}
+      />,
+    );
+    expect(emptyActiveWithCursor).toContain('Load more');
+  });
 });

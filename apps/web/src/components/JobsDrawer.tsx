@@ -15,6 +15,7 @@ import {
   cancelAlexJob,
   delegateCodingTask,
   discoverCodingAgentModels,
+  fetchAlexJob,
   fetchCodingAgents,
   installCodingAgent,
   startCodingAgentLogin,
@@ -124,6 +125,8 @@ export function JobsDrawer({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string>('');
   const [diagAuthNotice, setDiagAuthNotice] = useState<string>('');
+  const [fetchedFocusedJob, setFetchedFocusedJob] = useState<AlexJob | null>(null);
+  const [focusedJobError, setFocusedJobError] = useState<string | null>(null);
   const [watching, setWatching] = useState<{
     targetId: string;
     title: string;
@@ -152,10 +155,65 @@ export function JobsDrawer({
       openGenRef.current += 1;
       setWatching(null);
       setDiagAuthorized(false);
+      setFetchedFocusedJob(null);
+      setFocusedJobError(null);
     } else if (focusedJobId) {
       setTab('jobs');
     }
   }, [open, focusedJobId]);
+
+  // Resolve `focusedJobId` when opened from an inline workflow activity pill: use cached job if
+  // present, otherwise fetch `GET /_alex/jobs/:id`, and auto-open its live terminal inspector when
+  // an active terminal session is attached!
+  const cachedFocusedJob = focusedJobId
+    ? (jobs.find((j) => j.id === focusedJobId) ?? null)
+    : null;
+  const resolvedFocusedJob =
+    cachedFocusedJob ??
+    (fetchedFocusedJob && fetchedFocusedJob.id === focusedJobId ? fetchedFocusedJob : null);
+
+  useEffect(() => {
+    if (!open || !focusedJobId) return;
+    let cancelled = false;
+    setFocusedJobError(null);
+
+    const openInspectorForJob = (job: AlexJob) => {
+      setTab('jobs');
+      const active = job.status === 'queued' || job.status === 'running';
+      if (active && job.terminal_id) {
+        const authMode = Boolean(job.metadata && job.metadata['auth_mode'] === true);
+        const agentRaw = job.metadata?.['agent'];
+        const agentId =
+          agentRaw === 'claude' || agentRaw === 'codex' || agentRaw === 'agy'
+            ? agentRaw
+            : undefined;
+        setWatching({
+          targetId: job.id,
+          title: job.title,
+          authMode,
+          agentId,
+        });
+      }
+    };
+
+    if (cachedFocusedJob) {
+      openInspectorForJob(cachedFocusedJob);
+      return;
+    }
+
+    void fetchAlexJob(focusedJobId).then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.data?.job) {
+        setFetchedFocusedJob(res.data.job);
+        openInspectorForJob(res.data.job);
+      } else {
+        setFocusedJobError(res.error ?? `Job ${focusedJobId} could not be loaded.`);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, focusedJobId, cachedFocusedJob]);
 
   // Refresh coding-agent install/sign-in status automatically when an agent.install job finishes.
   const succeededAgentJobs = jobs.filter(
@@ -452,7 +510,67 @@ export function JobsDrawer({
                     {reconciledOnBoot} interrupted task(s) reconciled cleanly on server boot.
                   </p>
                 )}
-                {jobs.length === 0 ? (
+                {focusedJobId && resolvedFocusedJob && (
+                  <article
+                    className="rfc7-job-card rfc7-job-inspector"
+                    data-status={resolvedFocusedJob.status}
+                    data-focused-job="1"
+                    aria-label={`Focused job inspector ${resolvedFocusedJob.title}`}
+                  >
+                    <div className="rfc7-job-top">
+                      <span className="rfc7-kind-pill">
+                        {KIND_LABELS[resolvedFocusedJob.kind] ?? resolvedFocusedJob.kind}
+                      </span>
+                      <span className="rfc7-status-pill" data-status={resolvedFocusedJob.status}>
+                        {resolvedFocusedJob.status}
+                      </span>
+                    </div>
+                    <h3>{resolvedFocusedJob.title}</h3>
+                    <p className="rfc7-muted-note">Inspecting job {resolvedFocusedJob.id}</p>
+                    {resolvedFocusedJob.stage && (
+                      <p className="rfc7-job-stage">{resolvedFocusedJob.stage}</p>
+                    )}
+                    {resolvedFocusedJob.error && (
+                      <p className="rfc7-job-err">{resolvedFocusedJob.error}</p>
+                    )}
+                    <div className="rfc7-job-actions">
+                      {(resolvedFocusedJob.status === 'queued' ||
+                        resolvedFocusedJob.status === 'running') &&
+                        resolvedFocusedJob.terminal_id && (
+                          <button
+                            type="button"
+                            className="rfc7-btn-gold"
+                            onClick={() =>
+                              setWatching({
+                                targetId: resolvedFocusedJob.id,
+                                title: resolvedFocusedJob.title,
+                                authMode: Boolean(resolvedFocusedJob.metadata?.['auth_mode'] === true),
+                              })
+                            }
+                          >
+                            Watch Live
+                          </button>
+                        )}
+                      {(resolvedFocusedJob.status === 'queued' ||
+                        resolvedFocusedJob.status === 'running') && (
+                        <button
+                          type="button"
+                          className="rfc7-btn-ghost"
+                          disabled={busyAction === `cancel:${resolvedFocusedJob.id}`}
+                          onClick={() => handleCancel(resolvedFocusedJob.id)}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                )}
+                {focusedJobId && !resolvedFocusedJob && focusedJobError && (
+                  <div className="rfc7-notice" role="status">
+                    {focusedJobError}
+                  </div>
+                )}
+                {jobs.length === 0 && !resolvedFocusedJob ? (
                   <div className="rfc7-empty">
                     <p>No background jobs yet.</p>
                     <span>

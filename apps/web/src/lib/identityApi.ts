@@ -476,6 +476,9 @@ export const revertIdentitySnapshot = (csrfToken?: string) =>
 export const fetchJobsList = () =>
   apiJson<{ jobs: AlexJob[]; reconciled_on_boot: number }>('/_alex/jobs');
 
+export const fetchAlexJob = (jobId: string) =>
+  apiJson<{ job: AlexJob }>(`/_alex/jobs/${encodeURIComponent(jobId)}`);
+
 export const createAlexJob = (
   payload: {
     kind: JobKind;
