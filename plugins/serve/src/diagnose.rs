@@ -2073,10 +2073,12 @@ impl DiagnoseManager {
         cancel_rx: watch::Receiver<bool>,
     ) {
         // Prepare isolated ephemeral scratch directory + allowlisted snapshot.json.
+        // Never include host filesystem paths from `anyhow::Error` in serialized `AlexJob.error`!
         let safe_id = sanitize_incident_dir_name(&incident.incident_id);
         let inc_rel = format!("runtime/incidents/{safe_id}");
         if let Err(e) = ensure_confined_dir(&self.layout.root, &["runtime", "incidents", &safe_id], Some(0o700)) {
-            self.record_worker_failure(&job_id, &incident.fault_fingerprint, &format!("creating incident dir failed: {e:#}")).await;
+            eprintln!("alex-serve diagnose: creating incident dir failed for {job_id}: {e:#}");
+            self.record_worker_failure(&job_id, &incident.fault_fingerprint, "creating incident directory failed").await;
             return;
         }
         let snap_bytes = serde_json::to_vec_pretty(&incident).unwrap_or_else(|_| b"{}".to_vec());
@@ -2086,7 +2088,8 @@ impl DiagnoseManager {
             &snap_bytes,
             0o600,
         ) {
-            self.record_worker_failure(&job_id, &incident.fault_fingerprint, &format!("writing snapshot.json failed: {e:#}")).await;
+            eprintln!("alex-serve diagnose: writing snapshot.json failed for {job_id}: {e:#}");
+            self.record_worker_failure(&job_id, &incident.fault_fingerprint, "writing incident snapshot failed").await;
             return;
         }
         let scratch_dir = self.layout.incidents_dir.join(&safe_id).join("scratch");
@@ -2095,7 +2098,8 @@ impl DiagnoseManager {
             &["runtime", "incidents", &safe_id, "scratch"],
             Some(0o700),
         ) {
-            self.record_worker_failure(&job_id, &incident.fault_fingerprint, &format!("creating scratch dir failed: {e:#}")).await;
+            eprintln!("alex-serve diagnose: creating scratch dir failed for {job_id}: {e:#}");
+            self.record_worker_failure(&job_id, &incident.fault_fingerprint, "creating ephemeral scratch directory failed").await;
             return;
         }
         let snapshot_path = self.layout.incidents_dir.join(&safe_id).join("snapshot.json");
@@ -2209,10 +2213,11 @@ impl DiagnoseManager {
             local_md.as_bytes(),
             0o600,
         ) {
+            eprintln!("alex-serve diagnose: persisting local report.md failed for {job_id}: {e:#}");
             self.record_worker_failure(
                 &job_id,
                 &incident.fault_fingerprint,
-                &format!("persisting local report.md failed: {e:#}"),
+                "persisting local report.md failed",
             )
             .await;
             return;
@@ -2526,28 +2531,30 @@ impl DiagnoseManager {
                 ));
             }
             if now > rec.expires_at_ms {
-                rec.consumed = true;
                 let fp = rec.fault_fingerprint.clone();
-                remove_active_slot_for_job(&mut ledger, job_id, &fp);
-                let _ = persist_ledger(&self.layout, &ledger);
                 drop(ledger);
-                self.live_tokens.lock().await.remove(job_id);
-                let _ = self
-                    .jobs
-                    .update(
-                        job_id,
-                        JobUpdate {
-                            status: Some(JobStatus::Failed),
-                            stage: Some(Some("Approval expired".into())),
-                            error: Some(Some("single-use approval token expired (15-min TTL)".into())),
-                            metadata: Some(self.merge_job_metadata(job_id, json!({
-                                "outcome": "approval_expired",
-                            })).await),
-                            ..Default::default()
-                        },
-                    )
+                // Share the sweep's retryable finalization helper: only mark `consumed` and drop
+                // the active slot once `JobStore` transitions to `Failed` (or is already terminal),
+                // so a transient JSONL failure never strands a `Running` job at global capacity!
+                let finalized = self
+                    .finalize_expired_approvals(&[(job_id.to_string(), fp)])
                     .await;
+                if !finalized.is_empty() {
+                    let mut ledger = self.ledger.lock().await;
+                    for (jid, f) in &finalized {
+                        if let Some(r) = ledger.pending_approvals.get_mut(jid) {
+                            r.consumed = true;
+                        }
+                        remove_active_slot_for_job(&mut ledger, jid, f);
+                    }
+                    let _ = persist_ledger(&self.layout, &ledger);
+                }
                 return Err(DiagnoseError::Gone("approval token expired".into()));
+            }
+            if self.is_job_cancelled(job_id).await {
+                return Err(DiagnoseError::Conflict(
+                    "diagnostic job has already been cancelled".into(),
+                ));
             }
 
             // Recompute payload hash over stored fields to detect any on-disk tampering.
@@ -2650,6 +2657,14 @@ impl DiagnoseManager {
         pinned_approval: Option<(String, TargetRepoClass, String, String)>,
     ) -> Result<ApprovalPublishResult, DiagnoseError> {
         let _publish_guard = self.publish_lock.lock().await;
+
+        // Re-check cancellation right after acquiring `publish_lock` so a job cancelled while
+        // queued behind another publication NEVER proceeds to GitHub reads or writes!
+        if self.is_job_cancelled(job_id).await {
+            return self
+                .finish_cancelled_before_publish(job_id, &incident.fault_fingerprint, local_report_rel)
+                .await;
+        }
 
         // GATE 2.1 — Host repo routing (or exact approved target if coming from Gate 1 `confirm`).
         let Some((target_repo, repo_class)) = (match &pinned_approval {
@@ -2897,6 +2912,16 @@ impl DiagnoseManager {
                         )
                         .await;
                 }
+                // Final cancellation check immediately before posting a GitHub occurrence comment!
+                if self.is_job_cancelled(job_id).await {
+                    return self
+                        .finish_cancelled_before_publish(
+                            job_id,
+                            &incident.fault_fingerprint,
+                            local_report_rel,
+                        )
+                        .await;
+                }
                 let commented = match self
                     .github
                     .comment_issue(&target_repo, open_issue.number, &comment_body)
@@ -2989,11 +3014,24 @@ impl DiagnoseManager {
             });
         }
 
-        // No open issue: durably reserve daily issue quota BEFORE issuing HTTP POST, sampling
-        // the current UTC day under the ledger lock so midnight rollover cannot bypass quota!
+        // No open issue: coordinate cancellation & durably reserve daily issue quota BEFORE
+        // issuing HTTP POST, sampling the current UTC day under the ledger lock!
         let reserved_day: String;
         {
             let mut ledger = self.ledger.lock().await;
+            if self.is_job_cancelled(job_id).await {
+                if remove_active_slot_for_job(&mut ledger, job_id, &incident.fault_fingerprint) {
+                    let _ = persist_ledger(&self.layout, &ledger);
+                }
+                drop(ledger);
+                return self
+                    .finish_cancelled_before_publish(
+                        job_id,
+                        &incident.fault_fingerprint,
+                        local_report_rel,
+                    )
+                    .await;
+            }
             let reserve_now = self.now_ms().await;
             ledger.roll_day_buckets(reserve_now);
             if ledger.issues_opened_today >= policy.max_issues_per_day {
@@ -3181,6 +3219,40 @@ impl DiagnoseManager {
             .map_err(Into::into)
     }
 
+    async fn is_job_cancelled(&self, job_id: &str) -> bool {
+        matches!(
+            self.jobs.get(job_id).await,
+            None | Some(AlexJob {
+                status: JobStatus::Cancelled,
+                ..
+            })
+        )
+    }
+
+    async fn finish_cancelled_before_publish(
+        &self,
+        job_id: &str,
+        fingerprint: &str,
+        local_report_rel: &str,
+    ) -> Result<ApprovalPublishResult, DiagnoseError> {
+        self.release_active_slot(job_id, fingerprint).await;
+        let job = self
+            .jobs
+            .get(job_id)
+            .await
+            .ok_or_else(|| DiagnoseError::NotFound(format!("job `{job_id}` not found")))?;
+        Ok(ApprovalPublishResult {
+            job,
+            outcome: "cancelled".into(),
+            target_repo: None,
+            visibility: None,
+            issue_number: None,
+            issue_url: None,
+            local_only: true,
+            local_report_path: Some(local_report_rel.to_string()),
+        })
+    }
+
     async fn finish_publish_failed(
         &self,
         job_id: &str,
@@ -3191,6 +3263,7 @@ impl DiagnoseManager {
         err_msg: &str,
     ) -> Result<ApprovalPublishResult, DiagnoseError> {
         self.release_active_slot(job_id, fingerprint).await;
+        let safe_err = sanitize_job_error_message(err_msg, &self.layout.root);
         let meta = self
             .merge_job_metadata(
                 job_id,
@@ -3211,7 +3284,7 @@ impl DiagnoseManager {
                     status: Some(JobStatus::Failed),
                     stage: Some(Some("Publish failed".into())),
                     progress_pct: Some(Some(100)),
-                    error: Some(Some(clean_single_line(err_msg, 320))),
+                    error: Some(Some(safe_err)),
                     metadata: Some(meta),
                     ..Default::default()
                 },
@@ -3294,6 +3367,7 @@ impl DiagnoseManager {
                 }),
             )
             .await;
+        let safe_reason = sanitize_job_error_message(reason, &self.layout.root);
         let _ = self
             .jobs
             .update(
@@ -3301,7 +3375,7 @@ impl DiagnoseManager {
                 JobUpdate {
                     status: Some(JobStatus::Failed),
                     stage: Some(Some("Failed".into())),
-                    error: Some(Some(clean_single_line(reason, 320))),
+                    error: Some(Some(safe_reason)),
                     metadata: Some(meta),
                     ..Default::default()
                 },
@@ -3525,6 +3599,40 @@ fn clean_single_line(raw: &str, max_chars: usize) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Redact absolute host filesystem paths (including `volume_root` and `/tmp/...` / `/var/...` /
+/// `/home/...` / `/Users/...` segments) before serializing an error message into `AlexJob.error`
+/// so runtime job JSON remains strictly `PRIVACY_CLEAN`.
+fn sanitize_job_error_message(raw: &str, volume_root: &Path) -> String {
+    let mut cleaned = clean_single_line(raw, 320);
+    let root_str = volume_root.display().to_string();
+    if !root_str.is_empty() && cleaned.contains(&root_str) {
+        cleaned = cleaned.replace(&root_str, "<alex-volume>");
+    }
+    if let Ok(canon) = std::fs::canonicalize(volume_root) {
+        let canon_str = canon.display().to_string();
+        if !canon_str.is_empty() && cleaned.contains(&canon_str) {
+            cleaned = cleaned.replace(&canon_str, "<alex-volume>");
+        }
+    }
+    // Redact any remaining absolute Unix path token (e.g. `/tmp/foo/bar`, `/home/u/x`, `/var/lib/...`).
+    let redacted_tokens: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|tok| {
+            let trimmed = tok.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '(' | ')' | ',' | ';'));
+            let looks_abs_unix = trimmed.starts_with('/')
+                && trimmed.len() > 2
+                && !trimmed.starts_with("/_alex/")
+                && trimmed[1..].contains('/');
+            if looks_abs_unix {
+                "<path>".to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect();
+    redacted_tokens.join(" ")
 }
 
 fn clean_multiline(raw: &str, max_chars: usize) -> String {
@@ -5136,17 +5244,24 @@ mod tests {
         let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr1 = listener1.local_addr().unwrap();
         let marker_c = marker.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_c = Arc::clone(&req_count);
         let srv1 = tokio::spawn(async move {
             for _ in 0..15 {
                 let Ok((mut s, _)) = listener1.accept().await else { break };
                 let mut buf = vec![0u8; 4096];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
+                req_count_c.fetch_add(1, Ordering::SeqCst);
                 let first = req.lines().next().unwrap_or("");
-                let page: u32 = first
-                    .split("page=")
+                let query = first
+                    .split_whitespace()
                     .nth(1)
-                    .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|u| u.split_once('?').map(|(_, q)| q))
+                    .unwrap_or("");
+                let page: u32 = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("page="))
                     .and_then(|d| d.parse().ok())
                     .unwrap_or(1);
                 let (link_hdr, body) = if page < 11 {
@@ -5185,6 +5300,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.as_ref().map(|i| i.number), Some(911));
+        assert_eq!(req_count.load(Ordering::SeqCst), 11, "must traverse exactly 11 pages");
         srv1.abort();
 
         // Server 2: always returns Link: rel="next" with no match -> MUST fail closed (Err), never Ok(None)!
@@ -5213,5 +5329,109 @@ mod tests {
             "truncated dedup pagination must fail closed, got `{err}`"
         );
         srv2.abort();
+    }
+
+    // R4 Regression: (1) Auto job cancelled during dedup lookup NEVER creates a GitHub issue,
+    // (2) failed incident directory creation NEVER leaks host volume root in serialized AlexJob.error.
+    #[tokio::test]
+    async fn r4_cancelled_auto_job_never_publishes_and_job_error_redacts_host_paths() {
+        let layout = mk_temp_layout("r4-cancel-and-error-privacy");
+        let jobs = JobStore::open_and_reconcile_in_layout(&layout).unwrap();
+        let worker = MockWorker::succeeding(vec![], mk_clean_report(SuggestedScope::Harness, None));
+
+        let (entered_dedup_tx, mut entered_dedup_rx) = watch::channel(false);
+        let (resume_dedup_tx, resume_dedup_rx) = watch::channel(false);
+        struct GatedDedupGitHub {
+            entered: watch::Sender<bool>,
+            resume: watch::Receiver<bool>,
+            create_calls: AtomicUsize,
+        }
+        impl GitHubIssueTransport for GatedDedupGitHub {
+            fn get_repo_visibility<'a>(&'a self, _repo: &'a str) -> Pin<Box<dyn Future<Output = Result<RepoVisibility, String>> + Send + 'a>> {
+                Box::pin(async { Ok(RepoVisibility::Public) })
+            }
+            fn find_open_issue_by_fingerprint<'a>(&'a self, _repo: &'a str, _fp: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<ExistingIssue>, String>> + Send + 'a>> {
+                Box::pin(async move {
+                    let _ = self.entered.send(true);
+                    let mut rx = self.resume.clone();
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None)
+                })
+            }
+            fn create_issue<'a>(&'a self, _repo: &'a str, _title: &'a str, _body: &'a str, _labels: &'a [String]) -> Pin<Box<dyn Future<Output = Result<PublishedIssueRef, String>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.create_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(PublishedIssueRef { number: 777, html_url: "https://github.com/automagik-si/alex/issues/777".into(), commented: false })
+                })
+            }
+            fn comment_issue<'a>(&'a self, _repo: &'a str, _n: u64, _body: &'a str) -> Pin<Box<dyn Future<Output = Result<PublishedIssueRef, String>> + Send + 'a>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let gh = Arc::new(GatedDedupGitHub {
+            entered: entered_dedup_tx,
+            resume: resume_dedup_rx,
+            create_calls: AtomicUsize::new(0),
+        });
+        let mgr = DiagnoseManager::open(layout.clone(), Arc::clone(&jobs), worker, gh.clone()).unwrap();
+        let mut pol = mgr.get_policy().await;
+        pol.mode = DiagnoseMode::Auto;
+        mgr.update_policy(&owner_scope(), pol).await.unwrap();
+
+        let DiagnoseTriggerOutcome::Started { job_id: j_cancel, .. } = mgr
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-r4-cancel", "fp-r4-cancel", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Started");
+        };
+
+        // Wait until Gate 3 dedup lookup is in progress, then cancel the job & resume lookup!
+        while !*entered_dedup_rx.borrow_and_update() {
+            entered_dedup_rx.changed().await.unwrap();
+        }
+        let _ = jobs.cancel(&j_cancel).await;
+        mgr.on_job_cancelled(&j_cancel).await;
+        let _ = resume_dedup_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            gh.create_calls.load(Ordering::SeqCst),
+            0,
+            "cancelled Auto job MUST NEVER create a GitHub issue after dedup completes"
+        );
+
+        // Now place a regular file where `runtime/incidents/inc-r4-err` directory belongs so
+        // `ensure_confined_dir` fails -> serialized `AlexJob` MUST NOT contain `layout.root`!
+        std::fs::create_dir_all(&layout.incidents_dir).unwrap();
+        std::fs::write(layout.incidents_dir.join("inc-r4-err"), b"blocker-file").unwrap();
+        let DiagnoseTriggerOutcome::Started { job_id: j_err, .. } = mgr
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-r4-err", "fp-r4-err", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Started");
+        };
+        let failed_job = wait_for_job_stage_or_terminal(&jobs, &j_err, "failed").await;
+        assert_eq!(failed_job.status, JobStatus::Failed);
+        let serialized = serde_json::to_string(&failed_job).unwrap();
+        let root_str = layout.root.display().to_string();
+        assert!(
+            !serialized.contains(&root_str),
+            "serialized AlexJob must NEVER disclose host volume root `{root_str}`: {serialized}"
+        );
+        let _ = std::fs::remove_dir_all(&layout.root);
     }
 }
