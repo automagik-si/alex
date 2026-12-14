@@ -1729,14 +1729,23 @@ impl SimulatedApiRuntime {
             // request identity keys (including dotted/JSON-Pointer paths like `customer.branch` ->
             // `/customer/branch`) into sanitized truth facts so raw sensitive values can NEVER
             // bypass redaction via `pin_request_fields`, `pinned_facts`, or schema `const` literals!
-            let mut effective_fact_fields = sanitize_fact_fields(&truth.fact_fields);
+            // Re-derive any `pin_request_fields` mappings from `sanitized_request` FIRST so a
+            // sensitive source key name (e.g. `api_token` -> `/reference`) still triggers redaction!
+            let mut prompt_truth_facts = truth.fact_fields.clone();
+            for (resp_ptr, req_key) in &ep.state_rules.pin_request_fields {
+                if is_sensitive_path(req_key) {
+                    prompt_truth_facts.insert(resp_ptr.clone(), Value::String("[REDACTED]".into()));
+                } else if let Some(sanitized_v) = get_by_path(&sanitized_request, req_key) {
+                    prompt_truth_facts.insert(resp_ptr.clone(), sanitized_v.clone());
+                }
+            }
             if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
                 for row in &ep.table_rows {
                     for match_key in row.match_fields.keys() {
                         if let Some(req_val) = get_by_path(&sanitized_request, match_key) {
                             let pointer = normalize_to_json_pointer(match_key);
                             if schema_has_pointer_property(active_schema, &pointer) {
-                                effective_fact_fields
+                                prompt_truth_facts
                                     .entry(pointer)
                                     .or_insert_with(|| req_val.clone());
                             }
@@ -1744,6 +1753,8 @@ impl SimulatedApiRuntime {
                     }
                 }
             }
+            // Sanitize & enforce aggregate <= 16 KiB cap across the ENTIRE pinned_facts map!
+            let effective_fact_fields = sanitize_fact_fields(&prompt_truth_facts);
             let inlined_schema = inline_truth_into_schema(active_schema, &effective_fact_fields);
 
             let mut total_pt = 0u64;
@@ -1873,7 +1884,11 @@ impl SimulatedApiRuntime {
                 }
             }
 
-            if let Some(valid_val) = accepted {
+            if let Some(mut valid_val) = accepted {
+                // Reconcile authoritative local truth facts AFTER raw SLM validation so a
+                // correctly redacted pinned fact (e.g. `api_token` -> `/reference`) passes both
+                // SLM validation and local `post_check` without false rollback!
+                overlay_fact_fields(&mut valid_val, &truth.fact_fields);
                 let copy_rate = compute_verbatim_copy_rate(&valid_val, &ref_responses);
                 (
                     valid_val,
@@ -3117,18 +3132,50 @@ fn normalize_to_json_pointer(path: &str) -> String {
     }
 }
 
-/// Sanitize every value inside `fact_fields` before schema `const` inlining or SLM prompt assembly
-/// so raw sensitive/PII request values captured by `pin_request_fields` can NEVER bypass redaction.
+fn is_sensitive_field_name(k: &str) -> bool {
+    let leaf = k.rsplit('/').next().unwrap_or(k);
+    let lower = leaf.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("authorization")
+        || lower.contains("secret")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("cookie")
+        || lower.contains("credential")
+        || lower == "cpf"
+        || lower.ends_with("_cpf")
+        || lower == "email"
+        || lower.ends_with("_email")
+        || lower == "e_mail"
+}
+
+fn is_sensitive_path(path: &str) -> bool {
+    path.split(|c| c == '/' || c == '.')
+        .filter(|seg| !seg.is_empty())
+        .any(is_sensitive_field_name)
+}
+
+/// Sanitize every entry inside `fact_fields` AND enforce an aggregate `<= 16 KiB` serialized cap
+/// + `<= 64 B` key truncation across the ENTIRE `pinned_facts` map (not per-entry!).
 fn sanitize_fact_fields(facts: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
+    let mut map = Map::with_capacity(facts.len());
     for (ptr, val) in facts {
-        let leaf = ptr.rsplit('/').next().unwrap_or(ptr.as_str());
-        let wrapped = json!({ leaf: val });
-        let clean_wrapped = sanitize_request_for_slm_prompt(&wrapped);
-        if let Some(clean_val) = clean_wrapped.as_object().and_then(|m| m.values().next()) {
-            out.insert(ptr.clone(), clean_val.clone());
+        if is_sensitive_path(ptr) {
+            map.insert(ptr.clone(), Value::String("[REDACTED]".into()));
         } else {
-            out.insert(ptr.clone(), sanitize_request_for_slm_prompt(val));
+            map.insert(ptr.clone(), val.clone());
+        }
+    }
+    let sanitized_obj = sanitize_request_for_slm_prompt(&Value::Object(map));
+    let mut out = BTreeMap::new();
+    if let Value::Object(clean_map) = sanitized_obj {
+        for (k, v) in clean_map {
+            if k == "_truncated" || k == "reason" {
+                continue;
+            }
+            out.insert(k, v);
         }
     }
     out
@@ -3148,21 +3195,7 @@ fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
     const MAX_ARRAY_ITEMS: usize = 64;
     const MAX_TOTAL_BUDGET_BYTES: usize = 16 * 1024;
     fn is_sensitive_key(k: &str) -> bool {
-        let lower = k.to_ascii_lowercase();
-        lower.contains("token")
-            || lower.contains("password")
-            || lower.contains("passwd")
-            || lower.contains("authorization")
-            || lower.contains("secret")
-            || lower.contains("api_key")
-            || lower.contains("apikey")
-            || lower.contains("cookie")
-            || lower.contains("credential")
-            || lower == "cpf"
-            || lower.ends_with("_cpf")
-            || lower == "email"
-            || lower.ends_with("_email")
-            || lower == "e_mail"
+        is_sensitive_field_name(k)
     }
     fn sanitize_str(s: &str) -> String {
         // Mask email-like tokens and >=9-digit numeric spans across separators.
@@ -4196,6 +4229,28 @@ mod tests {
         let clean_facts = sanitize_fact_fields(&dirty_facts);
         assert_eq!(clean_facts["/customer/email"], json!("[REDACTED]"));
         assert!(!clean_facts["/note"].as_str().unwrap().contains("123.456"));
+
+        // R5: Aggregate <= 16 KiB cap + <= 64 B key truncation across the ENTIRE `pinned_facts` map!
+        let mut huge_facts = BTreeMap::new();
+        for i in 0..100 {
+            huge_facts.insert(
+                format!("/{}_{i}", "p".repeat(120)),
+                Value::String("y".repeat(250)),
+            );
+        }
+        let clean_huge_facts = sanitize_fact_fields(&huge_facts);
+        let huge_facts_len = serde_json::to_vec(&clean_huge_facts).unwrap().len();
+        assert!(
+            huge_facts_len <= 16 * 1024,
+            "aggregate pinned_facts map MUST stay <= 16 KiB, got {huge_facts_len}B"
+        );
+        assert!(
+            clean_huge_facts.keys().all(|k| k.len() <= 64),
+            "pinned_facts keys must be truncated <= 64B"
+        );
+        assert!(is_sensitive_path("api_token"));
+        assert!(is_sensitive_path("auth.api_token"));
+        assert!(!is_sensitive_path("customer.branch"));
 
         let mut escaped_wide = Map::new();
         for i in 0..64 {
