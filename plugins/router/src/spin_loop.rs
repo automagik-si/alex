@@ -28,22 +28,28 @@ pub struct StemKey256 {
 
 impl StemKey256 {
     pub fn from_text(raw: &str) -> Self {
-        let lower = raw.to_ascii_lowercase();
+        let lower = raw.to_lowercase();
         let mut bins = [0.0f64; 256];
         let mut prev_tok: Option<&str> = None;
 
         for tok in lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|t| t.len() >= 2)
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
         {
             let h = fnv1a_64(tok.as_bytes());
             bins[(h as usize) & 255] += 2.0;
 
-            // Character 3-grams capture paraphrased / near-identical reasoning loops.
-            let b = tok.as_bytes();
-            if b.len() >= 3 {
-                for w in b.windows(3) {
-                    let th = fnv1a_64(w);
+            // Character 3-grams capture paraphrased / near-identical reasoning loops cleanly
+            // across ASCII and non-ASCII Unicode tokens without splitting UTF-8 codepoints.
+            let char_bounds: Vec<usize> = tok
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(tok.len()))
+                .collect();
+            if char_bounds.len() >= 4 {
+                for w in char_bounds.windows(4) {
+                    let trigram = &tok[w[0]..w[3]];
+                    let th = fnv1a_64(trigram.as_bytes());
                     bins[(th as usize) & 255] += 0.5;
                 }
             }
@@ -312,5 +318,50 @@ mod tests {
             );
         }
         assert!(!det.aborted());
+    }
+
+    #[test]
+    fn preserves_single_char_math_vars_digits_and_unicode_tokens() {
+        // Distinct single-letter variables & single-digit numbers must remain distinguishable!
+        let step_a = StemKey256::from_text("Check x = 1, y = 2, z = 3 so a + b = 5 and k = 7.");
+        let step_b = StemKey256::from_text("Check p = 4, q = 6, r = 8 so m + n = 9 and t = 0.");
+        let cos_ab = step_a.cosine(&step_b);
+        assert!(
+            cos_ab < 0.75,
+            "single-char variables/digits must keep distinct math steps well separated, got cos={cos_ab}"
+        );
+
+        // Non-ASCII Unicode (Greek math symbols & CJK) must produce non-zero, distinct embeddings.
+        let greek_a = StemKey256::from_text("设 α = 1, β = 2, 计算 π + θ 的余数");
+        let greek_b = StemKey256::from_text("设 γ = 3, δ = 4, 证明 λ × ω 的下界");
+        assert!(
+            greek_a.cosine(&greek_a) > 0.99,
+            "non-ASCII Unicode text must produce non-zero normalized embedding"
+        );
+        let cos_greek = greek_a.cosine(&greek_b);
+        assert!(
+            cos_greek < 0.75,
+            "distinct Unicode reasoning steps must stay distinguishable, got cos={cos_greek}"
+        );
+
+        // Repetitive Unicode reasoning loop must still be caught cleanly.
+        let mut det = SpinLoopDetector::new(SpinLoopConfig {
+            enabled: true,
+            window_chars: 60,
+            min_think_chars: 120,
+            cosine_threshold: 0.94,
+            consecutive_hits: 2,
+            action: "cut_and_finalize".into(),
+            finalize_max_tokens: 256,
+        });
+        let unicode_loop = "等等，让我重新检查 α 与 β 在模 7 下的余数计算结果是否正确。 ";
+        let mut aborted = false;
+        for _ in 0..10 {
+            if matches!(det.push_reasoning_delta(unicode_loop), SpinLoopDecision::Abort { .. }) {
+                aborted = true;
+                break;
+            }
+        }
+        assert!(aborted, "repetitive Unicode spin loop must still abort");
     }
 }
