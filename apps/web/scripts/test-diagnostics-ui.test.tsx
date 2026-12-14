@@ -1046,6 +1046,9 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
         }
         return new Response(JSON.stringify(sampleSnap), { status: 200 });
       }
+      if (url.includes('/cancel')) {
+        return new Response(JSON.stringify({ error: 'Cancel failed: busy' }), { status: 409 });
+      }
       if (url.includes('/approve')) {
         return await new Promise<Response>((resolve) => {
           resolveApproveFetch = resolve;
@@ -1204,6 +1207,30 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
       });
       expect(doc.body.textContent).not.toContain('Forbidden diagnostics');
       expect(doc.body.textContent).toContain('AUTONOMOUS DIAGNOSE');
+
+      // 5b. Unrelated action notice ('Cancel failed: busy') MUST survive a background SSE flight snapshot!
+      const cancelBtn = doc.body.findAll(
+        (n) => n.tagName === 'BUTTON' && n.textContent.trim() === 'Cancel',
+      )[0];
+      expect(cancelBtn).toBeDefined();
+      const cancelPropsKey = Object.keys(cancelBtn).find((k) => k.startsWith('__reactProps$'));
+      const onCancelClick = cancelPropsKey
+        ? ((cancelBtn as unknown as Record<string, { onClick?: () => void }>)[cancelPropsKey]?.onClick)
+        : undefined;
+      await act(async () => {
+        onCancelClick?.();
+        await Promise.resolve();
+      });
+      expect(doc.body.textContent).toContain('Cancel failed: busy');
+      await act(async () => {
+        eventSources[eventSources.length - 1]?.emit('snapshot', {
+          boot_utc_ms: 999,
+          snapshot_max_incident_seq: 2,
+          voice_turns: [],
+          incidents: [],
+        });
+      });
+      expect(doc.body.textContent).toContain('Cancel failed: busy');
 
       // 6. Mounted GitHubIssueCard resets `approving` state across job.id transitions!
       const jobA = mkDiagnoseJob({

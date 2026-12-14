@@ -120,6 +120,7 @@ export function JobsDrawer({
   const [prompt, setPrompt] = useState<string>('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string>('');
+  const [diagAuthNotice, setDiagAuthNotice] = useState<string>('');
   const [watching, setWatching] = useState<{
     targetId: string;
     title: string;
@@ -168,7 +169,7 @@ export function JobsDrawer({
     let unsubFlight = () => {};
     setDiagAuthorized(false);
     setDiagAuthRevoked(false);
-    setNotice('');
+    setDiagAuthNotice('');
 
     const syncFlightSnapshot = () => {
       const reqGen = authState.reqGen + 1;
@@ -192,12 +193,12 @@ export function JobsDrawer({
           setDiagAuthRevoked(true);
           setDiagState(createDiagnosticsState());
           setWatching(null);
-          setNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
+          setDiagAuthNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
           return;
         }
         if (transition.action === 'apply' && res.data) {
           setDiagAuthorized(true);
-          setNotice('');
+          setDiagAuthNotice('');
           setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
         }
       });
@@ -213,7 +214,7 @@ export function JobsDrawer({
         authState = t.next;
         flightReqGenRef.current = authState.reqGen;
         setDiagAuthorized(true);
-        setNotice('');
+        setDiagAuthNotice('');
         setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
       },
       onEvent: (ev) => {
@@ -431,7 +432,11 @@ export function JobsDrawer({
           </button>
         </header>
 
-        {notice && <div className="rfc7-notice" role="status">{notice}</div>}
+        {(diagAuthNotice || notice) && (
+          <div className="rfc7-notice" role="status">
+            {diagAuthNotice || notice}
+          </div>
+        )}
 
         <div className={open && watching ? 'rfc7-drawer-split' : 'rfc7-drawer-body'}>
           <div className="rfc7-drawer-col">
