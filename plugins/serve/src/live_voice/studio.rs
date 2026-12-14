@@ -1976,7 +1976,7 @@ mod gateway_tests {
             ]
         );
         let cleaned = split_speakable_sentences(
-            "*Qual a sua cidade?* 😊\n- *E quantas pessoas?*\n+ **Ação** rápida!\n-3,5 °C em São Paulo.\nOlá😊mundo!\nBom dia 1️⃣!",
+            "*Qual a sua cidade?* 😊\n- *E quantas pessoas?*\n+ **Ação** rápida!\n* Item asterisco.\n• Item bolinha.\n> Citação simples.\n## Título curto.\n-3,5 °C em São Paulo.\nOlá😊mundo!\nBom dia 1️⃣!",
         );
         assert_eq!(
             cleaned,
@@ -1984,11 +1984,18 @@ mod gateway_tests {
                 "Qual a sua cidade?",
                 "E quantas pessoas?",
                 "Ação rápida!",
+                "Item asterisco.",
+                "Item bolinha.",
+                "Citação simples.",
+                "Título curto.",
                 "-3,5 °C em São Paulo.",
                 "Olá mundo!",
                 "Bom dia 1!",
             ]
         );
+        for preserved in ["-3,5 °C em São Paulo.", "+3", "#123", ">5"] {
+            assert_eq!(sanitize_spoken_prose_for_tts(preserved), preserved);
+        }
     }
 
     #[tokio::test]
