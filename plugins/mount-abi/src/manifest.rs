@@ -751,7 +751,8 @@ pub fn canonical_json_value(value: &Value) -> String {
     out
 }
 
-/// Format a finite `f64` per RFC 8785 §3.2.2.3 (ECMAScript `Number::toString` radix 10).
+/// Format a finite `f64` per RFC 8785 §3.2.2.3 (ECMAScript `Number::toString` radix 10)
+/// using `serde_json`'s `ryu` shortest round-to-even decimal representation.
 fn write_jcs_f64(f: f64, out: &mut String) {
     if !f.is_finite() || f == 0.0 {
         out.push('0');
@@ -763,14 +764,26 @@ fn write_jcs_f64(f: f64, out: &mut String) {
     } else {
         f
     };
-    let sci = format!("{abs:e}");
-    let (mantissa, exp_str) = sci.split_once('e').expect("scientific format");
-    let exp: i32 = exp_str.parse().expect("exponent");
-    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    // `serde_json::to_string(&abs)` delegates to `ryu` (exact IEEE-754 shortest round-to-even),
+    // matching ECMAScript / RFC 8785 Appendix B midpoint tie-breaking bit-for-bit.
+    let raw = serde_json::to_string(&abs).expect("finite f64 serializes");
+    let (mant, base_exp) = if let Some((m, e)) = raw.split_once(['e', 'E']) {
+        (m, e.parse::<i32>().expect("ryu exponent"))
+    } else {
+        (raw.as_str(), 0)
+    };
+    let (int_part, frac_part) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+    let first_nz = all_digits.find(|c: char| c != '0').expect("non-zero f64");
+    let last_nz = all_digits.rfind(|c: char| c != '0').expect("non-zero f64");
+    let digits = &all_digits[first_nz..=last_nz];
+    let exp = base_exp + (int_part.len() as i32) - 1 - (first_nz as i32);
     let k = digits.len() as i32;
     let n = exp + 1;
     if k <= n && n <= 21 {
-        out.push_str(&digits);
+        out.push_str(digits);
         for _ in 0..(n - k) {
             out.push('0');
         }
@@ -784,10 +797,10 @@ fn write_jcs_f64(f: f64, out: &mut String) {
         for _ in 0..(-n) {
             out.push('0');
         }
-        out.push_str(&digits);
+        out.push_str(digits);
     } else {
         if k == 1 {
-            out.push_str(&digits);
+            out.push_str(digits);
         } else {
             out.push_str(&digits[..1]);
             out.push('.');

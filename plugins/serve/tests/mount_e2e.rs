@@ -1303,6 +1303,11 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
         alex_mount_abi::canonical_json_value(&json!(0.000000000000000000000000001)),
         "1e-27"
     );
+    // RFC 8785 Appendix B round-to-even midpoint tie-break vector (`0x43143ff3c1cb0959`)!
+    assert_eq!(
+        alex_mount_abi::canonical_json_value(&json!(f64::from_bits(0x43143ff3c1cb0959))),
+        "1424953923781206.2"
+    );
     // JSON Schema 2020-12: `1.0` (zero fractional part) satisfies `"type": "integer"`!
     assert!(
         alex_mount_abi::validate_json_against_schema(&json!({"type": "integer"}), &json!(1.0))

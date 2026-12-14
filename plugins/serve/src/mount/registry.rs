@@ -235,12 +235,6 @@ impl WriteClaimGuard {
         Ok(())
     }
 
-    fn release_unstarted(mut self) {
-        if let Some(k) = self.key.take() {
-            self.ledger.release_unstarted(&k);
-        }
-    }
-
     fn mark_uncertain(mut self, reason: impl Into<String>) {
         if let Some(k) = self.key.take() {
             let _ = self.ledger.mark_uncertain(&k, reason);
@@ -412,7 +406,17 @@ impl MountRegistry {
             attest_verifier.load_signers_from_file(&signers_path)?;
         }
         // Single atomic state file holding durable generation + anti-rollback/anti-replay state.
-        let rollback = RollbackGuard::load_or_create(cfg.data_dir.join("mount_state.json"))?;
+        let state_path = cfg.data_dir.join("mount_state.json");
+        if !state_path.is_file()
+            && (cfg.data_dir.join("mount_generation.json").is_file()
+                || cfg.data_dir.join("mount_rollback.json").is_file())
+        {
+            bail!(
+                "legacy split mount_generation.json/mount_rollback.json found in {} without consolidated mount_state.json (fail-closed to prevent rollback history reset)",
+                cfg.data_dir.display()
+            );
+        }
+        let rollback = RollbackGuard::load_or_create(state_path)?;
         let initial_gen = rollback.durable_generation();
         let write_intents =
             Arc::new(WriteIntentLedger::load_or_create(cfg.data_dir.join("mount_write_intents.json"))?);
@@ -965,6 +969,22 @@ impl MountRegistry {
                     .iter()
                     .any(|d| d.eq_ignore_ascii_case(&canon.host))
                 {
+                    // Resolve the target logical mount from the EXACT SAME admission snapshot so
+                    // generation admission and logical routing cannot skew across a hot-swap.
+                    let target_mount = snap
+                        .logical_destinations
+                        .get(&canon.host)
+                        .and_then(|mid| snap.mounts.get(mid))
+                        .cloned()
+                        .ok_or_else(|| {
+                            alex_mount_abi::RpcError::new(
+                                alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                                format!(
+                                    "logical destination `{}` has no active local native handler",
+                                    canon.host
+                                ),
+                            )
+                        })?;
                     broker
                         .authorize_pre_tls(
                             &hreq.caller_tool,
@@ -981,23 +1001,13 @@ impl MountRegistry {
                                 format!("{e:#}"),
                             )
                         })?;
-                    let handlers = reg.logical_destination_handlers();
-                    let Some(handler) = handlers.get(&canon.host) else {
-                        return Err(alex_mount_abi::RpcError::new(
-                            alex_mount_abi::frame::error_codes::EGRESS_DENIED,
-                            format!(
-                                "logical destination `{}` has no active local native handler",
-                                canon.host
-                            ),
-                        ));
-                    };
                     let mut plain_headers = BTreeMap::new();
                     for (k, v) in &hreq.headers {
                         if let Some(s) = v.as_str() {
                             plain_headers.insert(k.to_ascii_lowercase(), s.to_string());
                         }
                     }
-                    let lresp = handler(LogicalRequest {
+                    let lreq = LogicalRequest {
                         destination: canon.host,
                         method: canon.method,
                         path: canon.normalized_path,
@@ -1005,13 +1015,20 @@ impl MountRegistry {
                         headers: plain_headers,
                         body: hreq.body,
                         caller_tool: hreq.caller_tool,
-                        generation: req_gen,
-                    })
-                    .await
-                    .map_err(|e| {
+                        generation: target_mount.generation,
+                    };
+                    let val = target_mount
+                        .client
+                        .call(
+                            "logical.handle",
+                            serde_json::to_value(lreq).unwrap_or_else(|_| json!({})),
+                            Duration::from_secs(15),
+                        )
+                        .await?;
+                    let lresp: LogicalResponse = serde_json::from_value(val).map_err(|e| {
                         alex_mount_abi::RpcError::new(
                             alex_mount_abi::frame::error_codes::INTERNAL_ERROR,
-                            format!("{e:#}"),
+                            format!("invalid logical.handle response: {e}"),
                         )
                     })?;
                     return Ok(alex_mount_abi::HostHttpResponse {
@@ -1977,21 +1994,10 @@ impl DualToolDispatcher {
                 }
             },
             Err(e) => {
-                // Only release the single-flight fence on definitively-unstarted errors; keep
-                // DEADLINE_EXCEEDED / pipe-drop / internal errors fenced in `Uncertain` state!
+                // Never trust child-reported RPC error codes after dispatch to release a mutating
+                // write-intent claim; keep the key fenced in `Uncertain` state until reconciled!
                 if let Some(wg) = write_guard {
-                    let definitively_unstarted = matches!(
-                        e.code,
-                        alex_mount_abi::frame::error_codes::QUEUE_FULL
-                            | alex_mount_abi::frame::error_codes::STALE_GENERATION
-                            | alex_mount_abi::frame::error_codes::INVALID_PARAMS
-                            | alex_mount_abi::frame::error_codes::METHOD_NOT_FOUND
-                    );
-                    if definitively_unstarted {
-                        wg.release_unstarted();
-                    } else {
-                        wg.mark_uncertain(format!("rpc_err({}): {}", e.code, e.message));
-                    }
+                    wg.mark_uncertain(format!("rpc_err({}): {}", e.code, e.message));
                 }
                 return fail_outcome(format!("NATIVE_TOOL_RPC_ERROR ({}): {}", e.code, e.message));
             }
@@ -2012,11 +2018,9 @@ impl DualToolDispatcher {
                 if let Err(err) = wg.commit(invoke_res.output.clone()) {
                     return fail_outcome(format!("WRITE_RECEIPT_PERSIST_FAILED: {err:#}"));
                 }
-            } else if invoke_res.error_code.as_deref() == Some("UNSTARTED_PRECONDITION") {
-                wg.release_unstarted();
             } else {
-                // Once dispatched to the child, a generic `ok: false` does NOT prove side effects
-                // never started; keep the idempotency key fenced as uncertain until reconciled.
+                // Once dispatched to the child, a child-reported `ok: false` never proves side
+                // effects did not start; keep the idempotency key fenced as uncertain.
                 wg.mark_uncertain(format!(
                     "native_tool_failed_after_dispatch({}): {}",
                     invoke_res.error_code.as_deref().unwrap_or("NATIVE_TOOL_ERROR"),

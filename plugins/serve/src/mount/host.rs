@@ -188,6 +188,21 @@ impl MountRpcClient {
                             }
                             let method = env.method.clone().unwrap_or_default();
                             let req_gen = env.generation;
+                            // Bind plugin-initiated requests strictly to the originating transport's
+                            // assigned generation BEFORE dispatching callbacks (fail-closed!).
+                            if req_gen != generation {
+                                let _ = reader_write_tx.try_send(RpcEnvelope::response_err(
+                                    req_id,
+                                    generation,
+                                    RpcError::new(
+                                        error_codes::STALE_GENERATION,
+                                        format!(
+                                            "plugin request generation {req_gen} != transport generation {generation}"
+                                        ),
+                                    ),
+                                ));
+                                continue;
+                            }
                             let params = env.params.clone().unwrap_or_else(|| json!({}));
                             let Ok(permit) = Arc::clone(&cb_sem).try_acquire_owned() else {
                                 let _ = reader_write_tx.try_send(RpcEnvelope::response_err(
