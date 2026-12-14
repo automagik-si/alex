@@ -289,42 +289,93 @@ const MAX_STREAM_PCM_BYTES: usize = (RATE as usize) * 2 * 45;
 
 /// Split natural spoken text into speakable sentences while preserving decimal numbers (`3.5`)
 /// and skipping unspeakable structured blocks (JSON, markdown tables, code fences).
-/// Strip WhatsApp/Markdown syntax (`*bold*`, `_italic_`, `` `code` ``, `#`, bullets) and
-/// pictorial emojis before TTS synthesis so neural voice models speak crisp natural prose.
+/// Strip contextual Markdown list/heading markers (`- `, `* `, `+ `, `• `, `> `, `## `),
+/// inline formatting (`*`, `_`, `` ` ``, `~`), and pictorial emojis before TTS synthesis while
+/// preserving signed numbers (`-3,5 °C`) and word boundaries (`Olá😊mundo!` -> `Olá mundo!`).
 pub(super) fn sanitize_spoken_prose_for_tts(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
     for line in raw.lines() {
-        let trimmed_line = line
-            .trim()
-            .trim_start_matches(['-', '*', '•', '>', '#'])
-            .trim_start();
-        if trimmed_line.is_empty() {
+        let mut s = line.trim();
+        loop {
+            let next = if let Some(rest) = s.strip_prefix("#") {
+                let hashes_stripped = rest.trim_start_matches('#');
+                if hashes_stripped.starts_with(char::is_whitespace) || hashes_stripped.is_empty() {
+                    hashes_stripped.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s.strip_prefix(">") {
+                if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                    rest.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s
+                .strip_prefix("- ")
+                .or_else(|| s.strip_prefix("* "))
+                .or_else(|| s.strip_prefix("+ "))
+                .or_else(|| s.strip_prefix("• "))
+            {
+                rest.trim_start()
+            } else {
+                break;
+            };
+            s = next;
+        }
+        if s.is_empty() {
             continue;
         }
-        if !cleaned.is_empty() {
-            cleaned.push('\n');
-        }
+        let mut line_out = String::with_capacity(s.len());
+        let chars: Vec<char> = s.chars().collect();
         let mut last_space = false;
-        for ch in trimmed_line.chars() {
-            // Skip markdown delimiters, zero-width/variation selectors, and emoji pictographs.
-            if matches!(ch, '*' | '_' | '`' | '~' | '\u{FE0E}' | '\u{FE0F}' | '\u{200D}')
-                || ('\u{1F000}'..='\u{1FAFF}').contains(&ch)
-                || ('\u{2600}'..='\u{27BF}').contains(&ch)
-            {
+        for (idx, &ch) in chars.iter().enumerate() {
+            // Strip inline markdown delimiters & emoji variation/joiner/keycap selectors silently.
+            if matches!(
+                ch,
+                '*' | '_' | '`' | '~' | '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}'
+            ) {
+                continue;
+            }
+            let is_emoji = ('\u{1F000}'..='\u{1FAFF}').contains(&ch)
+                || ('\u{2600}'..='\u{27BF}').contains(&ch);
+            if is_emoji {
+                // Preserve word boundary when an emoji sits directly between two word chars.
+                let next_is_word = chars[idx + 1..]
+                    .iter()
+                    .copied()
+                    .find(|c| {
+                        !matches!(
+                            c,
+                            '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '*' | '_' | '`' | '~'
+                        ) && !('\u{1F000}'..='\u{1FAFF}').contains(c)
+                            && !('\u{2600}'..='\u{27BF}').contains(c)
+                    })
+                    .is_some_and(char::is_alphanumeric);
+                if next_is_word && !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
+                    last_space = true;
+                }
                 continue;
             }
             if ch.is_whitespace() {
-                if !last_space && !cleaned.ends_with('\n') && !cleaned.is_empty() {
-                    cleaned.push(' ');
+                if !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
                     last_space = true;
                 }
             } else {
-                cleaned.push(ch);
+                line_out.push(ch);
                 last_space = false;
             }
         }
+        let trimmed_out = line_out.trim();
+        if !trimmed_out.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+            cleaned.push_str(trimmed_out);
+        }
     }
-    cleaned.trim().to_string()
+    cleaned
 }
 
 pub(super) fn split_speakable_sentences(text: &str) -> Vec<String> {
@@ -1924,8 +1975,20 @@ mod gateway_tests {
                 "Qual o próximo passo?",
             ]
         );
-        let cleaned = split_speakable_sentences("*Qual a sua cidade?* 😊\n- *E quantas pessoas?*");
-        assert_eq!(cleaned, vec!["Qual a sua cidade?", "E quantas pessoas?"]);
+        let cleaned = split_speakable_sentences(
+            "*Qual a sua cidade?* 😊\n- *E quantas pessoas?*\n+ **Ação** rápida!\n-3,5 °C em São Paulo.\nOlá😊mundo!\nBom dia 1️⃣!",
+        );
+        assert_eq!(
+            cleaned,
+            vec![
+                "Qual a sua cidade?",
+                "E quantas pessoas?",
+                "Ação rápida!",
+                "-3,5 °C em São Paulo.",
+                "Olá mundo!",
+                "Bom dia 1!",
+            ]
+        );
     }
 
     #[tokio::test]
