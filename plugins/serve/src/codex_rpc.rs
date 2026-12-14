@@ -1180,14 +1180,21 @@ impl CodexRpcServer {
                                     }
                                 }
                                 if let Some(summary) = completed_summary {
-                                    for piece in chunk_utf8_max_bytes(&summary, 480) {
-                                        let _ = tx_del.send(json!({
-                                            "type": "delegation.context.append",
-                                            "delegation_item_id": del_id_c,
-                                            "channel": "speakable",
-                                            "content": [{ "type": "input_text", "text": piece }],
-                                        }));
-                                    }
+                                    // Send ONE assembled speakable summary with a stable completion_id
+                                    // for host-side dedup (never multiple 480B self-cancelling chunks!).
+                                    let bounded = truncate_utf8_bytes(&summary, 4096);
+                                    let completion_id = if turn_id.is_empty() {
+                                        del_id_c.clone()
+                                    } else {
+                                        format!("{del_id_c}:{turn_id}")
+                                    };
+                                    let _ = tx_del.send(json!({
+                                        "type": "delegation.context.append",
+                                        "delegation_item_id": del_id_c,
+                                        "completion_id": completion_id,
+                                        "channel": "speakable",
+                                        "content": [{ "type": "input_text", "text": bounded }],
+                                    }));
                                 }
                             }
                         }
@@ -1437,14 +1444,25 @@ impl CodexRpcServer {
             .realtime
             .as_ref()
             .ok_or_else(|| (-32009, "no active realtime voice session on thread".into()))?;
-        // FramelessBidi chunks context appends cleanly (<= 480 bytes per frame)
-        // strictly on UTF-8 char boundaries so accented scripts (PT-BR/ES) never split mid-scalar!
-        for piece in chunk_utf8_max_bytes(text, 480) {
+        if channel == "speakable" {
+            // Speakable replies must arrive as a single assembled turn; splitting into
+            // 480-byte frames would cause each chunk to cancel the previous Mouth turn.
+            let bounded = truncate_utf8_bytes(text, 4096);
             let _ = rt.outbound_tx.send(json!({
                 "type": "session.context.append",
                 "channel": channel,
-                "content": [{ "type": "input_text", "text": piece }],
+                "content": [{ "type": "input_text", "text": bounded }],
             }));
+        } else {
+            // Commentary chunks update silent awareness cleanly (<= 480 bytes per frame)
+            // strictly on UTF-8 char boundaries so accented scripts never split mid-scalar.
+            for piece in chunk_utf8_max_bytes(text, 480) {
+                let _ = rt.outbound_tx.send(json!({
+                    "type": "session.context.append",
+                    "channel": channel,
+                    "content": [{ "type": "input_text", "text": piece }],
+                }));
+            }
         }
         Ok(json!({}))
     }
@@ -2934,6 +2952,18 @@ pub async fn serve_stdio(rpc: Arc<CodexRpcServer>) -> Result<()> {
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     Ok(())
+}
+
+/// Truncate a UTF-8 string cleanly on a scalar boundary to at most `max_bytes`.
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Split a UTF-8 string into contiguous slices of at most `max_bytes` each without ever

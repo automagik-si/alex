@@ -21,7 +21,10 @@
 //!    true barge-in cancellation + speech endpointing, wrapping utterances in RIFF/WAV for
 //!    `POST /v1/audio/transcriptions` when configured.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +56,40 @@ const VAD_SAMPLE_RATE: u32 = 16_000;
 const OUTPUT_CHUNK_MS: usize = 100;
 const MAX_HISTORY_MESSAGES: usize = 24;
 const MAX_STT_UTT_SAMPLES: usize = VAD_SAMPLE_RATE as usize * 30; // 30 s safety cap
+
+/// Redacted progress events emitted by the delegated High Brain (`thinking=high`, full tools)
+/// back to the `studio.voice.v2` session. Never contains raw tool arguments or raw tool outputs.
+#[derive(Debug, Clone)]
+pub(crate) enum VoiceBrainEvent {
+    ContentDelta(String),
+    ToolStarted { name: String },
+    ToolFinished { name: String, ok: bool },
+    Finished {
+        ok: bool,
+        cancelled: bool,
+        content: String,
+        error: Option<String>,
+    },
+}
+
+pub(crate) type VoiceBrainStartFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (
+                        String,
+                        mpsc::UnboundedReceiver<VoiceBrainEvent>,
+                        watch::Sender<bool>,
+                    ),
+                    String,
+                >,
+            > + Send,
+    >,
+>;
+
+/// Factory closure admitting a High Brain turn (`prompt`, `history`, `system_prompt`).
+pub(crate) type VoiceBrainStarter =
+    Arc<dyn Fn(String, Vec<(String, String)>, Option<String>) -> VoiceBrainStartFuture + Send + Sync>;
 
 /// Configuration for the native FramelessBidi `/v1/live` realtime engine.
 #[derive(Debug, Clone)]
@@ -710,6 +747,10 @@ struct LiveSessionState {
     in_resampler: Resampler,
     speech_buf_16k: Vec<i16>,
     announced_missing_stt: bool,
+    seen_completions: VecDeque<String>,
+    turn_seq: u64,
+    delegation_turns: Arc<Mutex<VecDeque<(String, u64)>>>,
+    pending_completion: Option<(u64, Option<String>, String)>,
     active_cancel: Option<watch::Sender<bool>>,
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -734,9 +775,39 @@ impl LiveSessionState {
             in_resampler: Resampler::new(input_sample_rate, VAD_SAMPLE_RATE),
             speech_buf_16k: Vec::new(),
             announced_missing_stt: false,
+            seen_completions: VecDeque::new(),
+            turn_seq: 0,
+            delegation_turns: Arc::new(Mutex::new(VecDeque::new())),
+            pending_completion: None,
             active_cancel: None,
             active_task: None,
         }
+    }
+
+    async fn lookup_delegation_turn(&self, id: &str) -> Option<u64> {
+        let g = self.delegation_turns.lock().await;
+        g.iter().rev().find(|(did, _)| did == id).map(|(_, seq)| *seq)
+    }
+
+    fn has_seen_completion_id(&self, id: &str) -> bool {
+        self.seen_completions.iter().any(|existing| existing == id)
+    }
+
+    fn record_completion_id(&mut self, id: &str) -> bool {
+        if self.has_seen_completion_id(id) {
+            return false;
+        }
+        if self.seen_completions.len() >= 64 {
+            self.seen_completions.pop_front();
+        }
+        self.seen_completions.push_back(id.to_string());
+        true
+    }
+
+    fn is_speech_active(&self) -> bool {
+        self.active_task
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
     }
 
     async fn push_history(&self, role: &str, content: String) {
@@ -744,6 +815,11 @@ impl LiveSessionState {
     }
 
     fn cancel_active_speech(&mut self, out_tx: &mpsc::UnboundedSender<Value>, emit_clear: bool) {
+        self.turn_seq = self.turn_seq.wrapping_add(1);
+        if let Some((_, Some(cid), _)) = self.pending_completion.take() {
+            // Suppress replays of explicitly cancelled pending completions.
+            self.record_completion_id(&cid);
+        }
         if let Some(tx) = self.active_cancel.take() {
             let _ = tx.send(true);
         }
@@ -858,13 +934,16 @@ fn spawn_voice_brain_turn(
     http: reqwest::Client,
     out_tx: mpsc::UnboundedSender<Value>,
     api_key: Option<String>,
+    allow_delegation_override: Option<bool>,
 ) {
     state.cancel_active_speech(&out_tx, true);
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let instructions = state.instructions.clone();
     let history_shared = Arc::clone(&state.history);
     let inertia_shared = Arc::clone(&state.expression_inertia);
-    let allow_delegation = state.allow_delegation;
+    let delegation_turns_shared = Arc::clone(&state.delegation_turns);
+    let origin_turn_seq = state.turn_seq;
+    let allow_delegation = allow_delegation_override.unwrap_or(state.allow_delegation);
     let ack_filler = state.ack_filler;
     let voice_id = state.voice.clone();
     let out_rate = state.output_sample_rate;
@@ -920,6 +999,27 @@ fn spawn_voice_brain_turn(
                 }
             }
             VoiceBrainDecision::Delegate { prompt, ack } => {
+                if *cancel_rx.borrow() {
+                    return;
+                }
+                // Admit the delegated High Brain turn IMMEDIATELY before speaking the ack
+                // so deep work runs in parallel with Mouth speech instead of waiting behind TTS.
+                let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
+                {
+                    let mut g = delegation_turns_shared.lock().await;
+                    if g.len() >= 64 {
+                        g.pop_front();
+                    }
+                    g.push_back((del_id.clone(), origin_turn_seq));
+                }
+                let _ = out_tx.send(json!({
+                    "type": "delegation.created",
+                    "item": {
+                        "id": del_id,
+                        "type": "delegation",
+                        "content": [{ "type": "input_text", "text": prompt }],
+                    }
+                }));
                 if ack_filler
                     && let Some(ack_text) = ack.as_deref()
                     && !looks_unspeakable_raw_output(ack_text)
@@ -941,18 +1041,6 @@ fn spawn_voice_brain_turn(
                         push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
                     }
                 }
-                if *cancel_rx.borrow() {
-                    return;
-                }
-                let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
-                let _ = out_tx.send(json!({
-                    "type": "delegation.created",
-                    "item": {
-                        "id": del_id,
-                        "type": "delegation",
-                        "content": [{ "type": "input_text", "text": prompt }],
-                    }
-                }));
             }
         }
     });
@@ -965,6 +1053,15 @@ fn spawn_voice_brain_turn(
 /// Drives both WebSocket `/v1/live` and in-process `codex_rpc` realtime threads identically.
 pub async fn run_live_voice_session(
     cfg: LiveVoiceConfig,
+    in_rx: mpsc::UnboundedReceiver<Value>,
+    out_tx: mpsc::UnboundedSender<Value>,
+) {
+    run_live_voice_session_with_brain(cfg, None, in_rx, out_tx).await;
+}
+
+pub(crate) async fn run_live_voice_session_with_brain(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
     mut in_rx: mpsc::UnboundedReceiver<Value>,
     out_tx: mpsc::UnboundedSender<Value>,
 ) {
@@ -994,14 +1091,74 @@ pub async fn run_live_voice_session(
         }
     }));
 
-    while let Some(frame) = in_rx.recv().await {
+    loop {
+        let frame = tokio::select! {
+            _ = async {
+                if let Some(h) = state.active_task.as_mut() {
+                    let _ = h.await;
+                }
+            }, if state.active_task.is_some() => {
+                state.active_task = None;
+                if let Some((orig_seq, cid_opt, pending_text)) = state.pending_completion.take() {
+                    // Reject superseded or cancelled completions at drain time too!
+                    if orig_seq != state.turn_seq {
+                        if let Some(cid) = cid_opt.as_deref() {
+                            state.record_completion_id(cid);
+                        }
+                        continue;
+                    }
+                    if let Some(cid) = cid_opt.as_deref()
+                        && !state.record_completion_id(cid)
+                    {
+                        continue;
+                    }
+                    state
+                        .push_history(
+                            "user",
+                            format!(
+                                "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {pending_text}"
+                            ),
+                        )
+                        .await;
+                    spawn_voice_brain_turn(
+                        &mut state,
+                        Arc::clone(&cfg),
+                        http.clone(),
+                        out_tx.clone(),
+                        api_key.clone(),
+                        Some(false),
+                    );
+                }
+                continue;
+            }
+            maybe_frame = in_rx.recv() => {
+                let Some(f) = maybe_frame else { break };
+                f
+            }
+        };
         let ev_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
         match ev_type {
             "session.update" => {
-                if frame.pointer("/session/mode").and_then(Value::as_str) == Some("studio.audio.v1") {
-                    state.cancel_active_speech(&out_tx, false);
-                    studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
-                    return;
+                match frame.pointer("/session/mode").and_then(Value::as_str) {
+                    Some("studio.audio.v1") => {
+                        state.cancel_active_speech(&out_tx, false);
+                        studio::run(&cfg, api_key.as_deref(), in_rx, out_tx).await;
+                        return;
+                    }
+                    Some("studio.voice.v2") => {
+                        state.cancel_active_speech(&out_tx, false);
+                        studio::run_v2(
+                            &cfg,
+                            api_key.as_deref(),
+                            brain_starter,
+                            frame.get("session"),
+                            in_rx,
+                            out_tx,
+                        )
+                        .await;
+                        return;
+                    }
+                    _ => {}
                 }
                 if let Some(sess) = frame.get("session") {
                     if let Some(inst) = sess.get("instructions").and_then(Value::as_str)
@@ -1078,6 +1235,7 @@ pub async fn run_live_voice_session(
                         http.clone(),
                         out_tx.clone(),
                         api_key.clone(),
+                        None,
                     );
                 } else {
                     // `commentary` silently updates session awareness — NEVER triggers TTS!
@@ -1096,21 +1254,63 @@ pub async fn run_live_voice_session(
                     continue;
                 }
                 if channel == "speakable" {
-                    state
-                        .push_history(
-                            "user",
-                            format!(
-                                "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {text}"
-                            ),
-                        )
-                        .await;
-                    spawn_voice_brain_turn(
-                        &mut state,
-                        Arc::clone(&cfg),
-                        http.clone(),
-                        out_tx.clone(),
-                        api_key.clone(),
-                    );
+                    let cid_opt = frame
+                        .get("completion_id")
+                        .or_else(|| frame.get("delegation_item_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(cid) = cid_opt.as_deref()
+                        && state.has_seen_completion_id(cid)
+                    {
+                        continue;
+                    }
+                    // Bind delegation completions strictly to their server-issued originating `turn_seq`:
+                    // unknown, evicted, or mismatched `delegation_item_id` MUST fail closed (stay silent)!
+                    let Some(did) = frame
+                        .get("delegation_item_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let origin_seq = match state.lookup_delegation_turn(did).await {
+                        Some(bound_seq) if bound_seq == state.turn_seq => bound_seq,
+                        _ => {
+                            if let Some(cid) = cid_opt.as_deref() {
+                                state.record_completion_id(cid);
+                            }
+                            continue;
+                        }
+                    };
+                    // Queue ONE pending completion if speech (e.g., ack TTS) is currently playing,
+                    // recording `completion_id` ONLY once accepted for speech (invalidated by any
+                    // newer user turn or barge-in cancel!).
+                    if state.is_speech_active() {
+                        state.pending_completion = Some((origin_seq, cid_opt, text));
+                    } else {
+                        if let Some(cid) = cid_opt.as_deref() {
+                            state.record_completion_id(cid);
+                        }
+                        state
+                            .push_history(
+                                "user",
+                                format!(
+                                    "[Delegated task completed; speak a brief, natural human takeaway if helpful — never read code or raw data]: {text}"
+                                ),
+                            )
+                            .await;
+                        spawn_voice_brain_turn(
+                            &mut state,
+                            Arc::clone(&cfg),
+                            http.clone(),
+                            out_tx.clone(),
+                            api_key.clone(),
+                            Some(false),
+                        );
+                    }
                 } else {
                     state
                         .push_history("system", format!("[Delegation status] {text}"))
@@ -1186,6 +1386,7 @@ pub async fn run_live_voice_session(
                                 http.clone(),
                                 out_tx.clone(),
                                 api_key.clone(),
+                                None,
                             );
                         }
                         Ok(_) => {}
@@ -1225,6 +1426,7 @@ pub async fn run_live_voice_session(
                                 http.clone(),
                                 out_tx.clone(),
                                 api_key.clone(),
+                                None,
                             );
                         }
                         Ok(_) => {}
@@ -1249,8 +1451,19 @@ pub async fn run_live_voice_session(
 }
 
 /// Upgrade an HTTP request on `/v1/live` to a FramelessBidi WebSocket session.
-pub async fn serve_live_voice_websocket<S>(cfg: LiveVoiceConfig, mut stream: S, sec_ws_key: &str)
+pub async fn serve_live_voice_websocket<S>(cfg: LiveVoiceConfig, stream: S, sec_ws_key: &str)
 where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_live_voice_websocket_with_brain(cfg, None, stream, sec_ws_key).await;
+}
+
+pub(crate) async fn serve_live_voice_websocket_with_brain<S>(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
+    mut stream: S,
+    sec_ws_key: &str,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let accept = ws_accept_key(sec_ws_key);
@@ -1270,7 +1483,12 @@ where
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Value>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
 
-    let engine_task = tokio::spawn(run_live_voice_session(cfg, in_rx, out_tx));
+    let engine_task = tokio::spawn(run_live_voice_session_with_brain(
+        cfg,
+        brain_starter,
+        in_rx,
+        out_tx,
+    ));
     let writer_task = tokio::spawn(async move {
         while let Some(ev) = out_rx.recv().await {
             if let Ok(text) = serde_json::to_string(&ev)
