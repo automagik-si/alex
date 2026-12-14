@@ -149,7 +149,7 @@ export function GitHubIssueCard({
   const deduped = meta.deduped_comment === true || meta.deduped_cooldown === true;
   const sanitizationPassed = meta.sanitization_passed === true;
   const sanitizationHits = Array.isArray(meta.sanitization_hits)
-    ? meta.sanitization_hits.map(String)
+    ? meta.sanitization_hits.filter((v): v is string => typeof v === 'string' && v.length > 0)
     : [];
   const title = typeof meta.title === 'string' && meta.title ? meta.title : job?.title ?? 'Diagnostic issue';
   const localReportPath =
@@ -178,6 +178,7 @@ export function GitHubIssueCard({
 
   useEffect(() => {
     const reset = createResetIssueCardPreviewState(safeJobId, initialApprovalPreview);
+    setApproving(false);
     if (!awaitingApproval || initialApprovalPreview || !allowApprove) {
       setCardState(reset);
       return;

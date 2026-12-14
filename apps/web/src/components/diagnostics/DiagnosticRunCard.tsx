@@ -73,7 +73,9 @@ export function DiagnosticRunCard({
       <header className="diag-card-head">
         <div className="diag-head-left">
           <span className="diag-kicker">AUTONOMOUS DIAGNOSE · {phase.engine.toUpperCase()}</span>
-          <h3 className="diag-title">{job.title}</h3>
+          <h3 className="diag-title">
+            {typeof job.title === 'string' && job.title ? job.title : 'Diagnostic run'}
+          </h3>
         </div>
         <div className="diag-head-badges">
           <span className="diag-pill" data-tone={
@@ -133,7 +135,7 @@ export function DiagnosticRunCard({
         </div>
       </div>
 
-      {job.error && (
+      {typeof job.error === 'string' && job.error && (
         <p className="diag-error-note" role="alert">
           {job.error}
         </p>

@@ -66,6 +66,11 @@ export function DiagnosticWaterfallCard({
     },
   ];
 
+  const bannerIncident =
+    incident && (!incident.turn_id || incident.turn_id === turn.turn_id) ? incident : null;
+  const diagnoseIncidentId =
+    incident?.incident_id && incident.turn_id === turn.turn_id ? incident.incident_id : null;
+
   return (
     <article
       className="diag-card diag-waterfall-card"
@@ -134,22 +139,23 @@ export function DiagnosticWaterfallCard({
         ))}
       </div>
 
-      {incident && (
+      {bannerIncident && (
         <div className="diag-incident-banner">
           <span>
-            Incident <code>{incident.incident_id ?? 'unknown'}</code> ·{' '}
-            <strong>{incident.primary_code ?? 'fault'}</strong>{' '}
-            ({incident.subsystem ?? 'voice'})
+            Incident <code>{bannerIncident.incident_id ?? 'unknown'}</code> ·{' '}
+            <strong>{bannerIncident.primary_code ?? 'fault'}</strong>{' '}
+            ({bannerIncident.subsystem ?? 'voice'})
           </span>
-          {typeof incident.fault_fingerprint === 'string' && incident.fault_fingerprint.length > 0 && (
-            <span className="diag-fp-chip" title={incident.fault_fingerprint}>
-              fp {incident.fault_fingerprint.slice(0, 8)}
-            </span>
-          )}
+          {typeof bannerIncident.fault_fingerprint === 'string' &&
+            bannerIncident.fault_fingerprint.length > 0 && (
+              <span className="diag-fp-chip" title={bannerIncident.fault_fingerprint}>
+                fp {bannerIncident.fault_fingerprint.slice(0, 8)}
+              </span>
+            )}
         </div>
       )}
 
-      {canDiagnose && onRunDeepDiagnosis && incident?.incident_id && (
+      {canDiagnose && onRunDeepDiagnosis && diagnoseIncidentId && (
         <footer className="diag-card-foot">
           <span className="diag-foot-note">
             Read-only sandbox · zero raw audio or transcripts shared
@@ -158,7 +164,7 @@ export function DiagnosticWaterfallCard({
             type="button"
             className="diag-btn-accent"
             disabled={diagnoseBusy}
-            onClick={() => onRunDeepDiagnosis(incident.incident_id)}
+            onClick={() => onRunDeepDiagnosis(diagnoseIncidentId)}
           >
             {diagnoseBusy ? 'Starting…' : 'Run Deep Diagnosis'}
           </button>

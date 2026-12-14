@@ -202,28 +202,40 @@ export function createAlexRegistry(actions: AlexActions) {
 
       ExtractProgressCard: ({ props }) => <ExtractProgressCardView {...props} />,
 
-      DiagnosticWaterfallCard: ({ props }) => (
-        <DiagnosticWaterfallCard
-          turn={props.turn}
-          incident={props.incident ?? null}
-          canDiagnose={Boolean(props.canDiagnose)}
-        />
-      ),
+      DiagnosticWaterfallCard: ({ props }) => {
+        const parsed = catalog.data.components.DiagnosticWaterfallCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <DiagnosticWaterfallCard
+            turn={parsed.data.turn}
+            incident={parsed.data.incident ?? null}
+            canDiagnose={Boolean(parsed.data.canDiagnose)}
+          />
+        );
+      },
 
-      DiagnosticRunCard: ({ props }) => (
-        <DiagnosticRunCard
-          job={props.job}
-          previewLogLines={props.previewLogLines}
-        />
-      ),
+      DiagnosticRunCard: ({ props }) => {
+        const parsed = catalog.data.components.DiagnosticRunCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <DiagnosticRunCard
+            job={parsed.data.job}
+            previewLogLines={parsed.data.previewLogLines}
+          />
+        );
+      },
 
-      GitHubIssueCard: ({ props }) => (
-        <GitHubIssueCard
-          job={props.job}
-          allowApprove={false}
-          initialApprovalPreview={props.initialApprovalPreview ?? null}
-        />
-      ),
+      GitHubIssueCard: ({ props }) => {
+        const parsed = catalog.data.components.GitHubIssueCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <GitHubIssueCard
+            job={parsed.data.job}
+            allowApprove={false}
+            initialApprovalPreview={parsed.data.initialApprovalPreview ?? null}
+          />
+        );
+      },
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },

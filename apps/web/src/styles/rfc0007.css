@@ -1028,10 +1028,10 @@
   gap: 10px;
   padding: 6px 14px;
   border-bottom: 1px solid var(--line);
-  background: rgb(0 0 0 / 0.25);
+  background: var(--surface);
   font-family: var(--mono);
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text);
   flex-wrap: wrap;
 }
 

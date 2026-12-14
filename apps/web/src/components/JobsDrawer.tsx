@@ -58,6 +58,7 @@ export function JobsDrawer({
 }: JobsDrawerProps) {
   const [tab, setTab] = useState<'jobs' | 'diagnostics' | 'delegate'>('jobs');
   const [diagState, setDiagState] = useState<DiagnosticsStoreState>(() => createDiagnosticsState());
+  const [diagAuthRevoked, setDiagAuthRevoked] = useState<boolean>(false);
   const [agents, setAgents] = useState<AgentStatus[]>([]);
   const [delegationOn, setDelegationOn] = useState<boolean>(false);
   const [selectedAgent, setSelectedAgent] = useState<CodingAgentId>('codex');
@@ -111,6 +112,7 @@ export function JobsDrawer({
     let cancelled = false;
     let authRevoked = false;
     let unsubFlight = () => {};
+    setDiagAuthRevoked(false);
 
     const syncFlightSnapshot = () => {
       const reqGen = ++flightReqGenRef.current;
@@ -121,7 +123,9 @@ export function JobsDrawer({
           flightReqGenRef.current += 1;
           unsubFlight();
           unsubFlight = () => {};
+          setDiagAuthRevoked(true);
           setDiagState(createDiagnosticsState());
+          setWatching(null);
           setNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
           return;
         }
@@ -136,6 +140,9 @@ export function JobsDrawer({
     unsubFlight = subscribeFlightRecorderEvents({
       onSnapshot: (snap) => {
         if (cancelled || authRevoked) return;
+        // Invalidate any older in-flight HTTP snapshot fetch so a delayed pre-restart response
+        // can never overwrite a fresher SSE snapshot!
+        flightReqGenRef.current += 1;
         setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
       },
       onEvent: (ev) => {
@@ -375,6 +382,9 @@ export function JobsDrawer({
                 ) : (
                   jobs.map((job) => {
                     if (job.kind === 'diagnose.incident') {
+                      if (diagAuthRevoked) {
+                        return null;
+                      }
                       const showIssueCard = Boolean(
                         job.metadata &&
                           (job.metadata['outcome'] === 'awaiting_approval' ||
@@ -472,7 +482,12 @@ export function JobsDrawer({
               </div>
             ) : tab === 'diagnostics' ? (
               <div className="diag-stack">
-                {diagState.voiceTurns.length === 0 && diagnoseJobs.length === 0 ? (
+                {diagAuthRevoked ? (
+                  <div className="rfc7-empty">
+                    <p>Diagnostics session unauthorized.</p>
+                    <span>Sign in with an Owner or Operator session to view waterfalls and diagnostic runs.</span>
+                  </div>
+                ) : diagState.voiceTurns.length === 0 && diagnoseJobs.length === 0 ? (
                   <div className="rfc7-empty">
                     <p>No diagnostic waterfalls or incidents yet.</p>
                     <span>

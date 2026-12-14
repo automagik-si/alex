@@ -563,4 +563,111 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
       }).success,
     ).toBe(false);
   });
+
+  test('R4 regressions: mismatched incident.turn_id hidden, registry safeParse fail-closed, and WCAG 2.2 AA contrast >= 4.5:1 on night & day', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { createAlexRegistry } = await import('../src/jsonRender/registry');
+
+    // 1. Mismatched `incident.turn_id !== turn.turn_id` MUST NOT render incident banner or Run Deep Diagnosis!
+    const turn = mkVoiceTurn({ turn_id: 'vt_turn_A' });
+    const wrongTurnIncident: IncidentSnapshot = {
+      incident_id: 'inc-other-turn',
+      fault_fingerprint: 'fp-other',
+      seq: 2,
+      ts_ms: 1_765_000_000_000,
+      principal_id: 'owner:primary',
+      session_id: 'sess:main',
+      turn_id: 'vt_turn_B',
+      subsystem: 'voice',
+      primary_code: 'tts_http_error',
+      metrics_summary: 'tts_http=503',
+      late_fault: false,
+    };
+    const mismatchHtml = renderToStaticMarkup(
+      <DiagnosticWaterfallCard
+        turn={turn}
+        incident={wrongTurnIncident}
+        canDiagnose
+        onRunDeepDiagnosis={() => {}}
+      />,
+    );
+    expect(mismatchHtml).not.toContain('inc-other-turn');
+    expect(mismatchHtml).not.toContain('Run Deep Diagnosis');
+
+    // 2. Runtime @json-render registry boundary MUST validate via catalog safeParse and fail closed (null) on malformed props!
+    const noop = () => {};
+    const { registry } = createAlexRegistry({
+      choosePurpose: noop,
+      chooseOrigin: noop,
+      startOver: noop,
+      openConnect: noop,
+      runExplore: noop,
+      finishConnect: noop,
+      tunePlugins: async () => {},
+      startSshExplore: noop,
+      confirmDiscovered: noop,
+      sealIntoVault: noop,
+      openManualWizard: noop,
+      skipConnectCard: noop,
+    });
+    const RegWf = registry.DiagnosticWaterfallCard as (args: { element: { props: unknown } }) => JSX.Element | null;
+    const RegRun = registry.DiagnosticRunCard as (args: { element: { props: unknown } }) => JSX.Element | null;
+    const RegGh = registry.GitHubIssueCard as (args: { element: { props: unknown } }) => JSX.Element | null;
+
+    expect(renderToStaticMarkup(<>{RegWf({ element: { props: { turn: { turn_id: 'vt_bad', tts: { rtf: 'NaN' } } } } })}</>)).toBe('');
+    expect(renderToStaticMarkup(<>{RegRun({ element: { props: { job: { id: 'j1', title: 't', status: 'running', stage: 42 } } } })}</>)).toBe('');
+    expect(renderToStaticMarkup(<>{RegGh({ element: { props: { job: { id: 'j1', title: 't', status: 'running', kind: 'invalid.kind' } } } })}</>)).toBe('');
+    const validRegHtml = renderToStaticMarkup(<>{RegWf({ element: { props: { turn } } })}</>);
+    expect(validRegHtml).toContain('vt_turn_A');
+
+    // 3. WCAG 2.2 AA contrast verification (>= 4.5:1) on BOTH night & day themes + CSS source checks!
+    const hexToRgb = (hex: string): [number, number, number] => {
+      const n = parseInt(hex.replace('#', ''), 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const mix = (a: [number, number, number], pctA: number, b: [number, number, number]): [number, number, number] => [
+      a[0] * pctA + b[0] * (1 - pctA),
+      a[1] * pctA + b[1] * (1 - pctA),
+      a[2] * pctA + b[2] * (1 - pctA),
+    ];
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const f = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const contrast = (fg: [number, number, number], bg: [number, number, number]): number => {
+      const l1 = relLum(fg);
+      const l2 = relLum(bg);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const themes = [
+      { name: 'night', ground: '#0f0d0c', surface: '#181614', text: '#ebe6da', gold: '#d9b45a' },
+      { name: 'day', ground: '#efe6d5', surface: '#f8f1e3', text: '#221911', gold: '#b0882e' },
+    ];
+    for (const t of themes) {
+      const ground = hexToRgb(t.ground);
+      const surface = hexToRgb(t.surface);
+      const text = hexToRgb(t.text);
+      const gold = hexToRgb(t.gold);
+      const cardBg = mix(surface, 0.94, text);
+      const chipBg = mix(text, 0.07, cardBg);
+      const mutedFg86 = mix(text, 0.86, ground);
+      // 86% muted text on card and metric chip surfaces MUST be >= 4.5:1
+      expect(contrast(mutedFg86, cardBg)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(mutedFg86, chipBg)).toBeGreaterThanOrEqual(4.5);
+      // Primary accent button (#171209 fallback ink on --gold) MUST be >= 4.5:1
+      expect(contrast(hexToRgb('#171209'), gold)).toBeGreaterThanOrEqual(4.5);
+      // Embedded terminal meta bar (--text on --surface) MUST be >= 4.5:1
+      expect(contrast(text, surface)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const diagCss = fs.readFileSync(path.join(import.meta.dir, '../src/styles/diagnostics.css'), 'utf8');
+    const rfc7Css = fs.readFileSync(path.join(import.meta.dir, '../src/styles/rfc0007.css'), 'utf8');
+    expect(diagCss).not.toMatch(/\.diag-metric-chip\[data-muted='true'\]\s*\{[^}]*opacity:/);
+    expect(rfc7Css).not.toMatch(/\.rfc7-terminal-meta\s*\{[^}]*rgb\(0 0 0 \/ 0\.25\)/);
+  });
 });
