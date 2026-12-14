@@ -9,6 +9,7 @@ members = [
     "plugins/sandbox",
     "plugins/serve",
     "plugins/router",
+    "plugins/organ",
     "plugins/bridges",
     "plugins/voice",
     "plugins/bench",
