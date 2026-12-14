@@ -289,14 +289,56 @@ const MAX_STREAM_PCM_BYTES: usize = (RATE as usize) * 2 * 45;
 
 /// Split natural spoken text into speakable sentences while preserving decimal numbers (`3.5`)
 /// and skipping unspeakable structured blocks (JSON, markdown tables, code fences).
+/// Strip WhatsApp/Markdown syntax (`*bold*`, `_italic_`, `` `code` ``, `#`, bullets) and
+/// pictorial emojis before TTS synthesis so neural voice models speak crisp natural prose.
+pub(super) fn sanitize_spoken_prose_for_tts(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let trimmed_line = line
+            .trim()
+            .trim_start_matches(['-', '*', '•', '>', '#'])
+            .trim_start();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push('\n');
+        }
+        let mut last_space = false;
+        for ch in trimmed_line.chars() {
+            // Skip markdown delimiters, zero-width/variation selectors, and emoji pictographs.
+            if matches!(ch, '*' | '_' | '`' | '~' | '\u{FE0E}' | '\u{FE0F}' | '\u{200D}')
+                || ('\u{1F000}'..='\u{1FAFF}').contains(&ch)
+                || ('\u{2600}'..='\u{27BF}').contains(&ch)
+            {
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !last_space && !cleaned.ends_with('\n') && !cleaned.is_empty() {
+                    cleaned.push(' ');
+                    last_space = true;
+                }
+            } else {
+                cleaned.push(ch);
+                last_space = false;
+            }
+        }
+    }
+    cleaned.trim().to_string()
+}
+
 pub(super) fn split_speakable_sentences(text: &str) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() || looks_unspeakable_raw_output(trimmed) {
         return Vec::new();
     }
+    let prose = sanitize_spoken_prose_for_tts(trimmed);
+    if prose.is_empty() || looks_unspeakable_raw_output(&prose) {
+        return Vec::new();
+    }
     let mut sentences = Vec::new();
     let mut current = String::new();
-    let chars: Vec<char> = trimmed.chars().collect();
+    let chars: Vec<char> = prose.chars().collect();
     let len = chars.len();
     let mut i = 0;
     while i < len {
@@ -339,6 +381,26 @@ pub(super) fn split_speakable_sentences(text: &str) -> Vec<String> {
 
 /// Emit a single cue's PCM bytes in 100 ms (`4800` B) `output_audio.delta` frames, checking
 /// cancellation between chunks so barge-in stops immediately.
+/// Apply a subtle 6ms (144-sample @ 24 kHz) half-cosine edge taper to the very start and
+/// very end of a complete sentence PCM buffer (never internal chunk boundaries) so sentence
+/// transitions are click-free without introducing mid-sentence modulation.
+fn taper_sentence_pcm_edges(pcm: &[u8]) -> Vec<u8> {
+    let usable = pcm.len() & !1;
+    let mut samples = samples_from_le(&pcm[..usable]);
+    let n = samples.len();
+    if n >= 64 {
+        let fade = 144usize.min(n / 4);
+        let denom = fade as f32;
+        for i in 0..fade {
+            let w = 0.5 * (1.0 - (std::f32::consts::PI * (i as f32) / denom).cos());
+            samples[i] = ((samples[i] as f32) * w).round() as i16;
+            let tail = n - 1 - i;
+            samples[tail] = ((samples[tail] as f32) * w).round() as i16;
+        }
+    }
+    le_from_samples(&samples)
+}
+
 fn emit_pcm_buffer(
     pcm: &[u8],
     epoch: u64,
@@ -346,8 +408,9 @@ fn emit_pcm_buffer(
     out: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
 ) -> bool {
+    let tapered = taper_sentence_pcm_edges(pcm);
     let mut sent_samples = 0usize;
-    for (seq, chunk) in pcm.chunks(FRAME_BYTES).enumerate() {
+    for (seq, chunk) in tapered.chunks(FRAME_BYTES).enumerate() {
         if *cancel_rx.borrow() {
             return false;
         }
@@ -1861,6 +1924,8 @@ mod gateway_tests {
                 "Qual o próximo passo?",
             ]
         );
+        let cleaned = split_speakable_sentences("*Qual a sua cidade?* 😊\n- *E quantas pessoas?*");
+        assert_eq!(cleaned, vec!["Qual a sua cidade?", "E quantas pessoas?"]);
     }
 
     #[tokio::test]
