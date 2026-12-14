@@ -62,6 +62,14 @@ pub enum DiagnoseError {
     Gone(String),
     TooManyRequests(String),
     Internal(String),
+    /// GitHub create/comment was already confirmed, then durable `JobStore::update(Succeeded)`
+    /// failed before committing in-memory metadata. Carries the confirmed issue details directly
+    /// so Auto-mode recovery NEVER falls back to `publish_failed` / `local_only: true`!
+    ConfirmedPublishPersistFailed {
+        issue_number: u64,
+        issue_url: String,
+        detail: String,
+    },
 }
 
 impl DiagnoseError {
@@ -73,7 +81,7 @@ impl DiagnoseError {
             Self::Conflict(_) => 409,
             Self::Gone(_) => 410,
             Self::TooManyRequests(_) => 429,
-            Self::Internal(_) => 500,
+            Self::Internal(_) | Self::ConfirmedPublishPersistFailed { .. } => 500,
         }
     }
 }
@@ -99,7 +107,8 @@ impl fmt::Display for DiagnoseError {
             | Self::Conflict(m)
             | Self::Gone(m)
             | Self::TooManyRequests(m)
-            | Self::Internal(m) => f.write_str(m),
+            | Self::Internal(m)
+            | Self::ConfirmedPublishPersistFailed { detail: m, .. } => f.write_str(m),
         }
     }
 }
@@ -3021,14 +3030,30 @@ impl DiagnoseManager {
                     self.jobs.end_publish_commit(&job_id).await;
                     self.release_active_slot(&job_id, &incident.fault_fingerprint).await;
                     // Never overwrite an already-confirmed GitHub publication with `local_only: true`!
-                    let existing_meta = self.jobs.get(&job_id).await.map(|j| j.metadata);
-                    let confirmed_issue = existing_meta
-                        .as_ref()
-                        .and_then(|m| m.get("issue_number").and_then(Value::as_u64));
-                    let confirmed_url = existing_meta
-                        .as_ref()
-                        .and_then(|m| m.get("issue_url").and_then(Value::as_str))
-                        .map(|s| truncate_utf8_bytes_clean(s, 512));
+                    // Prefer confirmed issue details carried directly in `ConfirmedPublishPersistFailed`
+                    // because `JobStore::update` persists JSONL BEFORE mutating in-memory metadata.
+                    let (confirmed_issue, confirmed_url) = match &e {
+                        DiagnoseError::ConfirmedPublishPersistFailed {
+                            issue_number,
+                            issue_url,
+                            ..
+                        } => (
+                            Some(*issue_number),
+                            Some(truncate_utf8_bytes_clean(issue_url, 512)),
+                        ),
+                        _ => {
+                            let existing_meta = self.jobs.get(&job_id).await.map(|j| j.metadata);
+                            (
+                                existing_meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("issue_number").and_then(Value::as_u64)),
+                                existing_meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("issue_url").and_then(Value::as_str))
+                                    .map(|s| truncate_utf8_bytes_clean(s, 512)),
+                            )
+                        }
+                    };
                     if let Some(num) = confirmed_issue {
                         let _ = self
                             .jobs
@@ -3708,7 +3733,11 @@ impl DiagnoseManager {
                 Ok(j) => j,
                 Err(e) => {
                     self.jobs.end_publish_commit(job_id).await;
-                    return Err(e.into());
+                    return Err(DiagnoseError::ConfirmedPublishPersistFailed {
+                        issue_number: open_issue.number,
+                        issue_url,
+                        detail: e.to_string(),
+                    });
                 }
             };
             return Ok(ApprovalPublishResult {
@@ -3888,7 +3917,11 @@ impl DiagnoseManager {
             Ok(j) => j,
             Err(e) => {
                 self.jobs.end_publish_commit(job_id).await;
-                return Err(e.into());
+                return Err(DiagnoseError::ConfirmedPublishPersistFailed {
+                    issue_number: created.number,
+                    issue_url: created.html_url,
+                    detail: e.to_string(),
+                });
             }
         };
 
@@ -7229,5 +7262,67 @@ mod tests {
             "issue_url in minimal fallback must be capped <= 512 bytes"
         );
         let _ = std::fs::remove_dir_all(&layout.root);
+
+        // 4. R11 H4 Regression: Transient `JobStore::update(Succeeded)` JSONL persist failure right
+        //    after GitHub `create_issue` AND `comment_issue` confirm publication MUST preserve
+        //    `status == Succeeded`, `local_only == false`, `issue_number`, and `issue_url`!
+        for test_comment in [false, true] {
+            let layout_t = mk_temp_layout(if test_comment { "r11-h4-comment" } else { "r11-h4-create" });
+            let jobs_t = JobStore::open_and_reconcile_in_layout(&layout_t).unwrap();
+            let worker_t = MockWorker::succeeding(vec![], mk_clean_report(SuggestedScope::Harness, None));
+            let gh_t = MockGitHub::new();
+            gh_t.vis_map.lock().await.insert(DEFAULT_HARNESS_REPO.into(), RepoVisibility::Public);
+            if test_comment {
+                gh_t.existing_by_fp.lock().await.insert(
+                    "fp-r11-h4".into(),
+                    ExistingIssue {
+                        number: 911,
+                        html_url: "https://github.com/automagik-si/alex/issues/911".into(),
+                        state: "open".into(),
+                    },
+                );
+            }
+            let mgr_t = DiagnoseManager::open(layout_t.clone(), jobs_t.clone(), worker_t, gh_t).unwrap();
+            let mut pol_t = mgr_t.get_policy().await;
+            pol_t.mode = DiagnoseMode::Auto;
+            mgr_t.update_policy(&owner_scope(), pol_t).await.unwrap();
+            jobs_t.inject_next_succeeded_update_failure().await;
+
+            let DiagnoseTriggerOutcome::Started { job_id: j_t, .. } = mgr_t
+                .trigger_diagnose(DiagnoseTriggerRequest {
+                    incident: mk_incident("inc-r11-h4", "fp-r11-h4", "owner:primary", "sess:main"),
+                    provenance: SpanProvenance::UserTurn,
+                    scope: owner_scope(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Started");
+            };
+            let settled_t = wait_for_job_stage_or_terminal(&jobs_t, &j_t, "completed").await;
+            assert_eq!(
+                settled_t.status,
+                JobStatus::Succeeded,
+                "transient persist error after confirmed GH publish (comment={test_comment}) must still settle Succeeded"
+            );
+            assert_eq!(settled_t.metadata["local_only"], json!(false));
+            assert_eq!(settled_t.metadata["ledger_persist_warning"], json!(true));
+            if test_comment {
+                assert_eq!(settled_t.metadata["issue_number"], json!(911));
+                assert!(
+                    settled_t.metadata["issue_url"]
+                        .as_str()
+                        .is_some_and(|u| u.starts_with("https://github.com/automagik-si/alex/issues/911"))
+                );
+            } else {
+                assert!(settled_t.metadata["issue_number"].as_u64().is_some());
+                assert!(
+                    settled_t.metadata["issue_url"]
+                        .as_str()
+                        .is_some_and(|u| u.starts_with("https://github.com/"))
+                );
+            }
+            let _ = std::fs::remove_dir_all(&layout_t.root);
+        }
     }
 }

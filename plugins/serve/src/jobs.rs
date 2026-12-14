@@ -232,6 +232,8 @@ struct JobStoreInner {
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
     /// Jobs currently inside a non-cancellable external publication commit phase.
     committing_jobs: std::collections::HashSet<String>,
+    #[cfg(test)]
+    fail_next_succeeded_update: bool,
     event_seq: u64,
 }
 
@@ -398,6 +400,8 @@ impl JobStore {
                 order,
                 cancel_hooks: HashMap::new(),
                 committing_jobs: std::collections::HashSet::new(),
+                #[cfg(test)]
+                fail_next_succeeded_update: false,
                 event_seq: 0,
             }),
             events,
@@ -542,6 +546,12 @@ impl JobStore {
 
     /// Apply a state or progress transition durably. Enforces the state machine centrally and
     /// signals the cancellation hook if transitioning to `cancelled`.
+    #[cfg(test)]
+    pub async fn inject_next_succeeded_update_failure(&self) {
+        let mut g = self.inner.lock().await;
+        g.fail_next_succeeded_update = true;
+    }
+
     pub async fn update(&self, id: &str, patch: JobUpdate) -> Result<AlexJob, JobError> {
         let mut g = self.inner.lock().await;
         let existing = g
@@ -624,6 +634,11 @@ impl JobStore {
             JobStatus::Queued | JobStatus::Running => "job.updated",
         };
         let inner = &mut *g;
+        #[cfg(test)]
+        if next.status == JobStatus::Succeeded && inner.fail_next_succeeded_update {
+            inner.fail_next_succeeded_update = false;
+            return Err(JobError::Internal("injected transient jsonl persist failure".into()));
+        }
         append_jsonl_record(
             #[cfg(unix)]
             inner.jsonl_dir_fd.as_raw_fd(),
