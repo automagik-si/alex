@@ -1940,6 +1940,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         diagnose_github,
     )
     .context("initializing /alex/runtime/diagnose_policy.json & incidents ledger")?;
+    let _diagnose_cleanup_task = diagnose.spawn_periodic_cleanup(shutdown_rx.clone());
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),

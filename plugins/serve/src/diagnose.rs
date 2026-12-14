@@ -259,6 +259,15 @@ impl Default for DiagnosePolicy {
 }
 
 impl DiagnosePolicy {
+    /// Trim whitespace on repository slugs before validation & persistence so padded slugs
+    /// can never bloat serialized metadata or mismatch canonical `owner/repo` keys.
+    pub fn normalize(&mut self) {
+        self.pinned_harness_repo = self.pinned_harness_repo.trim().to_string();
+        if let Some(ref mut agent_repo) = self.pinned_agent_repo {
+            *agent_repo = agent_repo.trim().to_string();
+        }
+    }
+
     pub fn validate(&self) -> Result<(), DiagnoseError> {
         if self.schema != DIAGNOSE_POLICY_SCHEMA_V1 {
             return Err(DiagnoseError::InvalidInput(format!(
@@ -305,8 +314,12 @@ impl DiagnosePolicy {
 }
 
 pub fn validate_github_repo_slug(field: &str, slug: &str) -> Result<(), DiagnoseError> {
-    let trimmed = slug.trim();
-    let Some((owner, repo)) = trimmed.split_once('/') else {
+    if slug.len() > 200 || slug != slug.trim() {
+        return Err(DiagnoseError::InvalidInput(format!(
+            "{field} must be a trimmed `owner/repo` slug without surrounding whitespace"
+        )));
+    }
+    let Some((owner, repo)) = slug.split_once('/') else {
         return Err(DiagnoseError::InvalidInput(format!(
             "{field} must be formatted as `owner/repo`"
         )));
@@ -2175,16 +2188,70 @@ impl DiagnoseManager {
         self.policy.lock().await.clone()
     }
 
+    /// Spawn a lightweight background task that periodically runs the 7-day local incident
+    /// directory retention sweep even when a long-running daemon receives zero new triggers.
+    pub fn spawn_periodic_cleanup(
+        self: &Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            let interval = Duration::from_millis(INCIDENT_PURGE_INTERVAL_MS);
+            loop {
+                tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(interval) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        let now = mgr.now_ms().await;
+                        mgr.run_incident_purge_if_due(now).await;
+                    }
+                }
+            }
+        })
+    }
+
+    async fn run_incident_purge_if_due(&self, now: u64) {
+        let last_purge = self.last_incident_purge_ms.load(AtomicOrdering::Relaxed);
+        if now.saturating_sub(last_purge) >= INCIDENT_PURGE_INTERVAL_MS
+            && self
+                .last_incident_purge_ms
+                .compare_exchange(
+                    last_purge,
+                    now,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Relaxed,
+                )
+                .is_ok()
+        {
+            let protected: HashSet<String> = {
+                let ledger = self.ledger.lock().await;
+                ledger
+                    .active_by_fingerprint
+                    .values()
+                    .map(|s| incident_run_dir_name(&s.incident_id, &s.job_id))
+                    .collect()
+            };
+            let _ = purge_expired_incident_dirs(&self.layout, now, &protected);
+        }
+    }
+
     pub async fn update_policy(
         &self,
         scope: &SessionScope,
-        next: DiagnosePolicy,
+        mut next: DiagnosePolicy,
     ) -> Result<DiagnosePolicy, DiagnoseError> {
         if scope.role != CallerRole::Owner {
             return Err(DiagnoseError::Forbidden(
                 "updating diagnose policy requires Owner role".into(),
             ));
         }
+        next.normalize();
         next.validate()?;
         let bytes = serde_json::to_vec_pretty(&next)
             .map_err(|e| DiagnoseError::Internal(format!("serializing diagnose policy: {e}")))?;
@@ -2215,28 +2282,7 @@ impl DiagnoseManager {
 
         let now = self.now_ms().await;
         // Periodic 7-day local incident directory retention sweep for long-running daemons.
-        let last_purge = self.last_incident_purge_ms.load(AtomicOrdering::Relaxed);
-        if now.saturating_sub(last_purge) >= INCIDENT_PURGE_INTERVAL_MS
-            && self
-                .last_incident_purge_ms
-                .compare_exchange(
-                    last_purge,
-                    now,
-                    AtomicOrdering::AcqRel,
-                    AtomicOrdering::Relaxed,
-                )
-                .is_ok()
-        {
-            let protected: HashSet<String> = {
-                let ledger = self.ledger.lock().await;
-                ledger
-                    .active_by_fingerprint
-                    .values()
-                    .map(|s| incident_run_dir_name(&s.incident_id, &s.job_id))
-                    .collect()
-            };
-            let _ = purge_expired_incident_dirs(&self.layout, now, &protected);
-        }
+        self.run_incident_purge_if_due(now).await;
         let policy = self.get_policy().await;
         let available_frontier = self.worker_runner.select_available_frontier_agents().await;
         let selected_engine = select_diagnose_engine(&policy, &available_frontier);
@@ -2880,8 +2926,9 @@ impl DiagnoseManager {
                 return;
             }
             DiagnoseMode::Auto => {
-                // Owner opted into `auto`: proceed directly to Gate 2 -> Gate 3.
-                let _ = self
+                // Owner opted into `auto`: proceed directly to Gate 2 -> Gate 3, ensuring any
+                // unexpected transition error never leaves the job stranded in `Running`!
+                if let Err(e) = self
                     .execute_gates_2_and_3(
                         &job_id,
                         &incident,
@@ -2891,7 +2938,33 @@ impl DiagnoseManager {
                         &local_report_rel,
                         None,
                     )
-                    .await;
+                    .await
+                {
+                    eprintln!("alex-serve diagnose: Auto-mode Gate 2/3 transition error for {job_id}: {e}");
+                    self.jobs.end_publish_commit(&job_id).await;
+                    self.release_active_slot(&job_id, &incident.fault_fingerprint).await;
+                    let _ = self
+                        .jobs
+                        .update(
+                            &job_id,
+                            JobUpdate {
+                                status: Some(JobStatus::Failed),
+                                stage: Some(Some("Publish failed".into())),
+                                progress_pct: Some(Some(100)),
+                                error: Some(Some(
+                                    public_publish_error_summary(&e.to_string()).to_string(),
+                                )),
+                                metadata: Some(json!({
+                                    "outcome": "publish_failed",
+                                    "engine": engine.as_str(),
+                                    "local_only": true,
+                                    "local_report_path": local_report_rel,
+                                })),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -3452,7 +3525,8 @@ impl DiagnoseManager {
                             .await;
                     }
                 };
-                self.jobs.end_publish_commit(job_id).await;
+                // Keep `committing_jobs` held until `jobs.update(JobStatus::Succeeded)` commits
+                // durably (`JobStore::update` clears `committing_jobs` atomically on terminal state)!
                 let commented_now = self.now_ms().await;
                 let mut ledger = self.ledger.lock().await;
                 let occ = ledger
@@ -3505,7 +3579,7 @@ impl DiagnoseManager {
                     }),
                 )
                 .await;
-            let job = self
+            let job = match self
                 .jobs
                 .update(
                     job_id,
@@ -3517,7 +3591,14 @@ impl DiagnoseManager {
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(j) => j,
+                Err(e) => {
+                    self.jobs.end_publish_commit(job_id).await;
+                    return Err(e.into());
+                }
+            };
             return Ok(ApprovalPublishResult {
                 job,
                 outcome: "completed".into(),
@@ -3620,8 +3701,8 @@ impl DiagnoseManager {
                     .await;
             }
         };
-        self.jobs.end_publish_commit(job_id).await;
-
+        // Keep `committing_jobs` held through `jobs.update(JobStatus::Succeeded)` so no late
+        // `cancel()` can slip in between `create_issue` returning and durable job completion!
         let mut ledger_persist_warn = false;
         {
             let mut ledger = self.ledger.lock().await;
@@ -3676,7 +3757,7 @@ impl DiagnoseManager {
         } else {
             format!("Filed #{}", created.number)
         };
-        let job = self
+        let job = match self
             .jobs
             .update(
                 job_id,
@@ -3688,7 +3769,14 @@ impl DiagnoseManager {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(j) => j,
+            Err(e) => {
+                self.jobs.end_publish_commit(job_id).await;
+                return Err(e.into());
+            }
+        };
 
         Ok(ApprovalPublishResult {
             job,
@@ -3985,11 +4073,13 @@ impl DiagnoseManager {
 
     fn save_local_snapshot_only(&self, incident: &IncidentSnapshot) -> Result<()> {
         let safe_id = sanitize_incident_dir_name(&incident.incident_id);
-        ensure_confined_dir(&self.layout.root, &["runtime", "incidents", &safe_id], Some(0o700))?;
+        let uniq = &uuid::Uuid::new_v4().simple().to_string()[..12];
+        let snap_dir = format!("{safe_id}-snap-{uniq}");
+        ensure_confined_dir(&self.layout.root, &["runtime", "incidents", &snap_dir], Some(0o700))?;
         let snap_bytes = serde_json::to_vec_pretty(incident)?;
         write_confined_atomic(
             &self.layout.root,
-            &format!("runtime/incidents/{safe_id}/snapshot.json"),
+            &format!("runtime/incidents/{snap_dir}/snapshot.json"),
             &snap_bytes,
             0o600,
         )
@@ -4021,6 +4111,32 @@ impl DiagnoseManager {
             {
                 dst.remove("title");
                 dst.remove("sanitization_hits");
+            }
+            // Hard final fallback: retain strictly bounded core operational keys if still oversized!
+            if serde_json::to_vec(&Value::Object(dst.clone()))
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX)
+                > MAX_JOB_METADATA_SERIALIZED_BYTES
+            {
+                let mut minimal = serde_json::Map::new();
+                for key in [
+                    "outcome",
+                    "engine",
+                    "mode",
+                    "local_only",
+                    "local_fallback_reason",
+                    "local_report_path",
+                    "issue_number",
+                    "issue_url",
+                    "target_repo",
+                    "visibility",
+                    "ledger_persist_warning",
+                ] {
+                    if let Some(v) = dst.get(key) {
+                        minimal.insert(key.to_string(), v.clone());
+                    }
+                }
+                *dst = minimal;
             }
         }
         base
@@ -4094,8 +4210,9 @@ fn load_policy_or_default(layout: &AlexVolumeLayout) -> Result<DiagnosePolicy> {
     else {
         return Ok(DiagnosePolicy::default());
     };
-    let parsed: DiagnosePolicy = serde_json::from_slice(&bytes)
+    let mut parsed: DiagnosePolicy = serde_json::from_slice(&bytes)
         .context("parsing /alex/runtime/diagnose_policy.json")?;
+    parsed.normalize();
     parsed
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid /alex/runtime/diagnose_policy.json: {e}"))?;
@@ -4107,10 +4224,24 @@ fn load_ledger_or_default(layout: &AlexVolumeLayout) -> Result<IncidentsLedger> 
     else {
         return Ok(IncidentsLedger::default());
     };
-    let parsed: IncidentsLedger = serde_json::from_slice(&bytes)
+    let mut parsed: IncidentsLedger = serde_json::from_slice(&bytes)
         .context("parsing /alex/runtime/incidents/ledger.json")?;
     if parsed.schema != INCIDENTS_LEDGER_SCHEMA_V1 {
         bail!("invalid incidents ledger schema `{}`", parsed.schema);
+    }
+    // Migrate legacy fingerprint-only `published_by_fingerprint` keys cleanly to composite
+    // `(repo, fingerprint, issue_number)` keys on load!
+    let legacy_keys: Vec<String> = parsed
+        .published_by_fingerprint
+        .keys()
+        .filter(|k| !k.contains('\u{1f}'))
+        .cloned()
+        .collect();
+    for old_fp in legacy_keys {
+        if let Some(rec) = parsed.published_by_fingerprint.remove(&old_fp) {
+            let new_key = published_record_key(&rec.repo, &old_fp, rec.issue_number);
+            parsed.published_by_fingerprint.entry(new_key).or_insert(rec);
+        }
     }
     Ok(parsed)
 }
@@ -6099,9 +6230,11 @@ mod tests {
             !serialized.contains(&root_str),
             "serialized AlexJob must NEVER disclose host volume root `{root_str}`: {serialized}"
         );
-        // Also assert persisted jobs.jsonl has zero host root AND closed public summaries strip
-        // embedded `path=/...` and `http://...` transport URLs!
-        let jsonl = std::fs::read_to_string(layout.root.join("runtime/jobs.jsonl")).unwrap_or_default();
+        // Also assert persisted jobs.jsonl is non-empty, has zero host root, AND closed public
+        // summaries strip embedded `path=/...` and `http://...` transport URLs!
+        let jsonl = std::fs::read_to_string(layout.jobs_dir.join("jobs.jsonl"))
+            .expect("jobs.jsonl must exist and be readable");
+        assert!(!jsonl.trim().is_empty(), "jobs.jsonl must be non-empty");
         assert!(
             !jsonl.contains(&root_str),
             "persisted jobs.jsonl must NEVER disclose host volume root `{root_str}`"
@@ -6649,35 +6782,115 @@ mod tests {
             assert!(!retry_ok.local_only && retry_ok.issue_number.is_some(), "H3: retry after rollback must succeed");
         }
 
-        // M1: Repo A -> Repo B -> Repo A preserves Repo A cooldown & occurrence count cleanly!
+        // M1: Real A -> B -> A publish sequence + legacy key migration preserves Repo A cooldown & counts!
         {
+            // Seed a legacy fingerprint-only key on disk and verify `load_ledger_or_default` migrates it!
             let mut ledger = mgr.ledger.lock().await;
-            let k_a = published_record_key(DEFAULT_HARNESS_REPO, "fp-m1", 10);
-            let k_b = published_record_key("acme/other-repo", "fp-m1", 20);
             ledger.published_by_fingerprint.insert(
-                k_a.clone(),
+                "fp-legacy-mig".into(),
                 PublishedIssueRecord {
                     repo: DEFAULT_HARNESS_REPO.into(),
-                    issue_number: 10,
-                    issue_url: "https://github.com/automagik-si/alex/issues/10".into(),
+                    issue_number: 88,
+                    issue_url: "https://github.com/automagik-si/alex/issues/88".into(),
                     last_comment_ms: past_ttl,
-                    occurrences: 3,
+                    occurrences: 2,
                 },
             );
-            ledger.published_by_fingerprint.insert(
-                k_b.clone(),
-                PublishedIssueRecord {
-                    repo: "acme/other-repo".into(),
-                    issue_number: 20,
-                    issue_url: "https://github.com/acme/other-repo/issues/20".into(),
-                    last_comment_ms: past_ttl,
-                    occurrences: 1,
-                },
-            );
-            assert_ne!(k_a, k_b);
-            assert_eq!(ledger.published_by_fingerprint.get(&k_a).unwrap().occurrences, 3);
-            assert_eq!(ledger.published_by_fingerprint.get(&k_b).unwrap().occurrences, 1);
+            persist_ledger(&layout, &ledger).unwrap();
         }
+        let migrated = load_ledger_or_default(&layout).unwrap();
+        let mig_key = published_record_key(DEFAULT_HARNESS_REPO, "fp-legacy-mig", 88);
+        assert!(
+            migrated.published_by_fingerprint.contains_key(&mig_key)
+                && !migrated.published_by_fingerprint.contains_key("fp-legacy-mig"),
+            "legacy fingerprint-only key must migrate to composite (repo, fp, issue) key on load"
+        );
+        // Real A -> B -> A Auto-mode publish sequence (same fingerprint across Repo A, Repo B, then Repo A):
+        let gh_aba = MockGitHub::new();
+        gh_aba.vis_map.lock().await.insert(DEFAULT_HARNESS_REPO.into(), RepoVisibility::Public);
+        gh_aba.vis_map.lock().await.insert("acme/other-repo".into(), RepoVisibility::Private);
+        gh_aba.existing_by_fp.lock().await.insert(
+            "fp-aba".into(),
+            ExistingIssue {
+                number: 10,
+                html_url: "https://github.com/automagik-si/alex/issues/10".into(),
+                state: "open".into(),
+            },
+        );
+        let mgr_aba = DiagnoseManager::open(layout.clone(), jobs.clone(), worker.clone(), gh_aba.clone()).unwrap();
+        mgr_aba.set_test_clock_ms(Some(past_ttl)).await;
+        let mut pol_aba = mgr_aba.get_policy().await;
+        pol_aba.mode = DiagnoseMode::Auto;
+        pol_aba.max_diagnose_runs_per_day = 16;
+        pol_aba.dedup_comment_cooldown_s = 3600;
+        pol_aba.pinned_harness_repo = DEFAULT_HARNESS_REPO.into();
+        mgr_aba.update_policy(&owner_scope(), pol_aba.clone()).await.unwrap();
+        // Publish 1 (Repo A) -> posts 1 comment
+        let DiagnoseTriggerOutcome::Started { job_id: j_a1, .. } = mgr_aba
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-aba-1", "fp-aba", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else { panic!("expected A1"); };
+        wait_for_job_stage_or_terminal(&jobs, &j_a1, "completed").await;
+        assert_eq!(gh_aba.comment_calls.load(Ordering::SeqCst), 1);
+        // Switch to Repo B -> posts 1 comment on Repo B (issue #20)
+        gh_aba.existing_by_fp.lock().await.insert(
+            "fp-aba".into(),
+            ExistingIssue {
+                number: 20,
+                html_url: "https://github.com/acme/other-repo/issues/20".into(),
+                state: "open".into(),
+            },
+        );
+        pol_aba.pinned_harness_repo = "acme/other-repo".into();
+        mgr_aba.update_policy(&owner_scope(), pol_aba.clone()).await.unwrap();
+        let DiagnoseTriggerOutcome::Started { job_id: j_b1, .. } = mgr_aba
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-aba-2", "fp-aba", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else { panic!("expected B1"); };
+        wait_for_job_stage_or_terminal(&jobs, &j_b1, "completed").await;
+        assert_eq!(gh_aba.comment_calls.load(Ordering::SeqCst), 2);
+        // Switch back to Repo A (issue #10) within cooldown -> MUST hit Repo A cooldown (0 extra comments)!
+        gh_aba.existing_by_fp.lock().await.insert(
+            "fp-aba".into(),
+            ExistingIssue {
+                number: 10,
+                html_url: "https://github.com/automagik-si/alex/issues/10".into(),
+                state: "open".into(),
+            },
+        );
+        pol_aba.pinned_harness_repo = DEFAULT_HARNESS_REPO.into();
+        mgr_aba.update_policy(&owner_scope(), pol_aba).await.unwrap();
+        let DiagnoseTriggerOutcome::Started { job_id: j_a2, .. } = mgr_aba
+            .trigger_diagnose(DiagnoseTriggerRequest {
+                incident: mk_incident("inc-aba-3", "fp-aba", "owner:primary", "sess:main"),
+                provenance: SpanProvenance::UserTurn,
+                scope: owner_scope(),
+            })
+            .await
+            .unwrap()
+        else { panic!("expected A2"); };
+        let a2_done = wait_for_job_stage_or_terminal(&jobs, &j_a2, "completed").await;
+        assert_eq!(a2_done.metadata["deduped_cooldown"], json!(true));
+        assert_eq!(gh_aba.comment_calls.load(Ordering::SeqCst), 2, "M1: returning A->B->A must preserve Repo A cooldown");
+        // Verify save_local_snapshot_only writes distinct dirs for repeated incident_id!
+        mgr_aba.save_local_snapshot_only(&mk_incident("inc-snap-dup", "fp-sd", "owner:primary", "sess:main")).unwrap();
+        mgr_aba.save_local_snapshot_only(&mk_incident("inc-snap-dup", "fp-sd", "owner:primary", "sess:main")).unwrap();
+        let snap_dirs = std::fs::read_dir(&layout.incidents_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("inc-snap-dup-snap-"))
+            .count();
+        assert_eq!(snap_dirs, 2, "H3: snapshot-only persistence must use unique suffix per call");
 
         // M2: Periodic 7-day incident cleanup on long-running daemon without restart!
         let aged_dir = layout.incidents_dir.join("inc-aged-m2");
