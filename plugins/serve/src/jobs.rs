@@ -406,6 +406,19 @@ impl JobStore {
         self.reconciled_on_boot
     }
 
+    /// Best-effort synchronous snapshot of currently non-terminal job IDs (used during
+    /// startup reconciliation in `DiagnoseManager::open`).
+    pub fn try_live_job_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let g = self.inner.try_lock().ok()?;
+        Some(
+            g.jobs
+                .iter()
+                .filter(|(_, job)| !job.status.is_terminal())
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.events.subscribe()
     }

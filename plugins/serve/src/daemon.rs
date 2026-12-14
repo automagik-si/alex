@@ -3099,6 +3099,15 @@ where
             }
         }
         ("POST", "/_alex/jobs") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: job creation requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
             match serde_json::from_slice::<CreateJobRequest>(&req.body) {
                 Ok(create_req) => {
                     if create_req.kind == JobKind::DiagnoseIncident {
@@ -3136,6 +3145,15 @@ where
             }
         }
         ("GET", "/_alex/jobs") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: listing jobs requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
             let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
             let mut kind_filter: Option<JobKind> = None;
             let mut status_filter: Option<JobStatus> = None;
@@ -3175,6 +3193,26 @@ where
             .await;
         }
         ("GET", "/_alex/jobs/events") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: jobs SSE requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
+            // Subscribe to session revocations BEFORE snapshotting and re-verify cookie activity
+            // so logout/expiry revocations can never slip through the subscribe window.
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
             let (mut last_seq, initial, reconciled, mut rx) = daemon.jobs.subscribe_with_snapshot().await;
             let snapshot_json = serde_json::to_string(&json!({
                 "seq": last_seq,
@@ -3189,9 +3227,45 @@ where
                 return;
             }
             let _ = stream.flush().await;
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
             loop {
                 tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if let Some(ref d) = bound_cookie_digest
+                            && !daemon.sessions.is_digest_active(d).await
+                        {
+                            break;
+                        }
                         if stream.write_all(b": keepalive\n\n").await.is_err() {
                             break;
                         }
@@ -3203,6 +3277,11 @@ where
                                 if job_ev.seq <= last_seq {
                                     continue;
                                 }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
                                 last_seq = job_ev.seq;
                                 if let Ok(data) = serde_json::to_string(&job_ev) {
                                     let frame = format!("event: {}\ndata: {data}\n\n", job_ev.event);
@@ -3213,6 +3292,11 @@ where
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
                                 let (new_seq, resync, rec) = daemon.jobs.snapshot_with_cursor().await;
                                 last_seq = new_seq;
                                 if let Ok(data) = serde_json::to_string(&json!({
@@ -3234,6 +3318,15 @@ where
             }
         }
         ("POST", p) if p.starts_with("/_alex/jobs/") && p.ends_with("/cancel") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: cancelling jobs requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
             let job_id = p
                 .strip_prefix("/_alex/jobs/")
                 .and_then(|rest| rest.strip_suffix("/cancel"))
@@ -3400,6 +3493,15 @@ where
             }
         }
         ("GET", p) if p.starts_with("/_alex/jobs/") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: reading job details requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
             let job_id = p.strip_prefix("/_alex/jobs/").unwrap_or("");
             if job_id.is_empty() || job_id.contains('/') {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid job id" })).await;
@@ -6521,6 +6623,120 @@ mod tests {
 
         let (c_no_inc, _) = tcp_http_raw(addr, "POST", "/_alex/diagnose/run", secret, Some(json!({}))).await;
         assert_eq!(c_no_inc, 404);
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_jobs_routes_enforce_privileged_scope_and_sse_logout_revocation() {
+        let tmp = short_test_tmp("jobs-scope");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret_init = "jobs-scope-sse-secret-1234";
+        let mut cfg = DaemonConfig::from_defaults(rt, ws);
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.alex_dir = tmp.join("alex");
+        cfg.evolution_dir = Some(tmp.join("evolution"));
+        cfg.enable_journal = false;
+        cfg.ws_auth_token = Some(secret_init.into());
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.expect("listen addr");
+        let secret = h.token.as_str();
+
+        // Owner creates a job to obtain a real job_id.
+        let (c_create, b_create) = tcp_http_raw(
+            addr,
+            "POST",
+            "/_alex/jobs",
+            secret,
+            Some(json!({ "kind": "agent.install", "title": "Scope gate probe" })),
+        )
+        .await;
+        assert_eq!(c_create, 201, "owner POST /_alex/jobs failed: {b_create}");
+        let job_id = serde_json::from_str::<Value>(&b_create).unwrap()["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // EndUser MUST get 403 on all 5 /_alex/jobs* endpoints.
+        let bearer_hdr = format!("Bearer {secret}");
+        let eu_hdrs = [
+            ("Authorization", bearer_hdr.as_str()),
+            ("X-Alex-Caller-Role", "end_user"),
+        ];
+        let post_payload = serde_json::to_vec(&json!({ "kind": "agent.install", "title": "eu denied" })).unwrap();
+        for (method, path, body) in [
+            ("POST", "/_alex/jobs".to_string(), Some(post_payload.as_slice())),
+            ("GET", "/_alex/jobs".to_string(), None),
+            ("GET", format!("/_alex/jobs/{job_id}"), None),
+            ("GET", "/_alex/jobs/events".to_string(), None),
+            ("POST", format!("/_alex/jobs/{job_id}/cancel"), None),
+        ] {
+            let (code, _, resp_body) = tcp_http_custom(addr, method, &path, &eu_hdrs, body).await;
+            assert_eq!(
+                code, 403,
+                "EndUser must be forbidden on {method} {path}, got {code}: {resp_body}"
+            );
+        }
+
+        // Owner cookie login -> open GET /_alex/jobs/events -> logout -> SSE MUST terminate immediately!
+        let login_body = serde_json::to_vec(&json!({ "token": secret })).unwrap();
+        let login_raw = format!(
+            "POST /_alex/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            login_body.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(login_raw.as_bytes()).await.unwrap();
+        s.write_all(&login_body).await.unwrap();
+        let mut lresp = Vec::new();
+        s.read_to_end(&mut lresp).await.unwrap();
+        let lstr = String::from_utf8_lossy(&lresp).to_string();
+        let cookie_pair = lstr
+            .lines()
+            .find_map(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower
+                    .starts_with("set-cookie:")
+                    .then(|| l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string()))
+                    .flatten()
+            })
+            .expect("Set-Cookie alex_session");
+        let lbody: Value = serde_json::from_str(lstr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let csrf = lbody["csrf_token"].as_str().unwrap().to_string();
+
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sse_req = format!(
+            "GET /_alex/jobs/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
+        );
+        sse.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut first_buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
+        assert!(
+            first_chunk.contains("200 OK") && first_chunk.contains("event: snapshot"),
+            "jobs sse init: {first_chunk}"
+        );
+
+        let logout_raw = format!(
+            "POST /_alex/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut out_s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        out_s.write_all(logout_raw.as_bytes()).await.unwrap();
+        let mut out_resp = Vec::new();
+        out_s.read_to_end(&mut out_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&out_resp).starts_with("HTTP/1.1 200 "));
+
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "jobs SSE stream must terminate immediately on logout");
 
         let _ = stx.send(true);
         h.wait().await;

@@ -1477,6 +1477,58 @@ impl HcFramedClient {
         self.write_frame(channel, FRAME_KIND_CLOSE, &[]).await
     }
 
+    /// Attach observe-only to a terminal and capture up to `max_bytes` of its bounded
+    /// history/PTY output stream (used as a fallback when read-only CLI workers print
+    /// structured JSON to stdout instead of writing a report file).
+    pub async fn read_terminal_output_bounded(
+        &mut self,
+        terminal_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let (ch, early) = self.attach(terminal_id, 200, 50, 2000, true).await?;
+        let mut out = Vec::new();
+        let mut closed = false;
+        for (kind, payload) in early {
+            if kind == FRAME_KIND_DATA {
+                let take = payload.len().min(max_bytes.saturating_sub(out.len()));
+                out.extend_from_slice(&payload[..take]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            } else if kind == FRAME_KIND_CLOSE {
+                closed = true;
+                break;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while !closed && out.len() < max_bytes {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = remaining.min(Duration::from_millis(120));
+            match tokio::time::timeout(wait, self.read_frame()).await {
+                Ok(Ok((frame_ch, kind, payload))) => {
+                    if frame_ch != ch {
+                        continue;
+                    }
+                    if kind == FRAME_KIND_DATA {
+                        let take = payload.len().min(max_bytes.saturating_sub(out.len()));
+                        out.extend_from_slice(&payload[..take]);
+                        let _ = self.send_credit(ch, payload.len()).await;
+                    } else if kind == FRAME_KIND_CLOSE {
+                        closed = true;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        if !closed {
+            let _ = self.detach(ch).await;
+        }
+        Ok(out)
+    }
+
     pub async fn close(mut self) {
         let _ = self.stdin.shutdown().await;
         self.reader_task.abort();
