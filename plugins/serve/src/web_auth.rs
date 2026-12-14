@@ -13,7 +13,7 @@ use std::path::{Component, Path};
 
 use alex_protocol::utc_ms;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 
 pub const SESSION_COOKIE_NAME: &str = "alex_session";
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
@@ -23,6 +23,7 @@ pub const MAX_STATIC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
+    pub session_digest: String,
     pub csrf_token: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
@@ -39,6 +40,7 @@ struct StoredSession {
 /// Bounded in-memory owner session store keyed strictly by SHA-256 digest of the cookie token.
 pub struct OwnerSessionStore {
     sessions: Mutex<HashMap<String, StoredSession>>,
+    revocations: broadcast::Sender<String>,
 }
 
 impl Default for OwnerSessionStore {
@@ -49,9 +51,24 @@ impl Default for OwnerSessionStore {
 
 impl OwnerSessionStore {
     pub fn new() -> Self {
+        let (revocations, _) = broadcast::channel(64);
         Self {
             sessions: Mutex::new(HashMap::new()),
+            revocations,
         }
+    }
+
+    /// Subscribe to revoked session digests so active SSE streams close immediately on auth change.
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> {
+        self.revocations.subscribe()
+    }
+
+    /// Check whether a session digest is currently still valid and unexpired.
+    pub async fn is_digest_active(&self, session_digest: &str) -> bool {
+        let now = utc_ms();
+        let g = self.sessions.lock().await;
+        g.get(session_digest)
+            .is_some_and(|s| s.expires_at_ms > now)
     }
 
     /// Mint a fresh CSPRNG owner session and return `(raw_cookie_token, SessionInfo)`.
@@ -71,9 +88,10 @@ impl OwnerSessionStore {
                 .map(|(k, _)| k.clone())
         {
             g.remove(&oldest_key);
+            let _ = self.revocations.send(oldest_key);
         }
         g.insert(
-            digest,
+            digest.clone(),
             StoredSession {
                 csrf_token: csrf_token.clone(),
                 created_at_ms: now,
@@ -84,6 +102,7 @@ impl OwnerSessionStore {
         (
             raw_token,
             SessionInfo {
+                session_digest: digest,
                 csrf_token,
                 created_at_ms: now,
                 expires_at_ms,
@@ -103,25 +122,33 @@ impl OwnerSessionStore {
         let entry = g.get_mut(&digest)?;
         if entry.expires_at_ms <= now {
             g.remove(&digest);
+            let _ = self.revocations.send(digest);
             return None;
         }
         entry.last_seen_ms = now;
         Some(SessionInfo {
+            session_digest: digest,
             csrf_token: entry.csrf_token.clone(),
             created_at_ms: entry.created_at_ms,
             expires_at_ms: entry.expires_at_ms,
         })
     }
 
-    /// Revoke a session token (used on `POST /_alex/auth/logout`).
+    /// Revoke a session token (used on `POST /_alex/auth/logout`) and broadcast immediate revocation.
     pub async fn revoke(&self, raw_token: &str) -> bool {
         let trimmed = raw_token.trim();
         if trimmed.is_empty() {
             return false;
         }
         let digest = sha256_hex(trimmed.as_bytes());
-        let mut g = self.sessions.lock().await;
-        g.remove(&digest).is_some()
+        let removed = {
+            let mut g = self.sessions.lock().await;
+            g.remove(&digest).is_some()
+        };
+        if removed {
+            let _ = self.revocations.send(digest);
+        }
+        removed
     }
 }
 

@@ -66,8 +66,13 @@ use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
+use crate::flight_recorder::{
+    FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope, SpanProvenance,
+    self_diagnose_tool_def,
+};
 use crate::live_voice::{
-    LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, serve_live_voice_websocket_with_brain,
+    LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
+    serve_live_voice_websocket_with_brain_and_recorder,
 };
 use crate::web_auth::{
     OwnerSessionStore, SESSION_COOKIE_NAME, SpaAssetOutcome, build_clear_cookie_header,
@@ -301,6 +306,7 @@ struct Daemon {
     jobs: Arc<JobStore>,
     coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
+    flight_recorder: Arc<FlightRecorder>,
 }
 
 impl Daemon {
@@ -349,25 +355,167 @@ impl Daemon {
         }
     }
 
-    fn resolved_tool_definitions(&self) -> Vec<alex_agentd::alex_llm::ToolDef> {
+    fn resolve_caller_scope(
+        &self,
+        verified_cookie: Option<&crate::web_auth::SessionInfo>,
+        req: &ParsedHttpRequest,
+    ) -> SessionScope {
+        // Bind session identity strictly from server-verified authentication credentials
+        // (NEVER trust caller-supplied `X-Alex-Session-Id` or `X-Alex-Caller-Role` for
+        // privilege escalation or cross-session redirection).
+        let (bound_principal, bound_sid) = match verified_cookie {
+            Some(info) => (
+                format!(
+                    "cookie:{}",
+                    &info.session_digest[..16.min(info.session_digest.len())]
+                ),
+                info.session_digest.clone(),
+            ),
+            None => ("owner".to_string(), self.session_id.clone()),
+        };
+        let requested_role = req
+            .x_alex_caller_role
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if requested_role.is_empty() || requested_role.eq_ignore_ascii_case("owner") {
+            SessionScope::owner(bound_principal, bound_sid)
+        } else {
+            // Only narrowing to `end_user` is permitted; unknown/untrusted role values
+            // fail closed to `EndUser` rather than falling through to `Owner`.
+            SessionScope::end_user("end_user", bound_sid)
+        }
+    }
+
+    fn resolved_tool_definitions_for_scope(
+        &self,
+        scope: &SessionScope,
+    ) -> Vec<alex_agentd::alex_llm::ToolDef> {
         if !self.cfg.enable_tools {
             return vec![];
         }
         #[cfg(feature = "mounts")]
-        {
-            self.mount_dispatcher.tool_definitions(false)
-        }
+        let mut defs = self.mount_dispatcher.tool_definitions(false);
         #[cfg(not(feature = "mounts"))]
-        {
-            tool_definitions(false)
+        let mut defs = tool_definitions(false);
+
+        if scope.is_privileged() && !defs.iter().any(|d| d.name == "self_diagnose") {
+            defs.push(self_diagnose_tool_def());
         }
+        defs
     }
 
-    async fn execute_tool_call(&self, name: &str, args: &str, turn_id: &str) -> alex_harness::tools::ToolOutcome {
+    fn build_probe_executor(&self) -> ProbeExecutor {
+        let live_cfg = LiveVoiceConfig::from_env_with_base(
+            &self.cfg.base_url,
+            self.cfg.api_key_env.clone(),
+            self.cfg.allow_unauthenticated,
+        );
+        let (api_key, _) = self.resolve_auth();
+        Arc::new(move || {
+            let cfg_c = live_cfg.clone();
+            let api_key_c = api_key.clone();
+            Box::pin(async move {
+                let Ok(http) = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                else {
+                    return Vec::new();
+                };
+                let probe_one = |name: &'static str,
+                                 url_opt: Option<String>,
+                                 use_get: bool,
+                                 bearer: Option<String>| {
+                    let http = http.clone();
+                    async move {
+                        let Some(url) = url_opt else {
+                            return ProbeTargetResult {
+                                target: name.to_string(),
+                                configured: false,
+                                ok: false,
+                                latency_ms: None,
+                                http_status: None,
+                                code: "unconfigured".to_string(),
+                            };
+                        };
+                        let t0 = Instant::now();
+                        let mut req = if use_get {
+                            http.get(&url)
+                        } else {
+                            http.head(&url)
+                        };
+                        if let Some(k) = bearer.as_deref() {
+                            req = req.bearer_auth(k);
+                        }
+                        match req.send().await {
+                            Ok(resp) => {
+                                let status = resp.status().as_u16();
+                                let (ok, code) = match status {
+                                    200..=299 => (true, "ok"),
+                                    // POST-only audio endpoints may return 405 to HEAD while healthy.
+                                    405 if !use_get => (true, "ok"),
+                                    300..=399 => (false, "unexpected_redirect"),
+                                    401 | 403 => (false, "auth_error"),
+                                    404 => (false, "not_found"),
+                                    400..=499 => (false, "http_4xx"),
+                                    _ => (false, "http_5xx"),
+                                };
+                                ProbeTargetResult {
+                                    target: name.to_string(),
+                                    configured: true,
+                                    ok,
+                                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                                    http_status: Some(status),
+                                    code: code.to_string(),
+                                }
+                            }
+                            Err(_) => ProbeTargetResult {
+                                target: name.to_string(),
+                                configured: true,
+                                ok: false,
+                                latency_ms: Some(t0.elapsed().as_millis() as u64),
+                                http_status: None,
+                                code: "unreachable".to_string(),
+                            },
+                        }
+                    }
+                };
+                let voice_url = Some(format!("{}/models", cfg_c.llm_base_url.trim_end_matches('/')));
+                let (r1, r2, r3) = tokio::join!(
+                    probe_one("alex-voice", voice_url, true, api_key_c.clone()),
+                    probe_one("alex-stt", cfg_c.stt_url.clone(), false, api_key_c.clone()),
+                    probe_one("alex-tts", cfg_c.tts_url.clone(), false, api_key_c),
+                );
+                vec![r1, r2, r3]
+            })
+        })
+    }
+
+    async fn execute_tool_call_for_scope(
+        &self,
+        name: &str,
+        args: &str,
+        turn_id: &str,
+        scope: &SessionScope,
+    ) -> alex_harness::tools::ToolOutcome {
+        if name == "self_diagnose" {
+            let probe = self.build_probe_executor();
+            return match self
+                .flight_recorder
+                .execute_self_diagnose(scope, args, Some(&probe))
+                .await
+            {
+                Ok(val) => alex_harness::tools::ToolOutcome::ok(
+                    serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()),
+                ),
+                Err(err) => alex_harness::tools::ToolOutcome::err(err),
+            };
+        }
         #[cfg(feature = "mounts")]
         {
             let identity = alex_mount_abi::HostIdentity {
-                session_id: Some(self.session_id.clone()),
+                session_id: Some(scope.session_id.clone()),
                 ..Default::default()
             };
             self.mount_dispatcher
@@ -576,7 +724,11 @@ impl Daemon {
         json!({ "object": "list", "data": data })
     }
 
-    async fn submit_turn(self: &Arc<Self>, body: &Value) -> std::result::Result<Value, (u16, &'static str)> {
+    async fn submit_turn(
+        self: &Arc<Self>,
+        body: &Value,
+        scope: SessionScope,
+    ) -> std::result::Result<Value, (u16, &'static str)> {
         let Some(text) = body.get("text").and_then(Value::as_str) else {
             return Err((400, "body"));
         };
@@ -603,23 +755,61 @@ impl Daemon {
         let turn_id = format!("alex-cmd-{seq}");
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
+        // Never allow EndUser turns to read or mutate the Owner's persisted session history.
+        let persist = scope.is_privileged();
 
-        // Cancel any previous in-flight turn before starting a new one.
-        if let Some(prev_tx) = self.cancel_tx.lock().await.take() {
+        // Cancel any previous in-flight turn before starting a new one (Owner session only).
+        if persist
+            && let Some(prev_tx) = self.cancel_tx.lock().await.take()
+        {
             let _ = prev_tx.send(true);
         }
 
-        let (model, thinking, messages_snapshot) = {
+        let (model, thinking, mut messages_snapshot) = {
             let mut s = self.session.lock().await;
-            s.busy = true;
-            s.active_turn_id = Some(turn_id.clone());
-            s.active_response_id = Some(response_id.clone());
-            s.messages.push(ChatMessage::user_text(text.to_string()));
-            (s.model.clone(), s.thinking, s.messages.clone())
+            if persist {
+                s.busy = true;
+                s.active_turn_id = Some(turn_id.clone());
+                s.active_response_id = Some(response_id.clone());
+                s.messages.push(ChatMessage::user_text(text.to_string()));
+                (s.model.clone(), s.thinking, s.messages.clone())
+            } else {
+                let mut out = Vec::with_capacity(2);
+                let sys = resolve_system_prompt(
+                    &self.cfg.cwd,
+                    None,
+                    PromptProfile {
+                        enable_tools: self.cfg.enable_tools,
+                        enable_subagents: false,
+                        visual_qc: false,
+                        has_completion_gate: false,
+                    },
+                );
+                if !sys.trim().is_empty() {
+                    out.push(ChatMessage::System(sys));
+                }
+                out.push(ChatMessage::user_text(text.to_string()));
+                (s.model.clone(), s.thinking, out)
+            }
         };
 
+        if let Some(notice) = self.flight_recorder.take_pending_turn_notice(&scope).await {
+            if let Some(ChatMessage::User { parts }) = messages_snapshot.last_mut() {
+                parts.insert(0, alex_agentd::alex_llm::ContentPart::Text(notice));
+            } else {
+                messages_snapshot.push(ChatMessage::user_text(notice));
+            }
+        }
+
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        *self.cancel_tx.lock().await = Some(cancel_tx);
+        let keep_cancel_alive = if persist {
+            *self.cancel_tx.lock().await = Some(cancel_tx);
+            None
+        } else {
+            // Keep sender alive inside the spawned turn task so non-persistent EndUser turns
+            // do NOT self-cancel via channel closure when `submit_turn` returns!
+            Some(cancel_tx)
+        };
 
         // Publish canonical protocol v2 admission + decision + response_started frames.
         let admitted_env = self.stamp_and_publish(
@@ -665,6 +855,7 @@ impl Daemon {
         let rid = response_id.clone();
         let dec_id = decision_env.id;
         tokio::spawn(async move {
+            let _keep_cancel_alive = keep_cancel_alive;
             daemon
                 .run_turn_loop(
                     tid,
@@ -674,10 +865,11 @@ impl Daemon {
                     thinking,
                     api_key,
                     messages_snapshot,
-                    true,
+                    persist,
                     None,
                     cancel_rx,
                     None,
+                    scope,
                 )
                 .await;
         });
@@ -693,6 +885,7 @@ impl Daemon {
         max_tokens_override: Option<u32>,
         messages_override: Vec<ChatMessage>,
         persist_to_session: bool,
+        scope: SessionScope,
     ) -> std::result::Result<(String, String, mpsc::UnboundedReceiver<LiveTurnEvent>, watch::Sender<bool>), (u16, &'static str)> {
         let (api_key, _) = self.resolve_auth();
         if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
@@ -704,6 +897,9 @@ impl Daemon {
         let turn_id = format!("alex-cmd-{seq}");
         let response_id = format!("{}-r{seq}", self.boot_id);
         let decision_id = format!("{}-d{seq}", self.boot_id);
+
+        // Never allow EndUser turns to read or mutate the Owner's persisted session history.
+        let persist_to_session = persist_to_session && scope.is_privileged();
 
         if persist_to_session
             && let Some(prev_tx) = self.cancel_tx.lock().await.take()
@@ -755,6 +951,18 @@ impl Daemon {
             };
             (chosen_model, chosen_thinking, msgs)
         };
+
+        let mut final_messages = final_messages;
+        // Proactive 1-line `[runtime_fault]` turn notice (RFC 0008 §4.2):
+        // Strictly `0 B` when healthy, NEVER injected into system prompt (zero KV-cache penalty),
+        // and strictly suppressed for `EndUser` or cross-session callers.
+        if let Some(notice) = self.flight_recorder.take_pending_turn_notice(&scope).await {
+            if let Some(ChatMessage::User { parts }) = final_messages.last_mut() {
+                parts.insert(0, alex_agentd::alex_llm::ContentPart::Text(notice));
+            } else {
+                final_messages.push(ChatMessage::user_text(notice));
+            }
+        }
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         if persist_to_session {
@@ -819,6 +1027,7 @@ impl Daemon {
                     max_tokens_override,
                     cancel_rx,
                     Some(live_tx),
+                    scope,
                 )
                 .await;
         });
@@ -850,7 +1059,9 @@ impl Daemon {
         max_tokens_override: Option<u32>,
         mut cancel_rx: watch::Receiver<bool>,
         live_tx: Option<mpsc::UnboundedSender<LiveTurnEvent>>,
+        scope: SessionScope,
     ) {
+        let turn_started = Instant::now();
         let mut llm_cfg = AlexLlmConfig::new(&self.cfg.base_url, &model, thinking);
         llm_cfg.api_key = api_key;
         llm_cfg.max_tokens = max_tokens_override
@@ -880,7 +1091,7 @@ impl Daemon {
             }
         };
 
-        let tools = self.resolved_tool_definitions();
+        let tools = self.resolved_tool_definitions_for_scope(&scope);
         let mut effective_ctx_window = client.config.context_window;
         let mut known_input_tokens: u64 = 0;
         let mut last_clean_len = messages.len();
@@ -893,6 +1104,8 @@ impl Daemon {
         let mut final_reasoning = String::new();
         let mut last_kv_hit_pct: Option<f64> = None;
         let mut last_kv_pressure: Option<f64> = None;
+        let mut observed_http_status: Option<u16> = None;
+        let mut observed_retries: u32 = 0;
 
         'turns: for step in 1..=self.cfg.max_turns.max(1) {
             if *cancel_rx.borrow() {
@@ -967,6 +1180,9 @@ impl Daemon {
                             first_token_ms = Some(step_started.elapsed().as_millis() as u64);
                         }
                         match ev {
+                            StreamEvent::RetryIncident(inc) if !inc.exhausted => {
+                                observed_retries = observed_retries.saturating_add(1);
+                            }
                             StreamEvent::ReasoningDelta(delta) if !delta.is_empty() => {
                                 if let Some(tx) = &live_tx {
                                     let _ = tx.send(LiveTurnEvent::ReasoningDelta(delta.to_string()));
@@ -1008,6 +1224,7 @@ impl Daemon {
 
                 match res {
                     Ok(r) => {
+                        observed_http_status = Some(200);
                         if first_token_ms.is_some() {
                             last_ttft_ms = first_token_ms;
                         }
@@ -1042,6 +1259,13 @@ impl Daemon {
                             );
                             continue;
                         }
+                        observed_http_status = match err.downcast_ref::<LlmError>() {
+                            Some(LlmError::MediaBadRequest { status, .. }) => Some(*status),
+                            Some(LlmError::Transient { status, .. }) => *status,
+                            Some(LlmError::Fatal { status, .. }) => *status,
+                            Some(LlmError::ContextOverflow(_)) => Some(400),
+                            Some(LlmError::StreamIncomplete { .. }) | None => None,
+                        };
                         final_status = ResponseStatus::Failed;
                         error_detail = Some(format!("{err:#}"));
                         break 'turns;
@@ -1126,7 +1350,7 @@ impl Daemon {
                     });
                 }
                 let exec = tokio::select! {
-                    out = self.execute_tool_call(&tc.name, &tc.arguments, &turn_id) => Some(out),
+                    out = self.execute_tool_call_for_scope(&tc.name, &tc.arguments, &turn_id, &scope) => Some(out),
                     _ = wait_cancelled(&mut cancel_rx) => None,
                 };
                 let Some(outcome) = exec else {
@@ -1138,6 +1362,28 @@ impl Daemon {
                         name: tc.name.clone(),
                         ok: outcome.ok,
                     });
+                }
+                if !outcome.ok {
+                    // Self-diagnostic tool failures carry `DiagnoseWorkflow` provenance so
+                    // rate-limit / validation errors NEVER trigger recursive auto-fault notices!
+                    let provenance = if tc.name == "self_diagnose" {
+                        SpanProvenance::DiagnoseWorkflow { depth: 1 }
+                    } else {
+                        SpanProvenance::UserTurn
+                    };
+                    self.flight_recorder
+                        .record_error(
+                            scope.principal_id.clone(),
+                            scope.session_id.clone(),
+                            Some(turn_id.clone()),
+                            provenance,
+                            "tool",
+                            "tool_exec_failed",
+                            None,
+                            0,
+                            "",
+                        )
+                        .await;
                 }
                 self.stamp_and_publish(
                     Event::Log {
@@ -1203,6 +1449,56 @@ impl Daemon {
         }
         if clear_cancel {
             *self.cancel_tx.lock().await = None;
+        }
+
+        let total_ms = turn_started.elapsed().as_millis() as u64;
+        let kv_hit_rate = if turn_usage.prompt_tokens > 0 {
+            Some(((turn_usage.cached_tokens as f64) / (turn_usage.prompt_tokens as f64)).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        // Preserve the real observed HTTP status & retry count (never fabricate 200/502 when unmeasured).
+        self.flight_recorder
+            .record_llm_turn(LlmTurnRecord {
+                seq: 0,
+                ts_ms: 0,
+                principal_id: scope.principal_id.clone(),
+                session_id: scope.session_id.clone(),
+                turn_id: turn_id.clone(),
+                provenance: SpanProvenance::UserTurn,
+                voice_turn: false,
+                ttft_ms: last_ttft_ms,
+                total_ms: Some(total_ms),
+                decode_tok_s: if last_decode_tok_s > 0.0 {
+                    Some(last_decode_tok_s)
+                } else {
+                    None
+                },
+                prompt_tokens: Some(turn_usage.prompt_tokens),
+                cached_tokens: Some(turn_usage.cached_tokens),
+                kv_hit_rate,
+                reasoning_tokens: Some(turn_usage.reasoning_tokens),
+                model: Some(model.clone()),
+                base_model: None,
+                route_tier: Some("chat".to_string()),
+                retries: Some(observed_retries),
+                http_status: observed_http_status,
+            })
+            .await;
+        if error_detail.is_some() {
+            self.flight_recorder
+                .record_error(
+                    scope.principal_id.clone(),
+                    scope.session_id.clone(),
+                    Some(turn_id.clone()),
+                    SpanProvenance::UserTurn,
+                    "llm",
+                    "turn_failed",
+                    observed_http_status,
+                    observed_retries,
+                    "",
+                )
+                .await;
         }
 
         if let Some(tx) = &live_tx {
@@ -1606,6 +1902,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         }
         None => None,
     };
+    let flight_recorder = Arc::new(FlightRecorder::new(&binary_sha256));
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -1653,6 +1950,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         jobs,
         coding_agents,
         sessions: Arc::new(OwnerSessionStore::new()),
+        flight_recorder,
     });
 
     daemon.stamp_and_publish(
@@ -1983,9 +2281,28 @@ where
             {
                 live_cfg.llm_model = daemon.cfg.model.clone();
             }
+            let ws_cookie = match cookie_token {
+                Some(raw) => daemon.sessions.verify(raw).await,
+                None => None,
+            };
+            let ws_scope = daemon.resolve_caller_scope(ws_cookie.as_ref(), &req);
+            let browser_opt_in = std::env::var("ALEX_BROWSER_AUDIO_TELEMETRY_OPT_IN")
+                .ok()
+                .map(|v| {
+                    let t = v.trim();
+                    t == "1" || t.eq_ignore_ascii_case("true")
+                })
+                .unwrap_or(false);
+            let sink = VoiceTelemetrySink {
+                recorder: Arc::clone(&daemon.flight_recorder),
+                scope: ws_scope.clone(),
+                browser_audio_telemetry_opt_in: browser_opt_in,
+            };
             let daemon_for_brain = Arc::clone(&daemon);
+            let brain_scope = ws_scope;
             let brain_starter: VoiceBrainStarter = Arc::new(move |prompt, history, system| {
                 let daemon_c = Arc::clone(&daemon_for_brain);
+                let scope_c = brain_scope.clone();
                 Box::pin(async move {
                     let mut msgs = Vec::with_capacity(history.len() + 2);
                     if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
@@ -2007,7 +2324,7 @@ where
                     }
                     msgs.push(ChatMessage::user_text(prompt));
                     let (turn_id, _resp_id, mut live_rx, cancel_tx) = daemon_c
-                        .start_openai_turn(None, Some("high"), None, msgs, false)
+                        .start_openai_turn(None, Some("high"), None, msgs, false, scope_c)
                         .await
                         .map_err(|(_, msg)| msg.to_string())?;
                     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -2072,8 +2389,14 @@ where
                     Ok((turn_id, ev_rx, stop_tx))
                 })
             });
-            serve_live_voice_websocket_with_brain(live_cfg, Some(brain_starter), stream, ws_key)
-                .await;
+            serve_live_voice_websocket_with_brain_and_recorder(
+                live_cfg,
+                Some(brain_starter),
+                Some(sink),
+                stream,
+                ws_key,
+            )
+            .await;
             return;
         }
         serve_upgraded_websocket(Arc::clone(&daemon.codex_rpc), stream, ws_key).await;
@@ -2333,6 +2656,7 @@ where
 
     // Protected API authentication gate: accept Bearer, X-Api-Key, or verified owner session cookie
     // (with strict same-origin / CSRF checks for cookie-authenticated requests).
+    let mut verified_cookie: Option<crate::web_auth::SessionInfo> = None;
     if !bearer_ok && !api_key_ok {
         let session = match cookie_token {
             Some(raw) => daemon.sessions.verify(raw).await,
@@ -2375,7 +2699,9 @@ where
             .await;
             return;
         }
+        verified_cookie = Some(info);
     }
+    let caller_scope = daemon.resolve_caller_scope(verified_cookie.as_ref(), &req);
 
     // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
     if let (Some(disp), Some(person_key)) = (&daemon.fractal_cx, req.person_key.as_deref())
@@ -2819,11 +3145,158 @@ where
             }
         }
         ("GET", "/_alex/doctor/bundle") => {
-            let bundle = daemon.build_doctor_bundle_v1().await;
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: doctor bundle requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
+            let bundle = daemon.build_doctor_bundle_v1(&caller_scope).await;
             let payload = serde_json::to_value(&bundle).unwrap_or_else(|_| {
                 json!({"schema": DOCTOR_BUNDLE_SCHEMA_V1, "redacted": true, "failure_taxonomy_code": "none"})
             });
             let _ = write_http_json(&mut stream, 200, &payload).await;
+        }
+        ("GET", "/_alex/flight-recorder") => {
+            let Some(snap) = daemon.flight_recorder.scoped_snapshot(&caller_scope, 20).await else {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: flight recorder requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            };
+            let _ = write_http_json(&mut stream, 200, &snap).await;
+        }
+        ("GET", "/_alex/flight-recorder/events") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: flight recorder SSE requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
+            // Subscribe BEFORE snapshotting and re-verify cookie activity after subscribing so
+            // neither faults nor logout revocations can slip through the subscribe window!
+            let mut sub = daemon.flight_recorder.subscribe();
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let Some(snap) = daemon.flight_recorder.scoped_snapshot(&caller_scope, 20).await else {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: flight recorder SSE requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            };
+            let mut last_seq = snap["snapshot_max_incident_seq"].as_u64().unwrap_or(0);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if let Ok(data) = serde_json::to_string(&snap) {
+                let frame = format!("event: snapshot\ndata: {data}\n\n");
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        // Deterministic termination on idle cookie session expiry!
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    ev = sub.recv() => {
+                        match ev {
+                            Ok(fr_ev) => {
+                                if fr_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                if !caller_scope.can_read_record(&fr_ev.principal_id, &fr_ev.session_id) {
+                                    continue;
+                                }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                last_seq = fr_ev.seq;
+                                if let Ok(data) = serde_json::to_string(&fr_ev) {
+                                    let frame = format!("event: {}\ndata: {data}\n\n", fr_ev.event);
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                if let Some(resync) = daemon.flight_recorder.scoped_snapshot(&caller_scope, 20).await
+                                    && let Ok(data) = serde_json::to_string(&resync)
+                                {
+                                    last_seq = resync["snapshot_max_incident_seq"]
+                                        .as_u64()
+                                        .unwrap_or(last_seq);
+                                    let frame = format!("event: snapshot\ndata: {data}\n\n");
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
         }
         ("GET", "/health") => {
             let _ = write_http_json(
@@ -2846,10 +3319,10 @@ where
             let _ = write_http_json(&mut stream, 200, &body).await;
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(daemon, &req.body, &mut stream).await;
+            handle_chat_completions(daemon, &req.body, caller_scope, &mut stream).await;
         }
         ("POST", "/v1/responses") => {
-            handle_responses(daemon, &req.body, &mut stream).await;
+            handle_responses(daemon, &req.body, caller_scope, &mut stream).await;
         }
         ("POST", "/v1/messages") => {
             let (model, thinking) = {
@@ -2897,7 +3370,7 @@ where
                 let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
                 return;
             };
-            match daemon.submit_turn(&parsed).await {
+            match daemon.submit_turn(&parsed, caller_scope).await {
                 Ok(v) => {
                     let _ = write_http_json(&mut stream, 200, &v).await;
                 }
@@ -3109,7 +3582,12 @@ fn responses_usage_json(u: &TokenUsage) -> Value {
     })
 }
 
-async fn handle_chat_completions<S>(daemon: Arc<Daemon>, raw_body: &[u8], stream: &mut S)
+async fn handle_chat_completions<S>(
+    daemon: Arc<Daemon>,
+    raw_body: &[u8],
+    caller_scope: SessionScope,
+    stream: &mut S,
+)
 where
     S: AsyncWrite + Unpin,
 {
@@ -3145,7 +3623,14 @@ where
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
     let (response_id, model, mut live_rx, cancel_tx) = match daemon
-        .start_openai_turn(model_override, effort_override, max_tokens_override, messages, persist)
+        .start_openai_turn(
+            model_override,
+            effort_override,
+            max_tokens_override,
+            messages,
+            persist,
+            caller_scope,
+        )
         .await
     {
         Ok(x) => x,
@@ -3267,7 +3752,12 @@ where
     }
 }
 
-async fn handle_responses<S>(daemon: Arc<Daemon>, raw_body: &[u8], stream: &mut S)
+async fn handle_responses<S>(
+    daemon: Arc<Daemon>,
+    raw_body: &[u8],
+    caller_scope: SessionScope,
+    stream: &mut S,
+)
 where
     S: AsyncWrite + Unpin,
 {
@@ -3321,7 +3811,14 @@ where
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
     let (response_id, model, mut live_rx, cancel_tx) = match daemon
-        .start_openai_turn(model_override, effort_override, max_tokens_override, messages, persist)
+        .start_openai_turn(
+            model_override,
+            effort_override,
+            max_tokens_override,
+            messages,
+            persist,
+            caller_scope,
+        )
         .await
     {
         Ok(x) => x,
@@ -3472,6 +3969,7 @@ struct ParsedHttpRequest {
     x_forwarded_proto: Option<String>,
     sec_fetch_site: Option<String>,
     x_alex_csrf: Option<String>,
+    x_alex_caller_role: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     #[cfg(feature = "mounts")]
@@ -3517,6 +4015,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut x_forwarded_proto: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
     let mut x_alex_csrf: Option<String> = None;
+    let mut x_alex_caller_role: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     #[cfg(feature = "mounts")]
@@ -3595,6 +4094,12 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                     }
                     x_alex_csrf = Some(val.to_string());
                 }
+                "x-alex-caller-role" => {
+                    if x_alex_caller_role.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_caller_role = Some(val.to_string());
+                }
                 "upgrade" => {
                     if upgrade.is_some() {
                         return Err((400, "duplicate_header"));
@@ -3646,6 +4151,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         x_forwarded_proto,
         sec_fetch_site,
         x_alex_csrf,
+        x_alex_caller_role,
         upgrade,
         sec_websocket_key,
         #[cfg(feature = "mounts")]
@@ -3895,8 +4401,8 @@ impl Daemon {
             repo_commit,
             binary_sha256: self.binary_sha256.clone(),
             kv_hit_rate,
-            system1_p95_ms: 0.0,
-            compliance_block_rate: 0.0,
+            system1_p95_ms: self.flight_recorder.system1_p95_ms().await,
+            compliance_block_rate: self.flight_recorder.compliance_block_rate().await,
             uptime_s: self.started.elapsed().as_secs(),
             ts: now_rfc3339_utc(),
         };
@@ -3904,8 +4410,14 @@ impl Daemon {
         (code, report)
     }
 
-    async fn build_doctor_bundle_v1(&self) -> DoctorBundle {
-        let (_code, healthz) = self.build_healthz_v1().await;
+    async fn build_doctor_bundle_v1(&self, scope: &SessionScope) -> DoctorBundle {
+        let (_code, mut healthz) = self.build_healthz_v1().await;
+        // Scope DataGuard aggregates strictly to this caller's authorized session boundary!
+        healthz.system1_p95_ms = self.flight_recorder.system1_p95_ms_for_scope(scope).await;
+        healthz.compliance_block_rate = self
+            .flight_recorder
+            .compliance_block_rate_for_scope(scope)
+            .await;
         let transition_path = self.evolution_dir.join("transition.json");
         let transition = std::fs::read_to_string(&transition_path)
             .ok()
@@ -3932,7 +4444,10 @@ impl Daemon {
             journal_last_seq,
             healthz: Some(healthz),
             transition,
-            last_errors: vec![],
+            last_errors: self
+                .flight_recorder
+                .recent_errors_for_doctor_scoped(scope, 16)
+                .await,
             resource_snapshot,
         };
         if let Ok(bytes) = serde_json::to_vec(&bundle)
@@ -5581,6 +6096,119 @@ mod tests {
             let _ = hc.kill_terminal(&tid).await;
             let _ = hc.stop_server().await;
         }
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn flight_recorder_end_user_isolation_doctor_bundle_and_sse_auth_revocation_e2e() {
+        let tmp = short_test_tmp("fr-e2e");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = "fr-e2e-owner-secret-token";
+        let mut cfg = DaemonConfig::from_defaults(rt, ws);
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.alex_dir = tmp.join("alex");
+        cfg.evolution_dir = Some(tmp.join("evolution"));
+        cfg.enable_journal = false;
+        cfg.ws_auth_token = Some(secret.into());
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.expect("listen addr");
+        let secret = h.token.as_str();
+
+        // 1. EndUser AND unknown/spoofed caller roles MUST fail closed with 403 on all diagnostic routes!
+        for role in ["end_user", "operator", "superadmin"] {
+            for path in [
+                "/_alex/doctor/bundle",
+                "/_alex/flight-recorder",
+                "/_alex/flight-recorder/events",
+            ] {
+                let raw = format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nX-Alex-Caller-Role: {role}\r\nConnection: close\r\n\r\n"
+                );
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                let resp_str = String::from_utf8_lossy(&resp);
+                assert!(
+                    resp_str.starts_with("HTTP/1.1 403 "),
+                    "Role `{role}` must fail closed with 403 on {path}, got: {resp_str}"
+                );
+            }
+        }
+
+        // 2. Owner cookie login -> open SSE on /_alex/flight-recorder/events -> POST /_alex/auth/logout ->
+        //    SSE stream MUST terminate immediately upon auth revocation!
+        let login_body = json!({ "token": secret }).to_string();
+        let login_raw = format!(
+            "POST /_alex/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        );
+        let mut ls = tokio::net::TcpStream::connect(addr).await.unwrap();
+        ls.write_all(login_raw.as_bytes()).await.unwrap();
+        let mut lresp = Vec::new();
+        ls.read_to_end(&mut lresp).await.unwrap();
+        let lstr = String::from_utf8_lossy(&lresp);
+        assert!(lstr.starts_with("HTTP/1.1 200 "), "login failed: {lstr}");
+        let cookie_pair = lstr
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("set-cookie:") {
+                    line.split_once(':')?.1.trim().split(';').next().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .expect("Set-Cookie alex_session");
+        let lbody: Value = serde_json::from_str(lstr.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let csrf = lbody["csrf_token"].as_str().unwrap().to_string();
+
+        // Open authenticated SSE stream on /_alex/flight-recorder/events
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sse_req = format!(
+            "GET /_alex/flight-recorder/events HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\n\r\n"
+        );
+        sse.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut first_buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut first_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let first_chunk = String::from_utf8_lossy(&first_buf[..n]);
+        assert!(first_chunk.contains("200 OK") && first_chunk.contains("event: snapshot"), "sse init: {first_chunk}");
+
+        // Now revoke session via POST /_alex/auth/logout -> open SSE MUST close immediately!
+        let logout_raw = format!(
+            "POST /_alex/auth/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nCookie: {cookie_pair}\r\nX-Alex-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let mut out_s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        out_s.write_all(logout_raw.as_bytes()).await.unwrap();
+        let mut out_resp = Vec::new();
+        out_s.read_to_end(&mut out_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&out_resp).starts_with("HTTP/1.1 200 "));
+
+        // SSE stream must hit EOF cleanly within 2s (immediate revocation on auth change)!
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "SSE stream must terminate immediately on logout");
+        assert!(
+            !String::from_utf8_lossy(&tail).contains("fault."),
+            "revoked stream must receive zero post-logout events"
+        );
+
+        // 3. Owner GET /_alex/flight-recorder returns 200 OK with alex.flight_recorder.v1 schema!
+        let (code, body_raw) = tcp_http_raw(addr, "GET", "/_alex/flight-recorder", secret, None).await;
+        assert_eq!(code, 200);
+        let body: Value = serde_json::from_str(&body_raw).unwrap();
+        assert_eq!(body["schema"], json!(crate::flight_recorder::FLIGHT_RECORDER_SCHEMA_V1));
 
         let _ = stx.send(true);
         h.wait().await;

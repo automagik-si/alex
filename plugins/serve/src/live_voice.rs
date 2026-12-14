@@ -26,7 +26,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{ensure_rustls_provider, resolve_api_key_with_source};
 use alex_voice::resample::Resampler;
@@ -46,6 +46,18 @@ use crate::expression::{
     Expression, ExpressionInertia, ExpressionSource, ExpressionUpdate,
     apply_drama3_expression_tag,
 };
+use crate::flight_recorder::{
+    DataGuardStage, FlightRecorder, LlmStage, MicVadStage, SessionScope, SpanProvenance, SttStage,
+    TransportStage, TtsStage, VoiceTurnRecord,
+};
+
+/// Optional session-scoped Flight Recorder sink attached to a `/v1/live` session (RFC 0008).
+#[derive(Clone)]
+pub struct VoiceTelemetrySink {
+    pub recorder: Arc<FlightRecorder>,
+    pub scope: SessionScope,
+    pub browser_audio_telemetry_opt_in: bool,
+}
 
 mod studio;
 
@@ -243,20 +255,35 @@ fn describe_transport_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
+#[derive(Debug, Default)]
+struct TtsCallMetrics {
+    http_status: Option<u16>,
+    retries: u32,
+    ttfb_ms: Option<u64>,
+    total_ms: Option<u64>,
+    audio_duration_ms: Option<u64>,
+    sample_rate_hz: Option<u32>,
+}
+
 /// Synthesize a single spoken utterance via Drama 3 and resample lossless 44.1 kHz WAV -> target
 /// mono PCM16 (`output_sample_rate`). Retries once on a transport/send error so stale keep-alive
 /// sockets (e.g. uvicorn's 5s idle close) recover transparently.
-async fn synthesize_drama3_pcm(
+async fn synthesize_drama3_pcm_detailed(
     http: &reqwest::Client,
     tts_url: &str,
     text: &str,
     voice_ref: Option<&LoadedVoiceRef>,
     output_sample_rate: u32,
-) -> Result<(Vec<u8>, u32), String> {
+) -> (Result<(Vec<u8>, u32), String>, TtsCallMetrics) {
     let payload = build_drama3_payload(text, voice_ref);
+    let started = Instant::now();
+    let mut metrics = TtsCallMetrics::default();
     let mut last_err = None;
     let mut resp_opt = None;
     for attempt in 0..2 {
+        if attempt > 0 {
+            metrics.retries = attempt;
+        }
         let mut req = http
             .post(tts_url)
             .json(&payload)
@@ -266,6 +293,7 @@ async fn synthesize_drama3_pcm(
         }
         match req.send().await {
             Ok(resp) => {
+                metrics.ttfb_ms = Some(started.elapsed().as_millis() as u64);
                 resp_opt = Some(resp);
                 break;
             }
@@ -277,26 +305,60 @@ async fn synthesize_drama3_pcm(
     let resp = match resp_opt {
         Some(r) => r,
         None => {
+            metrics.total_ms = Some(started.elapsed().as_millis() as u64);
             let reason = last_err
                 .as_ref()
                 .map(describe_transport_error)
                 .unwrap_or("upstream connection closed or reset");
-            return Err(format!("Drama 3 TTS request failed: {reason}"));
+            return (Err(format!("Drama 3 TTS request failed: {reason}")), metrics);
         }
     };
+    metrics.http_status = Some(resp.status().as_u16());
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
-        return Err(format!("Drama 3 TTS HTTP {code}: {}", truncate_utf8(&err_txt, 200)));
+        metrics.total_ms = Some(started.elapsed().as_millis() as u64);
+        return (
+            Err(format!("Drama 3 TTS HTTP {code}: {}", truncate_utf8(&err_txt, 200))),
+            metrics,
+        );
     }
-    let wav_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Drama 3 TTS body read failed: {}", describe_transport_error(&e)))?;
-    let decoded = wav::parse(&wav_bytes).map_err(|e| format!("Drama 3 WAV decode failed: {e}"))?;
+    let wav_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            metrics.total_ms = Some(started.elapsed().as_millis() as u64);
+            return (
+                Err(format!("Drama 3 TTS body read failed: {}", describe_transport_error(&e))),
+                metrics,
+            );
+        }
+    };
+    let decoded = match wav::parse(&wav_bytes) {
+        Ok(d) => d,
+        Err(e) => {
+            metrics.total_ms = Some(started.elapsed().as_millis() as u64);
+            return (Err(format!("Drama 3 WAV decode failed: {e}")), metrics);
+        }
+    };
     let target_rate = output_sample_rate.max(8_000);
     let pcm_i16 = decoded.to_i16_at(target_rate);
-    Ok((le_from_samples(&pcm_i16), target_rate))
+    metrics.total_ms = Some(started.elapsed().as_millis() as u64);
+    metrics.sample_rate_hz = Some(target_rate);
+    metrics.audio_duration_ms = Some(((pcm_i16.len() as u64) * 1000) / (target_rate as u64).max(1));
+    (Ok((le_from_samples(&pcm_i16), target_rate)), metrics)
+}
+
+#[cfg(test)]
+async fn synthesize_drama3_pcm(
+    http: &reqwest::Client,
+    tts_url: &str,
+    text: &str,
+    voice_ref: Option<&LoadedVoiceRef>,
+    output_sample_rate: u32,
+) -> Result<(Vec<u8>, u32), String> {
+    synthesize_drama3_pcm_detailed(http, tts_url, text, voice_ref, output_sample_rate)
+        .await
+        .0
 }
 
 /// Encode mono PCM16 samples into a standard 44-byte RIFF/WAV buffer for OpenAI `/v1/audio/transcriptions`.
@@ -349,45 +411,71 @@ fn live_http_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-async fn transcribe_utterance_stt(
+async fn transcribe_utterance_stt_detailed(
     http: &reqwest::Client,
     stt_url: &str,
     cfg: &LiveVoiceConfig,
     samples_16k: &[i16],
     api_key: Option<&str>,
-) -> Result<String, String> {
+) -> (Result<String, String>, Option<u16>, u64) {
+    let started = Instant::now();
     let wav_bytes = encode_mono_wav_16bit(samples_16k, VAD_SAMPLE_RATE);
     let (content_type, body) = build_stt_multipart(&wav_bytes, &cfg.stt_model, None);
-    let endpoint = studio::Endpoint::new(
+    let Some(endpoint) = studio::Endpoint::new(
         stt_url,
         &cfg.llm_base_url,
         api_key,
         "ALEX_LIVE_STT_API_KEY_ENV",
         &studio::setting,
-    )
-    .ok_or_else(|| "Invalid STT endpoint configuration".to_string())?;
-    let resp = endpoint
+    ) else {
+        return (
+            Err("Invalid STT endpoint configuration".to_string()),
+            None,
+            started.elapsed().as_millis() as u64,
+        );
+    };
+    let resp = match endpoint
         .post(http)
         .header("content-type", content_type)
         .body(body)
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| format!("STT request failed: {}", describe_transport_error(&e)))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                Err(format!("STT request failed: {}", describe_transport_error(&e))),
+                None,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+    };
+    let status = resp.status().as_u16();
     if !resp.status().is_success() {
-        let code = resp.status();
-        return Err(format!("STT HTTP {code}"));
+        return (
+            Err(format!("STT HTTP {status}")),
+            Some(status),
+            started.elapsed().as_millis() as u64,
+        );
     }
-    let parsed: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("STT JSON decode failed: {}", describe_transport_error(&e)))?;
-    Ok(parsed
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    match resp.json::<Value>().await {
+        Ok(parsed) => (
+            Ok(parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()),
+            Some(status),
+            started.elapsed().as_millis() as u64,
+        ),
+        Err(e) => (
+            Err(format!("STT JSON decode failed: {}", describe_transport_error(&e))),
+            Some(status),
+            started.elapsed().as_millis() as u64,
+        ),
+    }
 }
 
 /// Split spoken text cleanly into short sentences so the first sentence starts playing
@@ -549,6 +637,28 @@ async fn decide_voice_action(
     allow_delegation: bool,
     api_key: Option<&str>,
 ) -> Result<VoiceBrainDecision, String> {
+    decide_voice_action_detailed(
+        http,
+        cfg,
+        instructions,
+        history,
+        expression_state,
+        allow_delegation,
+        api_key,
+    )
+    .await
+    .0
+}
+
+async fn decide_voice_action_detailed(
+    http: &reqwest::Client,
+    cfg: &LiveVoiceConfig,
+    instructions: &str,
+    history: &[Value],
+    expression_state: (Option<Expression>, u64),
+    allow_delegation: bool,
+    api_key: Option<&str>,
+) -> (Result<VoiceBrainDecision, String>, Option<u16>, u32) {
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
@@ -579,6 +689,7 @@ async fn decide_voice_action(
 
     let mut last_err = None;
     let mut resp_opt = None;
+    let mut retries = 0u32;
     for attempt in 0..2 {
         let mut req = http
             .post(&url)
@@ -588,6 +699,7 @@ async fn decide_voice_action(
             req = req.bearer_auth(k);
         }
         if attempt > 0 {
+            retries = attempt as u32;
             req = req.header(reqwest::header::CONNECTION, "close");
         }
         match req.send().await {
@@ -607,21 +719,35 @@ async fn decide_voice_action(
                 .as_ref()
                 .map(describe_transport_error)
                 .unwrap_or("upstream connection closed or reset");
-            return Err(format!("voice LLM request failed: {reason}"));
+            return (Err(format!("voice LLM request failed: {reason}")), None, retries);
         }
     };
+    let status_u16 = resp.status().as_u16();
     if !resp.status().is_success() {
         let code = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "voice LLM HTTP {code}: {}",
-            truncate_utf8(&err_txt, 200)
-        ));
+        return (
+            Err(format!(
+                "voice LLM HTTP {code}: {}",
+                truncate_utf8(&err_txt, 200)
+            )),
+            Some(status_u16),
+            retries,
+        );
     }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("voice LLM JSON decode failed: {}", describe_transport_error(&e)))?;
+    let body: Value = match resp.json().await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                Err(format!(
+                    "voice LLM JSON decode failed: {}",
+                    describe_transport_error(&e)
+                )),
+                Some(status_u16),
+                retries,
+            );
+        }
+    };
     let msg = body
         .get("choices")
         .and_then(Value::as_array)
@@ -657,7 +783,11 @@ async fn decide_voice_action(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 if !prompt.is_empty() {
-                    return Ok(VoiceBrainDecision::Delegate { prompt, ack });
+                    return (
+                        Ok(VoiceBrainDecision::Delegate { prompt, ack }),
+                        Some(status_u16),
+                        retries,
+                    );
                 }
             } else if name == "speak" {
                 let text = args
@@ -676,13 +806,17 @@ async fn decide_voice_action(
                     .and_then(Value::as_f64)
                     .map(|v| (v as f32).clamp(0.0, 1.0));
                 if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
-                    return Ok(VoiceBrainDecision::Speak {
-                        text,
-                        expression,
-                        intensity,
-                    });
+                    return (
+                        Ok(VoiceBrainDecision::Speak {
+                            text,
+                            expression,
+                            intensity,
+                        }),
+                        Some(status_u16),
+                        retries,
+                    );
                 }
-                return Ok(VoiceBrainDecision::Silent);
+                return (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries);
             }
         }
     }
@@ -696,13 +830,17 @@ async fn decide_voice_action(
         .trim()
         .to_string();
     if plain.is_empty() || looks_unspeakable_raw_output(&plain) {
-        Ok(VoiceBrainDecision::Silent)
+        (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries)
     } else {
-        Ok(VoiceBrainDecision::Speak {
-            text: plain,
-            expression: None,
-            intensity: None,
-        })
+        (
+            Ok(VoiceBrainDecision::Speak {
+                text: plain,
+                expression: None,
+                intensity: None,
+            }),
+            Some(status_u16),
+            retries,
+        )
     }
 }
 
@@ -747,6 +885,7 @@ struct LiveSessionState {
     vad: Vad,
     in_resampler: Resampler,
     speech_buf_16k: Vec<i16>,
+    vad_speech_start_ms: Option<u64>,
     announced_missing_stt: bool,
     seen_completions: VecDeque<String>,
     turn_seq: u64,
@@ -775,6 +914,7 @@ impl LiveSessionState {
             }),
             in_resampler: Resampler::new(input_sample_rate, VAD_SAMPLE_RATE),
             speech_buf_16k: Vec::new(),
+            vad_speech_start_ms: None,
             announced_missing_stt: false,
             seen_completions: VecDeque::new(),
             turn_seq: 0,
@@ -824,17 +964,33 @@ impl LiveSessionState {
         if let Some(tx) = self.active_cancel.take() {
             let _ = tx.send(true);
         }
+        // Detach cooperatively instead of aborting so the turn task flushes its partial
+        // `VoiceTurnRecord` telemetry cleanly on barge-in cancellation!
         if let Some(handle) = self.active_task.take() {
-            handle.abort();
-            if emit_clear {
+            let was_running = !handle.is_finished();
+            drop(handle);
+            if emit_clear && was_running {
                 let _ = out_tx.send(json!({ "type": "output_audio.cleared" }));
             }
         }
     }
 }
 
+async fn wait_voice_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Emit one consciously spoken reply (optional `expression.updated` + transcript + Drama 3
-/// audio chunks + `turn.done`), respecting instant barge-in cancellation on `cancel_rx`.
+/// audio chunks), respecting instant barge-in cancellation on `cancel_rx`.
+/// Returns `(TtsStage, Option<Value>)` where the optional `turn.done` frame is emitted by the
+/// caller strictly AFTER `record_voice_turn` commits so immediate client telemetry never races!
 #[allow(clippy::too_many_arguments)]
 async fn speak_and_emit(
     http: &reqwest::Client,
@@ -846,10 +1002,12 @@ async fn speak_and_emit(
     output_sample_rate: u32,
     out_tx: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
-) {
+    turn_id: Option<&str>,
+    telemetry: Option<&VoiceTelemetrySink>,
+) -> (TtsStage, Option<Value>) {
     let trimmed = text.trim();
     if trimmed.is_empty() || *cancel_rx.borrow() {
-        return;
+        return (TtsStage::default(), None);
     }
     if let Some(expr) = expression {
         let update = ExpressionUpdate::some(expr, intensity, ExpressionSource::Voice);
@@ -859,9 +1017,18 @@ async fn speak_and_emit(
     let mut spoken_all = String::new();
     let chunk_bytes = (output_sample_rate as usize * OUTPUT_CHUNK_MS / 1000).max(320) * 2;
 
-    for (idx, sentence) in sentences.iter().enumerate() {
+    let mut tts_stage = TtsStage::default();
+    let tts_origin = Instant::now();
+    let mut first_ttfb: Option<u64> = None;
+    let mut total_audio_ms: u64 = 0;
+    let mut total_retries: u32 = 0;
+    let mut recorded_http: Option<u16> = None;
+    let mut sample_rate_seen: Option<u32> = None;
+
+    let mut cancel_rx_local = cancel_rx.clone();
+    'sentences: for (idx, sentence) in sentences.iter().enumerate() {
         if *cancel_rx.borrow() {
-            return;
+            break 'sentences;
         }
         if !spoken_all.is_empty() {
             spoken_all.push(' ');
@@ -880,13 +1047,35 @@ async fn speak_and_emit(
             } else {
                 sentence.to_string()
             };
-            match synthesize_drama3_pcm(http, tts_url, &tts_input, voice_ref, output_sample_rate)
-                .await
-            {
+            let Some((res, m)) = (tokio::select! {
+                out = synthesize_drama3_pcm_detailed(http, tts_url, &tts_input, voice_ref, output_sample_rate) => Some(out),
+                _ = wait_voice_cancel(&mut cancel_rx_local) => None,
+            }) else {
+                break 'sentences;
+            };
+            total_retries += m.retries;
+            // Preserve the first/worst non-2xx HTTP status across sentences so a later 200
+            // never masks an earlier TTS failure!
+            if let Some(st) = m.http_status {
+                recorded_http = match recorded_http {
+                    Some(prev) if prev >= 400 => Some(prev),
+                    _ => Some(st),
+                };
+            }
+            if first_ttfb.is_none() {
+                first_ttfb = m.ttfb_ms;
+            }
+            if let Some(dur) = m.audio_duration_ms {
+                total_audio_ms += dur;
+            }
+            if m.sample_rate_hz.is_some() {
+                sample_rate_seen = m.sample_rate_hz;
+            }
+            match res {
                 Ok((pcm_bytes, actual_rate)) => {
                     for chunk in pcm_bytes.chunks(chunk_bytes) {
                         if *cancel_rx.borrow() {
-                            return;
+                            break 'sentences;
                         }
                         let _ = out_tx.send(json!({
                             "type": "output_audio.delta",
@@ -896,6 +1085,26 @@ async fn speak_and_emit(
                     }
                 }
                 Err(err) => {
+                    if let Some(sink) = telemetry {
+                        let code = if m.http_status.is_some() {
+                            "tts_http_error"
+                        } else {
+                            "tts_transport_error"
+                        };
+                        sink.recorder
+                            .record_error(
+                                sink.scope.principal_id.clone(),
+                                sink.scope.session_id.clone(),
+                                turn_id.map(str::to_string),
+                                SpanProvenance::UserTurn,
+                                "voice",
+                                code,
+                                m.http_status,
+                                m.retries,
+                                "",
+                            )
+                            .await;
+                    }
                     let _ = out_tx.send(json!({
                         "type": "error",
                         "message": err,
@@ -905,16 +1114,38 @@ async fn speak_and_emit(
         }
     }
 
-    if *cancel_rx.borrow() {
-        return;
+    if cfg.tts_url.is_some() {
+        let total_ms = tts_origin.elapsed().as_millis() as u64;
+        tts_stage.tts_ttfb_ms = first_ttfb;
+        tts_stage.tts_total_ms = Some(total_ms);
+        tts_stage.audio_duration_ms = if total_audio_ms > 0 { Some(total_audio_ms) } else { None };
+        tts_stage.rtf = if total_audio_ms > 0 {
+            Some(((total_ms as f64) / (total_audio_ms as f64) * 100.0).round() / 100.0)
+        } else {
+            None
+        };
+        tts_stage.sample_rate_hz = sample_rate_seen;
+        tts_stage.http_status = recorded_http;
+        tts_stage.retries = Some(total_retries);
+        tts_stage.model_alias = Some("tts".to_string());
     }
-    let _ = out_tx.send(json!({
+
+    if *cancel_rx.borrow() {
+        return (tts_stage, None);
+    }
+    let mut turn_obj = json!({
+        "role": "assistant",
+        "transcript": spoken_all,
+    });
+    if let Some(tid) = turn_id {
+        turn_obj["turn_id"] = json!(tid);
+    }
+    let turn_done_ev = json!({
         "type": "turn.done",
-        "turn": {
-            "role": "assistant",
-            "transcript": spoken_all,
-        }
-    }));
+        "turn_id": turn_id,
+        "turn": turn_obj,
+    });
+    (tts_stage, Some(turn_done_ev))
 }
 
 async fn push_history_shared(history: &Arc<Mutex<Vec<Value>>>, role: &str, content: String) {
@@ -929,6 +1160,7 @@ async fn push_history_shared(history: &Arc<Mutex<Vec<Value>>>, role: &str, conte
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_voice_brain_turn(
     state: &mut LiveSessionState,
     cfg: Arc<LiveVoiceConfig>,
@@ -936,9 +1168,14 @@ fn spawn_voice_brain_turn(
     out_tx: mpsc::UnboundedSender<Value>,
     api_key: Option<String>,
     allow_delegation_override: Option<bool>,
+    telemetry: Option<VoiceTelemetrySink>,
+    mic_vad_stage: MicVadStage,
+    stt_stage: SttStage,
+    turn_t0_monotonic_ms: u64,
+    turn_id: String,
 ) {
     state.cancel_active_speech(&out_tx, true);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let instructions = state.instructions.clone();
     let history_shared = Arc::clone(&state.history);
     let inertia_shared = Arc::clone(&state.expression_inertia);
@@ -951,97 +1188,265 @@ fn spawn_voice_brain_turn(
 
     let handle = tokio::spawn(async move {
         let voice_ref = load_inline_voice_reference(cfg.voice_dir.as_deref(), &voice_id);
-        let history_snap = history_shared.lock().await.clone();
-        let expr_snap = inertia_shared.lock().await.snapshot();
-        let decision = match decide_voice_action(
-            &http,
-            &cfg,
-            &instructions,
-            &history_snap,
-            expr_snap,
-            allow_delegation,
-            api_key.as_deref(),
-        )
-        .await
+        let mut history_snap = history_shared.lock().await.clone();
+        // Proactive 1-line `[runtime_fault]` notice on live voice turns (RFC 0008 §4.2):
+        // Strictly `0 B` when healthy, NEVER in system prompt, NEVER for `EndUser`!
+        if let Some(sink) = &telemetry
+            && let Some(notice) = sink.recorder.take_pending_turn_notice(&sink.scope).await
         {
+            if let Some(last) = history_snap.last_mut()
+                && last.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(content) = last.get("content").and_then(Value::as_str)
+            {
+                last["content"] = json!(format!("{notice}\n{content}"));
+            } else {
+                history_snap.push(json!({ "role": "user", "content": notice }));
+            }
+        }
+        let expr_snap = inertia_shared.lock().await.snapshot();
+        let llm_start_rel = telemetry
+            .as_ref()
+            .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+        let llm_t0 = Instant::now();
+        let llm_outcome = tokio::select! {
+            res = decide_voice_action_detailed(
+                &http,
+                &cfg,
+                &instructions,
+                &history_snap,
+                expr_snap,
+                allow_delegation,
+                api_key.as_deref(),
+            ) => Some(res),
+            _ = wait_voice_cancel(&mut cancel_rx) => None,
+        };
+        let Some((decision_res, llm_http_status, llm_retries)) = llm_outcome else {
+            if let Some(sink) = &telemetry {
+                sink.recorder
+                    .record_voice_turn(VoiceTurnRecord {
+                        seq: 0,
+                        ts_ms: 0,
+                        turn_t0_monotonic_ms,
+                        principal_id: sink.scope.principal_id.clone(),
+                        session_id: sink.scope.session_id.clone(),
+                        turn_id,
+                        provenance: SpanProvenance::UserTurn,
+                        mic_vad: mic_vad_stage,
+                        stt: stt_stage,
+                        dataguard: DataGuardStage::default(),
+                        llm: LlmStage {
+                            start_ms: llm_start_rel,
+                            end_ms: Some(
+                                sink.recorder
+                                    .monotonic_ms()
+                                    .saturating_sub(turn_t0_monotonic_ms),
+                            ),
+                            llm_ms: Some(llm_t0.elapsed().as_millis() as u64),
+                            base_model: Some(cfg.llm_model.clone()),
+                            route_tier: Some("voice".to_string()),
+                            ..Default::default()
+                        },
+                        tts: TtsStage::default(),
+                        transport: TransportStage::default(),
+                    })
+                    .await;
+            }
+            return;
+        };
+        let decision = match decision_res {
             Ok(d) => d,
             Err(e) => {
+                if let Some(sink) = &telemetry {
+                    sink.recorder
+                        .record_error(
+                            sink.scope.principal_id.clone(),
+                            sink.scope.session_id.clone(),
+                            Some(turn_id.clone()),
+                            SpanProvenance::UserTurn,
+                            "voice",
+                            if llm_http_status.is_some() {
+                                "llm_http_error"
+                            } else {
+                                "voice_llm_error"
+                            },
+                            llm_http_status,
+                            llm_retries,
+                            "",
+                        )
+                        .await;
+                    sink.recorder
+                        .record_voice_turn(VoiceTurnRecord {
+                            seq: 0,
+                            ts_ms: 0,
+                            turn_t0_monotonic_ms,
+                            principal_id: sink.scope.principal_id.clone(),
+                            session_id: sink.scope.session_id.clone(),
+                            turn_id: turn_id.clone(),
+                            provenance: SpanProvenance::UserTurn,
+                            mic_vad: mic_vad_stage,
+                            stt: stt_stage,
+                            dataguard: DataGuardStage::default(),
+                            llm: LlmStage {
+                                start_ms: llm_start_rel,
+                                end_ms: Some(
+                                    sink.recorder
+                                        .monotonic_ms()
+                                        .saturating_sub(turn_t0_monotonic_ms),
+                                ),
+                                llm_ms: Some(llm_t0.elapsed().as_millis() as u64),
+                                base_model: Some(cfg.llm_model.clone()),
+                                route_tier: Some("voice".to_string()),
+                                http_status: llm_http_status,
+                                retries: Some(llm_retries),
+                                ..Default::default()
+                            },
+                            tts: TtsStage::default(),
+                            transport: TransportStage::default(),
+                        })
+                        .await;
+                }
                 let _ = out_tx.send(json!({ "type": "error", "message": e }));
                 return;
             }
         };
-        if *cancel_rx.borrow() {
-            return;
-        }
-        match decision {
-            VoiceBrainDecision::Silent => {}
-            VoiceBrainDecision::Speak {
-                text,
-                expression,
-                intensity,
-            } => {
-                if let Some(expr) = expression {
-                    inertia_shared.lock().await.record_settled(Some(expr));
-                }
-                speak_and_emit(
-                    &http,
-                    &cfg,
-                    voice_ref.as_ref(),
-                    &text,
+        let llm_ms = llm_t0.elapsed().as_millis() as u64;
+        let llm_end_rel = telemetry
+            .as_ref()
+            .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+        // Non-streaming voice decision call does not measure streaming TTFT -> explicit `None` (`null`)!
+        let llm_stage = LlmStage {
+            start_ms: llm_start_rel,
+            end_ms: llm_end_rel,
+            ttft_ms: None,
+            llm_ms: Some(llm_ms),
+            base_model: Some(cfg.llm_model.clone()),
+            route_tier: Some("voice".to_string()),
+            http_status: llm_http_status,
+            retries: Some(llm_retries),
+            ..Default::default()
+        };
+        let mut tts_stage = TtsStage::default();
+        let mut deferred_turn_done: Option<Value> = None;
+        if !*cancel_rx.borrow() {
+            match decision {
+                VoiceBrainDecision::Silent => {}
+                VoiceBrainDecision::Speak {
+                    text,
                     expression,
                     intensity,
-                    out_rate,
-                    &out_tx,
-                    &cancel_rx,
-                )
-                .await;
-                if !*cancel_rx.borrow() {
-                    push_history_shared(&history_shared, "assistant", text).await;
-                }
-            }
-            VoiceBrainDecision::Delegate { prompt, ack } => {
-                if *cancel_rx.borrow() {
-                    return;
-                }
-                // Admit the delegated High Brain turn IMMEDIATELY before speaking the ack
-                // so deep work runs in parallel with Mouth speech instead of waiting behind TTS.
-                let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
-                {
-                    let mut g = delegation_turns_shared.lock().await;
-                    if g.len() >= 64 {
-                        g.pop_front();
+                } => {
+                    if let Some(expr) = expression {
+                        inertia_shared.lock().await.record_settled(Some(expr));
                     }
-                    g.push_back((del_id.clone(), origin_turn_seq));
-                }
-                let _ = out_tx.send(json!({
-                    "type": "delegation.created",
-                    "item": {
-                        "id": del_id,
-                        "type": "delegation",
-                        "content": [{ "type": "input_text", "text": prompt }],
-                    }
-                }));
-                if ack_filler
-                    && let Some(ack_text) = ack.as_deref()
-                    && !looks_unspeakable_raw_output(ack_text)
-                {
-                    inertia_shared.lock().await.record_working(Expression::Focused);
-                    speak_and_emit(
+                    let tts_start_rel = telemetry
+                        .as_ref()
+                        .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+                    let (stage, done_ev) = speak_and_emit(
                         &http,
                         &cfg,
                         voice_ref.as_ref(),
-                        ack_text,
-                        Some(Expression::Focused),
-                        Some(0.6),
+                        &text,
+                        expression,
+                        intensity,
                         out_rate,
                         &out_tx,
                         &cancel_rx,
+                        Some(&turn_id),
+                        telemetry.as_ref(),
                     )
                     .await;
+                    tts_stage = stage;
+                    deferred_turn_done = done_ev;
+                    if cfg.tts_url.is_some() {
+                        tts_stage.start_ms = tts_start_rel;
+                        tts_stage.end_ms = telemetry
+                            .as_ref()
+                            .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+                    }
                     if !*cancel_rx.borrow() {
-                        push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
+                        push_history_shared(&history_shared, "assistant", text).await;
                     }
                 }
+                VoiceBrainDecision::Delegate { prompt, ack } => {
+                    // Admit the delegated High Brain turn IMMEDIATELY before speaking the ack
+                    // so deep work runs in parallel with Mouth speech instead of waiting behind TTS.
+                    let del_id = format!("del_{}", uuid::Uuid::new_v4().simple());
+                    {
+                        let mut g = delegation_turns_shared.lock().await;
+                        if g.len() >= 64 {
+                            g.pop_front();
+                        }
+                        g.push_back((del_id.clone(), origin_turn_seq));
+                    }
+                    let _ = out_tx.send(json!({
+                        "type": "delegation.created",
+                        "item": {
+                            "id": del_id,
+                            "type": "delegation",
+                            "content": [{ "type": "input_text", "text": prompt }],
+                        }
+                    }));
+                    if ack_filler
+                        && let Some(ack_text) = ack.as_deref()
+                        && !looks_unspeakable_raw_output(ack_text)
+                    {
+                        inertia_shared.lock().await.record_working(Expression::Focused);
+                        let tts_start_rel = telemetry
+                            .as_ref()
+                            .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+                        let (stage, done_ev) = speak_and_emit(
+                            &http,
+                            &cfg,
+                            voice_ref.as_ref(),
+                            ack_text,
+                            Some(Expression::Focused),
+                            Some(0.6),
+                            out_rate,
+                            &out_tx,
+                            &cancel_rx,
+                            Some(&turn_id),
+                            telemetry.as_ref(),
+                        )
+                        .await;
+                        tts_stage = stage;
+                        deferred_turn_done = done_ev;
+                        if cfg.tts_url.is_some() {
+                            tts_stage.start_ms = tts_start_rel;
+                            tts_stage.end_ms = telemetry
+                                .as_ref()
+                                .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
+                        }
+                        if !*cancel_rx.borrow() {
+                            push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
+                        }
+                    }
+                }
+            }
+        }
+        // Commit VoiceTurnRecord BEFORE emitting `turn.done` so immediate client telemetry
+        // referencing `turn_id` ALWAYS correlates with an already-committed record!
+        if let Some(sink) = &telemetry {
+            sink.recorder
+                .record_voice_turn(VoiceTurnRecord {
+                    seq: 0,
+                    ts_ms: 0,
+                    turn_t0_monotonic_ms,
+                    principal_id: sink.scope.principal_id.clone(),
+                    session_id: sink.scope.session_id.clone(),
+                    turn_id,
+                    provenance: SpanProvenance::UserTurn,
+                    mic_vad: mic_vad_stage,
+                    stt: stt_stage,
+                    dataguard: DataGuardStage::default(),
+                    llm: llm_stage,
+                    tts: tts_stage,
+                    transport: TransportStage::default(),
+                })
+                .await;
+        }
+        if !*cancel_rx.borrow() {
+            if let Some(ev) = deferred_turn_done {
+                let _ = out_tx.send(ev);
             }
         }
     });
@@ -1057,12 +1462,32 @@ pub async fn run_live_voice_session(
     in_rx: mpsc::UnboundedReceiver<Value>,
     out_tx: mpsc::UnboundedSender<Value>,
 ) {
-    run_live_voice_session_with_brain(cfg, None, in_rx, out_tx).await;
+    run_live_voice_session_with_brain_and_recorder(cfg, None, None, in_rx, out_tx).await;
 }
 
+#[allow(dead_code)]
 pub(crate) async fn run_live_voice_session_with_brain(
     cfg: LiveVoiceConfig,
     brain_starter: Option<VoiceBrainStarter>,
+    in_rx: mpsc::UnboundedReceiver<Value>,
+    out_tx: mpsc::UnboundedSender<Value>,
+) {
+    run_live_voice_session_with_brain_and_recorder(cfg, brain_starter, None, in_rx, out_tx).await;
+}
+
+pub async fn run_live_voice_session_with_recorder(
+    cfg: LiveVoiceConfig,
+    telemetry: Option<VoiceTelemetrySink>,
+    in_rx: mpsc::UnboundedReceiver<Value>,
+    out_tx: mpsc::UnboundedSender<Value>,
+) {
+    run_live_voice_session_with_brain_and_recorder(cfg, None, telemetry, in_rx, out_tx).await;
+}
+
+pub(crate) async fn run_live_voice_session_with_brain_and_recorder(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
+    telemetry: Option<VoiceTelemetrySink>,
     mut in_rx: mpsc::UnboundedReceiver<Value>,
     out_tx: mpsc::UnboundedSender<Value>,
 ) {
@@ -1121,6 +1546,8 @@ pub(crate) async fn run_live_voice_session_with_brain(
                             ),
                         )
                         .await;
+                    let t0 = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
+                    let tid = format!("vt_{}", uuid::Uuid::new_v4().simple());
                     spawn_voice_brain_turn(
                         &mut state,
                         Arc::clone(&cfg),
@@ -1128,6 +1555,11 @@ pub(crate) async fn run_live_voice_session_with_brain(
                         out_tx.clone(),
                         api_key.clone(),
                         Some(false),
+                        telemetry.clone(),
+                        MicVadStage::default(),
+                        SttStage::default(),
+                        t0,
+                        tid,
                     );
                 }
                 continue;
@@ -1230,6 +1662,8 @@ pub(crate) async fn run_live_voice_session_with_brain(
                 }
                 if channel == "speakable" {
                     state.push_history("user", text).await;
+                    let t0 = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
+                    let tid = format!("vt_{}", uuid::Uuid::new_v4().simple());
                     spawn_voice_brain_turn(
                         &mut state,
                         Arc::clone(&cfg),
@@ -1237,6 +1671,11 @@ pub(crate) async fn run_live_voice_session_with_brain(
                         out_tx.clone(),
                         api_key.clone(),
                         None,
+                        telemetry.clone(),
+                        MicVadStage::default(),
+                        SttStage::default(),
+                        t0,
+                        tid,
                     );
                 } else {
                     // `commentary` silently updates session awareness — NEVER triggers TTS!
@@ -1303,6 +1742,8 @@ pub(crate) async fn run_live_voice_session_with_brain(
                                 ),
                             )
                             .await;
+                        let t0 = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
+                        let tid = format!("vt_{}", uuid::Uuid::new_v4().simple());
                         spawn_voice_brain_turn(
                             &mut state,
                             Arc::clone(&cfg),
@@ -1310,11 +1751,30 @@ pub(crate) async fn run_live_voice_session_with_brain(
                             out_tx.clone(),
                             api_key.clone(),
                             Some(false),
+                            telemetry.clone(),
+                            MicVadStage::default(),
+                            SttStage::default(),
+                            t0,
+                            tid,
                         );
                     }
                 } else {
                     state
                         .push_history("system", format!("[Delegation status] {text}"))
+                        .await;
+                }
+            }
+            "client.audio_telemetry" => {
+                // Opt-in browser audio telemetry frame over `/v1/live` (RFC 0008 §4.1).
+                if let Some(sink) = &telemetry
+                    && sink.browser_audio_telemetry_opt_in
+                {
+                    sink.recorder
+                        .record_client_audio_telemetry(
+                            &sink.scope.principal_id,
+                            &sink.scope.session_id,
+                            &frame,
+                        )
                         .await;
                 }
             }
@@ -1346,6 +1806,8 @@ pub(crate) async fn run_live_voice_session_with_brain(
                         VadEvent::SpeechStart { .. } => {
                             // True instant barge-in on user voice onset!
                             state.cancel_active_speech(&out_tx, true);
+                            state.vad_speech_start_ms =
+                                telemetry.as_ref().map(|t| t.recorder.monotonic_ms());
                         }
                         VadEvent::SpeechEnd { .. } => {
                             speech_ended = true;
@@ -1362,15 +1824,30 @@ pub(crate) async fn run_live_voice_session_with_brain(
                 }
                 if speech_ended && !state.speech_buf_16k.is_empty() {
                     let utt = std::mem::take(&mut state.speech_buf_16k);
-                    match transcribe_utterance_stt(
+                    let audio_ms = ((utt.len() as u64) * 1000) / (VAD_SAMPLE_RATE as u64).max(1);
+                    let now_mono = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
+                    let t0 = state.vad_speech_start_ms.take().unwrap_or(now_mono);
+                    let stt_start_rel = now_mono.saturating_sub(t0);
+                    let mic_vad_stage = MicVadStage {
+                        start_ms: Some(0),
+                        end_ms: Some(stt_start_rel),
+                        measurement_source: Some("server".to_string()),
+                        ..Default::default()
+                    };
+                    let tid = format!("vt_{}", uuid::Uuid::new_v4().simple());
+                    let (stt_res, stt_http, stt_ms) = transcribe_utterance_stt_detailed(
                         &http,
                         stt_url,
                         &cfg,
                         &utt,
                         api_key.as_deref(),
                     )
-                    .await
-                    {
+                    .await;
+                    let stt_end_rel = telemetry
+                        .as_ref()
+                        .map(|t| t.recorder.monotonic_ms().saturating_sub(t0))
+                        .unwrap_or(stt_start_rel + stt_ms);
+                    match stt_res {
                         Ok(transcript) if !transcript.is_empty() => {
                             let _ = out_tx.send(json!({
                                 "type": "input_transcript.added",
@@ -1378,9 +1855,20 @@ pub(crate) async fn run_live_voice_session_with_brain(
                             }));
                             let _ = out_tx.send(json!({
                                 "type": "turn.done",
-                                "turn": { "role": "user", "transcript": transcript },
+                                "turn_id": tid,
+                                "turn": { "role": "user", "transcript": transcript, "turn_id": tid },
                             }));
                             state.push_history("user", transcript).await;
+                            let stt_stage = SttStage {
+                                start_ms: Some(stt_start_rel),
+                                end_ms: Some(stt_end_rel),
+                                audio_ms: Some(audio_ms),
+                                stt_ms: Some(stt_ms),
+                                http_status: stt_http,
+                                retries: Some(0),
+                                empty_transcript: Some(false),
+                                model_alias: Some(cfg.stt_model.clone()),
+                            };
                             spawn_voice_brain_turn(
                                 &mut state,
                                 Arc::clone(&cfg),
@@ -1388,10 +1876,90 @@ pub(crate) async fn run_live_voice_session_with_brain(
                                 out_tx.clone(),
                                 api_key.clone(),
                                 None,
+                                telemetry.clone(),
+                                mic_vad_stage,
+                                stt_stage,
+                                t0,
+                                tid,
                             );
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if let Some(sink) = &telemetry {
+                                sink.recorder
+                                    .record_voice_turn(VoiceTurnRecord {
+                                        seq: 0,
+                                        ts_ms: 0,
+                                        turn_t0_monotonic_ms: t0,
+                                        principal_id: sink.scope.principal_id.clone(),
+                                        session_id: sink.scope.session_id.clone(),
+                                        turn_id: tid,
+                                        provenance: SpanProvenance::UserTurn,
+                                        mic_vad: mic_vad_stage,
+                                        stt: SttStage {
+                                            start_ms: Some(stt_start_rel),
+                                            end_ms: Some(stt_end_rel),
+                                            audio_ms: Some(audio_ms),
+                                            stt_ms: Some(stt_ms),
+                                            http_status: stt_http,
+                                            retries: Some(0),
+                                            empty_transcript: Some(true),
+                                            model_alias: Some(cfg.stt_model.clone()),
+                                        },
+                                        dataguard: DataGuardStage::default(),
+                                        llm: LlmStage::default(),
+                                        tts: TtsStage::default(),
+                                        transport: TransportStage::default(),
+                                    })
+                                    .await;
+                            }
+                        }
                         Err(err) => {
+                            if let Some(sink) = &telemetry {
+                                let code = if stt_http.is_some() {
+                                    "stt_http_error"
+                                } else {
+                                    "stt_transport_error"
+                                };
+                                sink.recorder
+                                    .record_error(
+                                        sink.scope.principal_id.clone(),
+                                        sink.scope.session_id.clone(),
+                                        Some(tid.clone()),
+                                        SpanProvenance::UserTurn,
+                                        "voice",
+                                        code,
+                                        stt_http,
+                                        0,
+                                        "",
+                                    )
+                                    .await;
+                                sink.recorder
+                                    .record_voice_turn(VoiceTurnRecord {
+                                        seq: 0,
+                                        ts_ms: 0,
+                                        turn_t0_monotonic_ms: t0,
+                                        principal_id: sink.scope.principal_id.clone(),
+                                        session_id: sink.scope.session_id.clone(),
+                                        turn_id: tid,
+                                        provenance: SpanProvenance::UserTurn,
+                                        mic_vad: mic_vad_stage,
+                                        stt: SttStage {
+                                            start_ms: Some(stt_start_rel),
+                                            end_ms: Some(stt_end_rel),
+                                            audio_ms: Some(audio_ms),
+                                            stt_ms: Some(stt_ms),
+                                            http_status: stt_http,
+                                            retries: Some(0),
+                                            empty_transcript: None,
+                                            model_alias: Some(cfg.stt_model.clone()),
+                                        },
+                                        dataguard: DataGuardStage::default(),
+                                        llm: LlmStage::default(),
+                                        tts: TtsStage::default(),
+                                        transport: TransportStage::default(),
+                                    })
+                                    .await;
+                            }
                             let _ = out_tx.send(json!({ "type": "error", "message": err }));
                         }
                     }
@@ -1402,15 +1970,30 @@ pub(crate) async fn run_live_voice_session_with_brain(
                     && !state.speech_buf_16k.is_empty()
                 {
                     let utt = std::mem::take(&mut state.speech_buf_16k);
-                    match transcribe_utterance_stt(
+                    let audio_ms = ((utt.len() as u64) * 1000) / (VAD_SAMPLE_RATE as u64).max(1);
+                    let now_mono = telemetry.as_ref().map(|t| t.recorder.monotonic_ms()).unwrap_or(0);
+                    let t0 = state.vad_speech_start_ms.take().unwrap_or(now_mono);
+                    let stt_start_rel = now_mono.saturating_sub(t0);
+                    let mic_vad_stage = MicVadStage {
+                        start_ms: Some(0),
+                        end_ms: Some(stt_start_rel),
+                        measurement_source: Some("server".to_string()),
+                        ..Default::default()
+                    };
+                    let tid = format!("vt_{}", uuid::Uuid::new_v4().simple());
+                    let (stt_res, stt_http, stt_ms) = transcribe_utterance_stt_detailed(
                         &http,
                         stt_url,
                         &cfg,
                         &utt,
                         api_key.as_deref(),
                     )
-                    .await
-                    {
+                    .await;
+                    let stt_end_rel = telemetry
+                        .as_ref()
+                        .map(|t| t.recorder.monotonic_ms().saturating_sub(t0))
+                        .unwrap_or(stt_start_rel + stt_ms);
+                    match stt_res {
                         Ok(transcript) if !transcript.is_empty() => {
                             let _ = out_tx.send(json!({
                                 "type": "input_transcript.added",
@@ -1418,9 +2001,20 @@ pub(crate) async fn run_live_voice_session_with_brain(
                             }));
                             let _ = out_tx.send(json!({
                                 "type": "turn.done",
-                                "turn": { "role": "user", "transcript": transcript },
+                                "turn_id": tid,
+                                "turn": { "role": "user", "transcript": transcript, "turn_id": tid },
                             }));
                             state.push_history("user", transcript).await;
+                            let stt_stage = SttStage {
+                                start_ms: Some(stt_start_rel),
+                                end_ms: Some(stt_end_rel),
+                                audio_ms: Some(audio_ms),
+                                stt_ms: Some(stt_ms),
+                                http_status: stt_http,
+                                retries: Some(0),
+                                empty_transcript: Some(false),
+                                model_alias: Some(cfg.stt_model.clone()),
+                            };
                             spawn_voice_brain_turn(
                                 &mut state,
                                 Arc::clone(&cfg),
@@ -1428,10 +2022,90 @@ pub(crate) async fn run_live_voice_session_with_brain(
                                 out_tx.clone(),
                                 api_key.clone(),
                                 None,
+                                telemetry.clone(),
+                                mic_vad_stage,
+                                stt_stage,
+                                t0,
+                                tid,
                             );
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if let Some(sink) = &telemetry {
+                                sink.recorder
+                                    .record_voice_turn(VoiceTurnRecord {
+                                        seq: 0,
+                                        ts_ms: 0,
+                                        turn_t0_monotonic_ms: t0,
+                                        principal_id: sink.scope.principal_id.clone(),
+                                        session_id: sink.scope.session_id.clone(),
+                                        turn_id: tid,
+                                        provenance: SpanProvenance::UserTurn,
+                                        mic_vad: mic_vad_stage,
+                                        stt: SttStage {
+                                            start_ms: Some(stt_start_rel),
+                                            end_ms: Some(stt_end_rel),
+                                            audio_ms: Some(audio_ms),
+                                            stt_ms: Some(stt_ms),
+                                            http_status: stt_http,
+                                            retries: Some(0),
+                                            empty_transcript: Some(true),
+                                            model_alias: Some(cfg.stt_model.clone()),
+                                        },
+                                        dataguard: DataGuardStage::default(),
+                                        llm: LlmStage::default(),
+                                        tts: TtsStage::default(),
+                                        transport: TransportStage::default(),
+                                    })
+                                    .await;
+                            }
+                        }
                         Err(err) => {
+                            if let Some(sink) = &telemetry {
+                                let code = if stt_http.is_some() {
+                                    "stt_http_error"
+                                } else {
+                                    "stt_transport_error"
+                                };
+                                sink.recorder
+                                    .record_error(
+                                        sink.scope.principal_id.clone(),
+                                        sink.scope.session_id.clone(),
+                                        Some(tid.clone()),
+                                        SpanProvenance::UserTurn,
+                                        "voice",
+                                        code,
+                                        stt_http,
+                                        0,
+                                        "",
+                                    )
+                                    .await;
+                                sink.recorder
+                                    .record_voice_turn(VoiceTurnRecord {
+                                        seq: 0,
+                                        ts_ms: 0,
+                                        turn_t0_monotonic_ms: t0,
+                                        principal_id: sink.scope.principal_id.clone(),
+                                        session_id: sink.scope.session_id.clone(),
+                                        turn_id: tid,
+                                        provenance: SpanProvenance::UserTurn,
+                                        mic_vad: mic_vad_stage,
+                                        stt: SttStage {
+                                            start_ms: Some(stt_start_rel),
+                                            end_ms: Some(stt_end_rel),
+                                            audio_ms: Some(audio_ms),
+                                            stt_ms: Some(stt_ms),
+                                            http_status: stt_http,
+                                            retries: Some(0),
+                                            empty_transcript: None,
+                                            model_alias: Some(cfg.stt_model.clone()),
+                                        },
+                                        dataguard: DataGuardStage::default(),
+                                        llm: LlmStage::default(),
+                                        tts: TtsStage::default(),
+                                        transport: TransportStage::default(),
+                                    })
+                                    .await;
+                            }
                             let _ = out_tx.send(json!({ "type": "error", "message": err }));
                         }
                     }
@@ -1456,12 +2130,44 @@ pub async fn serve_live_voice_websocket<S>(cfg: LiveVoiceConfig, stream: S, sec_
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_live_voice_websocket_with_brain(cfg, None, stream, sec_ws_key).await;
+    serve_live_voice_websocket_with_brain_and_recorder(cfg, None, None, stream, sec_ws_key).await;
 }
 
+#[allow(dead_code)]
 pub(crate) async fn serve_live_voice_websocket_with_brain<S>(
     cfg: LiveVoiceConfig,
     brain_starter: Option<VoiceBrainStarter>,
+    stream: S,
+    sec_ws_key: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_live_voice_websocket_with_brain_and_recorder(
+        cfg,
+        brain_starter,
+        None,
+        stream,
+        sec_ws_key,
+    )
+    .await;
+}
+
+pub async fn serve_live_voice_websocket_with_recorder<S>(
+    cfg: LiveVoiceConfig,
+    telemetry: Option<VoiceTelemetrySink>,
+    stream: S,
+    sec_ws_key: &str,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_live_voice_websocket_with_brain_and_recorder(cfg, None, telemetry, stream, sec_ws_key)
+        .await;
+}
+
+pub(crate) async fn serve_live_voice_websocket_with_brain_and_recorder<S>(
+    cfg: LiveVoiceConfig,
+    brain_starter: Option<VoiceBrainStarter>,
+    telemetry: Option<VoiceTelemetrySink>,
     mut stream: S,
     sec_ws_key: &str,
 ) where
@@ -1484,9 +2190,10 @@ pub(crate) async fn serve_live_voice_websocket_with_brain<S>(
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Value>();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
 
-    let engine_task = tokio::spawn(run_live_voice_session_with_brain(
+    let engine_task = tokio::spawn(run_live_voice_session_with_brain_and_recorder(
         cfg,
         brain_starter,
+        telemetry,
         in_rx,
         out_tx,
     ));
@@ -1975,7 +2682,7 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
 
-        speak_and_emit(
+        let (_, done_ev) = speak_and_emit(
             &http,
             &cfg,
             None,
@@ -1985,8 +2692,13 @@ mod tests {
             24_000,
             &out_tx,
             &cancel_rx,
+            None,
+            None,
         )
         .await;
+        if let Some(ev) = done_ev {
+            let _ = out_tx.send(ev);
+        }
         drop(out_tx);
 
         let mut saw_expr = false;
@@ -2007,5 +2719,159 @@ mod tests {
             seen_tts_input.lock().await.as_str(),
             "(warm) Everything is ready whenever you are."
         );
+    }
+
+    #[tokio::test]
+    async fn live_voice_records_tts_http_status_and_gates_opt_in_client_audio_telemetry() {
+        let llm_origin = spawn_mock_http_server(|head, _body| {
+            if head.starts_with("POST /v1/chat/completions ") {
+                let resp = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "c1",
+                                "type": "function",
+                                "function": {
+                                    "name": "speak",
+                                    "arguments": "{\"text\":\"Olá, tudo certo.\"}"
+                                }
+                            }]
+                        }
+                    }]
+                });
+                return (200, "application/json", serde_json::to_vec(&resp).unwrap());
+            }
+            if head.starts_with("POST /v1/audio/speech ") {
+                return (503, "application/json", br#"{"error":"tts busy"}"#.to_vec());
+            }
+            (404, "text/plain", b"nope".to_vec())
+        })
+        .await;
+
+        let recorder = Arc::new(FlightRecorder::new("binsha123456"));
+        let scope = SessionScope::owner("owner-voice", "sess-voice-1");
+        let mut sub = recorder.subscribe();
+
+        // 1. opt_in = false -> client.audio_telemetry MUST be ignored silently!
+        let cfg = LiveVoiceConfig {
+            llm_base_url: format!("{llm_origin}/v1"),
+            llm_model: "fixture".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: Some(format!("{llm_origin}/v1/audio/speech")),
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+        };
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task_off = tokio::spawn(run_live_voice_session_with_recorder(
+            cfg.clone(),
+            Some(VoiceTelemetrySink {
+                recorder: Arc::clone(&recorder),
+                scope: scope.clone(),
+                browser_audio_telemetry_opt_in: false,
+            }),
+            in_rx,
+            out_tx,
+        ));
+        let _ = out_rx.recv().await;
+        in_tx
+            .send(json!({
+                "type": "client.audio_telemetry",
+                "client_seq": 1,
+                "playback_underruns": 5
+            }))
+            .unwrap();
+        in_tx.send(json!({"type": "session.close"})).unwrap();
+        task_off.await.unwrap();
+        let snap_off = recorder.scoped_snapshot(&scope, 5).await.unwrap();
+        assert_eq!(snap_off["client_audio"].as_array().unwrap().len(), 0);
+
+        // 2. opt_in = true -> records voice turn with real tts.http_status=503 AND ingests client.audio_telemetry -> fault.late!
+        let (in_tx2, in_rx2) = mpsc::unbounded_channel();
+        let (out_tx2, mut out_rx2) = mpsc::unbounded_channel();
+        let task_on = tokio::spawn(run_live_voice_session_with_recorder(
+            cfg,
+            Some(VoiceTelemetrySink {
+                recorder: Arc::clone(&recorder),
+                scope: scope.clone(),
+                browser_audio_telemetry_opt_in: true,
+            }),
+            in_rx2,
+            out_tx2,
+        ));
+        let _ = out_rx2.recv().await;
+        in_tx2
+            .send(json!({
+                "type": "session.context.append",
+                "channel": "speakable",
+                "content": [{ "type": "input_text", "text": "oi" }]
+            }))
+            .unwrap();
+        // Wait for turn.done after TTS 503 error and extract turn_id directly from the wire event!
+        let mut wire_turn_id = None;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), out_rx2.recv()).await {
+            if ev["type"] == "turn.done" {
+                wire_turn_id = ev["turn_id"].as_str().map(str::to_string);
+                break;
+            }
+        }
+        let wire_turn_id = wire_turn_id.expect("turn.done must carry turn_id for client correlation");
+        // Immediately after `turn.done` (WITHOUT waiting for recorder async flush!),
+        // the VoiceTurnRecord MUST already be committed so immediate client telemetry never races!
+        let snap_on = recorder.scoped_snapshot(&scope, 5).await.unwrap();
+        assert_eq!(snap_on["voice_turns"][0]["tts"]["http_status"], json!(503));
+        assert_eq!(snap_on["voice_turns"][0]["tts"]["model_alias"], json!("tts"));
+        assert_eq!(snap_on["voice_turns"][0]["llm"]["retries"], json!(0));
+        // Non-streaming voice LLM does NOT fabricate TTFT -> explicit JSON null!
+        assert!(snap_on["voice_turns"][0]["llm"]["ttft_ms"].is_null());
+        // Unmeasured mic_vad stage MUST be explicit JSON null!
+        assert!(snap_on["voice_turns"][0]["mic_vad"]["rms_dbfs"].is_null());
+        // TTS 503 MUST also be recorded in errors ring for DoctorBundle!
+        assert_eq!(snap_on["errors"][0]["code"], json!("tts_http_error"));
+        assert_eq!(snap_on["errors"][0]["http_status"], json!(503));
+
+        // Drain the initial fault.detected event (already published before turn.done!)
+        let ev1 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev1.event, "fault.detected");
+
+        // Healthy late telemetry on the already-faulted 503 turn MUST NOT fire bogus fault.late!
+        in_tx2
+            .send(json!({
+                "type": "client.audio_telemetry",
+                "turn_id": wire_turn_id,
+                "client_seq": 1,
+                "playback_underruns": 0,
+                "ws_rtt_ms": 18
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(sub.try_recv().is_err(), "healthy late telemetry must not fire fault.late");
+
+        // Real late playback underruns correlate via wire_turn_id and emit fault.late(playback_underruns)!
+        in_tx2
+            .send(json!({
+                "type": "client.audio_telemetry",
+                "turn_id": wire_turn_id,
+                "client_seq": 2,
+                "playback_underruns": 4,
+                "ws_rtt_ms": 62
+            }))
+            .unwrap();
+        let ev2 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2.event, "fault.late");
+        assert_eq!(ev2.payload["incident"]["primary_code"], json!("playback_underruns"));
+        in_tx2.send(json!({"type": "session.close"})).unwrap();
+        task_on.await.unwrap();
     }
 }
