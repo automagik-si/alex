@@ -1,5 +1,8 @@
 import { defineRegistry } from '@json-render/react';
 import { ConnectWizardView, SourceTileView, type WizardOutcome } from '../components/ConnectWizard';
+import { DiagnosticRunCard } from '../components/diagnostics/DiagnosticRunCard';
+import { DiagnosticWaterfallCard } from '../components/diagnostics/DiagnosticWaterfallCard';
+import { GitHubIssueCard } from '../components/diagnostics/GitHubIssueCard';
 import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
 import { ExploreTaskCardView } from '../components/ExploreTaskCard';
 import { ExtractProgressCardView } from '../components/ExtractProgressCard';
@@ -198,6 +201,28 @@ export function createAlexRegistry(actions: AlexActions) {
       ),
 
       ExtractProgressCard: ({ props }) => <ExtractProgressCardView {...props} />,
+
+      DiagnosticWaterfallCard: ({ props }) => (
+        <DiagnosticWaterfallCard
+          turn={props.turn}
+          incident={props.incident ?? null}
+          canDiagnose={Boolean(props.canDiagnose)}
+        />
+      ),
+
+      DiagnosticRunCard: ({ props }) => (
+        <DiagnosticRunCard
+          job={props.job}
+          previewLogLines={props.previewLogLines}
+        />
+      ),
+
+      GitHubIssueCard: ({ props }) => (
+        <GitHubIssueCard
+          job={props.job}
+          initialApprovalPreview={props.initialApprovalPreview ?? null}
+        />
+      ),
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },

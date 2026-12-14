@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  applyFlightEvent,
+  applyFlightSnapshot,
+  createDiagnosticsState,
+  fetchFlightRecorder,
+  markDiagnosticsDisconnected,
+  recoverDiagnosticsAfterDisconnect,
+  subscribeFlightRecorderEvents,
+  triggerDiagnoseRun,
+  type DiagnosticsStoreState,
+} from '../lib/diagnoseApi';
+import {
   cancelAlexJob,
   delegateCodingTask,
   discoverCodingAgentModels,
@@ -11,6 +22,9 @@ import {
   type AlexJob,
   type CodingAgentId,
 } from '../lib/identityApi';
+import { DiagnosticRunCard } from './diagnostics/DiagnosticRunCard';
+import { DiagnosticWaterfallCard } from './diagnostics/DiagnosticWaterfallCard';
+import { GitHubIssueCard } from './diagnostics/GitHubIssueCard';
 import { CloseIcon } from './icons';
 import { TerminalPane } from './TerminalPane';
 
@@ -30,6 +44,7 @@ const KIND_LABELS: Record<AlexJob['kind'], string> = {
   'voice.train': 'Voice LoRA',
   'code.delegate': 'Code Delegate',
   'simworld.eval': 'SimWorld Eval',
+  'diagnose.incident': 'Self-Diagnose',
 };
 
 export function JobsDrawer({
@@ -41,7 +56,8 @@ export function JobsDrawer({
   onClose,
   onRefreshJobs,
 }: JobsDrawerProps) {
-  const [tab, setTab] = useState<'jobs' | 'delegate'>('jobs');
+  const [tab, setTab] = useState<'jobs' | 'diagnostics' | 'delegate'>('jobs');
+  const [diagState, setDiagState] = useState<DiagnosticsStoreState>(() => createDiagnosticsState());
   const [agents, setAgents] = useState<AgentStatus[]>([]);
   const [delegationOn, setDelegationOn] = useState<boolean>(false);
   const [selectedAgent, setSelectedAgent] = useState<CodingAgentId>('codex');
@@ -54,6 +70,7 @@ export function JobsDrawer({
     targetId: string;
     title: string;
     authMode: boolean;
+    observeOnly?: boolean;
     agentId?: CodingAgentId;
   } | null>(null);
   const openRef = useRef<boolean>(open);
@@ -89,6 +106,28 @@ export function JobsDrawer({
   useEffect(() => {
     if (!open) return;
     void loadAgents();
+    void fetchFlightRecorder().then((res) => {
+      if (res.ok && res.data) {
+        setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
+      }
+    });
+    const unsubFlight = subscribeFlightRecorderEvents({
+      onSnapshot: (snap) =>
+        setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null)),
+      onEvent: (ev) => setDiagState((prev) => applyFlightEvent(prev, ev)),
+      onConnectionChange: (live) => {
+        if (!live) {
+          setDiagState((prev) => markDiagnosticsDisconnected(prev));
+          void fetchFlightRecorder().then((res) => {
+            if (res.ok && res.data) {
+              setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
+            }
+          });
+        } else {
+          setDiagState((prev) => ({ ...prev, connected: true }));
+        }
+      },
+    });
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       // Preserve Escape for interactive CLI apps inside xterm.js!
@@ -98,7 +137,10 @@ export function JobsDrawer({
       onClose();
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      unsubFlight();
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose, loadAgents]);
 
   const activeAgentObj = agents.find((a) => a.id === selectedAgent);
@@ -199,7 +241,22 @@ export function JobsDrawer({
     }
   };
 
+  const handleRunDeepDiagnosis = async (incidentId?: string) => {
+    setBusyAction(`diagnose:${incidentId ?? 'latest'}`);
+    setNotice('');
+    const res = await triggerDiagnoseRun(incidentId, csrfToken);
+    setBusyAction(null);
+    if (res.ok) {
+      setTab('diagnostics');
+      setNotice('Diagnostic workflow triggered inside read-only sandbox.');
+      onRefreshJobs();
+    } else {
+      setNotice(res.error ?? 'Could not start diagnostic workflow.');
+    }
+  };
+
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
+  const diagnoseJobs = jobs.filter((j) => j.kind === 'diagnose.incident');
 
   return createPortal(
     <>
@@ -231,6 +288,15 @@ export function JobsDrawer({
               onClick={() => setTab('jobs')}
             >
               Jobs ({activeJobs.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'diagnostics'}
+              className={tab === 'diagnostics' ? 'rfc7-tab is-active' : 'rfc7-tab'}
+              onClick={() => setTab('diagnostics')}
+            >
+              Diagnostics ({diagState.voiceTurns.length + diagnoseJobs.length})
             </button>
             <button
               type="button"
@@ -273,6 +339,40 @@ export function JobsDrawer({
                   </div>
                 ) : (
                   jobs.map((job) => {
+                    if (job.kind === 'diagnose.incident') {
+                      return (
+                        <div key={job.id} className="diag-stack">
+                          <DiagnosticRunCard
+                            job={job}
+                            csrfToken={csrfToken}
+                            cancelBusy={busyAction === `cancel:${job.id}`}
+                            onCancel={(id) => void handleCancel(id)}
+                            onOpenSplitTerminal={(j) =>
+                              setWatching({
+                                targetId: j.id,
+                                title: j.title,
+                                authMode: false,
+                                observeOnly: true,
+                              })
+                            }
+                          />
+                          {Boolean(
+                            job.metadata &&
+                              (job.metadata['outcome'] === 'awaiting_approval' ||
+                                job.metadata['issue_number'] != null ||
+                                job.metadata['local_report_path'] != null ||
+                                job.metadata['outcome'] === 'privacy_blocked' ||
+                                job.metadata['outcome'] === 'publish_failed'),
+                          ) && (
+                            <GitHubIssueCard
+                              job={job}
+                              csrfToken={csrfToken}
+                              onApproved={() => onRefreshJobs()}
+                            />
+                          )}
+                        </div>
+                      );
+                    }
                     const active = job.status === 'queued' || job.status === 'running';
                     const authMode = Boolean(job.metadata && job.metadata['auth_mode'] === true);
                     const agentRaw = job.metadata?.['agent'];
@@ -330,6 +430,57 @@ export function JobsDrawer({
                       </article>
                     );
                   })
+                )}
+              </div>
+            ) : tab === 'diagnostics' ? (
+              <div className="diag-stack">
+                {diagState.voiceTurns.length === 0 && diagnoseJobs.length === 0 ? (
+                  <div className="rfc7-empty">
+                    <p>No diagnostic waterfalls or incidents yet.</p>
+                    <span>
+                      Voice waterfalls, late playback fault updates, and autonomous self-diagnose
+                      runs appear here live.
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {diagState.voiceTurns.map((vt) => {
+                      const inc = diagState.incidents.find((i) => i.turn_id === vt.turn_id) ?? null;
+                      return (
+                        <DiagnosticWaterfallCard
+                          key={vt.turn_id}
+                          turn={vt}
+                          incident={inc}
+                          canDiagnose
+                          diagnoseBusy={busyAction === `diagnose:${inc?.incident_id ?? 'latest'}`}
+                          onRunDeepDiagnosis={(incId) => void handleRunDeepDiagnosis(incId)}
+                        />
+                      );
+                    })}
+                    {diagnoseJobs.map((job) => (
+                      <div key={job.id} className="diag-stack">
+                        <DiagnosticRunCard
+                          job={job}
+                          csrfToken={csrfToken}
+                          cancelBusy={busyAction === `cancel:${job.id}`}
+                          onCancel={(id) => void handleCancel(id)}
+                          onOpenSplitTerminal={(j) =>
+                            setWatching({
+                              targetId: j.id,
+                              title: j.title,
+                              authMode: false,
+                              observeOnly: true,
+                            })
+                          }
+                        />
+                        <GitHubIssueCard
+                          job={job}
+                          csrfToken={csrfToken}
+                          onApproved={() => onRefreshJobs()}
+                        />
+                      </div>
+                    ))}
+                  </>
                 )}
               </div>
             ) : (
@@ -489,6 +640,7 @@ export function JobsDrawer({
                 targetId={watching.targetId}
                 title={watching.title}
                 authMode={watching.authMode}
+                observeOnly={watching.observeOnly}
                 agentId={watching.agentId}
                 csrfToken={csrfToken}
                 onClose={() => setWatching(null)}

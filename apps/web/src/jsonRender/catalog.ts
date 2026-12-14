@@ -219,6 +219,30 @@ export const catalog = defineCatalog(schema, {
       }),
       description: 'Live zero-PII extraction progress & summary card streamed directly from the in-RAM cleaner.',
     },
+
+    // RFC 0008 PR 8C — First-class Diagnostic UI Cards rendered inline via @json-render.
+    DiagnosticWaterfallCard: {
+      props: z.object({
+        turn: z.any(),
+        incident: z.any().nullable().optional(),
+        canDiagnose: z.boolean().optional(),
+      }),
+      description: 'Six-stage overlapping voice waterfall card with n/a chips and deep diagnosis trigger.',
+    },
+    DiagnosticRunCard: {
+      props: z.object({
+        job: z.any(),
+        previewLogLines: z.array(z.string()).optional(),
+      }),
+      description: 'Autonomous self-diagnose state machine card with embedded themed observe-only terminal.',
+    },
+    GitHubIssueCard: {
+      props: z.object({
+        job: z.any(),
+        initialApprovalPreview: z.any().nullable().optional(),
+      }),
+      description: 'Host-controlled GitHub issue dispatch card with target repo/visibility and owner approval gate.',
+    },
   },
   actions: {
     choosePurpose: {

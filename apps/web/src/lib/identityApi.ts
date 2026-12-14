@@ -47,7 +47,8 @@ export type JobKind =
   | 'pet.studio'
   | 'voice.train'
   | 'code.delegate'
-  | 'simworld.eval';
+  | 'simworld.eval'
+  | 'diagnose.incident';
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
