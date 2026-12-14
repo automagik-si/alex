@@ -593,3 +593,345 @@ pub async fn verify_tool_path(tool_path: &Path, opts: &VerifyOptions) -> Result<
     let rel = format!("tools/{file_name}");
     verify_tool_source(&rel, &source, opts).await
 }
+
+/// Offline verification report for a native Rust hot-mountable plugin package (`mounts.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountVerificationReport {
+    pub organ_id: String,
+    pub publisher: String,
+    pub release_sequence: u64,
+    pub mount_count: usize,
+    pub tool_count: usize,
+    pub passed: bool,
+    pub checks: Vec<GateCheckResult>,
+}
+
+/// Offline verifier for `mounts.json` (`alex.mount.v1`), catalog digests, local JSON Schemas,
+/// and optional on-disk artifact/policy digests.
+pub fn verify_mount_dir(dir: &Path) -> Result<MountVerificationReport> {
+    use alex_mount_abi::{MountsFile, compute_catalog_sha256, sha256_prefixed};
+
+    let mounts_path = dir.join("mounts.json");
+    let raw = std::fs::read_to_string(&mounts_path)
+        .with_context(|| format!("reading {}", mounts_path.display()))?;
+    let parsed: MountsFile = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", mounts_path.display()))?;
+
+    let mut checks = Vec::new();
+    match parsed.validate() {
+        Ok(()) => checks.push(GateCheckResult {
+            gate: "mount_manifest_schema".into(),
+            passed: true,
+            detail: format!(
+                "valid {} (organ={}, publisher={}, seq={}, mounts={})",
+                parsed.schema,
+                parsed.organ_id,
+                parsed.publisher,
+                parsed.release_sequence,
+                parsed.mounts.len()
+            ),
+        }),
+        Err(e) => checks.push(GateCheckResult {
+            gate: "mount_manifest_schema".into(),
+            passed: false,
+            detail: format!("{e:#}"),
+        }),
+    }
+
+    let mut digest_errors = Vec::new();
+    let mut tool_count = 0usize;
+    for m in &parsed.mounts {
+        tool_count += m.tools.len();
+        let computed = compute_catalog_sha256(&m.tools);
+        if computed != m.catalog_sha256 {
+            digest_errors.push(format!(
+                "{}: catalog_sha256 mismatch (declared {}, computed {computed})",
+                m.id, m.catalog_sha256
+            ));
+        }
+        let bin_path = dir.join(&m.binary_path);
+        if bin_path.is_file() {
+            let bytes = std::fs::read(&bin_path)
+                .with_context(|| format!("reading binary {}", bin_path.display()))?;
+            let actual = sha256_prefixed(&bytes);
+            if actual != m.artifact_sha256 {
+                digest_errors.push(format!(
+                    "{}: binary {} digest mismatch (expected {}, got {actual})",
+                    m.id, m.binary_path, m.artifact_sha256
+                ));
+            }
+        }
+        if let Some(pp) = m.policy_path.as_deref() {
+            let policy_file = dir.join(pp);
+            if policy_file.is_file() {
+                let bytes = std::fs::read(&policy_file)
+                    .with_context(|| format!("reading policy {}", policy_file.display()))?;
+                let actual = sha256_prefixed(&bytes);
+                if actual != m.policy_sha256 {
+                    digest_errors.push(format!(
+                        "{}: policy {pp} digest mismatch (expected {}, got {actual})",
+                        m.id, m.policy_sha256
+                    ));
+                }
+            }
+        }
+    }
+    checks.push(GateCheckResult {
+        gate: "mount_catalog_and_digests".into(),
+        passed: digest_errors.is_empty(),
+        detail: if digest_errors.is_empty() {
+            format!("verified {} mounts and {tool_count} native tool schemas/digests", parsed.mounts.len())
+        } else {
+            digest_errors.join(" | ")
+        },
+    });
+
+    let passed = checks.iter().all(|c| c.passed);
+    Ok(MountVerificationReport {
+        organ_id: parsed.organ_id,
+        publisher: parsed.publisher,
+        release_sequence: parsed.release_sequence,
+        mount_count: parsed.mounts.len(),
+        tool_count,
+        passed,
+        checks,
+    })
+}
+
+/// Scaffold a generic, tenant-free hot-mountable static Rust plugin (`alex.mount.v1`).
+pub fn scaffold_native_mount(
+    dir: &Path,
+    plugin_name: &str,
+    organ_id: &str,
+    publisher: &str,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
+    use alex_mount_abi::{
+        MOUNT_ABI_VERSION, MountCapability, MountGrants, MountSpec, MountsFile,
+        NativeToolDescriptor, compute_catalog_sha256, sha256_prefixed, validate_safe_slug,
+    };
+    use serde_json::json;
+
+    validate_safe_slug("plugin_name", plugin_name)?;
+    validate_safe_slug("organ_id", organ_id)?;
+    validate_safe_slug("publisher", publisher)?;
+
+    let pkg_dir = dir.join(plugin_name);
+    let src_dir = pkg_dir.join("src");
+    let cargo_toml = pkg_dir.join("Cargo.toml");
+    let main_rs = src_dir.join("main.rs");
+    let mounts_json = pkg_dir.join("mounts.json");
+    let policy_json = pkg_dir.join("policy.json");
+
+    if !force && (cargo_toml.exists() || main_rs.exists() || mounts_json.exists()) {
+        anyhow::bail!(
+            "{} already exists (pass --force to overwrite)",
+            pkg_dir.display()
+        );
+    }
+
+    std::fs::create_dir_all(&src_dir)?;
+
+    let cargo_contents = format!(
+        r#"[package]
+name = "{plugin_name}"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+alex-mount-abi = {{ path = "../../mount-abi" }}
+anyhow = "1"
+serde_json = "1"
+tokio = {{ version = "1", features = ["rt-multi-thread", "macros"] }}
+"#
+    );
+
+    let main_contents = format!(
+        r#"use std::sync::Arc;
+use alex_mount_abi::{{
+    MOUNT_ABI_VERSION, MOUNT_TRANSPORT_STDIO_NDJSON, MountCapability, MountManifestExtension,
+    MountPluginHandler, NativeToolDescriptor, RpcError, ToolInvokeParams, ToolInvokeResult,
+    compute_catalog_sha256, serve_rpc_stdio,
+}};
+use serde_json::json;
+
+struct SampleMount;
+
+impl MountPluginHandler for SampleMount {{
+    fn mount_id(&self) -> &str {{
+        "{plugin_name}"
+    }}
+
+    fn capabilities(&self) -> Vec<MountCapability> {{
+        vec![MountCapability::Tools]
+    }}
+
+    fn tools(&self) -> Vec<NativeToolDescriptor> {{
+        vec![NativeToolDescriptor {{
+            name: "{tool_name}_ping".into(),
+            handler: "ping".into(),
+            description: "Deterministic native health ping tool".into(),
+            input_schema: json!({{
+                "type": "object",
+                "properties": {{ "message": {{ "type": "string" }} }},
+                "required": ["message"],
+                "additionalProperties": false
+            }}),
+            output_schema: json!({{
+                "type": "object",
+                "properties": {{ "echo": {{ "type": "string" }} }},
+                "required": ["echo"],
+                "additionalProperties": false
+            }}),
+            mutating: false,
+            requires_attestation: false,
+            timeout_ms: 5_000,
+            egress_hosts: vec![],
+            secrets: vec![],
+            allow_pii_unscrub: false,
+            prompt_abi: 1,
+        }}]
+    }}
+
+    fn invoke_tool<'a>(
+        &'a self,
+        params: ToolInvokeParams,
+    ) -> alex_mount_abi::tool::BoxFuture<'a, Result<ToolInvokeResult, RpcError>> {{
+        Box::pin(async move {{
+            let msg = params
+                .args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(ToolInvokeResult {{
+                ok: true,
+                output: json!({{ "echo": msg }}),
+                error_code: None,
+                error_message: None,
+                blobs: vec![],
+            }})
+        }})
+    }}
+}}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {{
+    let plugin = Arc::new(SampleMount);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {{
+        Some("--alex-manifest") => {{
+            let catalog_sha256 = compute_catalog_sha256(&plugin.tools());
+            let ext = MountManifestExtension {{
+                abi: MOUNT_ABI_VERSION.into(),
+                transport: MOUNT_TRANSPORT_STDIO_NDJSON.into(),
+                caps: plugin.capabilities(),
+                catalog_sha256,
+            }};
+            println!(
+                "{{}}",
+                serde_json::to_string_pretty(&json!({{
+                    "name": plugin.mount_id(),
+                    "binary": plugin.mount_id(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "mount": ext,
+                }}))?
+            );
+            Ok(())
+        }}
+        Some("serve-rpc") => serve_rpc_stdio(plugin).await,
+        other => anyhow::bail!("unsupported subcommand {{other:?}} (expected --alex-manifest | serve-rpc)"),
+    }}
+}}
+"#,
+        tool_name = plugin_name.replace('-', "_")
+    );
+
+    let policy_bytes = br#"{"schema":"alex.mount.policy.v1","default_egress":"deny"}"#;
+    let tool = NativeToolDescriptor {
+        name: format!("{}_ping", plugin_name.replace('-', "_")),
+        handler: "ping".into(),
+        description: "Deterministic native health ping tool".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": { "message": { "type": "string" } },
+            "required": ["message"],
+            "additionalProperties": false
+        }),
+        output_schema: json!({
+            "type": "object",
+            "properties": { "echo": { "type": "string" } },
+            "required": ["echo"],
+            "additionalProperties": false
+        }),
+        mutating: false,
+        requires_attestation: false,
+        timeout_ms: 5_000,
+        egress_hosts: vec![],
+        secrets: vec![],
+        allow_pii_unscrub: false,
+        prompt_abi: 1,
+    };
+    let catalog_sha256 = compute_catalog_sha256(std::slice::from_ref(&tool));
+    let mf = MountsFile {
+        schema: MOUNT_ABI_VERSION.into(),
+        organ_id: organ_id.into(),
+        publisher: publisher.into(),
+        release_sequence: 1,
+        mounts: vec![MountSpec {
+            id: plugin_name.into(),
+            binary_path: format!("bin/{plugin_name}"),
+            artifact_sha256: sha256_prefixed(b"replace-with-built-binary-digest"),
+            manifest_sha256: sha256_prefixed(b"replace-with-alex-organ-toml-digest"),
+            policy_path: Some("policy.json".into()),
+            policy_sha256: sha256_prefixed(policy_bytes),
+            catalog_sha256,
+            capabilities: vec![MountCapability::Tools],
+            grants: MountGrants::default(),
+            routes: vec![],
+            subjects: vec![],
+            workers: vec![],
+            tools: vec![tool],
+            attestation_refs: BTreeMap::new(),
+        }],
+    };
+
+    std::fs::write(&cargo_toml, cargo_contents)?;
+    std::fs::write(&main_rs, main_contents)?;
+    std::fs::write(&policy_json, policy_bytes)?;
+    std::fs::write(&mounts_json, serde_json::to_string_pretty(&mf)?)?;
+
+    Ok(vec![cargo_toml, main_rs, policy_json, mounts_json])
+}
+
+#[cfg(test)]
+mod mount_verify_tests {
+    use super::*;
+
+    #[test]
+    fn scaffold_and_verify_native_mount_roundtrip_and_tamper_detection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "alex-plugin-creator-mount-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let created = scaffold_native_mount(&tmp, "demo-organ", "demo-organ", "demo-pub", true).unwrap();
+        assert_eq!(created.len(), 4);
+
+        let pkg_dir = tmp.join("demo-organ");
+        let report = verify_mount_dir(&pkg_dir).unwrap();
+        assert!(report.passed, "expected scaffolded mount to verify: {report:?}");
+        assert_eq!(report.tool_count, 1);
+
+        // Tamper policy.json -> fail closed!
+        std::fs::write(pkg_dir.join("policy.json"), b"{\"tampered\":true}").unwrap();
+        let tampered = verify_mount_dir(&pkg_dir).unwrap();
+        assert!(!tampered.passed, "tampered policy.json must fail verification");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
