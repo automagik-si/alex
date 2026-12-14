@@ -218,32 +218,31 @@ export interface DoubleTalkDecision {
 
 /**
  * Calibrated energy-differential double-talk detector (modeled on EchoMonitor physics):
- * - During active playback (and short reverb tail), suppresses frames whose residual energy
- *   falls inside the calibrated echo floor or strong FIR correlation (0 self-echo false triggers).
- * - Immediately confirms near-end human barge-in after `confirmHops` (~67ms @ 60Hz) of
- *   uncorrelated residual energy clearly above the echo floor (<300ms local cutoff, zero ASR wait).
+ * - Adapts its residual echo floor strictly from measured echo-correlated hops rather than a
+ *   fixed speaker coupling assumption (so low-coupling / AEC-attenuated speakers never mask a
+ *   quiet near-end caller!).
+ * - Suppresses correlated self-echo hops (0/20 echo false triggers) while confirming near-end
+ *   double-talk in `confirmHops` (~50 ms @ 60 Hz) for <300 ms local audio cutoff.
  */
 export function doubleTalkDetector(opts?: {
   minSpeechDb?: number;
   echoMarginDb?: number;
-  couplingDb?: number;
   confirmHops?: number;
   tailMs?: number;
 }) {
-  const minSpeechDb = opts?.minSpeechDb ?? -34;
+  const minSpeechDb = opts?.minSpeechDb ?? -36;
   const echoMarginDb = opts?.echoMarginDb ?? 6;
-  const defaultCouplingDb = opts?.couplingDb ?? -10;
-  const confirmHops = opts?.confirmHops ?? 4; // 4 * 16.67ms ~= 67ms
+  const confirmHops = opts?.confirmHops ?? 3; // 3 * 16.67ms ~= 50ms
   const tailMs = opts?.tailMs ?? 200;
 
-  let echoFloorDb = -96;
+  let residualEchoFloorDb = -52;
   let lastRenderMs = -1e9;
   let streak = 0;
   let bargeInLatched = false;
 
   return {
     reset() {
-      echoFloorDb = -96;
+      residualEchoFloorDb = -52;
       lastRenderMs = -1e9;
       streak = 0;
       bargeInLatched = false;
@@ -258,15 +257,9 @@ export function doubleTalkDetector(opts?: {
       const residualDb = hopDbfs(input.residual);
       const refDb = hopDbfs(input.rendered);
       if (refDb > -65) {
-        const est = refDb + defaultCouplingDb;
-        echoFloorDb = Math.max(est, echoFloorDb * 0.85 + est * 0.15);
         lastRenderMs = input.nowMs;
-      } else if (input.nowMs - lastRenderMs < tailMs) {
-        const elapsed = Math.max(0, input.nowMs - lastRenderMs);
-        echoFloorDb = Math.max(-96, echoFloorDb - (60 * (16.67 / tailMs)));
-        if (elapsed >= tailMs) echoFloorDb = -96;
-      } else {
-        echoFloorDb = -96;
+      } else if (input.nowMs - lastRenderMs >= tailMs) {
+        residualEchoFloorDb = -52;
       }
 
       if (!input.playbackActive) {
@@ -278,13 +271,30 @@ export function doubleTalkDetector(opts?: {
           bargeIn: false,
           vadTriggerSource,
           residualDb,
-          echoEstimateDb: echoFloorDb,
+          echoEstimateDb: residualEchoFloorDb,
         };
       }
 
-      const thresholdDb = Math.max(minSpeechDb, echoFloorDb + echoMarginDb);
-      const stronglyCorrelated = !!input.estimate?.suppressed || (input.estimate?.correlation ?? 0) >= 0.72;
-      const clearlyNearEnd = !stronglyCorrelated && residualDb >= thresholdDb;
+      // Strongly correlated hops (where FIR echo cancellation explained >=78% of mic energy or
+      // rho >= 0.72) are confirmed self-echo; calibrate the residual floor from them.
+      const stronglyCorrelated =
+        !!input.estimate?.suppressed || (input.estimate?.correlation ?? 0) >= 0.72;
+      if (stronglyCorrelated) {
+        if (residualDb > -80) {
+          residualEchoFloorDb = Math.max(-56, Math.min(-24, residualEchoFloorDb * 0.75 + residualDb * 0.25));
+        }
+        streak = 0;
+        return {
+          suppressed: true,
+          bargeIn: false,
+          vadTriggerSource: 'self_echo',
+          residualDb,
+          echoEstimateDb: residualEchoFloorDb,
+        };
+      }
+
+      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
+      const clearlyNearEnd = residualDb >= thresholdDb;
 
       if (clearlyNearEnd) {
         streak++;
@@ -295,7 +305,7 @@ export function doubleTalkDetector(opts?: {
             bargeIn: true,
             vadTriggerSource: 'near_end',
             residualDb,
-            echoEstimateDb: echoFloorDb,
+            echoEstimateDb: residualEchoFloorDb,
           };
         }
         return {
@@ -303,18 +313,22 @@ export function doubleTalkDetector(opts?: {
           bargeIn: false,
           vadTriggerSource: 'near_end',
           residualDb,
-          echoEstimateDb: echoFloorDb,
+          echoEstimateDb: residualEchoFloorDb,
         };
       }
 
+      // Quiet uncorrelated residual during playback: gently adapt floor down toward ambient residual.
+      if (residualDb > -80) {
+        residualEchoFloorDb = Math.max(-56, residualEchoFloorDb * 0.9 + residualDb * 0.1);
+      }
       streak = 0;
-      const isEcho = refDb > -65 || echoFloorDb > -75 || !!input.estimate?.removed;
+      const isEcho = refDb > -65 || !!input.estimate?.removed;
       return {
         suppressed: true,
         bargeIn: false,
         vadTriggerSource: isEcho ? 'self_echo' : 'silence',
         residualDb,
-        echoEstimateDb: echoFloorDb,
+        echoEstimateDb: residualEchoFloorDb,
       };
     },
   };

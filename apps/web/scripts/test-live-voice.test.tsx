@@ -655,6 +655,8 @@ test('LiveVoice close() on CONNECTING WebSocket defers close cleanly without err
 
   call.mute(true);
   expect(taps.some((t) => t.type === 'voice.tap.mute_state' && t.muted === true)).toBe(true);
+  // CONNECTING mute MUST NOT advance client epoch (stays synced with server epoch 0!).
+  expect(driver.epoch).toBe(0);
 
   call.close();
   expect(closedEarly).toBe(false);
@@ -663,4 +665,107 @@ test('LiveVoice close() on CONNECTING WebSocket defers close cleanly without err
   fakeWs.readyState = 1;
   fakeWs.onopen?.();
   expect(closedOnOpen).toBe(true);
+});
+
+test('DoubleTalkDetector triggers 20/20 <300ms on -22dBFS caller mixed with 5% render echo and 0/20 on echo-only', () => {
+  let mixedFired = 0;
+  let maxLatencyMs = 0;
+  for (let offset = 0; offset < 20; offset++) {
+    const guard = speakerGuard();
+    const dt = doubleTalkDetector();
+    // 10 hops (~167ms) of loud render (-12 dBFS) with 5% acoustic echo only -> MUST NOT fire!
+    for (let h = 0; h < 10; h++) {
+      const ref = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.round(Math.sin((h * 400 + j + offset * 37) * 0.11) * 11500),
+      );
+      const mic = Int16Array.from({ length: 400 }, (_, j) => Math.round(ref[j] * 0.05));
+      const res = mic.slice();
+      const est = guard(res, ref);
+      const dec = dt.step({ residual: res, rendered: ref, estimate: est, playbackActive: true, nowMs: h * 16.67 });
+      expect(dec.bargeIn).toBe(false);
+    }
+    // Caller speaks crisp -22 dBFS voice mixed with 5% echo across up to 12 hops (200ms < 300ms)!
+    for (let h = 0; h < 12; h++) {
+      const ref = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.round(Math.sin(((10 + h) * 400 + j + offset * 37) * 0.11) * 11500),
+      );
+      // Simulated voiced caller burst around -22 dBFS (~2600 RMS)
+      const caller = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.round(
+          (Math.sin((h * 400 + j + offset * 13) * 0.043) + 0.5 * Math.cos((h * 400 + j) * 0.19)) * 2500,
+        ),
+      );
+      const mic = Int16Array.from({ length: 400 }, (_, j) =>
+        Math.max(-32768, Math.min(32767, Math.round(ref[j] * 0.05) + caller[j])),
+      );
+      const res = mic.slice();
+      const est = guard(res, ref);
+      const dec = dt.step({
+        residual: res,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: (10 + h) * 16.67,
+      });
+      if (dec.bargeIn) {
+        mixedFired++;
+        const latencyMs = (h + 1) * 16.67;
+        if (latencyMs > maxLatencyMs) maxLatencyMs = latencyMs;
+        break;
+      }
+    }
+  }
+  expect(mixedFired).toBe(20);
+  expect(maxLatencyMs).toBeLessThan(300);
+});
+
+test('stale pre-barge-in transcript does not consume sample-bound barge-in feedback bypass', () => {
+  const words: string[] = [];
+  const call = new LiveVoice(
+    {
+      ready() {},
+      failure() {},
+      started() {},
+      playback() {},
+      words: (w) => words.push(w),
+      event() {},
+    },
+    true,
+    { mode: 'studio.voice.v2' },
+  );
+  const driver = call as any;
+  driver.offline = false;
+  driver.send = () => {};
+  driver.origin = 0;
+  // Schedule playback cue from 0..4s matching the text
+  driver.fence.schedule({ text: 'Pode continuar falando', start: 0, end: 4 });
+  // Simulate barge-in occurring at sample offset 48000 (2.0s)
+  driver.bargeInAnchorSample = 48000;
+
+  // 1. Stale pre-barge-in transcript ending at sample 24000 (< 48000) MUST NOT consume anchor!
+  driver.receive({
+    type: 'input_transcript.added',
+    candidate_id: 'cand-stale',
+    text: 'Pode continuar falando',
+    epoch: driver.epoch,
+    s_start: 0,
+    s_end: 24000,
+    overlap: true,
+  });
+  expect(words).toEqual([]);
+  expect(driver.bargeInAnchorSample).toBe(48000);
+
+  // 2. Actual post-barge-in transcript ending at sample 60000 (>= 48000) uses & consumes anchor!
+  driver.receive({
+    type: 'input_transcript.added',
+    candidate_id: 'cand-real',
+    text: 'Pode continuar falando',
+    epoch: driver.epoch,
+    s_start: 48000,
+    s_end: 60000,
+    overlap: true,
+  });
+  expect(words).toEqual(['Pode continuar falando']);
+  expect(driver.bargeInAnchorSample).toBeNull();
+  call.close();
 });

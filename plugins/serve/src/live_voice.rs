@@ -604,7 +604,7 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
 ///   at strict word boundaries while preserving capitalization, signed numbers (`-3,5 °C`),
 ///   and natural spoken prose.
 pub fn normalize_spoken_text_for_tts(text: &str) -> String {
-    // 1. Strip any fenced code blocks cleanly.
+    // 1. Strip any fenced code blocks and inline code spans (`...`) cleanly so code is never spoken.
     let mut without_fences = String::with_capacity(text.len());
     let mut in_fence = false;
     for seg in text.split("```") {
@@ -614,9 +614,10 @@ pub fn normalize_spoken_text_for_tts(text: &str) -> String {
         }
         in_fence = !in_fence;
     }
+    let without_code = strip_inline_code_spans(&without_fences);
 
     // 2. Replace Markdown links `[label](url)` with just `label`.
-    let without_md_links = strip_markdown_links(&without_fences);
+    let without_md_links = strip_markdown_links(&without_code);
 
     // 3. Process line-by-line: strip contextual list/heading markers, bare URLs, inline markdown & emojis.
     let mut cleaned = String::with_capacity(without_md_links.len());
@@ -708,6 +709,30 @@ pub fn normalize_spoken_text_for_tts(text: &str) -> String {
     cleaned
 }
 
+fn strip_inline_code_spans(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`') {
+                // Drop entire inline code span (e.g., `` `npm test` ``) while preserving spacing.
+                if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                    out.push(' ');
+                }
+                i += rel_end + 2;
+                continue;
+            }
+            // Unmatched single backtick: drop the delimiter only.
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 fn strip_markdown_links(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
@@ -740,14 +765,26 @@ fn strip_markdown_links(input: &str) -> String {
 fn strip_bare_urls(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for tok in line.split_whitespace() {
-        let stripped = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'));
-        let lower = stripped.to_ascii_lowercase();
-        if lower.starts_with("https://")
-            || lower.starts_with("http://")
-            || lower.starts_with("www.")
-        {
-            // Keep trailing terminal punctuation if the URL ended a sentence.
+        let lower = tok.to_ascii_lowercase();
+        let url_pos = lower
+            .find("https://")
+            .or_else(|| lower.find("http://"))
+            .or_else(|| {
+                let p = lower.find("www.")?;
+                let ok = p == 0 || !lower.as_bytes()[p - 1].is_ascii_alphanumeric();
+                ok.then_some(p)
+            });
+        if let Some(pos) = url_pos {
+            let prefix = tok[..pos]
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ':' | '=' | ','));
+            if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("link") && !prefix.eq_ignore_ascii_case("url") {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(prefix);
+            }
             if let Some(p) = tok.chars().last().filter(|c| matches!(c, '.' | '!' | '?'))
+                && !out.is_empty()
                 && !out.ends_with(p)
             {
                 out.push(p);
@@ -766,6 +803,7 @@ fn expand_chat_shorthand_for_speech(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 16);
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
+    let mut prev_word_was_number = false;
     while i < chars.len() {
         if chars[i].is_alphanumeric() {
             let start = i;
@@ -773,35 +811,42 @@ fn expand_chat_shorthand_for_speech(line: &str) -> String {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            let is_number = word.chars().all(|c| c.is_ascii_digit());
             let lower = word.to_lowercase();
-            let replacement = match lower.as_str() {
-                // PT-BR chat shorthand
-                "vc" => Some("você"),
-                "vcs" => Some("vocês"),
-                "tb" | "tbm" => Some("também"),
-                "pq" => Some("porque"),
-                "blz" => Some("beleza"),
-                "msg" => Some("mensagem"),
-                "msgs" => Some("mensagens"),
-                "qdo" => Some("quando"),
-                "hj" => Some("hoje"),
-                "obg" | "obgd" => Some("obrigado"),
-                "vlw" => Some("valeu"),
-                "pfv" | "pfvr" => Some("por favor"),
-                "ctz" => Some("certeza"),
-                "flw" => Some("falou"),
-                "qql" | "qqlr" => Some("qualquer"),
-                "aki" => Some("aqui"),
-                "fds" => Some("fim de semana"),
-                "att" => Some("atenciosamente"),
-                // EN chat shorthand
-                "pls" | "plz" => Some("please"),
-                "thx" => Some("thanks"),
-                "idk" => Some("I don't know"),
-                "fyi" => Some("for your information"),
-                "imo" => Some("in my opinion"),
-                "brb" => Some("be right back"),
-                _ => None,
+            // Preserve storage/SI units like `1 TB`, `2 tb`, `SSD TB` without turning them into `também`!
+            let is_unit_tb = lower == "tb" && (prev_word_was_number || word == "TB");
+            let replacement = if is_unit_tb {
+                None
+            } else {
+                match lower.as_str() {
+                    // PT-BR chat shorthand
+                    "vc" => Some("você"),
+                    "vcs" => Some("vocês"),
+                    "tb" | "tbm" => Some("também"),
+                    "pq" => Some("porque"),
+                    "blz" => Some("beleza"),
+                    "msg" => Some("mensagem"),
+                    "msgs" => Some("mensagens"),
+                    "qdo" => Some("quando"),
+                    "hj" => Some("hoje"),
+                    "obg" | "obgd" => Some("obrigado"),
+                    "vlw" => Some("valeu"),
+                    "pfv" | "pfvr" => Some("por favor"),
+                    "ctz" => Some("certeza"),
+                    "flw" => Some("falou"),
+                    "qql" | "qqlr" => Some("qualquer"),
+                    "aki" => Some("aqui"),
+                    "fds" => Some("fim de semana"),
+                    "att" => Some("atenciosamente"),
+                    // EN chat shorthand
+                    "pls" | "plz" => Some("please"),
+                    "thx" => Some("thanks"),
+                    "idk" => Some("I don't know"),
+                    "fyi" => Some("for your information"),
+                    "imo" => Some("in my opinion"),
+                    "brb" => Some("be right back"),
+                    _ => None,
+                }
             };
             if let Some(rep) = replacement {
                 let starts_upper = word.chars().next().is_some_and(char::is_uppercase);
@@ -819,7 +864,11 @@ fn expand_chat_shorthand_for_speech(line: &str) -> String {
             } else {
                 out.push_str(&word);
             }
+            prev_word_was_number = is_number;
         } else {
+            if !chars[i].is_whitespace() && !matches!(chars[i], '.' | ',') {
+                prev_word_was_number = false;
+            }
             out.push(chars[i]);
             i += 1;
         }
@@ -2693,12 +2742,30 @@ mod tests {
         std::fs::write(prompt_dir.join("voice-system-sip.md"), "Custom organ voice persona.").unwrap();
         let loaded = load_confined_voice_persona_prompt(&tmp, None);
         assert_eq!(loaded.as_deref(), Some("Custom organ voice persona."));
+
+        // Symlink escaping workspace MUST be rejected by canonical-root confinement!
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("alv-outside-{}.md", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&outside, "ESCAPED_SECRET_PROMPT").unwrap();
+            let escape_ws = std::env::temp_dir().join(format!("alv-esc-ws-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(escape_ws.join(".alex")).unwrap();
+            std::os::unix::fs::symlink(&outside, escape_ws.join(".alex/voice-persona.md")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&escape_ws, None),
+                None,
+                "symlink escaping workspace root must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&escape_ws);
+            let _ = std::fs::remove_file(&outside);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
 
-        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips URLs/code/markdown/emojis,
-        // and preserves signed numbers & word boundaries!
+        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips inline code spans,
+        // adjacent URLs (`Link:https://...`), code fences, markdown & emojis, and preserves units (`1 TB`)!
         let normalized = normalize_spoken_text_for_tts(
-            "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou https://foo.bar/x.\n\
+            "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou Link:https://example.org/x.\n\
+             Rode `npm test` no disco de 1 TB (ou 2 tb).\n\
              Temperatura -3,5 °C, fila +3, ticket #123, >5 min.\n\
              Olá😊mundo! ```json\n{\"secret\":1}\n``` thx pls!",
         );
@@ -2707,7 +2774,9 @@ mod tests {
         assert!(normalized.contains("porque"), "pq must expand: {normalized}");
         assert!(normalized.contains("beleza"), "blz must expand: {normalized}");
         assert!(normalized.contains("os detalhes"), "md link label preserved: {normalized}");
-        assert!(!normalized.contains("https://"), "URLs must be stripped: {normalized}");
+        assert!(!normalized.contains("https://"), "adjacent URLs must be stripped: {normalized}");
+        assert!(!normalized.contains("npm test"), "inline code spans must be stripped: {normalized}");
+        assert!(normalized.contains("1 TB") && normalized.contains("2 tb"), "TB units must not become Também: {normalized}");
         assert!(!normalized.contains("```"), "code fences must be stripped: {normalized}");
         assert!(!normalized.contains("secret"), "fenced code content must be stripped: {normalized}");
         assert!(normalized.contains("-3,5 °C") && normalized.contains("+3") && normalized.contains("#123") && normalized.contains(">5"));

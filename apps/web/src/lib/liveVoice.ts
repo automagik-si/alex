@@ -90,7 +90,8 @@ export class LiveVoice {
   private guard = speakerGuard();
   private doubleTalk = doubleTalkDetector();
   private fence = feedbackFence();
-  private recentBargeInAt = 0;
+  /** Sample offset where confirmed near-end double-talk began (bound to sample range, never consumed by stale pre-barge-in transcripts). */
+  private bargeInAnchorSample: number | null = null;
   private pending: string[] = [];
   private active?: Spoken;
   private v2Cues = new Map<number, Spoken>();
@@ -320,20 +321,25 @@ export class LiveVoice {
       vadTriggerSource = dt.vadTriggerSource;
       if (dt.bargeIn) {
         const detectedMs = nowMs;
-        this.recentBargeInAt = detectedMs;
+        // Anchor confirmation to the captured sample offset where near-end double-talk began
+        // so an earlier in-flight pre-barge-in transcript can NEVER consume this bypass!
+        this.bargeInAnchorSample = Math.max(0, this.offset - 3 * 400);
         this.clear();
         const stoppedMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        this.epoch++;
-        if (!this.offline) {
-          this.send({
-            type: 'response.cancel',
-            reset_input: false,
-            cancel_brain: false,
-            barge_in: true,
-            barge_in_detected_ms: Math.round(detectedMs),
-            local_audio_stopped_ms: Math.round(stoppedMs),
-            vad_trigger_source: 'near_end',
-          });
+        const isConnecting = !!this.ws && this.ws.readyState !== WebSocket.OPEN;
+        if (!isConnecting) {
+          this.epoch++;
+          if (!this.offline) {
+            this.send({
+              type: 'response.cancel',
+              reset_input: false,
+              cancel_brain: false,
+              barge_in: true,
+              barge_in_detected_ms: Math.round(detectedMs),
+              local_audio_stopped_ms: Math.round(stoppedMs),
+              vad_trigger_source: 'near_end',
+            });
+          }
         }
         this.hooks.playback(null);
         this.hooks.event('Interrupção por voz', this.captured);
@@ -444,10 +450,11 @@ export class LiveVoice {
       }
       const onset = this.fence.onset(this.origin + Number(event.s_start) / rate + 0.25);
       const until = this.origin + Number(event.s_end) / rate;
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const bargeInConfirmed = this.recentBargeInAt > 0 && nowMs - this.recentBargeInAt < 4000;
+      const sEnd = Number(event.s_end);
+      const bargeInConfirmed =
+        this.bargeInAnchorSample !== null && Number.isFinite(sEnd) && sEnd >= this.bargeInAnchorSample;
       const verdict = this.fence.assess(onset, until, event.text, true, until - 0.56, bargeInConfirmed);
-      if (bargeInConfirmed) this.recentBargeInAt = 0;
+      if (bargeInConfirmed) this.bargeInAnchorSample = null;
       if (verdict !== 'caller') {
         this.hooks.event('Retorno ignorado', this.captured);
         return;
@@ -651,14 +658,21 @@ export class LiveVoice {
       return;
     }
     this.clear();
-    if (reset) this.offset = this.lastEnd = 0;
-    this.epoch++;
-    if (!this.offline && (!this.ws || this.ws.readyState === WebSocket.OPEN)) {
-      this.send({
-        type: 'response.cancel',
-        reset_input: reset,
-        cancel_brain: false,
-      });
+    if (reset) {
+      this.offset = this.lastEnd = 0;
+      this.bargeInAnchorSample = null;
+    }
+    const isConnecting = !!this.ws && this.ws.readyState !== WebSocket.OPEN;
+    if (!isConnecting) {
+      // Only advance client epoch when not waiting on an unestablished CONNECTING WebSocket!
+      this.epoch++;
+      if (!this.offline) {
+        this.send({
+          type: 'response.cancel',
+          reset_input: reset,
+          cancel_brain: false,
+        });
+      }
     }
     this.hooks.playback(null);
     this.hooks.event('Interrupção', this.captured);

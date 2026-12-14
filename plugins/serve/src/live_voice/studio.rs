@@ -367,26 +367,91 @@ fn taper_sentence_pcm_edges(pcm: &[u8]) -> Vec<u8> {
     le_from_samples(&samples)
 }
 
+/// RAII guard guaranteeing EVERY `voice.tap.tts_dispatch` is paired with EXACTLY ONE
+/// `voice.tap.tts_complete` — even if the TTS task is aborted mid-stream via `JoinHandle::abort()`.
+struct TtsDispatchGuard {
+    epoch: u64,
+    cue: u64,
+    sent_samples: usize,
+    finished: bool,
+    out: mpsc::UnboundedSender<Value>,
+}
+
+impl TtsDispatchGuard {
+    fn emit_dispatch(
+        out: &mpsc::UnboundedSender<Value>,
+        epoch: u64,
+        cue: u64,
+        spoken_text: &str,
+        mouth_ttfa_ms: Option<u64>,
+        streaming: bool,
+    ) -> Self {
+        let _ = out.send(json!({
+            "type": "voice.tap.tts_dispatch",
+            "epoch": epoch,
+            "turn_id": cue,
+            "spoken_text": spoken_text,
+            "sample_rate_hz": RATE,
+            "mouth_ttfa_ms": mouth_ttfa_ms,
+            "streaming": streaming,
+        }));
+        Self {
+            epoch,
+            cue,
+            sent_samples: 0,
+            finished: false,
+            out: out.clone(),
+        }
+    }
+
+    fn record_samples(&mut self, samples: usize) {
+        self.sent_samples = self.sent_samples.saturating_add(samples);
+    }
+
+    fn finish(mut self, truncated: bool) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.out.send(json!({
+                "type": "voice.tap.tts_complete",
+                "epoch": self.epoch,
+                "turn_id": self.cue,
+                "sample_rate_hz": RATE,
+                "tts_truncated": truncated,
+                "samples": self.sent_samples,
+            }));
+        }
+    }
+}
+
+impl Drop for TtsDispatchGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.out.send(json!({
+                "type": "voice.tap.tts_complete",
+                "epoch": self.epoch,
+                "turn_id": self.cue,
+                "sample_rate_hz": RATE,
+                "tts_truncated": true,
+                "samples": self.sent_samples,
+            }));
+        }
+    }
+}
+
 fn emit_pcm_buffer(
     pcm: &[u8],
     epoch: u64,
     cue: u64,
     out: &mpsc::UnboundedSender<Value>,
     cancel_rx: &watch::Receiver<bool>,
+    mut guard: TtsDispatchGuard,
 ) -> bool {
     let tapered = taper_sentence_pcm_edges(pcm);
     let mut sent_samples = 0usize;
-    let total_chunks = tapered.len().div_ceil(FRAME_BYTES);
     for (seq, chunk) in tapered.chunks(FRAME_BYTES).enumerate() {
         if *cancel_rx.borrow() {
-            let _ = out.send(json!({
-                "type": "voice.tap.tts_complete",
-                "epoch": epoch,
-                "turn_id": cue,
-                "sample_rate_hz": RATE,
-                "tts_truncated": seq < total_chunks,
-                "samples": sent_samples,
-            }));
+            guard.finish(true);
             return false;
         }
         // Always emit even byte count (i16 aligned).
@@ -405,29 +470,17 @@ fn emit_pcm_buffer(
             }))
             .is_err()
         {
+            guard.finish(true);
             return false;
         }
         sent_samples += usable / 2;
+        guard.record_samples(usable / 2);
     }
     if *cancel_rx.borrow() || sent_samples == 0 {
-        let _ = out.send(json!({
-            "type": "voice.tap.tts_complete",
-            "epoch": epoch,
-            "turn_id": cue,
-            "sample_rate_hz": RATE,
-            "tts_truncated": true,
-            "samples": sent_samples,
-        }));
+        guard.finish(true);
         return false;
     }
-    let _ = out.send(json!({
-        "type": "voice.tap.tts_complete",
-        "epoch": epoch,
-        "turn_id": cue,
-        "sample_rate_hz": RATE,
-        "tts_truncated": false,
-        "samples": sent_samples,
-    }));
+    guard.finish(false);
     out.send(json!({
         "type": "turn.done",
         "epoch": epoch,
@@ -480,7 +533,7 @@ async fn stream_cue_incremental(
             let mut seq = 0usize;
             let mut total_samples = 0usize;
             let mut total_bytes = 0usize;
-            let mut emitted_start = false;
+            let mut dispatch_guard: Option<TtsDispatchGuard> = None;
             let mut failed = false;
 
             loop {
@@ -494,6 +547,9 @@ async fn stream_cue_incremental(
                     }
                 };
                 if *cancel_rx.borrow() {
+                    if let Some(g) = dispatch_guard.take() {
+                        g.finish(true);
+                    }
                     return false;
                 }
                 if chunk.is_empty() {
@@ -538,22 +594,15 @@ async fn stream_cue_incremental(
                 }
 
                 while pcm_carry.len() >= FRAME_BYTES {
-                    if !emitted_start {
-                        emitted_start = true;
+                    if dispatch_guard.is_none() {
                         let ttfa_ms = if is_first_sentence {
                             utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
                         } else {
                             None
                         };
-                        let _ = out.send(json!({
-                            "type": "voice.tap.tts_dispatch",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "spoken_text": text,
-                            "sample_rate_hz": RATE,
-                            "mouth_ttfa_ms": ttfa_ms,
-                            "streaming": true,
-                        }));
+                        dispatch_guard = Some(TtsDispatchGuard::emit_dispatch(
+                            out, epoch, cue, text, ttfa_ms, true,
+                        ));
                         if out
                             .send(json!({
                                 "type": "turn.start",
@@ -581,35 +630,24 @@ async fn stream_cue_incremental(
                         return false;
                     }
                     seq += 1;
-                    total_samples += FRAME_BYTES / 2;
+                    let n = FRAME_BYTES / 2;
+                    total_samples += n;
+                    if let Some(g) = dispatch_guard.as_mut() {
+                        g.record_samples(n);
+                    }
                 }
             }
 
             if *cancel_rx.borrow() {
-                if emitted_start {
-                    let _ = out.send(json!({
-                        "type": "voice.tap.tts_complete",
-                        "epoch": epoch,
-                        "turn_id": cue,
-                        "sample_rate_hz": RATE,
-                        "tts_truncated": true,
-                        "samples": total_samples,
-                    }));
+                if let Some(g) = dispatch_guard.take() {
+                    g.finish(true);
                 }
                 return false;
             }
             if failed {
-                // If ANY PCM frame was already emitted (or stream errored/overflowed mid-flight),
-                // NEVER fall back to WAV (would replay prefix / duplicate turn.start) and NEVER
-                // emit turn.done on truncated audio!
-                let _ = out.send(json!({
-                    "type": "voice.tap.tts_complete",
-                    "epoch": epoch,
-                    "turn_id": cue,
-                    "sample_rate_hz": RATE,
-                    "tts_truncated": true,
-                    "samples": total_samples,
-                }));
+                if let Some(g) = dispatch_guard.take() {
+                    g.finish(true);
+                }
                 let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
@@ -629,22 +667,16 @@ async fn stream_cue_incremental(
                         } else {
                             None
                         };
-                        let _ = out.send(json!({
-                            "type": "voice.tap.tts_dispatch",
-                            "epoch": epoch,
-                            "turn_id": cue,
-                            "spoken_text": text,
-                            "sample_rate_hz": RATE,
-                            "mouth_ttfa_ms": ttfa_ms,
-                            "streaming": false,
-                        }));
+                        let guard = TtsDispatchGuard::emit_dispatch(
+                            out, epoch, cue, text, ttfa_ms, false,
+                        );
                         let _ = out.send(json!({
                             "type": "turn.start",
                             "epoch": epoch,
                             "turn_id": cue,
                             "text": text,
                         }));
-                        return emit_pcm_buffer(&le_from_samples(&pcm), epoch, cue, out, cancel_rx);
+                        return emit_pcm_buffer(&le_from_samples(&pcm), epoch, cue, out, cancel_rx, guard);
                     }
                 }
                 let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
@@ -652,22 +684,15 @@ async fn stream_cue_incremental(
             }
             let tail_usable = pcm_carry.len() & !1;
             if tail_usable > 0 {
-                if !emitted_start {
-                    emitted_start = true;
+                if dispatch_guard.is_none() {
                     let ttfa_ms = if is_first_sentence {
                         utterance_started_at.map(|t| t.elapsed().as_millis() as u64)
                     } else {
                         None
                     };
-                    let _ = out.send(json!({
-                        "type": "voice.tap.tts_dispatch",
-                        "epoch": epoch,
-                        "turn_id": cue,
-                        "spoken_text": text,
-                        "sample_rate_hz": RATE,
-                        "mouth_ttfa_ms": ttfa_ms,
-                        "streaming": true,
-                    }));
+                    dispatch_guard = Some(TtsDispatchGuard::emit_dispatch(
+                        out, epoch, cue, text, ttfa_ms, true,
+                    ));
                     if out
                         .send(json!({
                             "type": "turn.start",
@@ -693,35 +718,25 @@ async fn stream_cue_incremental(
                 {
                     return false;
                 }
-                total_samples += tail_usable / 2;
+                let n = tail_usable / 2;
+                total_samples += n;
+                if let Some(g) = dispatch_guard.as_mut() {
+                    g.record_samples(n);
+                }
             }
-            if emitted_start && total_samples > 0 {
-                let _ = out.send(json!({
-                    "type": "voice.tap.tts_complete",
-                    "epoch": epoch,
-                    "turn_id": cue,
-                    "sample_rate_hz": RATE,
-                    "tts_truncated": false,
-                    "samples": total_samples,
-                }));
-                return out
-                    .send(json!({
-                        "type": "turn.done",
-                        "epoch": epoch,
-                        "turn_id": cue,
-                        "samples": total_samples,
-                    }))
-                    .is_ok();
-            }
-            if emitted_start {
-                let _ = out.send(json!({
-                    "type": "voice.tap.tts_complete",
-                    "epoch": epoch,
-                    "turn_id": cue,
-                    "sample_rate_hz": RATE,
-                    "tts_truncated": true,
-                    "samples": 0,
-                }));
+            if let Some(g) = dispatch_guard.take() {
+                if total_samples > 0 {
+                    g.finish(false);
+                    return out
+                        .send(json!({
+                            "type": "turn.done",
+                            "epoch": epoch,
+                            "turn_id": cue,
+                            "samples": total_samples,
+                        }))
+                        .is_ok();
+                }
+                g.finish(true);
                 let _ = out.send(json!({"type": "error", "code": "tts_failed", "epoch": epoch}));
                 return false;
             }
@@ -741,15 +756,7 @@ async fn stream_cue_incremental(
     } else {
         None
     };
-    let _ = out.send(json!({
-        "type": "voice.tap.tts_dispatch",
-        "epoch": epoch,
-        "turn_id": cue,
-        "spoken_text": text,
-        "sample_rate_hz": RATE,
-        "mouth_ttfa_ms": ttfa_ms,
-        "streaming": false,
-    }));
+    let guard = TtsDispatchGuard::emit_dispatch(out, epoch, cue, text, ttfa_ms, false);
     if out
         .send(json!({
             "type": "turn.start",
@@ -761,7 +768,7 @@ async fn stream_cue_incremental(
     {
         return false;
     }
-    emit_pcm_buffer(&pcm, epoch, cue, out, cancel_rx)
+    emit_pcm_buffer(&pcm, epoch, cue, out, cancel_rx, guard)
 }
 
 /// Speak one or more sentences with 1-sentence lookahead prefetch (for WAV mode) or direct
@@ -857,15 +864,7 @@ async fn speak_sentences_v2(
         } else {
             None
         };
-        let _ = out.send(json!({
-            "type": "voice.tap.tts_dispatch",
-            "epoch": epoch,
-            "turn_id": cue,
-            "spoken_text": text,
-            "sample_rate_hz": RATE,
-            "mouth_ttfa_ms": ttfa_ms,
-            "streaming": false,
-        }));
+        let guard = TtsDispatchGuard::emit_dispatch(&out, epoch, cue, &text, ttfa_ms, false);
         if out
             .send(json!({
                 "type": "turn.start",
@@ -880,7 +879,7 @@ async fn speak_sentences_v2(
             }
             break;
         }
-        if !emit_pcm_buffer(&pcm, epoch, cue, &out, &cancel_rx) {
+        if !emit_pcm_buffer(&pcm, epoch, cue, &out, &cancel_rx, guard) {
             if let Some((_, _, h)) = prefetched.take() {
                 h.abort();
             }
@@ -989,6 +988,7 @@ fn apply_v2_session_fields(
 struct ActiveBrain {
     job_id: String,
     origin_turn_seq: u64,
+    survived_barge_in: bool,
     cancel_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1051,8 +1051,11 @@ async fn serve_v2(
     let mut accepted_utterances: VecDeque<String> = VecDeque::new();
     let mut asr: JoinSet<(u64, u64, bool, Option<String>)> = JoinSet::new();
 
-    let (mouth_tx, mut mouth_rx) =
-        mpsc::unbounded_channel::<(u64, Option<String>, Result<VoiceBrainDecision, String>)>();
+    let (mouth_tx, mut mouth_rx) = mpsc::unbounded_channel::<(
+        u64,
+        Option<(String, bool)>,
+        Result<VoiceBrainDecision, String>,
+    )>();
     let (brain_ev_tx, mut brain_ev_rx) = mpsc::unbounded_channel::<(String, VoiceBrainEvent)>();
 
     let mut mouth_cancel: Option<watch::Sender<bool>> = None;
@@ -1061,7 +1064,7 @@ async fn serve_v2(
     let mut active_brain: Option<ActiveBrain> = None;
     // Queues at most ONE same-turn Brain completion summary when Brain finishes while its own
     // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
-    let mut pending_summary: Option<(u64, String, String)> = None;
+    let mut pending_summary: Option<(u64, String, bool, String)> = None;
 
     let cancel_mouth = |epoch: &mut u64,
                         mouth_cancel: &mut Option<watch::Sender<bool>>,
@@ -1194,23 +1197,33 @@ async fn serve_v2(
                             }
                         } else {
                             // Local barge-in invalidates speech epoch WITHOUT killing High Brain.
-                            let delegated_brain_survived = active_brain.is_some();
+                            let delegated_brain_survived = if let Some(b) = active_brain.as_mut() {
+                                if event["barge_in"] == true {
+                                    b.survived_barge_in = true;
+                                }
+                                true
+                            } else {
+                                false
+                            };
                             pending_summary = None;
                             cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
                             }
-                            let _ = out.send(json!({
-                                "type": "voice.tap.barge_in",
-                                "epoch": epoch,
-                                "barge_in_detected_ms": event["barge_in_detected_ms"],
-                                "local_audio_stopped_ms": event["local_audio_stopped_ms"],
-                                "vad_trigger_source": event["vad_trigger_source"]
-                                    .as_str()
-                                    .unwrap_or("near_end"),
-                                "delegated_brain_survived": delegated_brain_survived,
-                            }));
+                            // Only emit `voice.tap.barge_in` on genuine barge-in events (not mute!).
+                            if event["barge_in"] == true {
+                                let _ = out.send(json!({
+                                    "type": "voice.tap.barge_in",
+                                    "epoch": epoch,
+                                    "barge_in_detected_ms": event["barge_in_detected_ms"],
+                                    "local_audio_stopped_ms": event["local_audio_stopped_ms"],
+                                    "vad_trigger_source": event["vad_trigger_source"]
+                                        .as_str()
+                                        .unwrap_or("near_end"),
+                                    "delegated_brain_survived": delegated_brain_survived,
+                                }));
+                            }
                         }
                     }
                     "voice.mute_state" if enabled => {
@@ -1303,10 +1316,13 @@ async fn serve_v2(
                         }
                         accepted_utterances.push_back(uid.to_string());
 
-                        // New caller utterance advances turn_seq, invalidates any pending summary,
-                        // and cancels stale Mouth speech — NEVER Brain!
+                        // New caller utterance advances turn_seq, resets per-turn counters,
+                        // invalidates any pending summary, and cancels stale Mouth speech — NEVER Brain!
                         turn_seq += 1;
                         utterance_started_at = Some(Instant::now());
+                        brain_call_count = 0;
+                        workspace_tool_count = 0;
+                        summary_count = 0;
                         pending_summary = None;
                         cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &out, next_cue.saturating_sub(1));
                         push_v2_history(&mut history, "user", text);
@@ -1384,16 +1400,21 @@ async fn serve_v2(
                         let _ = out.send(json!({
                             "type": "voice.mouth.silence",
                             "epoch": epoch,
-                            "job_id": for_job,
+                            "job_id": for_job.as_ref().map(|(id, _)| id.as_str()),
                         }));
                     }
                     Ok(VoiceBrainDecision::Speak { text, expression, intensity }) => {
                         let clean_spoken = sanitize_spoken_prose_for_tts(&text);
+                        let job_id_ref = for_job.as_ref().map(|(id, _)| id.as_str());
+                        let survived_flag = for_job
+                            .as_ref()
+                            .map(|(_, s)| *s)
+                            .unwrap_or_else(|| active_brain.as_ref().is_some_and(|b| b.survived_barge_in));
                         if clean_spoken.is_empty() {
                             let _ = out.send(json!({
                                 "type": "voice.mouth.silence",
                                 "epoch": epoch,
-                                "job_id": for_job,
+                                "job_id": job_id_ref,
                             }));
                             continue;
                         }
@@ -1407,21 +1428,23 @@ async fn serve_v2(
                         let _ = out.send(json!({
                             "type": "voice.mouth.reply",
                             "epoch": epoch,
-                            "job_id": for_job,
+                            "job_id": job_id_ref,
                             "text": clean_spoken,
                             "expression": expression.map(Expression::as_str),
                             "intensity": intensity,
                         }));
+                        // Note: `mouth_ttfa_ms` is measured strictly at first PCM audio dispatch
+                        // (`voice.tap.tts_dispatch`), never before TTS synthesis!
                         let _ = out.send(json!({
                             "type": "voice.tap.turn_metrics",
                             "epoch": epoch,
-                            "job_id": for_job,
-                            "mouth_ttfa_ms": utterance_started_at.map(|t| t.elapsed().as_millis() as u64),
+                            "job_id": job_id_ref,
+                            "mouth_ttfa_ms": Value::Null,
                             "brain_admitted_ms": Value::Null,
                             "brain_call_count": brain_call_count,
                             "workspace_tool_count": workspace_tool_count,
                             "summary_count": summary_count,
-                            "delegated_brain_survived": active_brain.is_some(),
+                            "delegated_brain_survived": survived_flag,
                         }));
                         spawn_tts(clean_spoken, &mut epoch, &mut next_cue, utterance_started_at, &mut mouth_cancel, &mut tts_task, &http, &profile, &out);
                     }
@@ -1491,6 +1514,7 @@ async fn serve_v2(
                                 active_brain = Some(ActiveBrain {
                                     job_id: job_id.clone(),
                                     origin_turn_seq: turn_seq,
+                                    survived_barge_in: false,
                                     cancel_tx,
                                     task,
                                 });
@@ -1550,7 +1574,7 @@ async fn serve_v2(
                 }
                 if tts_task.is_none()
                     && mouth_llm_task.is_none()
-                    && let Some((orig, jid, raw_summary)) = pending_summary.take()
+                    && let Some((orig, jid, survived, raw_summary)) = pending_summary.take()
                     && orig == turn_seq
                 {
                     let mut summary_history = history.clone();
@@ -1580,18 +1604,20 @@ async fn serve_v2(
                             key_c.as_deref(),
                         )
                         .await;
-                        let _ = m_tx.send((cur_epoch, Some(jid), res));
+                        let _ = m_tx.send((cur_epoch, Some((jid, survived)), res));
                     }));
                 }
             }
             Some((job_id, ev)) = brain_ev_rx.recv() => {
-                let origin_turn = match active_brain.as_ref() {
-                    Some(b) if b.job_id == job_id => b.origin_turn_seq,
+                let (origin_turn, brain_survived) = match active_brain.as_ref() {
+                    Some(b) if b.job_id == job_id => (b.origin_turn_seq, b.survived_barge_in),
                     _ => continue,
                 };
                 match ev {
                     VoiceBrainEvent::ToolStarted { name } => {
-                        workspace_tool_count += 1;
+                        if origin_turn == turn_seq {
+                            workspace_tool_count += 1;
+                        }
                         let _ = out.send(json!({
                             "type": "brain.tool",
                             "job_id": job_id,
@@ -1607,7 +1633,7 @@ async fn serve_v2(
                             "brain_call_count": brain_call_count,
                             "workspace_tool_count": workspace_tool_count,
                             "summary_count": summary_count,
-                            "delegated_brain_survived": true,
+                            "delegated_brain_survived": brain_survived,
                         }));
                     }
                     VoiceBrainEvent::ToolFinished { name, ok } => {
@@ -1626,7 +1652,9 @@ async fn serve_v2(
                         }));
                     }
                     VoiceBrainEvent::Finished { ok, cancelled, content, error } => {
-                        active_brain = None;
+                        let finished_survived = active_brain
+                            .take()
+                            .is_some_and(|b| b.survived_barge_in);
                         let status = if cancelled {
                             "cancelled"
                         } else if ok {
@@ -1661,7 +1689,7 @@ async fn serve_v2(
                         if mouth_busy {
                             // Brain finished while its own same-turn ack TTS is still playing:
                             // queue ONE pending summary to speak the instant speech goes idle!
-                            pending_summary = Some((origin_turn, job_id, raw_summary));
+                            pending_summary = Some((origin_turn, job_id, finished_survived, raw_summary));
                             continue;
                         }
                         // Ask the fast off-thinking Mouth for ONE clean spoken takeaway
@@ -1694,7 +1722,7 @@ async fn serve_v2(
                                 key_c.as_deref(),
                             )
                             .await;
-                            let _ = m_tx.send((cur_epoch, Some(jid_c), res));
+                            let _ = m_tx.send((cur_epoch, Some((jid_c, finished_survived)), res));
                         }));
                     }
                 }
@@ -1705,7 +1733,7 @@ async fn serve_v2(
                 }
             }, if tts_task.is_some() => {
                 tts_task = None;
-                if let Some((orig, jid, raw_summary)) = pending_summary.take()
+                if let Some((orig, jid, survived, raw_summary)) = pending_summary.take()
                     && orig == turn_seq
                     && !mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
                 {
@@ -1736,7 +1764,7 @@ async fn serve_v2(
                             key_c.as_deref(),
                         )
                         .await;
-                        let _ = m_tx.send((cur_epoch, Some(jid), res));
+                        let _ = m_tx.send((cur_epoch, Some((jid, survived)), res));
                     }));
                 }
             }
@@ -1796,9 +1824,14 @@ async fn serve(
                         let _=out.send(json!({"type":"output_audio.cleared","epoch":epoch,"turn_id":last_cue}));
                     }
                     "studio.speak" if enabled && event["epoch"]==epoch=>{
-                        let text=event["text"].as_str().unwrap_or("").trim().to_owned();
+                        let raw_text=event["text"].as_str().unwrap_or("").trim().to_owned();
                         let cue=event["turn_id"].as_u64().unwrap_or(0);
-                        if !tts.is_empty() || cue<=last_cue || looks_unspeakable_raw_output(&text) || text.chars().count()>1200 {
+                        if !tts.is_empty() || cue<=last_cue || looks_unspeakable_raw_output(&raw_text) || raw_text.chars().count()>1200 {
+                            let _=out.send(json!({"type":"error","code":"invalid_cue","epoch":epoch}));
+                            continue;
+                        }
+                        let text = sanitize_spoken_prose_for_tts(&raw_text);
+                        if text.is_empty() {
                             let _=out.send(json!({"type":"error","code":"invalid_cue","epoch":epoch}));
                             continue;
                         }
@@ -2567,7 +2600,7 @@ mod gateway_tests {
                             }
                         }]
                     })
-                } else {
+                } else if n == 1 {
                     json!({
                         "choices": [{
                             "message": {
@@ -2579,6 +2612,23 @@ mod gateway_tests {
                                     "function": {
                                         "name": "speak",
                                         "arguments": "{\"text\":\"Pronto vc, **tudo** certo tb!\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "speak",
+                                        "arguments": "{\"text\":\"Turno dois sem delegar.\"}"
                                     }
                                 }]
                             }
@@ -2708,12 +2758,53 @@ mod gateway_tests {
                 let ev = events.recv().await.unwrap();
                 if ev["type"] == "voice.tap.turn_metrics" && ev["summary_count"] == 1 {
                     assert_eq!(ev["workspace_tool_count"], 1);
+                    assert_eq!(ev["delegated_brain_survived"], true, "summary must preserve delegated_brain_survived=true");
+                    assert!(ev["mouth_ttfa_ms"].is_null(), "mouth_ttfa_ms must be measured at tts_dispatch, not pre-TTS");
                     saw_summary_metric = true;
                 }
                 if ev["type"] == "voice.tap.tts_complete" && ev["tts_truncated"] == false && saw_summary_metric {
                     saw_complete = true;
                 }
             }
+
+            // Undelegated Turn 2 MUST reset per-turn counts to 0/0/0 (no leak from Turn 1),
+            // and a non-barge-in mute cancel MUST NOT emit a bogus `voice.tap.barge_in`!
+            tx.send(json!({"type": "response.cancel", "reset_input": true, "cancel_brain": false})).unwrap();
+            let cleared_epoch = loop {
+                let ev = events.recv().await.unwrap();
+                assert_ne!(ev["type"], "voice.tap.barge_in", "non-barge-in cancel must not emit barge_in tap");
+                if ev["type"] == "output_audio.cleared" {
+                    break ev["epoch"].as_u64().unwrap();
+                }
+            };
+            tx.send(json!({"type": "voice.utterance", "utterance_id": "utt-gv-2", "epoch": cleared_epoch, "text": "Tudo bem?"})).unwrap();
+            let mut saw_turn2_clean = false;
+            while !saw_turn2_clean {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "voice.tap.turn_metrics" && ev["job_id"].is_null() {
+                    assert_eq!(ev["brain_call_count"], 0);
+                    assert_eq!(ev["workspace_tool_count"], 0);
+                    assert_eq!(ev["summary_count"], 0);
+                    assert_eq!(ev["delegated_brain_survived"], false);
+                    saw_turn2_clean = true;
+                }
+            }
+
+            // Verify RAII TtsDispatchGuard emits tts_complete(tts_truncated=true) even on JoinHandle::abort()!
+            let (abort_tx, mut abort_rx) = mpsc::unbounded_channel();
+            let abort_handle = tokio::spawn(async move {
+                let mut g = TtsDispatchGuard::emit_dispatch(&abort_tx, 9, 99, "Abort test", Some(42), true);
+                g.record_samples(2400);
+                std::future::pending::<()>().await;
+                drop(g);
+            });
+            let d_ev = abort_rx.recv().await.unwrap();
+            assert_eq!(d_ev["type"], "voice.tap.tts_dispatch");
+            abort_handle.abort();
+            let c_ev = abort_rx.recv().await.unwrap();
+            assert_eq!(c_ev["type"], "voice.tap.tts_complete");
+            assert_eq!(c_ev["tts_truncated"], true);
+            assert_eq!(c_ev["samples"], 2400);
 
             let tts_inputs = seen_tts.lock().unwrap().clone();
             assert!(tts_inputs.iter().any(|s| s.contains("Pronto você, tudo certo também!")));
