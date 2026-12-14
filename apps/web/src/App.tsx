@@ -7,7 +7,10 @@ import { Conversation } from './components/Conversation';
 import { DatasetsView } from './components/DatasetsView';
 import { GuardiaoView } from './components/GuardiaoView';
 import { ArrowIcon } from './components/icons';
+import { JobsDrawer } from './components/JobsDrawer';
 import { Mark } from './components/Mark';
+import { MetamorphosisModal } from './components/MetamorphosisModal';
+import { OwnerAuthGate } from './components/OwnerAuthGate';
 import { PatchStream } from './components/PatchStream';
 import { ScorecardView } from './components/ScorecardView';
 import { SimWorldView } from './components/SimWorldView';
@@ -17,7 +20,18 @@ import { PURPOSES, type PurposeId } from './data/purposes';
 import { useAlex } from './flow/useAlex';
 import { ConnectContext, useConnect } from './flow/useConnect';
 import { createAlexRegistry } from './jsonRender/registry';
+import {
+  applyIdentityToDocument,
+  fetchAuthSession,
+  fetchIdentitySnapshot,
+  fetchJobsList,
+  subscribeJobEvents,
+  type AlexJob,
+  type IdentityManifest,
+  type IdentitySnapshot,
+} from './lib/identityApi';
 import { fetchOntologyState } from './lib/ontologyApi';
+import { createPersonalStateCoordinator, type PersonalAuthState } from './lib/personalState';
 import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import { VoiceFeedback, type Vote } from './components/VoiceFeedback';
@@ -171,7 +185,62 @@ export function App() {
   const [micCheck, setMicCheck] = useState(() => new URLSearchParams(window.location.search).get('voice') === 'mic');
   const [voiceOpen, setVoiceOpen] = useState(micCheck);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('speaking');
+  const [authState, setAuthState] = useState<PersonalAuthState>('checking');
+  const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
+  const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
+  const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
+  const [identityOpen, setIdentityOpen] = useState(false);
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const [jobs, setJobs] = useState<AlexJob[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [reconciledOnBoot, setReconciledOnBoot] = useState(0);
   const level = useRef(0);
+
+  const personalCoord = useMemo(
+    () =>
+      createPersonalStateCoordinator({
+        fetchAuthSession,
+        fetchIdentitySnapshot,
+        fetchJobsList,
+        setAuthState,
+        setCsrfToken,
+        setIdentitySnap,
+        setJobs,
+        setReconciledOnBoot,
+        scheduleRetry: (fn, delayMs) => window.setTimeout(fn, delayMs),
+        clearRetry: (handle) => window.clearTimeout(handle),
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    void personalCoord.loadPersonalState();
+    return () => {
+      personalCoord.dispose();
+    };
+  }, [personalCoord]);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    return subscribeJobEvents({
+      onSnapshot: (snap) => personalCoord.onSseSnapshot(snap),
+      onEvent: (ev) => personalCoord.onSseEvent(ev.job),
+      onStatus: setSseConnected,
+    });
+  }, [authState, personalCoord]);
+
+  const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
+  const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
+  const activeJobsCount = useMemo(
+    () => jobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (activeIdentity) {
+      applyIdentityToDocument(activeIdentity, theme);
+    }
+  }, [activeIdentity, theme]);
 
   useEffect(() => {
     const onPop = () => setRoute(parseRouteFromLocation());
@@ -329,6 +398,7 @@ export function App() {
           runtime={runtime}
           started={docked}
           doing={doing}
+          identityName={activeIdentityName}
           room={activeRoom}
           activeVersion={scoreVersion}
           menuOpen={menuOpen}
@@ -338,6 +408,10 @@ export function App() {
           onToggleStream={toggleStream}
           theme={theme}
           onToggleTheme={toggleTheme}
+          activeJobsCount={activeJobsCount}
+          jobsOpen={jobsOpen}
+          onToggleJobs={() => setJobsOpen((v) => !v)}
+          onOpenIdentity={identitySnap ? () => setIdentityOpen(true) : undefined}
         />
 
         {inConversation ? (
@@ -348,10 +422,26 @@ export function App() {
                   <div className="hero-orb" data-orb-anchor="hero" aria-hidden="true" />
                   <p className="eyebrow wake" style={wake(500)}>Uma presença<i aria-hidden="true">·</i>Um começo</p>
                   <p className="model wake" style={wake(640)}>{alex.model}</p>
-                  <h1 className="wake" style={wake(780)}>Oi, eu sou o Alex.</h1>
+                  <h1 className="wake" style={wake(780)}>
+                    {activeIdentityName === 'Alex' ? 'Oi, eu sou o Alex.' : `Oi, eu sou ${activeIdentityName}.`}
+                  </h1>
                   <p className="intro wake" style={wake(1020)}>
-                    <span>Acabei de despertar no meu próprio motor.</span> <em>Qual é o meu propósito?</em>
+                    <span>
+                      {activeIdentity?.tagline?.trim() || 'Acabei de despertar no meu próprio motor.'}
+                    </span>{' '}
+                    <em>Qual é o meu propósito?</em>
                   </p>
+                  {identitySnap && (
+                    <button
+                      type="button"
+                      className="rfc-arrival-shape wake"
+                      style={wake(1140)}
+                      onClick={() => setIdentityOpen(true)}
+                    >
+                      <span className="rfc-identity-dot" aria-hidden="true" />
+                      <span>Moldar minha identidade</span>
+                    </button>
+                  )}
                   <div className="purposes" role="group" aria-label="Escolha o propósito do Alex">
                     {PURPOSES.map((p, i) => (
                       <button
@@ -453,12 +543,66 @@ export function App() {
 
       <PatchStream open={inConversation && streamOpen} wire={alex.wire} />
       {voiceOpen && (
-        <VoiceStage initialCheck={micCheck} turns={alex.turns} busy={busy} level={level}
-          onPhase={setVoicePhase} onSay={alex.send} onStop={alex.stopVoice}
-          onClose={closeVoice} votes={votes} onVote={onVote} />
+        <VoiceStage
+          initialCheck={micCheck}
+          turns={alex.turns}
+          busy={busy}
+          level={level}
+          onPhase={setVoicePhase}
+          onSay={alex.send}
+          onStop={alex.stopVoice}
+          onClose={closeVoice}
+          votes={votes}
+          onVote={onVote}
+        />
       )}
       {inConversation && !voiceOpen && (
-        <AlexOrb state={orbState} anchor={voiceOpen ? 'voice' : docked ? 'dock' : 'hero'} level={level} pulse={alex.shimmer} />
+        <AlexOrb
+          state={orbState}
+          anchor={voiceOpen ? 'voice' : docked ? 'dock' : 'hero'}
+          level={level}
+          pulse={alex.shimmer}
+          customOrb={activeIdentity?.orb}
+        />
+      )}
+      {identitySnap && (
+        <MetamorphosisModal
+          open={identityOpen}
+          snapshot={identitySnap}
+          csrfToken={csrfToken}
+          onPreviewIdentity={setPreviewIdentity}
+          onCommitted={(snap) => {
+            setIdentitySnap(snap);
+            setPreviewIdentity(null);
+          }}
+          onJobQueued={() => {
+            setIdentityOpen(false);
+            setJobsOpen(true);
+            void personalCoord.refreshJobs();
+          }}
+          onClose={() => {
+            setPreviewIdentity(null);
+            setIdentityOpen(false);
+          }}
+        />
+      )}
+      <JobsDrawer
+        open={jobsOpen}
+        jobs={jobs}
+        sseConnected={sseConnected}
+        reconciledOnBoot={reconciledOnBoot}
+        csrfToken={csrfToken}
+        onClose={() => setJobsOpen(false)}
+        onRefreshJobs={() => {
+          void personalCoord.refreshJobs();
+        }}
+      />
+      {authState === 'required' && (
+        <OwnerAuthGate
+          onAuthenticated={(nextCsrf) => {
+            personalCoord.onAuthenticated(nextCsrf);
+          }}
+        />
       )}
     </div>
   );

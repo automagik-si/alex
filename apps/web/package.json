@@ -11,6 +11,8 @@
   "dependencies": {
     "@json-render/core": "^0.23.2",
     "@json-render/react": "^0.23.2",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "fflate": "0.8.3",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

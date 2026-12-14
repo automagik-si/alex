@@ -18,9 +18,11 @@ interface StatusProps {
   started: boolean;
   /** O que o Alex está fazendo neste instante. */
   doing: string;
+  /** Nome ativo da identidade (`alex.identity.v1`, padrão "Alex"). */
+  identityName?: string;
 }
 
-function Status({ runtime, started, doing }: StatusProps) {
+function Status({ runtime, started, doing, identityName = 'Alex' }: StatusProps) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -54,7 +56,7 @@ function Status({ runtime, started, doing }: StatusProps) {
         <span className="status-seat" data-orb-anchor="dock" aria-hidden="true" />
         <span className="status-dot" aria-hidden="true" />
         <span className="status-text" key={started ? 'docked' : 'arrival'}>
-          {started ? <b>Alex</b> : <span>Um primeiro começo</span>}
+          {started ? <b>{identityName}</b> : <span>Um primeiro começo</span>}
           <span className="status-sub" key={started && doing ? doing : where}>{started && doing ? doing : where}</span>
         </span>
       </button>
@@ -99,6 +101,10 @@ interface TopChromeProps extends StatusProps {
   onToggleStream: () => void;
   theme: Theme;
   onToggleTheme: () => void;
+  activeJobsCount?: number;
+  jobsOpen?: boolean;
+  onToggleJobs?: () => void;
+  onOpenIdentity?: () => void;
 }
 
 /** A linha do topo: emblema da Alexandria, estado do motor ou as salas do estúdio, e o seletor de tema. */
@@ -106,6 +112,7 @@ export function TopChrome({
   runtime,
   started,
   doing,
+  identityName = 'Alex',
   room,
   activeVersion,
   menuOpen,
@@ -115,6 +122,10 @@ export function TopChrome({
   onToggleStream,
   theme,
   onToggleTheme,
+  activeJobsCount = 0,
+  jobsOpen = false,
+  onToggleJobs,
+  onOpenIdentity,
 }: TopChromeProps) {
   const other = theme === 'day' ? 'Noite' : 'Dia';
   const inStudio = room !== 'conversation';
@@ -131,7 +142,7 @@ export function TopChrome({
         onClick={onToggleMenu}
       >
         <AlexandriaEmblem />
-        <span>Alex</span>
+        <span>{identityName}</span>
         {inStudio && activeVersion && <em className="wordmark-room">{activeVersion}</em>}
       </button>
 
@@ -155,10 +166,35 @@ export function TopChrome({
           })}
         </nav>
       ) : (
-        <Status runtime={runtime} started={started} doing={doing} />
+        <Status runtime={runtime} started={started} doing={doing} identityName={identityName} />
       )}
 
       <div className="top-tools">
+        {onOpenIdentity && (
+          <button
+            type="button"
+            className="tool rfc-identity-btn"
+            title="Moldar identidade (nome, paleta, pet e voz)"
+            onClick={onOpenIdentity}
+          >
+            <span className="rfc-identity-dot" aria-hidden="true" />
+            <span className="wide">Identidade</span>
+          </button>
+        )}
+        {onToggleJobs && (
+          <button
+            type="button"
+            className={`tool rfc-jobs-pill ${activeJobsCount > 0 ? 'has-active' : ''}`}
+            aria-pressed={jobsOpen}
+            aria-controls="rfc-jobs-drawer"
+            title="Jobs em andamento e agentes de código"
+            onClick={onToggleJobs}
+          >
+            <span className="rfc-jobs-dot" aria-hidden="true" />
+            <span>Jobs</span>
+            {activeJobsCount > 0 && <strong className="rfc-jobs-count">· {activeJobsCount}</strong>}
+          </button>
+        )}
         {room === 'conversation' && (
           <button
             type="button"
