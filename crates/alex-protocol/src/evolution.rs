@@ -121,6 +121,11 @@ pub struct HealthzReport {
     pub repo_commit: String,
     pub binary_sha256: String,
     pub kv_hit_rate: f64,
+    /// Explicit measurement availability for `kv_hit_rate`: `Some(true)` when at least one prompt
+    /// turn reported cached token counts, `Some(false)` when idle or when the backend omitted
+    /// cache telemetry (`None` on legacy reports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_hit_rate_measured: Option<bool>,
     pub system1_p95_ms: f64,
     pub compliance_block_rate: f64,
     pub uptime_s: u64,
@@ -745,6 +750,7 @@ mod tests {
             repo_commit: "550ab31".into(),
             binary_sha256: sample_sha('b'),
             kv_hit_rate: 0.992,
+            kv_hit_rate_measured: Some(true),
             system1_p95_ms: 42.5,
             compliance_block_rate: 0.008,
             uptime_s: 120,

@@ -133,6 +133,13 @@ pub enum TuiEvent {
         max_attempts: u32,
         detail: String,
     },
+    VisualVerifier {
+        turn: u64,
+        decision: String,
+        rejects: u64,
+        max_rejects: u32,
+        detail: String,
+    },
     RunComplete {
         turns: u64,
         wall_ms: u64,
@@ -165,6 +172,7 @@ pub struct TelemetryMetrics {
     pub last_e2e_tok_s: f64,
     pub last_prompt_tokens: u64,
     pub last_cached_tokens: u64,
+    pub last_cached_tokens_reported: bool,
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub total_reasoning_tokens: u64,
@@ -173,7 +181,7 @@ pub struct TelemetryMetrics {
 
 impl TelemetryMetrics {
     pub fn kv_cache_pct(&self) -> Option<f64> {
-        if self.last_prompt_tokens == 0 {
+        if self.last_prompt_tokens == 0 || !self.last_cached_tokens_reported {
             return None;
         }
         Some((self.last_cached_tokens as f64 / self.last_prompt_tokens as f64) * 100.0)
@@ -816,6 +824,7 @@ impl TuiApp {
                 if usage.prompt_tokens > 0 {
                     self.telemetry.last_prompt_tokens = usage.prompt_tokens;
                     self.telemetry.last_cached_tokens = usage.cached_tokens;
+                    self.telemetry.last_cached_tokens_reported = usage.cached_tokens_reported;
                 }
                 self.telemetry.total_prompt_tokens = self.telemetry.total_prompt_tokens.saturating_add(usage.prompt_tokens);
                 self.telemetry.total_completion_tokens = self.telemetry.total_completion_tokens.saturating_add(usage.completion_tokens);
@@ -942,6 +951,20 @@ impl TuiApp {
                     (format!("👁 visual-qc PASSED [t{turn}]"), Color::Green)
                 } else {
                     (format!("👁 visual-qc nudge [{attempt}/{max_attempts}]"), Color::Yellow)
+                };
+                self.pending_scrollback.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(badge, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(": {detail}"), Style::default().fg(muted_gray())),
+                ]));
+            }
+            TuiEvent::VisualVerifier { turn, decision, rejects, max_rejects, detail } => {
+                let (badge, color) = match decision.as_str() {
+                    "approve" => (format!("◈ verifier APPROVED [t{turn}]"), Color::Green),
+                    "reject" => (format!("◈ verifier REJECTED [{rejects}/{max_rejects} · t{turn}]"), Color::Red),
+                    "skipped_low_headroom" => (format!("◈ verifier SKIPPED [t{turn}]"), Color::Yellow),
+                    "unverified" => (format!("◈ verifier UNVERIFIED [t{turn}]"), Color::Yellow),
+                    other => (format!("◈ verifier {other} [t{turn}]"), muted_gray()),
                 };
                 self.pending_scrollback.push(Line::from(vec![
                     Span::raw("  "),

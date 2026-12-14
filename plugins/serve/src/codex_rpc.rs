@@ -1713,7 +1713,6 @@ impl CodexRpcServer {
                 );
                 turn_items.push(item);
                 known_input_tokens = estimate_messages_tokens(&messages, &tools);
-                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
             }
 
@@ -1938,9 +1937,11 @@ impl CodexRpcServer {
                 last_kv_pressure = Some(kv_p);
             }
             let u = &turn_res.usage;
-            if u.prompt_tokens > 0 {
-                last_kv_hit_pct = Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0));
-            }
+            last_kv_hit_pct = if u.cached_tokens_reported && u.prompt_tokens > 0 {
+                Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            };
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 // Exclude internal `reasoning_tokens` from next-turn prompt size estimates: chat
@@ -2468,6 +2469,7 @@ fn usage_breakdown_json(u: &TokenUsage) -> Value {
         "totalTokens": total as i64,
         "inputTokens": u.prompt_tokens as i64,
         "cachedInputTokens": u.cached_tokens as i64,
+        "cachedInputTokensReported": u.cached_tokens_reported,
         "outputTokens": u.completion_tokens as i64,
         "reasoningOutputTokens": u.reasoning_tokens as i64,
         "cacheWriteInputTokens": 0,
@@ -3626,6 +3628,8 @@ mod tests {
             completion_tokens: 42_000,
             cached_tokens: 45_000,
             reasoning_tokens: 40_000,
+            cached_tokens_reported: true,
+            cached_reported_prompt_tokens: None,
         };
         assert_eq!(next_known_input_tokens(&u), 52_000);
         // Must not trigger premature 78% compaction on a 100K window (92K would have!).

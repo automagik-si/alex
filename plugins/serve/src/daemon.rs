@@ -847,7 +847,6 @@ impl Daemon {
                 .await;
                 let est_after = estimate_messages_tokens(&messages, &tools);
                 known_input_tokens = est_after;
-                last_kv_hit_pct = None;
                 last_clean_len = messages.len();
                 self.stamp_and_publish(
                     Event::Log {
@@ -982,14 +981,21 @@ impl Daemon {
                 last_kv_pressure = Some(kv_p);
             }
             let u = &turn_res.usage;
-            if u.prompt_tokens > 0 {
-                last_kv_hit_pct = Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0));
-            }
+            last_kv_hit_pct = if u.cached_tokens_reported && u.prompt_tokens > 0 {
+                Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0))
+            } else {
+                None
+            };
             if u.prompt_tokens > 0 || u.completion_tokens > 0 {
                 turn_usage.add(u);
                 known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
                 let decode_ms = last_ttft_ms.map(|t| wall_ms.saturating_sub(t)).unwrap_or(wall_ms);
                 last_decode_tok_s = compute_tok_s(u.completion_tokens, decode_ms);
+                let cached_s = if u.cached_tokens_reported {
+                    u.cached_tokens.to_string()
+                } else {
+                    "n/a".to_string()
+                };
                 self.stamp_and_publish(
                     Event::Log {
                         level: "info".into(),
@@ -999,7 +1005,7 @@ impl Daemon {
                             last_ttft_ms.unwrap_or(0),
                             last_decode_tok_s,
                             u.prompt_tokens,
-                            u.cached_tokens,
+                            cached_s,
                             u.completion_tokens,
                             u.reasoning_tokens,
                         ),
@@ -1966,24 +1972,30 @@ fn parse_openai_messages(val: &Value) -> Option<Vec<ChatMessage>> {
 
 fn openai_usage_json(u: &TokenUsage) -> Value {
     let total = u.prompt_tokens.saturating_add(u.completion_tokens);
-    json!({
+    let mut obj = json!({
         "prompt_tokens": u.prompt_tokens,
         "completion_tokens": u.completion_tokens,
         "total_tokens": total,
-        "prompt_tokens_details": { "cached_tokens": u.cached_tokens },
         "completion_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
-    })
+    });
+    if u.cached_tokens_reported {
+        obj["prompt_tokens_details"] = json!({ "cached_tokens": u.cached_tokens });
+    }
+    obj
 }
 
 fn responses_usage_json(u: &TokenUsage) -> Value {
     let total = u.prompt_tokens.saturating_add(u.completion_tokens);
-    json!({
+    let mut obj = json!({
         "input_tokens": u.prompt_tokens,
         "output_tokens": u.completion_tokens,
         "total_tokens": total,
-        "input_tokens_details": { "cached_tokens": u.cached_tokens },
         "output_tokens_details": { "reasoning_tokens": u.reasoning_tokens },
-    })
+    });
+    if u.cached_tokens_reported {
+        obj["input_tokens_details"] = json!({ "cached_tokens": u.cached_tokens });
+    }
+    obj
 }
 
 async fn handle_chat_completions<S>(daemon: Arc<Daemon>, raw_body: &[u8], stream: &mut S)
@@ -2602,13 +2614,20 @@ impl Daemon {
             }
         }
 
-        let kv_hit_rate = {
+        let (kv_hit_rate, kv_hit_rate_measured) = {
             let s = self.session.lock().await;
-            let inp = s.telemetry.usage.prompt_tokens;
-            if inp == 0 {
-                1.0
+            let measured = s.telemetry.usage.measured_prompt_tokens();
+            if measured > 0 {
+                (
+                    ((s.telemetry.usage.cached_tokens as f64) / (measured as f64)).clamp(0.0, 1.0),
+                    Some(true),
+                )
+            } else if s.telemetry.usage.prompt_tokens > 0 {
+                // Positive prompt usage with zero reported cache counts: do not publish a fake 100%.
+                (0.0, Some(false))
             } else {
-                ((s.telemetry.usage.cached_tokens as f64) / (inp as f64)).clamp(0.0, 1.0)
+                // Fresh/idle daemon before any LLM prompts have been served.
+                (1.0, Some(false))
             }
         };
 
@@ -2621,6 +2640,7 @@ impl Daemon {
             repo_commit,
             binary_sha256: self.binary_sha256.clone(),
             kv_hit_rate,
+            kv_hit_rate_measured,
             system1_p95_ms: 0.0,
             compliance_block_rate: 0.0,
             uptime_s: self.started.elapsed().as_secs(),

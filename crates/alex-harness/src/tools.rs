@@ -23,6 +23,74 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
+/// Workspace-contained scratch directory name for temporary diagnostic scripts and probes.
+pub const ALEX_SCRATCH_DIR_NAME: &str = ".alex-scratch";
+
+/// Returns true iff `resolved` lies inside `<workspace>/.alex-scratch`.
+pub fn is_workspace_scratch_path(workspace: &Path, resolved: &Path) -> bool {
+    let scratch_root = workspace.join(ALEX_SCRATCH_DIR_NAME);
+    resolved == scratch_root || resolved.starts_with(&scratch_root)
+}
+
+/// Atomically write `bytes` to `verified_target` via an exclusively created sibling temp file
+/// (`O_CREAT | O_EXCL`, refusing pre-planted symlinks), then rename into place.
+fn write_atomic_exclusive(verified_target: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = verified_target
+        .parent()
+        .context("target path has no parent directory")?;
+    let base_name = verified_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base_name}.alex-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err).with_context(|| format!("writing {}", tmp.display()));
+                }
+                drop(file);
+                if let Err(err) = std::fs::rename(&tmp, verified_target) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err)
+                        .with_context(|| format!("renaming into {}", verified_target.display()));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating temp file {}", tmp.display()));
+            }
+        }
+    }
+    Err(anyhow!(
+        "failed to create exclusive temp file beside {}: {}",
+        verified_target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "exhausted retries".into())
+    ))
+}
+
 use crate::codex_exec::{
     DEFAULT_SHELL_TIMEOUT_SECS, MAX_SHELL_TIMEOUT_SECS, run_shell_command,
 };
@@ -206,9 +274,46 @@ impl ToolContext {
         let candidate = if p.is_absolute() { p.to_path_buf() } else { self.workspace.join(p) };
         let normalized = normalize_lexical(&candidate);
         if !normalized.starts_with(&self.workspace) {
-            bail!("path {raw:?} resolves outside workspace {}", self.workspace.display());
+            bail!(
+                "path {raw:?} resolves outside workspace {} — for temporary or diagnostic files, write under workspace-relative `{ALEX_SCRATCH_DIR_NAME}/<filename>` instead",
+                self.workspace.display()
+            );
         }
         Ok(normalized)
+    }
+
+    /// Resolve the real on-disk destination (following any existing ancestor/target symlinks),
+    /// refusing any symlink escape outside the canonical workspace root and returning
+    /// `(canonical_or_verified_path, is_verified_scratch)`.
+    fn verify_real_workspace_target(&self, raw: &str, lexical: &Path) -> Result<(PathBuf, bool)> {
+        let ws_canon = std::fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        // Walk up to the deepest existing ancestor so we detect symlinked directories before
+        // `create_dir_all` or `rename` can follow them outside the workspace or out of `.alex-scratch`.
+        let mut cursor = lexical;
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !cursor.exists() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            match cursor.parent() {
+                Some(parent) => cursor = parent,
+                None => break,
+            }
+        }
+        let mut real = std::fs::canonicalize(cursor).with_context(|| {
+            format!("canonicalizing ancestor {} for {raw:?}", cursor.display())
+        })?;
+        for seg in tail.into_iter().rev() {
+            real.push(seg);
+        }
+        if !real.starts_with(&ws_canon) {
+            bail!(
+                "path {raw:?} resolves outside workspace {} via symlink — for temporary or diagnostic files, write under workspace-relative `{ALEX_SCRATCH_DIR_NAME}/<filename>` instead",
+                self.workspace.display()
+            );
+        }
+        let is_scratch = is_workspace_scratch_path(&ws_canon, &real);
+        Ok((real, is_scratch))
     }
 
     async fn tool_unlock_plugin(&self, args: &Value) -> Result<ToolOutcome> {
@@ -743,22 +848,18 @@ impl ToolContext {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
         let content = args.get("content").and_then(Value::as_str).context("missing string field 'content'")?;
         let path = self.resolve_inside_workspace(raw_path)?;
+        let _ = self.verify_real_workspace_target(raw_path, &path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let tmp = path.with_file_name(format!(
-            ".{}.tmp-{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, content.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        let (verified_real, is_scratch) = self.verify_real_workspace_target(raw_path, &path)?;
+        write_atomic_exclusive(&verified_real, content.as_bytes())?;
         self.record_file_digest(&path, content.as_bytes());
         let lines = content.lines().count();
         Ok(ToolOutcome {
             output: format!("Wrote {raw_path} ({} bytes, {lines} lines)", content.len()),
             ok: true,
-            mutated_workspace: true,
+            mutated_workspace: !is_scratch,
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
@@ -773,7 +874,8 @@ impl ToolContext {
         let raw_path = str_field(args, &["path", "file_path"]).context("missing string field 'path'")?;
         let hunks = parse_edit_hunks(args)?;
         let path = self.resolve_inside_workspace(raw_path)?;
-        let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (verified_real, is_scratch) = self.verify_real_workspace_target(raw_path, &path)?;
+        let src = std::fs::read_to_string(&verified_real).with_context(|| format!("reading {}", verified_real.display()))?;
         self.check_not_stale(&path, src.as_bytes(), raw_path)?;
 
         let mut working = src;
@@ -850,14 +952,9 @@ impl ToolContext {
             });
         }
 
-        // Atomic temp-file + rename write so failed hunks or crashes never leave half-edited files.
-        let tmp = path.with_file_name(format!(
-            ".{}.edit-tmp-{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-            std::process::id()
-        ));
-        std::fs::write(&tmp, working.as_bytes()).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))?;
+        // Atomic exclusive temp-file + rename write so failed hunks, pre-planted symlinks, or
+        // crashes never follow symlinks or leave half-edited files.
+        write_atomic_exclusive(&verified_real, working.as_bytes())?;
         self.record_file_digest(&path, working.as_bytes());
 
         let reported_kind = if multi { "multi_hunk" } else { last_match_kind };
@@ -877,7 +974,7 @@ impl ToolContext {
         Ok(ToolOutcome {
             output,
             ok: true,
-            mutated_workspace: true,
+            mutated_workspace: !is_scratch,
             realism_check_passed: false,
             attached_png: None,
             attached_media: Vec::new(),
@@ -1189,11 +1286,11 @@ pub fn tool_definitions_with_capabilities(
         },
         ToolDef {
             name: "write".into(),
-            description: "Create or overwrite a file atomically inside the workspace.".into(),
+            description: "Create or overwrite a file atomically inside the workspace. For temporary diagnostic scripts or scratch outputs, write to `.alex-scratch/<name>` inside the workspace (paths outside the workspace such as `/tmp/...` are refused).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Relative path inside the workspace." },
+                    "path": { "type": "string", "description": "Relative path inside the workspace (use `.alex-scratch/<name>` for temporary scratch files)." },
                     "content": { "type": "string", "description": "Complete file contents." }
                 },
                 "required": ["path", "content"]
@@ -1324,7 +1421,7 @@ pub fn tool_definitions_with_capabilities(
     if include_subagents {
         defs.push(ToolDef {
             name: "task".into(),
-            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (`tasks`), OR spawn a dynamic workflow (`workflow` + optional `args`, from <available_workflows>). Use situationally: execute small surgical edits directly, batch independent modules into `tasks`, and invoke a workflow when a reusable multi-stage orchestration matches.".into(),
+            description: "Delegate one or more scoped, disposable single-context-window tasks to parallel workers (pass either a `tasks` array OR a single top-level task object with `objective` + optional `id`/`files`/`task_type`/`read_only`/`max_turns`), OR spawn a dynamic workflow (`workflow` + optional `args`, from <available_workflows>). Use situationally: execute small surgical edits directly, batch independent modules into `tasks`, and invoke a workflow when a reusable multi-stage orchestration matches.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1335,6 +1432,16 @@ pub fn tool_definitions_with_capabilities(
                     "args": {
                         "description": "Optional JSON arguments passed to `workflow` (read-only inside the workflow)."
                     },
+                    "id": { "type": "string", "description": "Optional short task id when dispatching a single top-level task object without wrapping in `tasks`." },
+                    "task_type": { "type": "string", "description": "Optional task plugin type name for a single top-level task object (default: 'standard')." },
+                    "objective": { "type": "string", "description": "Single-task objective (shorthand alternative to `tasks: [{ id, objective, ... }]`)." },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional owned file or directory paths for a single top-level task object."
+                    },
+                    "read_only": { "type": "boolean", "description": "Optional read-only restriction for a single top-level task object." },
+                    "max_turns": { "type": "integer", "description": "Optional turn cap for a single top-level task object." },
                     "tasks": {
                         "type": "array",
                         "description": "Independent disposable tasks to run concurrently (each gets one bounded single-window context without compaction).",
