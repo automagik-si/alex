@@ -71,9 +71,10 @@ use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::flight_recorder::{
-    FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope, SpanProvenance,
-    WorkflowTriggerExecutor, self_diagnose_tool_def,
+    CallerRole, FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope,
+    SpanProvenance, WorkflowTriggerExecutor, self_diagnose_tool_def,
 };
+use crate::supervision::{AuthMeResponse, SupervisionStore};
 use crate::live_voice::{
     LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
     serve_live_voice_websocket_with_brain_and_recorder,
@@ -312,6 +313,7 @@ struct Daemon {
     sessions: Arc<OwnerSessionStore>,
     flight_recorder: Arc<FlightRecorder>,
     diagnose: Arc<DiagnoseManager>,
+    supervision: Arc<SupervisionStore>,
 }
 
 impl Daemon {
@@ -360,36 +362,85 @@ impl Daemon {
         }
     }
 
-    fn resolve_caller_scope(
+    fn resolve_caller_scope_and_name(
         &self,
         verified_cookie: Option<&crate::web_auth::SessionInfo>,
         req: &ParsedHttpRequest,
-    ) -> SessionScope {
+    ) -> (SessionScope, String) {
         // Bind session identity strictly from server-verified authentication credentials
         // (NEVER trust caller-supplied `X-Alex-Session-Id` or `X-Alex-Caller-Role` for
         // privilege escalation or cross-session redirection).
-        let (bound_principal, bound_sid) = match verified_cookie {
+        let (base_role, display_name, bound_principal, bound_sid) = match verified_cookie {
             Some(info) => (
+                info.role.clone(),
+                info.display_name.clone(),
                 format!(
                     "cookie:{}",
                     &info.session_digest[..16.min(info.session_digest.len())]
                 ),
                 info.session_digest.clone(),
             ),
-            None => ("owner".to_string(), self.session_id.clone()),
+            None => (
+                CallerRole::Owner,
+                "Owner".to_string(),
+                "owner".to_string(),
+                self.session_id.clone(),
+            ),
+        };
+        let role_rank = |r: &CallerRole| -> u8 {
+            match r {
+                CallerRole::Owner => 4,
+                CallerRole::Operator { .. } => 3,
+                CallerRole::Trainer { .. } => 2,
+                CallerRole::Curator => 1,
+                CallerRole::EndUser => 0,
+            }
         };
         let requested_role = req
             .x_alex_caller_role
             .as_deref()
             .map(str::trim)
             .unwrap_or("");
-        if requested_role.is_empty() || requested_role.eq_ignore_ascii_case("owner") {
-            SessionScope::owner(bound_principal, bound_sid)
+        let effective_role = if requested_role.is_empty() {
+            base_role
+        } else if requested_role.eq_ignore_ascii_case("owner") {
+            // Only preserve Owner when the server-verified credential is already Owner;
+            // any escalation attempt fails closed to EndUser.
+            if matches!(base_role, CallerRole::Owner) {
+                CallerRole::Owner
+            } else {
+                CallerRole::EndUser
+            }
+        } else if requested_role.eq_ignore_ascii_case("curator") {
+            // Header narrowing to `curator` is allowed only when base role >= Curator.
+            if role_rank(&CallerRole::Curator) <= role_rank(&base_role) {
+                CallerRole::Curator
+            } else {
+                CallerRole::EndUser
+            }
         } else {
-            // Only narrowing to `end_user` is permitted; unknown/untrusted role values
-            // fail closed to `EndUser` rather than falling through to `Owner`.
-            SessionScope::end_user("end_user", bound_sid)
-        }
+            // Never allow header-minted wildcard `operator`/`trainer` or unknown roles;
+            // those MUST come strictly from server-verified session credentials.
+            CallerRole::EndUser
+        };
+        let scope = SessionScope {
+            principal_id: if matches!(effective_role, CallerRole::EndUser) {
+                "end_user".to_string()
+            } else {
+                bound_principal
+            },
+            session_id: bound_sid,
+            role: effective_role,
+        };
+        (scope, display_name)
+    }
+
+    fn resolve_caller_scope(
+        &self,
+        verified_cookie: Option<&crate::web_auth::SessionInfo>,
+        req: &ParsedHttpRequest,
+    ) -> SessionScope {
+        self.resolve_caller_scope_and_name(verified_cookie, req).0
     }
 
     fn resolved_tool_definitions_for_scope(
@@ -1679,6 +1730,10 @@ pub struct DaemonHandle {
     pub session_id: String,
     pub boot_id: String,
     pub token: String,
+    #[cfg(test)]
+    pub sessions: Arc<OwnerSessionStore>,
+    #[cfg(test)]
+    pub supervision: Arc<SupervisionStore>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1898,7 +1953,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let binary_sha256 = compute_self_binary_sha256();
     let evolution_dir = resolve_evolution_dir(&cfg);
     let identity_repo = Arc::new(
-        IdentityRepo::open_or_init(alex_layout)
+        IdentityRepo::open_or_init(alex_layout.clone())
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
     );
     let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
@@ -1941,6 +1996,14 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     )
     .context("initializing /alex/runtime/diagnose_policy.json & incidents ledger")?;
     let _diagnose_cleanup_task = diagnose.spawn_periodic_cleanup(shutdown_rx.clone());
+    let sessions = Arc::new(OwnerSessionStore::new());
+    let supervision = Arc::new(
+        SupervisionStore::open(
+            alex_layout.runtime_dir.clone(),
+            vec![cfg.cwd.join(".alex"), alex_layout.repo_dir.clone()],
+        )
+        .context("initializing RFC 0009 supervision store")?,
+    );
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -1987,9 +2050,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         identity_repo,
         jobs,
         coding_agents,
-        sessions: Arc::new(OwnerSessionStore::new()),
+        sessions: Arc::clone(&sessions),
         flight_recorder,
         diagnose,
+        supervision: Arc::clone(&supervision),
     });
 
     daemon.stamp_and_publish(
@@ -2119,7 +2183,18 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         let _ = std::fs::remove_file(&observer_cleanup);
     });
 
-    Ok(DaemonHandle { observer_addr, listen_addr, session_id, boot_id, token, task })
+    Ok(DaemonHandle {
+        observer_addr,
+        listen_addr,
+        session_id,
+        boot_id,
+        token,
+        #[cfg(test)]
+        sessions,
+        #[cfg(test)]
+        supervision,
+        task,
+    })
 }
 
 async fn serve_observer(daemon: Arc<Daemon>, stream: TcpStream) {
@@ -2339,8 +2414,23 @@ where
             .await;
             return;
         }
-        // RFC 0007 §3.5: Route `WSS /_alex/jobs/terminal/:id` BEFORE generic Codex WebSocket handler.
+        // RFC 0007 §3.5 + RFC 0009 §4.1: Route `WSS /_alex/jobs/terminal/:id` BEFORE generic Codex
+        // WebSocket handler, and enforce privileged scope (Curator & EndUser refused fail-closed).
         if let Some(target_id) = path.strip_prefix("/_alex/jobs/terminal/") {
+            let ws_cookie = match cookie_token {
+                Some(raw) => daemon.sessions.verify(raw).await,
+                None => None,
+            };
+            let ws_scope = daemon.resolve_caller_scope(ws_cookie.as_ref(), &req);
+            if !ws_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: raw sandbox terminal requires Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             if target_id.is_empty() || target_id.contains('/') {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid terminal id" })).await;
                 return;
@@ -2815,7 +2905,8 @@ where
         }
         verified_cookie = Some(info);
     }
-    let caller_scope = daemon.resolve_caller_scope(verified_cookie.as_ref(), &req);
+    let (caller_scope, caller_display_name) =
+        daemon.resolve_caller_scope_and_name(verified_cookie.as_ref(), &req);
 
     // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
     if let (Some(disp), Some(person_key)) = (&daemon.fractal_cx, req.person_key.as_deref())
@@ -3104,7 +3195,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: job creation requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3150,7 +3241,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: listing jobs requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3198,7 +3289,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: jobs SSE requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs SSE requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3323,7 +3414,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: cancelling jobs requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3498,7 +3589,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: reading job details requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3670,6 +3761,431 @@ where
                 }
             }
             let _ = stream.shutdown().await;
+        }
+        // RFC 0009 §4.2: Authoritative role + capability matrix for UI progressive disclosure.
+        ("GET", "/_alex/auth/me") => {
+            let resp = AuthMeResponse {
+                role: caller_scope.role_str().to_string(),
+                display_name: caller_display_name,
+                principal_id: caller_scope.principal_id.clone(),
+                capabilities: caller_scope.capabilities(),
+            };
+            let _ = write_http_json(&mut stream, 200, &json!(resp)).await;
+        }
+        ("GET", "/_alex/channels") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: channels catalog requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let catalog = daemon.supervision.channels_and_workflows();
+            let _ = write_http_json(&mut stream, 200, &json!(catalog)).await;
+        }
+        ("GET", p) if p.starts_with("/_alex/assets/icons/") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: icon assets require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let kind = p.strip_prefix("/_alex/assets/icons/").unwrap_or("");
+            match daemon.supervision.load_custom_icon_svg(kind) {
+                Ok(bytes) => {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                    let _ = stream.shutdown().await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("GET", "/_alex/conversations") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversations require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut channel_filter: Option<String> = None;
+            let mut cursor: Option<usize> = None;
+            let mut limit: usize = 50;
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let Ok(k) = decode_query_component(raw_k) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed query key" })).await;
+                    return;
+                };
+                let Ok(v) = decode_query_component(raw_v) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed query value" })).await;
+                    return;
+                };
+                if k == "channel" && !v.is_empty() {
+                    channel_filter = Some(v);
+                } else if k == "cursor" && !v.is_empty() {
+                    cursor = v.parse::<usize>().ok();
+                } else if k == "limit" && !v.is_empty() {
+                    if let Ok(n) = v.parse::<usize>() {
+                        limit = n;
+                    }
+                }
+            }
+            let list = daemon
+                .supervision
+                .list_conversations(channel_filter.as_deref(), cursor, limit)
+                .await;
+            let _ = write_http_json(&mut stream, 200, &json!(list)).await;
+        }
+        ("GET", "/_alex/conversations/events") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversations SSE requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            // Subscribe BEFORE snapshotting and re-verify cookie activity so neither events nor
+            // logout revocations can slip through the subscribe window.
+            let mut sub = daemon.supervision.subscribe_events();
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let snap = daemon.supervision.list_conversations(None, None, 50).await;
+            let mut last_seq = snap.seq;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if let Ok(data) = serde_json::to_string(&snap) {
+                let frame = format!("event: snapshot\ndata: {data}\n\n");
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            let allow_xray = caller_scope.can_training_xray();
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    ev = sub.recv() => {
+                        match ev {
+                            Ok(mut sup_ev) => {
+                                if sup_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                if !allow_xray
+                                    && let Some(msg_obj) = sup_ev.payload.get_mut("message").and_then(Value::as_object_mut)
+                                {
+                                    msg_obj.remove("xray");
+                                }
+                                last_seq = sup_ev.seq;
+                                if let Ok(data) = serde_json::to_string(&sup_ev) {
+                                    let frame = format!("event: {}\ndata: {data}\n\n", sup_ev.event);
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                let resync = daemon.supervision.list_conversations(None, None, 50).await;
+                                last_seq = resync.seq;
+                                if let Ok(data) = serde_json::to_string(&resync) {
+                                    let frame = format!("event: snapshot\ndata: {data}\n\n");
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
+        ("GET", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/messages") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversation messages require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/messages"))
+                .unwrap_or("");
+            match daemon
+                .supervision
+                .get_messages(conv_id, caller_scope.can_training_xray())
+                .await
+            {
+                Ok((conversation, messages)) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        200,
+                        &json!({ "conversation": conversation, "messages": messages }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/takeover") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: takeover requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/takeover"))
+                .unwrap_or("");
+            let ttl_ms = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("ttl_ms").and_then(Value::as_u64));
+            match daemon
+                .supervision
+                .takeover(conv_id, &caller_scope.principal_id, &caller_display_name, ttl_ms)
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "conversation": conversation })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/handback") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: handback requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/handback"))
+                .unwrap_or("");
+            match daemon
+                .supervision
+                .handback(
+                    conv_id,
+                    &caller_scope.principal_id,
+                    caller_scope.can_override_lease(),
+                )
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "conversation": conversation })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/messages") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: sending messages requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/messages"))
+                .unwrap_or("");
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+            match daemon
+                .supervision
+                .post_message(conv_id, &caller_scope.principal_id, &caller_display_name, text)
+                .await
+            {
+                Ok(message) => {
+                    let _ = write_http_json(&mut stream, 201, &json!({ "message": message })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/feedback") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: feedback requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/feedback"))
+                .unwrap_or("");
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let verdict = body.get("verdict").and_then(Value::as_str).unwrap_or("");
+            let message_id = body
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let suggested_reply = body.get("suggested_reply").and_then(Value::as_str);
+            match daemon
+                .supervision
+                .submit_feedback(
+                    conv_id,
+                    &caller_scope.principal_id,
+                    &caller_display_name,
+                    message_id,
+                    verdict,
+                    suggested_reply,
+                )
+                .await
+            {
+                Ok(example) => {
+                    let _ = write_http_json(&mut stream, 201, &json!({ "example": example })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", "/_alex/practice/start") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: practice mode requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let channel_id = body.get("channel_id").and_then(Value::as_str).unwrap_or("whatsapp");
+            let scenario_id = body.get("scenario_id").and_then(Value::as_str);
+            match daemon
+                .supervision
+                .start_practice(channel_id, scenario_id)
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        201,
+                        &json!({ "conversation_id": conversation.id, "conversation": conversation }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("GET", "/_alex/curation/impact") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: curation impact requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let impact = daemon
+                .supervision
+                .curation_impact(&caller_scope.principal_id)
+                .await;
+            let _ = write_http_json(&mut stream, 200, &json!(impact)).await;
         }
         ("GET", "/health") => {
             let _ = write_http_json(
@@ -6738,6 +7254,405 @@ mod tests {
         let mut tail = Vec::new();
         let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
         assert!(eof_res.is_ok(), "jobs SSE stream must terminate immediately on logout");
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rfc0009_supervision_curator_isolation_dual_takeover_409_csp_icon_and_sse_revocation_e2e() {
+        use crate::supervision::{ConversationBucket, ConversationMessage};
+
+        let tmp = short_test_tmp("rfc9-e2e");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(ws.join(".alex/workflows/custom_clean")).unwrap();
+        std::fs::create_dir_all(ws.join(".alex/workflows/custom_xss")).unwrap();
+        std::fs::create_dir_all(alex_dir.join("repo")).unwrap();
+        let soul_path = alex_dir.join("repo/SOUL.md");
+        std::fs::write(&soul_path, "Immutable repo SOUL.md").unwrap();
+
+        // Clean monochrome SVG manifest + malicious XSS SVG manifest.
+        std::fs::write(
+            ws.join(".alex/workflows/custom_clean/workflow.json"),
+            r#"{"kind":"custom.clean","ui":{"icon":"activity","icon_file":"icon.svg","label":"Clean Flow","inspect":"job"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_clean/icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 12h16"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_xss/workflow.json"),
+            r#"{"kind":"custom.xss","ui":{"icon":"activity","icon_file":"icon.svg","label":"Bad Flow","inspect":"job"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_xss/icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .unwrap();
+
+        let secret = "rfc9-e2e-owner-secret-token";
+        let mut cfg = DaemonConfig::from_defaults(rt, ws);
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.alex_dir = alex_dir.clone();
+        cfg.evolution_dir = Some(tmp.join("evolution"));
+        cfg.enable_journal = false;
+        cfg.ws_auth_token = Some(secret.into());
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.expect("listen addr");
+
+        // Mint distinct server-verified sessions: Curator Alice, Curator Bob, Trainer Dana.
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+        let (bob_tok, bob_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Bob")
+            .await;
+        let (dana_tok, _dana_info) = h
+            .sessions
+            .create_with_role(
+                CallerRole::Trainer {
+                    allowed_sessions: vec!["*".into()],
+                },
+                "Dana",
+            )
+            .await;
+
+        // Seed a live escalated conversation with an X-Ray telemetry payload on an AI message.
+        h.supervision
+            .upsert_conversation(
+                "conv-live-1",
+                ConversationBucket::NeedsHelp,
+                "whatsapp",
+                "Customer #91",
+                Some("Asked for a human".into()),
+                Some(ConversationMessage {
+                    id: "msg-ai-1".into(),
+                    conversation_id: "conv-live-1".into(),
+                    ts_ms: utc_ms(),
+                    sender_role: "assistant".into(),
+                    sender_name: "Alex".into(),
+                    text: "Let me connect you with someone who can help.".into(),
+                    activity_pills: vec![],
+                    xray: Some(json!({ "ttft_ms": 310, "model": "alex-talk" })),
+                }),
+            )
+            .await
+            .unwrap();
+
+        async fn cookie_req(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            tok: &str,
+            csrf: Option<&str>,
+            extra_hdr: Option<(&str, &str)>,
+            body: Option<&str>,
+        ) -> (u16, String, String) {
+            let mut hdrs = vec![
+                ("Host", "127.0.0.1".to_string()),
+                ("Origin", "http://127.0.0.1".to_string()),
+                ("Cookie", format!("{SESSION_COOKIE_NAME}={tok}")),
+            ];
+            if let Some(c) = csrf {
+                hdrs.push(("X-Alex-Csrf", c.to_string()));
+            }
+            if let Some((k, v)) = extra_hdr {
+                hdrs.push((k, v.to_string()));
+            }
+            let b = body.unwrap_or("");
+            let mut raw = format!("{method} {path} HTTP/1.1\r\n");
+            for (k, v) in &hdrs {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !b.is_empty() {
+                raw.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                ));
+            } else if method == "POST" {
+                raw.push_str("Content-Length: 0\r\n");
+            }
+            raw.push_str("Connection: close\r\n\r\n");
+            raw.push_str(b);
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+            (status, head.to_string(), body_out.to_string())
+        }
+
+        // 1. GET /_alex/auth/me returns exact role & capability matrix; escalation attempt fails closed!
+        let (st, _, body) = cookie_req(addr, "GET", "/_alex/auth/me", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        let me_alice: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_alice["role"], json!("curator"));
+        assert_eq!(me_alice["display_name"], json!("Alice"));
+        assert_eq!(me_alice["capabilities"]["supervise"], json!(true));
+        assert_eq!(me_alice["capabilities"]["training_xray"], json!(false));
+        assert_eq!(me_alice["capabilities"]["diagnose"], json!(false));
+        assert_eq!(me_alice["capabilities"]["approve_issues"], json!(false));
+
+        // Curator attempting header escalation to Owner MUST fail closed to end_user!
+        let (st, _, body) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/auth/me",
+            &alice_tok,
+            None,
+            Some(("X-Alex-Caller-Role", "owner")),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let me_spoof: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_spoof["role"], json!("end_user"));
+        assert_eq!(me_spoof["capabilities"]["supervise"], json!(false));
+
+        // Trainer Dana has training_xray=true, approve_issues=false.
+        let (st, _, body) = cookie_req(addr, "GET", "/_alex/auth/me", &dana_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        let me_dana: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_dana["role"], json!("trainer"));
+        assert_eq!(me_dana["capabilities"]["training_xray"], json!(true));
+        assert_eq!(me_dana["capabilities"]["approve_issues"], json!(false));
+
+        // 2. Curator Alice MUST get 403 fail-closed on FlightRecorder, DoctorBundle, Jobs, and Jobs SSE!
+        for forbidden_path in [
+            "/_alex/flight-recorder",
+            "/_alex/flight-recorder/events",
+            "/_alex/doctor/bundle",
+            "/_alex/jobs",
+            "/_alex/jobs/events",
+        ] {
+            let (st, _, _) = cookie_req(addr, "GET", forbidden_path, &alice_tok, None, None, None).await;
+            assert_eq!(st, 403, "Curator must be refused on {forbidden_path}");
+        }
+
+        // EndUser MUST get 403 fail-closed on supervision endpoints!
+        for sup_path in [
+            "/_alex/channels",
+            "/_alex/conversations",
+            "/_alex/assets/icons/custom.clean",
+            "/_alex/curation/impact",
+        ] {
+            let (st, _, _) = cookie_req(
+                addr,
+                "GET",
+                sup_path,
+                &alice_tok,
+                None,
+                Some(("X-Alex-Caller-Role", "end_user")),
+                None,
+            )
+            .await;
+            assert_eq!(st, 403, "EndUser must be refused on {sup_path}");
+        }
+
+        // 3. Manifest icon registry: clean SVG serves with strict CSP sandbox; XSS SVG fails closed (400)!
+        let (st, _, ch_body) = cookie_req(addr, "GET", "/_alex/channels", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        assert!(ch_body.contains("custom.clean"));
+
+        let (st, icon_head, icon_body) =
+            cookie_req(addr, "GET", "/_alex/assets/icons/custom.clean", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        assert!(icon_head.contains("Content-Type: image/svg+xml"));
+        assert!(icon_head.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+        assert!(icon_head.contains("X-Content-Type-Options: nosniff"));
+        assert!(icon_body.contains("<svg"));
+
+        let (st_xss, _, _) =
+            cookie_req(addr, "GET", "/_alex/assets/icons/custom.xss", &alice_tok, None, None, None).await;
+        assert_eq!(st_xss, 400, "XSS icon.svg must fail closed");
+
+        // 4. Messages strip xray for Curator Alice and preserve xray for Trainer Dana!
+        let (st, _, msg_a) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let msg_a_val: Value = serde_json::from_str(&msg_a).unwrap();
+        assert!(msg_a_val["messages"][0].get("xray").is_none());
+
+        let (st, _, msg_d) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/conversations/conv-live-1/messages",
+            &dana_tok,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let msg_d_val: Value = serde_json::from_str(&msg_d).unwrap();
+        assert_eq!(msg_d_val["messages"][0]["xray"]["ttft_ms"], json!(310));
+
+        // 5. Read-only before takeover (409) -> Alice takeover (200) -> Bob takeover CONFLICT (409)
+        //    -> Bob reply CONFLICT (409) -> Bob handback FORBIDDEN (403) -> Alice reply (201) -> Alice handback (200)!
+        let (st_pre, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"text":"premature"}"#),
+        )
+        .await;
+        assert_eq!(st_pre, 409);
+
+        let (st_tk, _, tk_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/takeover",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_tk, 200);
+        assert_eq!(serde_json::from_str::<Value>(&tk_body).unwrap()["conversation"]["ai_paused"], json!(true));
+
+        let (st_bob_409, _, bob_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/takeover",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_bob_409, 409);
+        assert_eq!(serde_json::from_str::<Value>(&bob_body).unwrap()["holder_display_name"], json!("Alice"));
+
+        let (st_bob_hb, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/handback",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_bob_hb, 403);
+
+        let (st_send, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"text":"Hi! Alice stepping in now."}"#),
+        )
+        .await;
+        assert_eq!(st_send, 201);
+
+        let (st_hb, _, hb_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/handback",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_hb, 200);
+        assert_eq!(serde_json::from_str::<Value>(&hb_body).unwrap()["conversation"]["ai_paused"], json!(false));
+
+        // 6. Feedback writes immutable CurationExampleV1 under runtime/curation/ (0 B repo diff!) + Practice start + Impact.
+        let (st_fb, _, fb_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/feedback",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"message_id":"msg-ai-1","verdict":"rewrite","suggested_reply":"Reach us without sharing 12345678901."}"#),
+        )
+        .await;
+        assert_eq!(st_fb, 201);
+        let fb_val: Value = serde_json::from_str(&fb_body).unwrap();
+        assert_eq!(fb_val["example"]["pii_scrubbed"], json!(true));
+        assert_eq!(std::fs::read_to_string(&soul_path).unwrap(), "Immutable repo SOUL.md");
+
+        let (st_pr, _, pr_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/practice/start",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"channel_id":"whatsapp","scenario_id":"billing-question"}"#),
+        )
+        .await;
+        assert_eq!(st_pr, 201);
+        assert!(serde_json::from_str::<Value>(&pr_body).unwrap()["conversation_id"].as_str().unwrap().starts_with("prac-"));
+
+        let (st_imp, _, imp_body) =
+            cookie_req(addr, "GET", "/_alex/curation/impact", &alice_tok, None, None, None).await;
+        assert_eq!(st_imp, 200);
+        assert_eq!(serde_json::from_str::<Value>(&imp_body).unwrap()["submitted_count"], json!(1));
+
+        // 7. Live /_alex/conversations/events SSE receives initial snapshot and terminates immediately on logout!
+        let sse_raw = format!(
+            "GET /_alex/conversations/events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={alice_tok}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sse.write_all(sse_raw.as_bytes()).await.unwrap();
+        let mut snap_buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut snap_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let snap_text = String::from_utf8_lossy(&snap_buf[..n]);
+        assert!(snap_text.contains("event: snapshot"), "expected SSE snapshot, got: {snap_text}");
+        assert!(snap_text.contains("conv-live-1"));
+
+        let (st_out, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/auth/logout",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_out, 200);
+
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "conversations SSE must terminate immediately on logout");
 
         let _ = stx.send(true);
         h.wait().await;

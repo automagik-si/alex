@@ -27,6 +27,8 @@ pub struct SessionInfo {
     pub csrf_token: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
+    pub role: crate::flight_recorder::CallerRole,
+    pub display_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ struct StoredSession {
     created_at_ms: u64,
     last_seen_ms: u64,
     expires_at_ms: u64,
+    role: crate::flight_recorder::CallerRole,
+    display_name: String,
 }
 
 /// Bounded in-memory owner session store keyed strictly by SHA-256 digest of the cookie token.
@@ -73,7 +77,19 @@ impl OwnerSessionStore {
 
     /// Mint a fresh CSPRNG owner session and return `(raw_cookie_token, SessionInfo)`.
     pub async fn create(&self) -> (String, SessionInfo) {
+        self.create_with_role(crate::flight_recorder::CallerRole::Owner, "Owner")
+            .await
+    }
+
+    /// Mint a fresh CSPRNG session bound server-side to an explicit verified `CallerRole` and
+    /// `display_name` (used by Automagik ID / RFC 0009 role-scoped logins and tests).
+    pub async fn create_with_role(
+        &self,
+        role: crate::flight_recorder::CallerRole,
+        display_name: impl Into<String>,
+    ) -> (String, SessionInfo) {
         let now = utc_ms();
+        let display_name = display_name.into();
         let raw_token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let csrf_token = uuid::Uuid::new_v4().simple().to_string();
         let digest = sha256_hex(raw_token.as_bytes());
@@ -97,6 +113,8 @@ impl OwnerSessionStore {
                 created_at_ms: now,
                 last_seen_ms: now,
                 expires_at_ms,
+                role: role.clone(),
+                display_name: display_name.clone(),
             },
         );
         (
@@ -106,6 +124,8 @@ impl OwnerSessionStore {
                 csrf_token,
                 created_at_ms: now,
                 expires_at_ms,
+                role,
+                display_name,
             },
         )
     }
@@ -131,6 +151,8 @@ impl OwnerSessionStore {
             csrf_token: entry.csrf_token.clone(),
             created_at_ms: entry.created_at_ms,
             expires_at_ms: entry.expires_at_ms,
+            role: entry.role.clone(),
+            display_name: entry.display_name.clone(),
         })
     }
 
