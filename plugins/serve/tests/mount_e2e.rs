@@ -330,6 +330,7 @@ fn build_mounts_file(
                 egress_hosts: vec!["api.example.com".into()],
                 allow_http_write: true,
                 secrets: vec!["SAMPLE_TOKEN".into()],
+                secret_bindings: vec![],
                 logical_destinations: vec!["ops.sample.internal".into()],
                 require_egress_guard: true,
                 allow_pii_unscrub: false,
@@ -500,6 +501,7 @@ async fn dual_dispatch_codex_rpc_prefix_parity_attestation_and_zero_fallback() {
         egress_hosts: vec!["api.example.com".into()],
         allow_http_write: true,
         secrets: vec!["SAMPLE_TOKEN".into()],
+        secret_bindings: vec![],
         logical_destinations: vec!["ops.sample.internal".into()],
         require_egress_guard: true,
         allow_pii_unscrub: false,
@@ -854,6 +856,7 @@ async fn pre_tls_egress_broker_zero_sockets_logical_adapter_nats_and_crash_recov
             egress_hosts: vec!["api.example.com".into()],
             allow_http_write: true,
             secrets: vec![],
+            secret_bindings: vec![],
             logical_destinations: vec!["ops.sample.internal".into()],
             require_egress_guard: true,
             allow_pii_unscrub: false,
@@ -1372,6 +1375,7 @@ async fn r2_security_regressions_attestation_tamper_url_injection_uncertain_fenc
             egress_hosts: vec![],
             allow_http_write: false,
             secrets: vec![],
+            secret_bindings: vec![],
             logical_destinations: vec!["unmounted.sample.internal".into()],
             require_egress_guard: false,
             allow_pii_unscrub: false,
@@ -1624,6 +1628,7 @@ rollback_expert_on_detach = true
                 egress_hosts: vec![],
                 allow_http_write: false,
                 secrets: vec![],
+                secret_bindings: vec![],
                 logical_destinations: vec![],
                 require_egress_guard: true,
                 allow_pii_unscrub: false,
@@ -1845,4 +1850,757 @@ async fn unattested_native_cannot_shadow_js_tool_and_egress_grants_require_guard
             "expected ATTESTATION_REQUIRED for {label}, got: {err_priv:#}"
         );
     }
+}
+
+#[tokio::test]
+async fn pr129_duplex_callbacks_media_fetch_blob_read_and_secret_bindings() {
+    use std::net::IpAddr;
+    use std::sync::OnceLock;
+
+    use alex_mount_abi::{
+        BlobReadRequest, HostHttpRequest, HostMediaFetchRequest, HostRpcClient, SecretBindingSpec,
+    };
+    use alex_serve::mount::{HostBlobStore, is_public_ip};
+    use base64::Engine as _;
+
+    // 1. Public IP validator rejects every non-public/SSRF/IMDS IP and accepts real public IPs!
+    for private in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip: IpAddr = private.parse().unwrap();
+        assert!(!is_public_ip(ip), "expected non-public IP `{private}` rejected");
+    }
+    for public in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+        let ip: IpAddr = public.parse().unwrap();
+        assert!(is_public_ip(ip), "expected public IP `{public}` accepted");
+    }
+
+    // 2. Destination+header-bound `__alex_secret_ref` fails closed BEFORE any socket!
+    let broker = HostEgressBroker::new(
+        SecretResolver::default(),
+        ShadowNetworkPolicy::default(),
+        Some(Arc::new(|p| {
+            Box::pin(async move {
+                Ok(EgressDecision {
+                    allow: true,
+                    reason: None,
+                    policy_id: Some("allow-all-test".into()),
+                    canonical_digest: p.canonical_digest,
+                })
+            })
+        })),
+        false,
+    )
+    .unwrap();
+    let unbound_grants = MountGrants {
+        egress_hosts: vec!["api.example.com".into(), "other.example.com".into()],
+        allow_http_write: false,
+        secrets: vec!["BOUND_SECRET".into()],
+        secret_bindings: vec![], // NO binding -> MUST fail closed!
+        logical_destinations: vec![],
+        require_egress_guard: true,
+        allow_pii_unscrub: false,
+    };
+    let mut sec_headers = BTreeMap::new();
+    sec_headers.insert(
+        "Authorization".into(),
+        json!({ "__alex_secret_ref": "BOUND_SECRET", "prefix": "Bearer " }),
+    );
+    let err_unbound = broker
+        .send_verified(
+            "t",
+            1,
+            &unbound_grants,
+            "GET",
+            "https://api.example.com/v1/x",
+            &sec_headers,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err_unbound:#}").contains("no destination+header secret_binding"),
+        "unexpected error: {err_unbound:#}"
+    );
+    assert_eq!(broker.dispatched_count(), 0);
+
+    let bound_grants = MountGrants {
+        secret_bindings: vec![SecretBindingSpec {
+            secret: "BOUND_SECRET".into(),
+            hosts: vec!["api.example.com".into()],
+            headers: vec!["authorization".into()],
+        }],
+        ..unbound_grants.clone()
+    };
+    // Wrong destination host -> denied before socket!
+    let err_wrong_host = broker
+        .send_verified(
+            "t",
+            1,
+            &bound_grants,
+            "GET",
+            "https://other.example.com/v1/x",
+            &sec_headers,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err_wrong_host:#}").contains("not bound to destination host"));
+    assert_eq!(broker.dispatched_count(), 0);
+
+    // Wrong header name (`X-Leak` instead of `authorization`) -> denied before socket!
+    let mut wrong_hdr = BTreeMap::new();
+    wrong_hdr.insert(
+        "X-Leak".into(),
+        json!({ "__alex_secret_ref": "BOUND_SECRET" }),
+    );
+    let err_wrong_hdr = broker
+        .send_verified(
+            "t",
+            1,
+            &bound_grants,
+            "GET",
+            "https://api.example.com/v1/x",
+            &wrong_hdr,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err_wrong_hdr:#}").contains("not bound to header"));
+    assert_eq!(broker.dispatched_count(), 0);
+
+    // 3. host.media.fetch rejects HTTP, unallowlisted host, and loopback/non-public DNS fail-closed!
+    let store = HostBlobStore::new();
+    let http_err = broker
+        .fetch_media_verified(
+            "m1",
+            1,
+            &bound_grants,
+            &HostMediaFetchRequest {
+                caller_tool: "t".into(),
+                url: "http://api.example.com/img.png".into(),
+                headers: BTreeMap::new(),
+                max_bytes: None,
+                timeout_ms: None,
+            },
+            &store,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{http_err:#}").contains("HTTPS"));
+    let loopback_grants = MountGrants {
+        egress_hosts: vec!["localhost".into()],
+        allow_http_write: false,
+        secrets: vec![],
+        secret_bindings: vec![],
+        logical_destinations: vec![],
+        require_egress_guard: true,
+        allow_pii_unscrub: false,
+    };
+    let ssrf_err = broker
+        .fetch_media_verified(
+            "m1",
+            1,
+            &loopback_grants,
+            &HostMediaFetchRequest {
+                caller_tool: "t".into(),
+                url: "https://localhost/secret.png".into(),
+                headers: BTreeMap::new(),
+                max_bytes: None,
+                timeout_ms: None,
+            },
+            &store,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{ssrf_err:#}").contains("non-public IP"),
+        "expected non-public IP rejection for localhost, got: {ssrf_err:#}"
+    );
+    assert_eq!(broker.dispatched_count(), 0);
+
+    // 4. Full duplex MountRpcClient <-> serve_rpc_streams E2E with max_inflight=1:
+    //    Plugin invokes host.http.send (logical dest) AND blob.read over the SAME duplex pipe
+    //    while host calls back egress.authorize on the saturated plugin (ZERO deadlock!).
+    let tmp = TempDir::new("pr129-duplex");
+    let pub_path = tmp.path().join("pub.json");
+    let sec_path = tmp.path().join("sec.key");
+    let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+    let reg = MountRegistry::new(MountHostConfig {
+        data_dir: tmp.path().join("mounts"),
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    reg.trust_keys_mut(|tk| {
+        tk.allow_key("sample-pub", "sample-organ", pub_file.publisher_pubkey_hex.clone())
+            .unwrap();
+    });
+
+    struct DuplexE2ePlugin {
+        host_client: OnceLock<HostRpcClient>,
+        tools: Vec<NativeToolDescriptor>,
+    }
+    impl MountPluginHandler for DuplexE2ePlugin {
+        fn mount_id(&self) -> &str {
+            "duplex-plugin"
+        }
+        fn capabilities(&self) -> Vec<MountCapability> {
+            vec![
+                MountCapability::Tools,
+                MountCapability::EgressGuard,
+                MountCapability::LogicalDestinations,
+            ]
+        }
+        fn bind_host_client(&self, client: HostRpcClient) {
+            let _ = self.host_client.set(client);
+        }
+        fn tools(&self) -> Vec<NativeToolDescriptor> {
+            self.tools.clone()
+        }
+        fn authorize_egress<'a>(
+            &'a self,
+            params: EgressAuthorizeParams,
+        ) -> BoxFuture<'a, Result<EgressDecision, RpcError>> {
+            Box::pin(async move {
+                Ok(EgressDecision {
+                    allow: params.host == "ops.sample.internal",
+                    reason: None,
+                    policy_id: Some("duplex-e2e-guard".into()),
+                    canonical_digest: params.canonical_digest,
+                })
+            })
+        }
+        fn handle_logical<'a>(
+            &'a self,
+            params: LogicalRequest,
+        ) -> BoxFuture<'a, Result<LogicalResponse, RpcError>> {
+            Box::pin(async move {
+                Ok(LogicalResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: json!({ "echo_path": params.path }),
+                })
+            })
+        }
+        fn invoke_tool<'a>(
+            &'a self,
+            params: ToolInvokeParams,
+        ) -> BoxFuture<'a, Result<ToolInvokeResult, RpcError>> {
+            Box::pin(async move {
+                let hc = self.host_client.get().expect("host_client bound");
+                let blob_ref = params.args["value"].as_str().unwrap_or("");
+                let http_resp = hc
+                    .http_send(
+                        HostHttpRequest {
+                            caller_tool: params.tool.clone(),
+                            method: "GET".into(),
+                            url: "https://ops.sample.internal/ping".into(),
+                            headers: BTreeMap::new(),
+                            body: None,
+                            timeout_ms: Some(2_000),
+                        },
+                        Duration::from_secs(3),
+                    )
+                    .await?;
+                let c1 = hc
+                    .blob_read(
+                        BlobReadRequest {
+                            blob_ref: blob_ref.into(),
+                            offset: 0,
+                            max_bytes: Some(5),
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+                let c2 = hc
+                    .blob_read(
+                        BlobReadRequest {
+                            blob_ref: blob_ref.into(),
+                            offset: 5,
+                            max_bytes: Some(16),
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+                let mut raw = base64::engine::general_purpose::STANDARD
+                    .decode(&c1.data_base64)
+                    .unwrap();
+                raw.extend_from_slice(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(&c2.data_base64)
+                        .unwrap(),
+                );
+                assert!(!c1.eof && c2.eof);
+                Ok(ToolInvokeResult {
+                    ok: true,
+                    output: json!({
+                        "handled_by": http_resp.body_text,
+                        "value": String::from_utf8(raw).unwrap(),
+                    }),
+                    error_code: None,
+                    error_message: None,
+                    blobs: vec![],
+                })
+            })
+        }
+    }
+
+    let mut tool = sample_native_tool("duplex_roundtrip", false, false);
+    tool.egress_hosts.clear();
+    tool.secrets.clear();
+    let mut mf = build_mounts_file(1, "duplex-plugin", vec![tool.clone()], BTreeMap::new());
+    mf.mounts[0].capabilities = vec![
+        MountCapability::Tools,
+        MountCapability::EgressGuard,
+        MountCapability::LogicalDestinations,
+    ];
+    mf.mounts[0].routes.clear();
+    mf.mounts[0].subjects.clear();
+    mf.mounts[0].workers.clear();
+    mf.mounts[0].grants.allow_http_write = false;
+    mf.mounts[0].grants.secrets.clear();
+    let callbacks = reg
+        .host_callbacks_for(mf.mounts[0].grants.clone())
+        .unwrap();
+
+    let (host_w, plugin_r) = tokio::io::duplex(64 * 1024);
+    let (plugin_w, host_r) = tokio::io::duplex(64 * 1024);
+    let plugin = Arc::new(DuplexE2ePlugin {
+        host_client: OnceLock::new(),
+        tools: vec![tool],
+    });
+    tokio::spawn(async move {
+        // max_inflight = 1 proves reserved egress.authorize prevents self-deadlock!
+        let _ = serve_rpc_streams(plugin, BufReader::new(plugin_r), plugin_w, 1).await;
+    });
+    let client = MountRpcClient::from_streams_with_callbacks(
+        "duplex-plugin",
+        1,
+        BufReader::new(host_r),
+        host_w,
+        None,
+        8,
+        callbacks,
+    );
+    let mut clients = HashMap::new();
+    clients.insert("duplex-plugin".into(), client);
+    reg.stage_and_activate(
+        mf,
+        &pub_file.publisher_pubkey_hex,
+        &sha256_prefixed(b"manifest-duplex"),
+        "abcd2345",
+        "sample-svc",
+        clients,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let stored = reg
+        .blob_store()
+        .put(
+            "duplex-plugin",
+            1,
+            "application/octet-stream".into(),
+            b"hello-blob-129".to_vec(),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    // Cross-mount blob read MUST fail closed!
+    assert!(
+        reg.blob_store()
+            .read_chunk(
+                "other-mount",
+                1,
+                &BlobReadRequest {
+                    blob_ref: stored.blob_ref.clone(),
+                    offset: 0,
+                    max_bytes: Some(8),
+                }
+            )
+            .is_err()
+    );
+
+    let dispatcher = DualToolDispatcher::new(Arc::clone(&reg));
+    let tool_ctx = ToolContext::new(tmp.path().to_path_buf(), tmp.path().join("spill"), None).unwrap();
+    let out = dispatcher
+        .execute(
+            &tool_ctx,
+            "duplex_roundtrip",
+            &json!({ "value": stored.blob_ref }).to_string(),
+            &alex_mount_abi::HostIdentity::default(),
+            Some("turn-duplex"),
+        )
+        .await;
+    assert!(out.ok, "duplex roundtrip failed: {}", out.output);
+    assert!(out.output.contains("hello-blob-129"));
+    assert!(out.output.contains("/ping"));
+}
+
+#[tokio::test]
+async fn pr129_stock_daemon_auto_wires_js_executor_provider_map_and_runtime_loops() {
+    use alex_serve::daemon::{DaemonConfig, ServerMode, start_daemon};
+    use alex_serve::mount::{
+        NatsJetStreamSource, StimulusDelivery, StimulusEnvelope, StimulusSource,
+        spawn_stimulus_supervisor, spawn_worker_supervisor,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    let tmp = TempDir::new("pr129-rt");
+    // 1. Create a real `tools/add_two.js` in workspace cwd and start stock `alex-serve` daemon
+    //    WITHOUT manual `set_js_executor` -> daemon MUST auto-wire ToolsJsExecutor + provider map!
+    std::fs::create_dir_all(tmp.path().join("tools")).unwrap();
+    std::fs::write(
+        tmp.path().join("tools/add_two.js"),
+        r#"export const meta = {
+  name: "add_two",
+  description: "Adds two numbers in QuickJS",
+  egressHosts: [],
+  secrets: [],
+  httpWrite: false,
+  allowPiiUnscrub: false,
+  parameters: {
+    type: "object",
+    properties: { a: { type: "number" }, b: { type: "number" } },
+    required: ["a", "b"],
+    additionalProperties: false
+  }
+};
+export default async function run(args, _ctx) {
+  return { sum: args.a + args.b };
+}
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = DaemonConfig::from_defaults(tmp.path().join("rt"), tmp.path().to_path_buf());
+    cfg.mode = ServerMode::AppServer;
+    cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+    cfg.allow_unauthenticated = true;
+    cfg.enable_journal = false;
+    cfg.mount_registry = None; // Stock daemon auto-wiring!
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = start_daemon(cfg, shutdown_rx).await.unwrap();
+    let addr = handle.listen_addr.expect("tcp listen addr");
+    let token = handle.token.clone();
+
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /v1/mounts/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut resp_bytes = Vec::new();
+    s.read_to_end(&mut resp_bytes).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    assert!(resp_str.starts_with("HTTP/1.1 200"), "unexpected: {resp_str}");
+    assert!(
+        resp_str.contains(r#""add_two":"js""#),
+        "stock daemon MUST auto-wire ToolsJsExecutor and expose tool_providers: {resp_str}"
+    );
+    let _ = shutdown_tx.send(true);
+    handle.wait().await;
+
+    // 2. Verify ToolsJsExecutor executes JS-only `add_two` alongside mounted native tool!
+    let pub_path = tmp.path().join("pub.json");
+    let sec_path = tmp.path().join("sec.key");
+    let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+    let reg = MountRegistry::new(MountHostConfig {
+        data_dir: tmp.path().join("mounts"),
+        shadow_mode: false,
+        drain_timeout: Duration::from_secs(2),
+    })
+    .unwrap();
+    reg.trust_keys_mut(|tk| {
+        tk.allow_key("sample-pub", "sample-organ", pub_file.publisher_pubkey_hex.clone())
+            .unwrap();
+    });
+    let js_exec = alex_serve::mount::ToolsJsExecutor::load_from_dir(tmp.path(), false, false).unwrap();
+    reg.set_js_executor(js_exec);
+
+    let tick_count = Arc::new(AtomicU64::new(0));
+    let start_count = Arc::new(AtomicU64::new(0));
+
+    struct LoopPlugin {
+        tools: Vec<NativeToolDescriptor>,
+        starts: Arc<AtomicU64>,
+        ticks: Arc<AtomicU64>,
+    }
+    impl MountPluginHandler for LoopPlugin {
+        fn mount_id(&self) -> &str {
+            "loop-plugin"
+        }
+        fn capabilities(&self) -> Vec<MountCapability> {
+            vec![
+                MountCapability::Tools,
+                MountCapability::EgressGuard,
+                MountCapability::NatsIngress,
+                MountCapability::Workers,
+            ]
+        }
+        fn tools(&self) -> Vec<NativeToolDescriptor> {
+            self.tools.clone()
+        }
+        fn worker_start<'a>(
+            &'a self,
+            _params: WorkerControlParams,
+        ) -> BoxFuture<'a, Result<WorkerTickResult, RpcError>> {
+            let c = Arc::clone(&self.starts);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerTickResult {
+                    ok: true,
+                    processed: 0,
+                    detail: Some("started".into()),
+                })
+            })
+        }
+        fn worker_tick<'a>(
+            &'a self,
+            _params: WorkerControlParams,
+        ) -> BoxFuture<'a, Result<WorkerTickResult, RpcError>> {
+            let c = Arc::clone(&self.ticks);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerTickResult {
+                    ok: true,
+                    processed: 1,
+                    detail: Some("ticked".into()),
+                })
+            })
+        }
+        fn deliver_stimulus<'a>(
+            &'a self,
+            params: StimulusDeliverParams,
+        ) -> BoxFuture<'a, Result<StimulusDeliverResult, RpcError>> {
+            Box::pin(async move {
+                let ok = params.message_id != "msg-uncommitted";
+                Ok(StimulusDeliverResult {
+                    ack: ok,
+                    dedup_committed: ok,
+                    reason: if ok { None } else { Some("uncommitted".into()) },
+                })
+            })
+        }
+    }
+
+    let mut native_tool = sample_native_tool("native_only", false, false);
+    native_tool.egress_hosts.clear();
+    native_tool.secrets.clear();
+    let mut mf = build_mounts_file(1, "loop-plugin", vec![native_tool.clone()], BTreeMap::new());
+    mf.mounts[0].capabilities = vec![
+        MountCapability::Tools,
+        MountCapability::EgressGuard,
+        MountCapability::NatsIngress,
+        MountCapability::Workers,
+    ];
+    mf.mounts[0].routes.clear();
+    mf.mounts[0].grants.logical_destinations.clear();
+    mf.mounts[0].grants.allow_http_write = false;
+    mf.mounts[0].grants.secrets.clear();
+    mf.mounts[0].workers[0].interval_ms = 100;
+    let (hw, pr) = tokio::io::duplex(64 * 1024);
+    let (pw, hr) = tokio::io::duplex(64 * 1024);
+    let lp = Arc::new(LoopPlugin {
+        tools: vec![native_tool],
+        starts: Arc::clone(&start_count),
+        ticks: Arc::clone(&tick_count),
+    });
+    tokio::spawn(async move {
+        let _ = serve_rpc_streams(lp, BufReader::new(pr), pw, 8).await;
+    });
+    let mut clients = HashMap::new();
+    clients.insert(
+        "loop-plugin".into(),
+        MountRpcClient::from_streams("loop-plugin", 1, BufReader::new(hr), hw, None, 8, None),
+    );
+    reg.stage_and_activate(
+        mf,
+        &pub_file.publisher_pubkey_hex,
+        &sha256_prefixed(b"manifest-loops"),
+        "abcd2345",
+        "sample-svc",
+        clients,
+        BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    // Provider map shows BOTH `"add_two": "js"` and `"native_only": "native"`!
+    let status = reg.status_redacted();
+    assert_eq!(status.tool_providers.get("add_two").map(String::as_str), Some("js"));
+    assert_eq!(status.tool_providers.get("native_only").map(String::as_str), Some("native"));
+
+    let dispatcher = DualToolDispatcher::new(Arc::clone(&reg));
+    let tool_ctx = ToolContext::new(tmp.path().to_path_buf(), tmp.path().join("spill"), None).unwrap();
+    let js_res = dispatcher
+        .execute(
+            &tool_ctx,
+            "add_two",
+            r#"{"a":19,"b":23}"#,
+            &alex_mount_abi::HostIdentity::default(),
+            Some("turn-js"),
+        )
+        .await;
+    assert!(js_res.ok, "real JS tool execution failed: {}", js_res.output);
+    assert!(js_res.output.contains("42"));
+
+    // 3. Worker timer supervisor fires worker.start + periodic worker.tick automatically!
+    let (sup_stop_tx, sup_stop_rx) = tokio::sync::watch::channel(false);
+    let worker_sup = spawn_worker_supervisor(Arc::clone(&reg), sup_stop_rx.clone());
+
+    // 4. Stimulus supervisor delivers messages and sends ACK strictly after dedup commit, NAK otherwise!
+    let acks = Arc::new(AtomicU64::new(0));
+    let naks = Arc::new(AtomicU64::new(0));
+    let queue = Arc::new(tokio::sync::Mutex::new(vec![
+        ("msg-ok", true),
+        ("msg-uncommitted", false),
+    ]));
+    struct MockSource {
+        queue: Arc<tokio::sync::Mutex<Vec<(&'static str, bool)>>>,
+        acks: Arc<AtomicU64>,
+        naks: Arc<AtomicU64>,
+    }
+    impl StimulusSource for MockSource {
+        fn poll_batch<'a>(
+            &'a self,
+            spec: &'a NatsSubjectSpec,
+            _max_batch: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<StimulusDelivery>>> + Send + 'a>> {
+            let subj = spec.subject.clone();
+            Box::pin(async move {
+                let mut q = self.queue.lock().await;
+                if q.is_empty() {
+                    return Ok(vec![]);
+                }
+                let (id, should_commit) = q.remove(0);
+                let acks = Arc::clone(&self.acks);
+                let naks = Arc::clone(&self.naks);
+                Ok(vec![StimulusDelivery::new(
+                    StimulusEnvelope {
+                        subject: subj,
+                        message_id: id.into(),
+                        sequence: if should_commit { 1 } else { 2 },
+                        payload: json!({ "id": id }),
+                        headers: BTreeMap::new(),
+                    },
+                    move |is_ack| async move {
+                        if is_ack {
+                            acks.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            naks.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                )])
+            })
+        }
+    }
+    let stim_sup = spawn_stimulus_supervisor(
+        Arc::clone(&reg),
+        Arc::new(MockSource {
+            queue,
+            acks: Arc::clone(&acks),
+            naks: Arc::clone(&naks),
+        }),
+        sup_stop_rx,
+    );
+
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let _ = sup_stop_tx.send(true);
+    let _ = worker_sup.await;
+    let _ = stim_sup.await;
+
+    assert!(start_count.load(Ordering::SeqCst) >= 1, "worker.start must have fired");
+    assert!(tick_count.load(Ordering::SeqCst) >= 2, "worker.tick must have fired periodically");
+    assert_eq!(acks.load(Ordering::SeqCst), 1, "committed dedup message MUST be ACKed");
+    assert_eq!(naks.load(Ordering::SeqCst), 1, "uncommitted dedup message MUST be NAKed");
+
+    // 5. Real TCP wire-protocol check for NatsJetStreamSource against loopback mock NATS server!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nats_addr = listener.local_addr().unwrap();
+    let ack_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ack_rx_flag = Arc::clone(&ack_received);
+    let mock_nats = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = tokio::io::BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"INFO {\"server_id\":\"mock\"}\r\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        let mut inbox = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            if line.starts_with("PING") {
+                reader.get_mut().write_all(b"PONG\r\n").await.unwrap();
+            } else if line.starts_with("SUB ") {
+                inbox = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            } else if line.starts_with("PUB $JS.API.CONSUMER.MSG.NEXT.") {
+                let len: usize = line.split_whitespace().last().unwrap().parse().unwrap();
+                let mut body = vec![0u8; len + 2];
+                reader.read_exact(&mut body).await.unwrap();
+                let hdr = b"NATS/1.0\r\nNats-Msg-Id: wire-msg-1\r\n\r\n";
+                let payload = br#"{"hello":"jetstream"}"#;
+                let total = hdr.len() + payload.len();
+                let hmsg = format!(
+                    "HMSG {inbox} s1 $JS.ACK.STIMULUS.sample-durable.1.42.1.0.0 {} {}\r\n",
+                    hdr.len(),
+                    total
+                );
+                reader.get_mut().write_all(hmsg.as_bytes()).await.unwrap();
+                reader.get_mut().write_all(hdr).await.unwrap();
+                reader.get_mut().write_all(payload).await.unwrap();
+                reader.get_mut().write_all(b"\r\n").await.unwrap();
+                reader.get_mut().flush().await.unwrap();
+            } else if line.starts_with("PUB $JS.ACK.") {
+                let len: usize = line.split_whitespace().last().unwrap().parse().unwrap();
+                let mut body = vec![0u8; len + 2];
+                reader.read_exact(&mut body).await.unwrap();
+                if &body[..len] == b"+ACK" {
+                    ack_rx_flag.store(true, Ordering::SeqCst);
+                }
+                break;
+            }
+        }
+    });
+
+    let js_src = NatsJetStreamSource::new(&format!("nats://{nats_addr}"), "STIMULUS").unwrap();
+    let batch = js_src
+        .poll_batch(
+            &NatsSubjectSpec {
+                subject: "events.sample.v1".into(),
+                durable: "sample-durable".into(),
+                max_inflight: 4,
+                ack_wait_ms: 5_000,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].envelope.message_id, "wire-msg-1");
+    assert_eq!(batch[0].envelope.sequence, 42);
+    assert_eq!(batch[0].envelope.payload["hello"], "jetstream");
+    batch.into_iter().next().unwrap().ack().await.unwrap();
+    mock_nats.await.unwrap();
+    assert!(ack_received.load(Ordering::SeqCst), "NatsJetStreamSource MUST publish +ACK");
 }

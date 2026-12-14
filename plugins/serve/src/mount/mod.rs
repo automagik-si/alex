@@ -7,19 +7,25 @@ pub mod attest;
 pub mod broker;
 pub mod host;
 pub mod registry;
+pub mod runtime;
 
 pub use attest::{
     NativeAttestationVerifier, RollbackGuard, TrustKeyStore, sign_native_tool_attestation,
 };
 pub use broker::{
-    CanonicalEgressRequest, EgressGuardFn, HostEgressBroker, LogicalDestinationTransport,
-    canonicalize_egress_request,
+    CanonicalEgressRequest, EgressGuardFn, HostBlobStore, HostEgressBroker,
+    LogicalDestinationTransport, canonicalize_egress_request, is_public_ip,
 };
 pub use host::{
+    BlobReadCallback, HostHttpCallback, HostMediaFetchCallback, MountHostCallbacks,
     MountLaunchConfig, MountOrganHost, MountRpcClient, SealedLaunchOutcome,
-    launch_verified_mount_binary,
+    launch_verified_mount_binary, launch_verified_mount_binary_with_callbacks,
 };
 pub use registry::{
     ActiveMountSnapshot, DualToolDispatcher, JsToolExecutor, MountHostConfig, MountRegistry,
     MountStatusEntry, MountStatusView, ToolGuardHook, WriteIntentLedger,
+};
+pub use runtime::{
+    NatsJetStreamSource, StimulusDelivery, StimulusEnvelope, StimulusSource, ToolsJsExecutor,
+    spawn_stimulus_supervisor, spawn_worker_supervisor,
 };

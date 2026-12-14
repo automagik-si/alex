@@ -27,13 +27,16 @@ use alex_organ::manifest::OrganVerificationPolicy;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::RwLock as AsyncRwLock;
+use tokio::sync::{RwLock as AsyncRwLock, watch};
 
 use crate::mount::attest::{NativeAttestationVerifier, RollbackGuard, TrustKeyStore};
-use crate::mount::broker::{EgressGuardFn, HostEgressBroker, LogicalDestinationFn};
+use crate::mount::broker::{
+    EgressGuardFn, HostBlobStore, HostEgressBroker, LogicalDestinationFn,
+};
 use crate::mount::host::{
-    HostHttpCallback, MAX_MOUNT_DRAIN_TIMEOUT, MountLaunchConfig, MountOrganHost, MountRpcClient,
-    launch_verified_mount_binary,
+    BlobReadCallback, HostHttpCallback, HostMediaFetchCallback, MAX_MOUNT_DRAIN_TIMEOUT,
+    MountHostCallbacks, MountLaunchConfig, MountOrganHost, MountRpcClient,
+    launch_verified_mount_binary_with_callbacks,
 };
 
 pub const DEFAULT_STAGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -349,6 +352,9 @@ pub struct MountStatusView {
     pub shadow_mode: bool,
     pub mount_count: usize,
     pub egress_guard_active: bool,
+    /// Explicit mount-generation provider map (`tool_name -> "native" | "js"`, native wins strictly).
+    #[serde(default)]
+    pub tool_providers: BTreeMap<String, String>,
     pub mounts: Vec<MountStatusEntry>,
 }
 
@@ -360,7 +366,9 @@ pub struct MountRegistry {
     rollback: RollbackGuard,
     attest_verifier: Arc<NativeAttestationVerifier>,
     write_intents: Arc<WriteIntentLedger>,
+    blob_store: Arc<HostBlobStore>,
     durable_generation: AtomicU64,
+    gen_tx: watch::Sender<u64>,
     snapshot: StdRwLock<Arc<ActiveMountSnapshot>>,
     /// Serializes final effect admission (read lock) against atomic generation flip (write lock).
     effect_gate: AsyncRwLock<()>,
@@ -429,13 +437,16 @@ impl MountRegistry {
         } else {
             BTreeSet::new()
         };
+        let (gen_tx, _) = watch::channel(initial_gen);
         Ok(Arc::new(Self {
             cfg,
             trust_keys: StdRwLock::new(trust_store),
             rollback,
             attest_verifier,
             write_intents,
+            blob_store: Arc::new(HostBlobStore::new()),
             durable_generation: AtomicU64::new(initial_gen),
+            gen_tx,
             snapshot: StdRwLock::new(Arc::new(ActiveMountSnapshot {
                 generation: initial_gen,
                 ..ActiveMountSnapshot::default()
@@ -465,8 +476,40 @@ impl MountRegistry {
         Arc::clone(&self.write_intents)
     }
 
+    pub fn blob_store(&self) -> Arc<HostBlobStore> {
+        Arc::clone(&self.blob_store)
+    }
+
+    pub fn is_shadow_mode(&self) -> bool {
+        self.cfg.shadow_mode
+    }
+
+    pub fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.gen_tx.subscribe()
+    }
+
     pub fn set_js_executor(&self, exec: Arc<dyn JsToolExecutor>) {
         *self.js_executor.write().expect("js_executor lock") = Some(exec);
+    }
+
+    pub fn has_js_executor(&self) -> bool {
+        self.js_executor.read().expect("js_executor read").is_some()
+    }
+
+    /// Explicit mount-generation tool provider map (`tool_name -> "native" | "js"`).
+    /// Native tools strictly own their name; JS-only tools appear as `"js"`.
+    pub fn tool_provider_map(&self) -> BTreeMap<String, String> {
+        let snap = self.snapshot();
+        let mut providers = BTreeMap::new();
+        if let Some(js) = self.js_executor.read().expect("js read").as_ref() {
+            for def in js.list_js_tools() {
+                providers.insert(def.name, "js".to_string());
+            }
+        }
+        for name in snap.native_tools.keys() {
+            providers.insert(name.clone(), "native".to_string());
+        }
+        providers
     }
 
     pub fn set_tool_guard(&self, guard: Arc<dyn ToolGuardHook>) {
@@ -519,12 +562,14 @@ impl MountRegistry {
                 inflight: m.client.inflight_count(),
             })
             .collect::<Vec<_>>();
+        let tool_providers = self.tool_provider_map();
         MountStatusView {
             schema: MOUNT_ABI_VERSION.into(),
             active_generation: snap.generation,
             shadow_mode: self.cfg.shadow_mode,
             mount_count: mounts.len(),
             egress_guard_active: snap.egress_guard_mount_id.is_some(),
+            tool_providers,
             mounts,
         }
     }
@@ -896,13 +941,112 @@ impl MountRegistry {
             });
             self.durable_generation.store(next_gen, Ordering::SeqCst);
             let mut w = self.snapshot.write().expect("snapshot write");
-            std::mem::replace(&mut *w, new_snap)
+            let prev = std::mem::replace(&mut *w, new_snap);
+            let _ = self.gen_tx.send(next_gen);
+            prev
         };
 
         // 4. Drain generation N (<= 5s), stop N workers, and execute LIFO teardown + organ detach.
         self.teardown_snapshot_lifo(&prev_snapshot).await;
 
         Ok(next_gen)
+    }
+
+    /// Build the full [`MountHostCallbacks`] bundle (`host.http.send`, `host.media.fetch`, and
+    /// `blob.read`) wired to this registry's egress broker and TTL-scoped [`HostBlobStore`].
+    pub fn host_callbacks_for(
+        self: &Arc<Self>,
+        grants: alex_mount_abi::MountGrants,
+    ) -> Result<MountHostCallbacks> {
+        Ok(MountHostCallbacks {
+            http_send: Some(self.host_http_callback_for(grants.clone())?),
+            media_fetch: Some(self.host_media_fetch_callback_for()?),
+            blob_read: Some(self.host_blob_read_callback()),
+        })
+    }
+
+    /// Build a host-mediated `host.media.fetch` callback enforcing HTTPS exact allowlist,
+    /// pre-TLS `egress.authorize`, public DNS pinning, PQ TLS 1.3, and `<= 2 MiB` blob storage.
+    pub fn host_media_fetch_callback_for(self: &Arc<Self>) -> Result<HostMediaFetchCallback> {
+        let shadow_policy = if self.cfg.shadow_mode {
+            alex_tools_js::transport::ShadowNetworkPolicy::block_all_non_get()
+        } else {
+            alex_tools_js::transport::ShadowNetworkPolicy::default()
+        };
+        let broker = Arc::new(HostEgressBroker::new(
+            alex_tools_js::transport::SecretResolver::default(),
+            shadow_policy,
+            Some(self.egress_guard_fn()),
+            false,
+        )?);
+        let reg = Arc::clone(self);
+        Ok(Arc::new(move |mount_id, req_gen, mreq| {
+            let broker = Arc::clone(&broker);
+            let reg = Arc::clone(&reg);
+            Box::pin(async move {
+                let snap = reg.snapshot();
+                let Some(origin_mount) = snap.mounts.get(&mount_id) else {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!("unknown or unmounted mount `{mount_id}` for host.media.fetch"),
+                    ));
+                };
+                if origin_mount.generation != req_gen {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!(
+                            "stale host.media.fetch generation {req_gen} for mount `{mount_id}` (active {})",
+                            origin_mount.generation
+                        ),
+                    ));
+                }
+                let grants = origin_mount.spec.grants.clone();
+                broker
+                    .fetch_media_verified(&mount_id, req_gen, &grants, &mreq, &reg.blob_store)
+                    .await
+                    .map_err(|e| {
+                        alex_mount_abi::RpcError::new(
+                            alex_mount_abi::frame::error_codes::EGRESS_DENIED,
+                            format!("{e:#}"),
+                        )
+                    })
+            })
+        }))
+    }
+
+    /// Build a host-mediated `blob.read` callback serving bounded `<= 32 KiB` base64 chunks
+    /// strictly scoped to the owning `(mount_id, generation)` and TTL.
+    pub fn host_blob_read_callback(self: &Arc<Self>) -> BlobReadCallback {
+        let reg = Arc::clone(self);
+        Arc::new(move |mount_id, req_gen, breq| {
+            let reg = Arc::clone(&reg);
+            Box::pin(async move {
+                let snap = reg.snapshot();
+                let Some(origin_mount) = snap.mounts.get(&mount_id) else {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!("unknown or unmounted mount `{mount_id}` for blob.read"),
+                    ));
+                };
+                if origin_mount.generation != req_gen {
+                    return Err(alex_mount_abi::RpcError::new(
+                        alex_mount_abi::frame::error_codes::STALE_GENERATION,
+                        format!(
+                            "stale blob.read generation {req_gen} for mount `{mount_id}` (active {})",
+                            origin_mount.generation
+                        ),
+                    ));
+                }
+                reg.blob_store
+                    .read_chunk(&mount_id, req_gen, &breq)
+                    .map_err(|e| {
+                        alex_mount_abi::RpcError::new(
+                            alex_mount_abi::frame::error_codes::INVALID_PARAMS,
+                            format!("{e:#}"),
+                        )
+                    })
+            })
+        })
     }
 
     /// Build a host-mediated `host.http.send` callback that unconditionally enforces
@@ -1194,15 +1338,15 @@ impl MountRegistry {
         let next_gen = self.active_generation().saturating_add(1);
         let mut launched_clients: HashMap<String, Arc<MountRpcClient>> = HashMap::new();
         for spec in &mounts_file.mounts {
-            let http_cb = self.host_http_callback_for(spec.grants.clone())?;
-            match launch_verified_mount_binary(
+            let callbacks = self.host_callbacks_for(spec.grants.clone())?;
+            match launch_verified_mount_binary_with_callbacks(
                 verified.root_dir(),
                 &spec.binary_path,
                 &spec.artifact_sha256,
                 &spec.id,
                 next_gen,
                 launch_cfg,
-                Some(http_cb),
+                callbacks,
             ) {
                 Ok((client, _outcome)) => {
                     launched_clients.insert(spec.id.clone(), client);
@@ -1271,6 +1415,7 @@ impl MountRegistry {
                 }
             }
             entry.client.shutdown_and_reap(drain).await;
+            self.blob_store.purge_mount(&id, entry.generation);
             self.record_lifo(format!("reap:{id}:gen{}", entry.generation));
         }
         // Detach any `AttachedOrgan` handles owned by this superseded/unmounted snapshot.
@@ -1325,6 +1470,7 @@ impl MountRegistry {
                 None
             };
             *self.snapshot.write().expect("snapshot write") = Arc::new(next);
+            let _ = self.gen_tx.send(self.active_generation());
             (entry, detached)
         };
 
@@ -1418,6 +1564,7 @@ impl MountRegistry {
         }
         self.durable_generation.store(next_gen, Ordering::SeqCst);
         *self.snapshot.write().expect("snapshot write") = Arc::new(next_snap);
+        let _ = self.gen_tx.send(next_gen);
         self.record_lifo(format!("recovered:{mount_id}:gen{next_gen}"));
         Ok(next_gen)
     }
@@ -1708,6 +1855,48 @@ impl MountRegistry {
                     .or_else(|| Some("refused_ack_without_dedup_commit".into())),
             })
         }
+    }
+
+    /// Generation-leased worker start (`worker.start`), respecting `enabled_in_shadow`.
+    pub async fn start_worker(&self, mount_id: &str, worker_id: &str) -> Result<WorkerTickResult> {
+        let _gate = self.effect_gate.read().await;
+        let snap = self.snapshot();
+        let entry = snap
+            .mounts
+            .get(mount_id)
+            .ok_or_else(|| anyhow!("mount `{mount_id}` not active"))?;
+        if entry.draining {
+            bail!("mount `{mount_id}` is draining");
+        }
+        let worker_spec = entry
+            .spec
+            .workers
+            .iter()
+            .find(|w| w.id == worker_id)
+            .ok_or_else(|| anyhow!("worker `{worker_id}` not declared on mount `{mount_id}`"))?;
+        if self.cfg.shadow_mode && !worker_spec.enabled_in_shadow {
+            bail!(
+                "SHADOW_WORKER_DISABLED: worker `{worker_id}` on `{mount_id}` has enabled_in_shadow=false"
+            );
+        }
+        let params = WorkerControlParams {
+            worker_id: worker_id.to_string(),
+            generation: entry.generation,
+            lease_token: format!("{mount_id}:{worker_id}:{}", entry.generation),
+            lease_expires_at_ms: now_unix_ms().saturating_add(worker_spec.lease_ttl_ms),
+            shadow_mode: self.cfg.shadow_mode,
+        };
+        let val = entry
+            .client
+            .call(
+                "worker.start",
+                serde_json::to_value(params)?,
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|e| anyhow!("worker.start RPC error: {}", e.message))?;
+        let res: WorkerTickResult = serde_json::from_value(val)?;
+        Ok(res)
     }
 
     /// Generation-leased worker tick scheduler (`worker.tick`), respecting `enabled_in_shadow`.

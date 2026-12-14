@@ -4,14 +4,17 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alex_mount_abi::{
-    EgressAuthorizeParams, EgressDecision, LogicalRequest, LogicalResponse, MountGrants,
-    canonical_json_value, sha256_prefixed,
+    BlobReadRequest, BlobReadResponse, EgressAuthorizeParams, EgressDecision,
+    HostMediaFetchRequest, HostMediaFetchResponse, LogicalRequest, LogicalResponse,
+    MAX_BLOB_READ_CHUNK_BYTES, MAX_MEDIA_FETCH_BYTES, MountGrants, canonical_json_value,
+    sha256_prefixed,
 };
 use alex_tools_js::contract::ToolMeta;
 use alex_tools_js::transport::{
@@ -19,12 +22,239 @@ use alex_tools_js::transport::{
     TransportFuture, scrub_secrets,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use url::Url;
 
 pub const DEFAULT_EGRESS_GUARD_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_BROKER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BLOB_STORE_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_BLOB_TTL: Duration = Duration::from_secs(300);
+
+/// Strict public-IP validator rejecting loopback, RFC 1918 private, link-local / IMDS,
+/// CGNAT (100.64.0.0/10), ULA (fc00::/7), unspecified, multicast, broadcast, documentation,
+/// benchmarking, NAT64, Teredo, 6to4, and IPv4-mapped IPv6 non-public addresses.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    if v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+    {
+        return false;
+    }
+    // 0.0.0.0/8 ("this network")
+    if o[0] == 0 {
+        return false;
+    }
+    // 100.64.0.0/10 (RFC 6598 Shared Address Space / CGNAT)
+    if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        return false;
+    }
+    // 192.0.0.0/24 (IETF protocol assignments)
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return false;
+    }
+    // 198.18.0.0/15 (benchmarking)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // 240.0.0.0/4 (reserved for future use)
+    if o[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return false;
+    }
+    let seg = v6.segments();
+    // Require Global Unicast (2000::/3) — rejects ULA fc00::/7, link-local fe80::/10,
+    // discard 100::/64, NAT64 64:ff9b::/96, etc.
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 2001:db8::/32 (documentation)
+    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return false;
+    }
+    // 2001::/32 (Teredo) and 2002::/16 (6to4)
+    if (seg[0] == 0x2001 && seg[1] == 0x0000) || seg[0] == 0x2002 {
+        return false;
+    }
+    true
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+struct StoredBlob {
+    mount_id: String,
+    generation: u64,
+    bytes: Vec<u8>,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct BlobStoreInner {
+    total_bytes: usize,
+    blobs: BTreeMap<String, StoredBlob>,
+}
+
+/// Bounded, mount+generation-scoped, TTL-expiring host ephemeral blob store backing
+/// `host.media.fetch` and `blob.read` (`<= 2 MiB` per blob, `<= 32 MiB` total host budget).
+#[derive(Debug, Default)]
+pub struct HostBlobStore {
+    inner: StdMutex<BlobStoreInner>,
+}
+
+impl HostBlobStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn evict_expired_locked(inner: &mut BlobStoreInner, now_ms: u64) {
+        let expired: Vec<String> = inner
+            .blobs
+            .iter()
+            .filter(|(_, b)| now_ms >= b.expires_at_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            if let Some(b) = inner.blobs.remove(&k) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(b.bytes.len());
+            }
+        }
+    }
+
+    pub fn put(
+        &self,
+        mount_id: &str,
+        generation: u64,
+        mime: String,
+        bytes: Vec<u8>,
+        ttl: Duration,
+    ) -> Result<HostMediaFetchResponse> {
+        if bytes.len() > MAX_MEDIA_FETCH_BYTES {
+            bail!(
+                "media blob size {} exceeds hard cap {MAX_MEDIA_FETCH_BYTES}",
+                bytes.len()
+            );
+        }
+        let now = now_unix_ms();
+        let expires_at_ms = now.saturating_add(ttl.as_millis() as u64);
+        let sha256 = sha256_prefixed(&bytes);
+        let size = bytes.len() as u64;
+        let blob_ref = format!("blob:{}", uuid::Uuid::new_v4());
+
+        let mut guard = self.inner.lock().expect("blob store lock");
+        Self::evict_expired_locked(&mut guard, now);
+        if guard.total_bytes.saturating_add(bytes.len()) > MAX_BLOB_STORE_BYTES {
+            bail!(
+                "host ephemeral blob store capacity ({MAX_BLOB_STORE_BYTES} bytes) exceeded (fail-closed)"
+            );
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(bytes.len());
+        guard.blobs.insert(
+            blob_ref.clone(),
+            StoredBlob {
+                mount_id: mount_id.to_string(),
+                generation,
+                bytes,
+                expires_at_ms,
+            },
+        );
+        Ok(HostMediaFetchResponse {
+            blob_ref,
+            expires_at_ms,
+            mime,
+            size,
+            sha256,
+        })
+    }
+
+    pub fn read_chunk(
+        &self,
+        mount_id: &str,
+        generation: u64,
+        req: &BlobReadRequest,
+    ) -> Result<BlobReadResponse> {
+        let now = now_unix_ms();
+        let mut guard = self.inner.lock().expect("blob store lock");
+        Self::evict_expired_locked(&mut guard, now);
+        let entry = guard
+            .blobs
+            .get(&req.blob_ref)
+            .ok_or_else(|| anyhow!("blob `{}` not found or expired", req.blob_ref))?;
+        if entry.mount_id != mount_id || entry.generation != generation {
+            bail!(
+                "blob `{}` is not owned by mount `{mount_id}` generation {generation} (fail-closed)",
+                req.blob_ref
+            );
+        }
+        let total = entry.bytes.len();
+        let offset = usize::try_from(req.offset)
+            .map_err(|_| anyhow!("blob.read offset {} out of range", req.offset))?;
+        if offset > total {
+            bail!("blob.read offset {offset} exceeds blob size {total}");
+        }
+        let requested_max = req
+            .max_bytes
+            .map(|m| usize::try_from(m).unwrap_or(MAX_BLOB_READ_CHUNK_BYTES))
+            .unwrap_or(MAX_BLOB_READ_CHUNK_BYTES);
+        if requested_max == 0 || requested_max > MAX_BLOB_READ_CHUNK_BYTES {
+            bail!(
+                "blob.read max_bytes {requested_max} must be in 1..={MAX_BLOB_READ_CHUNK_BYTES}"
+            );
+        }
+        let end = offset.saturating_add(requested_max).min(total);
+        let slice = &entry.bytes[offset..end];
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(slice);
+        Ok(BlobReadResponse {
+            blob_ref: req.blob_ref.clone(),
+            offset: req.offset,
+            size: total as u64,
+            data_base64,
+            eof: end >= total,
+        })
+    }
+
+    pub fn purge_mount(&self, mount_id: &str, generation: u64) {
+        let mut guard = self.inner.lock().expect("blob store lock");
+        let drop_keys: Vec<String> = guard
+            .blobs
+            .iter()
+            .filter(|(_, b)| b.mount_id == mount_id && b.generation == generation)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in drop_keys {
+            if let Some(b) = guard.blobs.remove(&k) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(b.bytes.len());
+            }
+        }
+    }
+}
 
 /// Immutable canonicalized outbound HTTP request computed BEFORE credentials, DNS, or TLS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,11 +433,12 @@ impl HostEgressBroker {
     ) -> Result<Self> {
         alex_tools_js::transport::install_pq_provider();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
-            .context("building host egress broker client (redirects=off)")?;
+            .context("building host egress broker client (no_proxy, redirects=off)")?;
         Ok(Self {
             client,
             resolver,
@@ -364,6 +595,91 @@ impl HostEgressBroker {
             .await
     }
 
+    /// Resolve host headers and enforce destination+header-bound `__alex_secret_ref` injection
+    /// strictly AFTER `egress.authorize` has returned `allow == true`.
+    fn resolve_bound_headers(
+        &self,
+        canon: &CanonicalEgressRequest,
+        grants: &MountGrants,
+        headers: &BTreeMap<String, Value>,
+    ) -> Result<(HeaderMap, Vec<String>)> {
+        let mut req_headers = HeaderMap::new();
+        let mut resolved_secrets: Vec<String> = Vec::new();
+        for (k, v) in headers {
+            let hname = HeaderName::from_bytes(k.as_bytes())
+                .with_context(|| format!("invalid header name `{k}`"))?;
+            let header_lower = k.to_ascii_lowercase();
+            let rendered = match v {
+                Value::String(s) => s.clone(),
+                Value::Object(obj) => {
+                    for key in obj.keys() {
+                        if !matches!(key.as_str(), "__alex_secret_ref" | "prefix") {
+                            bail!(
+                                "header `{k}` secret_ref object contains unsupported field `{key}` (fail-closed)"
+                            );
+                        }
+                    }
+                    let secret_name = obj
+                        .get("__alex_secret_ref")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("header `{k}` object must contain __alex_secret_ref"))?;
+                    if !grants.secrets.iter().any(|s| s == secret_name) {
+                        self.denied_count.fetch_add(1, Ordering::Relaxed);
+                        bail!("EGRESS_DENIED: secret `{secret_name}` is not granted to mount");
+                    }
+                    if canon.scheme != "https" {
+                        self.denied_count.fetch_add(1, Ordering::Relaxed);
+                        bail!(
+                            "EGRESS_DENIED: refusing to inject secret `{secret_name}` over non-HTTPS scheme `{}`",
+                            canon.scheme
+                        );
+                    }
+                    // Fail-closed destination+header binding: every `__alex_secret_ref` MUST match
+                    // an explicit signed `(secret, host, header)` binding in `grants.secret_bindings`!
+                    let binding = grants
+                        .secret_bindings
+                        .iter()
+                        .find(|b| b.secret == secret_name)
+                        .ok_or_else(|| {
+                            self.denied_count.fetch_add(1, Ordering::Relaxed);
+                            anyhow!(
+                                "EGRESS_DENIED: secret `{secret_name}` has no destination+header secret_binding in mount grants (fail-closed)"
+                            )
+                        })?;
+                    if !binding
+                        .hosts
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&canon.host))
+                    {
+                        self.denied_count.fetch_add(1, Ordering::Relaxed);
+                        bail!(
+                            "EGRESS_DENIED: secret `{secret_name}` is not bound to destination host `{}`",
+                            canon.host
+                        );
+                    }
+                    if !binding.headers.iter().any(|h| h == &header_lower) {
+                        self.denied_count.fetch_add(1, Ordering::Relaxed);
+                        bail!(
+                            "EGRESS_DENIED: secret `{secret_name}` is not bound to header `{header_lower}`"
+                        );
+                    }
+                    let val = self.resolver.resolve(secret_name)?;
+                    resolved_secrets.push(val.clone());
+                    if let Some(prefix) = obj.get("prefix").and_then(Value::as_str) {
+                        format!("{prefix}{val}")
+                    } else {
+                        val
+                    }
+                }
+                _ => bail!("header `{k}` must be string or secret_ref object"),
+            };
+            let hval = HeaderValue::from_str(&rendered)
+                .with_context(|| format!("invalid header value for `{k}`"))?;
+            req_headers.insert(hname, hval);
+        }
+        Ok((req_headers, resolved_secrets))
+    }
+
     async fn dispatch_authorized(
         &self,
         canon: CanonicalEgressRequest,
@@ -384,36 +700,8 @@ impl HostEgressBroker {
             );
         }
 
-        // Resolve blind secret refs strictly on host AFTER pre-TLS authorization succeeded.
-        let mut req_headers = HeaderMap::new();
-        let mut resolved_secrets: Vec<String> = Vec::new();
-        for (k, v) in headers {
-            let hname = HeaderName::from_bytes(k.as_bytes())
-                .with_context(|| format!("invalid header name `{k}`"))?;
-            let rendered = match v {
-                Value::String(s) => s.clone(),
-                Value::Object(obj) => {
-                    let secret_name = obj
-                        .get("__alex_secret_ref")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| anyhow!("header `{k}` object must contain __alex_secret_ref"))?;
-                    if !grants.secrets.iter().any(|s| s == secret_name) {
-                        bail!("secret `{secret_name}` is not granted to mount");
-                    }
-                    let val = self.resolver.resolve(secret_name)?;
-                    resolved_secrets.push(val.clone());
-                    if let Some(prefix) = obj.get("prefix").and_then(Value::as_str) {
-                        format!("{prefix}{val}")
-                    } else {
-                        val
-                    }
-                }
-                _ => bail!("header `{k}` must be string or secret_ref object"),
-            };
-            let hval = HeaderValue::from_str(&rendered)
-                .with_context(|| format!("invalid header value for `{k}`"))?;
-            req_headers.insert(hname, hval);
-        }
+        // Resolve destination+header-bound blind secret refs strictly AFTER pre-TLS authorization.
+        let (req_headers, resolved_secrets) = self.resolve_bound_headers(&canon, grants, headers)?;
 
         let req_method = reqwest::Method::from_bytes(canon.method.as_bytes())?;
         let mut rb = self
@@ -462,6 +750,143 @@ impl HostEgressBroker {
             text,
             json: parsed_json,
         })
+    }
+
+    /// Host-mediated binary media fetch (`host.media.fetch`):
+    /// - Enforces HTTPS-only exact `grants.egress_hosts` allowlist + pre-TLS `egress.authorize`
+    /// - Rejects proxy, redirects, and ANY non-public resolved DNS IP (`is_public_ip`)
+    /// - Pins the verified public `SocketAddr` into a per-fetch `reqwest::Client` (`resolve()`)
+    ///   with PQ TLS 1.3 + strict peer/hostname verification (zero DNS rebinding TOCTOU)
+    /// - Streams under `<= 2 MiB` cap into `blob_store` scoped to `(mount_id, generation)`
+    pub async fn fetch_media_verified(
+        &self,
+        mount_id: &str,
+        generation: u64,
+        grants: &MountGrants,
+        req: &HostMediaFetchRequest,
+        blob_store: &HostBlobStore,
+    ) -> Result<HostMediaFetchResponse> {
+        let canon = self
+            .authorize_pre_tls(
+                &req.caller_tool,
+                generation,
+                grants,
+                "GET",
+                &req.url,
+                None,
+            )
+            .await?;
+        if canon.scheme != "https" {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "EGRESS_DENIED: host.media.fetch requires HTTPS (got `{}`)",
+                canon.scheme
+            );
+        }
+        if grants
+            .logical_destinations
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&canon.host))
+        {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "EGRESS_DENIED: host.media.fetch cannot target logical destination `{}`",
+                canon.host
+            );
+        }
+        let max_bytes = req
+            .max_bytes
+            .map(|m| usize::try_from(m).unwrap_or(MAX_MEDIA_FETCH_BYTES))
+            .unwrap_or(MAX_MEDIA_FETCH_BYTES);
+        if max_bytes == 0 || max_bytes > MAX_MEDIA_FETCH_BYTES {
+            bail!(
+                "host.media.fetch max_bytes {max_bytes} must be in 1..={MAX_MEDIA_FETCH_BYTES}"
+            );
+        }
+
+        // Resolve DNS and fail closed if empty OR if ANY address is non-public (SSRF/IMDS guard).
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((canon.host.as_str(), canon.port))
+                .await
+                .with_context(|| format!("DNS lookup failed for `{}`", canon.host))?
+                .collect();
+        if addrs.is_empty() {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "EGRESS_DENIED: DNS lookup for `{}` returned zero addresses",
+                canon.host
+            );
+        }
+        for addr in &addrs {
+            if !is_public_ip(addr.ip()) {
+                self.denied_count.fetch_add(1, Ordering::Relaxed);
+                bail!(
+                    "EGRESS_DENIED: host.media.fetch refused non-public IP `{}` for `{}` (fail-closed)",
+                    addr.ip(),
+                    canon.host
+                );
+            }
+        }
+        let pinned_addr = addrs[0];
+
+        // Resolve destination+header-bound `__alex_secret_ref` strictly AFTER pre-TLS + DNS checks.
+        let (req_headers, resolved_secrets) =
+            self.resolve_bound_headers(&canon, grants, &req.headers)?;
+
+        let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(15_000).clamp(500, 30_000));
+        alex_tools_js::transport::install_pq_provider();
+        let pinned_client = reqwest::Client::builder()
+            .no_proxy()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            .resolve(&canon.host, pinned_addr)
+            .build()
+            .context("building pinned-dial HTTPS media fetch client")?;
+
+        self.dispatched_count.fetch_add(1, Ordering::Relaxed);
+        let mut resp = pinned_client
+            .get(&canon.canonical_url)
+            .headers(req_headers)
+            .send()
+            .await
+            .map_err(|e| anyhow!("{}", scrub_secrets(e.to_string(), &resolved_secrets)))?;
+
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            self.denied_count.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "EGRESS_DENIED: host.media.fetch rejected HTTP {status} redirect (redirects=off)"
+            );
+        }
+        if !(200..300).contains(&status) {
+            bail!("host.media.fetch upstream returned HTTP {status}");
+        }
+
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("{}", scrub_secrets(e.to_string(), &resolved_secrets)))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                bail!("host.media.fetch body exceeded {max_bytes} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        blob_store.put(mount_id, generation, mime, bytes, DEFAULT_BLOB_TTL)
     }
 }
 

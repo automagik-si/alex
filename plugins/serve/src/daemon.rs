@@ -1454,6 +1454,43 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         })?,
     };
     #[cfg(feature = "mounts")]
+    if !mount_registry.has_js_executor() && cfg.cwd.join("tools").is_dir() {
+        let locked_only = std::env::var("ALEX_TOOLS_JS_LOCKED")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or_else(|| cfg.cwd.join(".alex").join("alex.lock").is_file());
+        let js_exec = crate::mount::ToolsJsExecutor::load_from_dir(
+            &cfg.cwd,
+            locked_only,
+            mount_registry.is_shadow_mode(),
+        )?;
+        mount_registry.set_js_executor(js_exec);
+    }
+    #[cfg(feature = "mounts")]
+    let _mount_worker_supervisor =
+        crate::mount::spawn_worker_supervisor(Arc::clone(&mount_registry), shutdown_rx.clone());
+    #[cfg(feature = "mounts")]
+    let _mount_stimulus_supervisor = match std::env::var("ALEX_NATS_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(nats_url) => {
+            let stream = std::env::var("ALEX_NATS_STREAM")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "STIMULUS".to_string());
+            let src = Arc::new(crate::mount::NatsJetStreamSource::new(&nats_url, stream)?);
+            Some(crate::mount::spawn_stimulus_supervisor(
+                Arc::clone(&mount_registry),
+                src,
+                shutdown_rx.clone(),
+            ))
+        }
+        None => None,
+    };
+    #[cfg(feature = "mounts")]
     let mount_dispatcher = crate::mount::DualToolDispatcher::new(Arc::clone(&mount_registry));
 
     #[cfg(feature = "mounts")]
