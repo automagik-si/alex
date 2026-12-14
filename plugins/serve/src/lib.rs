@@ -14,6 +14,8 @@ pub mod daemon;
 pub mod expression;
 pub mod fractal_cx;
 pub mod live_voice;
+#[cfg(feature = "mounts")]
+pub mod mount;
 pub mod tls_doctor;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.

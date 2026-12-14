@@ -49,6 +49,9 @@ jobs:
       - name: Cargo test (workspace)
         run: cargo test --workspace
 
+      - name: Cargo test (alex-serve --features mounts)
+        run: cargo test -p alex-serve --features mounts --test mount_e2e
+
       - name: Verify TB4 receipt v2.0 parity & Lab session extractor tests
         run: |
           cargo build -p alex-bench --bin alex-bench

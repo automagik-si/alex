@@ -684,3 +684,75 @@ fn cli_keygen_sign_verify_attach_status_and_detach_e2e() {
     let dt_json: Value = serde_json::from_slice(&dt.stdout).unwrap();
     assert_eq!(dt_json["clean"], json!(true));
 }
+
+#[test]
+fn signed_sha256sums_covers_mounts_json_and_detects_tampering() {
+    let tmp = TempDirGuard::new("mounts-json-signed");
+    let base = tmp.path();
+    let organ_dir = base.join("organ");
+    let pub_path = base.join("pub.json");
+    let sec_path = base.join("sec.key");
+    fs::create_dir_all(organ_dir.join("workflows")).unwrap();
+    fs::create_dir_all(organ_dir.join("bin")).unwrap();
+
+    let wf_bytes = b"export default {};";
+    let mounts_bytes = br#"{"schema":"alex.mount.v1","organ_id":"demo-mount-organ","publisher":"demo-pub","release_sequence":1,"mounts":[]}"#;
+    let bin_bytes = b"static-rust-plugin-placeholder";
+    fs::write(organ_dir.join("workflows/main.js"), wf_bytes).unwrap();
+    fs::write(organ_dir.join("mounts.json"), mounts_bytes).unwrap();
+    fs::write(organ_dir.join("bin/demo-plugin"), bin_bytes).unwrap();
+
+    let sums = format!(
+        "{}  workflows/main.js\n{}  mounts.json\n{}  bin/demo-plugin\n",
+        sha256_hex(wf_bytes),
+        sha256_hex(mounts_bytes),
+        sha256_hex(bin_bytes)
+    );
+    fs::write(organ_dir.join("SHA256SUMS"), &sums).unwrap();
+
+    let manifest_toml = r#"schema = "alex.organ.manifest.v1"
+
+[organ]
+id = "demo-mount-organ"
+version = "0.1.0"
+display_name = "Demo Mount Organ"
+description = "Generic test organ covering mounts.json in SHA256SUMS"
+license = "Apache-2.0"
+data_tier = "LocalPrivate"
+substrate_model = "alex"
+substrate_revision = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+
+[requires]
+capabilities = ["router.fractal.v1"]
+
+[provides]
+workflows_dir = "workflows"
+assets_sha256 = "SHA256SUMS"
+
+[teardown]
+policy = "lifo_strict"
+drain_timeout_ms = 5000
+rollback_expert_on_detach = true
+"#;
+    fs::write(organ_dir.join("alex-organ.toml"), manifest_toml).unwrap();
+
+    let pub_file = generate_ed25519_keypair_files(&pub_path, &sec_path).unwrap();
+    let signed = sign_organ_directory(&organ_dir, &sec_path).unwrap();
+    assert!(signed.provides.assets_sha256_digest.is_some());
+
+    let policy = OrganVerificationPolicy::pinned(vec![pub_file.publisher_pubkey_hex]);
+    let caps = CoeffectSnapshot::from_iter(["router.fractal.v1"]);
+    let verified = OrganManager.verify(&organ_dir, &policy, &caps).unwrap();
+    assert_eq!(
+        verified.verified_assets().get("mounts.json"),
+        Some(mounts_bytes.as_slice())
+    );
+    assert_eq!(
+        verified.verified_assets().get("bin/demo-plugin"),
+        Some(bin_bytes.as_slice())
+    );
+
+    // Tampering with mounts.json MUST fail closed!
+    fs::write(organ_dir.join("mounts.json"), b"{\"tampered\":true}").unwrap();
+    assert!(OrganManager.verify(&organ_dir, &policy, &caps).is_err());
+}

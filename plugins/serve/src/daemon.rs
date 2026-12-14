@@ -66,7 +66,9 @@ use alex_harness::compaction::{
 };
 use alex_harness::runtime_token::load_or_create_token;
 use alex_harness::multimodal::parse_openai_content_parts;
-use alex_harness::tools::{ToolContext, tool_definitions};
+use alex_harness::tools::ToolContext;
+#[cfg(not(feature = "mounts"))]
+use alex_harness::tools::tool_definitions;
 
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -122,6 +124,9 @@ pub struct DaemonConfig {
     /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
     /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
     pub ws_auth_token: Option<String>,
+    /// Optional hot-mountable Rust plugin registry (`alex.mount.v1`, enabled via `--features mounts`).
+    #[cfg(feature = "mounts")]
+    pub mount_registry: Option<Arc<crate::mount::MountRegistry>>,
 }
 
 impl DaemonConfig {
@@ -169,6 +174,8 @@ impl DaemonConfig {
             evolution_dir,
             fractal_cx: None,
             ws_auth_token: None,
+            #[cfg(feature = "mounts")]
+            mount_registry: None,
         }
     }
 }
@@ -256,6 +263,10 @@ struct Daemon {
     tool_ctx: Arc<ToolContext>,
     codex_rpc: Arc<CodexRpcServer>,
     fractal_cx: Option<Arc<FractalCxDispatcher>>,
+    #[cfg(feature = "mounts")]
+    mount_registry: Arc<crate::mount::MountRegistry>,
+    #[cfg(feature = "mounts")]
+    mount_dispatcher: crate::mount::DualToolDispatcher,
 }
 
 impl Daemon {
@@ -301,6 +312,38 @@ impl Daemon {
                 context_restore: None,
             }),
             command_generation: Some(self.command_gen.load(Ordering::Relaxed)),
+        }
+    }
+
+    fn resolved_tool_definitions(&self) -> Vec<alex_agentd::alex_llm::ToolDef> {
+        if !self.cfg.enable_tools {
+            return vec![];
+        }
+        #[cfg(feature = "mounts")]
+        {
+            self.mount_dispatcher.tool_definitions(false)
+        }
+        #[cfg(not(feature = "mounts"))]
+        {
+            tool_definitions(false)
+        }
+    }
+
+    async fn execute_tool_call(&self, name: &str, args: &str, turn_id: &str) -> alex_harness::tools::ToolOutcome {
+        #[cfg(feature = "mounts")]
+        {
+            let identity = alex_mount_abi::HostIdentity {
+                session_id: Some(self.session_id.clone()),
+                ..Default::default()
+            };
+            self.mount_dispatcher
+                .execute(&self.tool_ctx, name, args, &identity, Some(turn_id))
+                .await
+        }
+        #[cfg(not(feature = "mounts"))]
+        {
+            let _ = turn_id;
+            self.tool_ctx.execute(name, args).await
         }
     }
 
@@ -803,7 +846,7 @@ impl Daemon {
             }
         };
 
-        let tools = if self.cfg.enable_tools { tool_definitions(false) } else { vec![] };
+        let tools = self.resolved_tool_definitions();
         let mut effective_ctx_window = client.config.context_window;
         let mut known_input_tokens: u64 = 0;
         let mut last_clean_len = messages.len();
@@ -1044,7 +1087,7 @@ impl Daemon {
                     Some(decision_env_id.clone()),
                 );
                 let exec = tokio::select! {
-                    out = self.tool_ctx.execute(&tc.name, &tc.arguments) => Some(out),
+                    out = self.execute_tool_call(&tc.name, &tc.arguments, &turn_id) => Some(out),
                     _ = wait_cancelled(&mut cancel_rx) => None,
                 };
                 let Some(outcome) = exec else {
@@ -1399,6 +1442,38 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     }
 
     let (bus, _) = broadcast::channel::<Arc<Envelope>>(2048);
+    #[cfg(feature = "mounts")]
+    let mount_registry = match &cfg.mount_registry {
+        Some(r) => Arc::clone(r),
+        None => crate::mount::MountRegistry::new(crate::mount::MountHostConfig {
+            data_dir: cfg.data_dir.join("mounts"),
+            shadow_mode: std::env::var("ALEX_MOUNT_SHADOW_MODE")
+                .ok()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            ..Default::default()
+        })?,
+    };
+    #[cfg(feature = "mounts")]
+    let mount_dispatcher = crate::mount::DualToolDispatcher::new(Arc::clone(&mount_registry));
+
+    #[cfg(feature = "mounts")]
+    let codex_rpc = CodexRpcServer::new_with_mounts(
+        CodexRpcConfig {
+            cwd: cfg.cwd.clone(),
+            data_dir: cfg.data_dir.clone(),
+            base_url: cfg.base_url.clone(),
+            model: start_model.clone(),
+            thinking: start_thinking,
+            api_key_env: cfg.api_key_env.clone(),
+            max_tokens: cfg.max_tokens,
+            context_window: Some(start_ctx_window),
+            max_turns: cfg.max_turns,
+            enable_tools: cfg.enable_tools,
+            allow_unauthenticated: cfg.allow_unauthenticated,
+        },
+        Some(mount_dispatcher.clone()),
+    );
+    #[cfg(not(feature = "mounts"))]
     let codex_rpc = CodexRpcServer::new(CodexRpcConfig {
         cwd: cfg.cwd.clone(),
         data_dir: cfg.data_dir.clone(),
@@ -1468,6 +1543,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         tool_ctx,
         codex_rpc,
         fractal_cx,
+        #[cfg(feature = "mounts")]
+        mount_registry,
+        #[cfg(feature = "mounts")]
+        mount_dispatcher,
     });
 
     daemon.stamp_and_publish(
@@ -1673,6 +1752,29 @@ where
         let payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({"schema": HEALTHZ_SCHEMA_V1, "status": "degraded"}));
         let _ = write_http_json(&mut stream, code, &payload).await;
         return;
+    }
+
+    // Host-owned public mounted webhook ingress (ONLY for routes under `/webhooks/` or
+    // `/v1/webhooks/` explicitly declaring `require_auth: false`). Authorization, size limit,
+    // and dispatch resolve atomically against ONE snapshot!
+    #[cfg(feature = "mounts")]
+    {
+        let query = req.path.split_once('?').map(|(_, q)| q.to_string());
+        match daemon
+            .mount_registry
+            .dispatch_webhook_checked(&req.method, path, query, req.headers.clone(), &req.body, false)
+            .await
+        {
+            Ok(Some(resp)) => {
+                let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = write_http_json(&mut stream, 502, &json!({ "error": format!("{e:#}") })).await;
+                return;
+            }
+        }
     }
 
     let expected = format!("Bearer {}", daemon.token);
@@ -1899,7 +2001,119 @@ where
             let v = daemon.cancel_active().await;
             let _ = write_http_json(&mut stream, 200, &v).await;
         }
+        #[cfg(feature = "mounts")]
+        ("GET", "/v1/mounts/status") => {
+            let status = daemon.mount_registry.status_redacted();
+            let payload = serde_json::to_value(&status).unwrap_or_else(|_| json!({}));
+            let _ = write_http_json(&mut stream, 200, &payload).await;
+        }
+        #[cfg(feature = "mounts")]
+        ("POST", "/v1/mounts/mount") | ("POST", "/v1/mounts/reload") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let (Some(organ_dir), Some(organ_id), Some(publisher), Some(tenant), Some(service)) = (
+                parsed.get("organ_dir").and_then(Value::as_str),
+                parsed.get("organ_id").and_then(Value::as_str),
+                parsed.get("publisher").and_then(Value::as_str),
+                parsed.get("tenant").and_then(Value::as_str),
+                parsed.get("service").and_then(Value::as_str),
+            ) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let caps_vec: Vec<String> = parsed
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let caps = alex_organ::lifecycle::CoeffectSnapshot::from_iter(caps_vec);
+            let atts: std::collections::BTreeMap<String, alex_mount_abi::NativeToolAttestationRecord> =
+                parsed
+                    .get("attestations")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+            match daemon
+                .mount_registry
+                .mount_verified_organ_dir(
+                    Path::new(organ_dir),
+                    organ_id,
+                    publisher,
+                    tenant,
+                    service,
+                    &caps,
+                    atts,
+                    &crate::mount::MountLaunchConfig::default(),
+                )
+                .await
+            {
+                Ok(gen_id) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "generation": gen_id })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("{e:#}") })).await;
+                }
+            }
+        }
+        #[cfg(feature = "mounts")]
+        ("POST", "/v1/mounts/drain") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let Some(id) = parsed.get("id").and_then(Value::as_str) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            match daemon.mount_registry.drain_mount(id).await {
+                Ok(()) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "drained": id })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 404, &json!({ "error": format!("{e:#}") })).await;
+                }
+            }
+        }
+        #[cfg(feature = "mounts")]
+        ("POST", "/v1/mounts/unmount") => {
+            let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            let Some(id) = parsed.get("id").and_then(Value::as_str) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "refused": "body" })).await;
+                return;
+            };
+            match daemon.mount_registry.unmount(id).await {
+                Ok(()) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "ok": true, "unmounted": id })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 404, &json!({ "error": format!("{e:#}") })).await;
+                }
+            }
+        }
         _ => {
+            #[cfg(feature = "mounts")]
+            {
+                let query = req.path.split_once('?').map(|(_, q)| q.to_string());
+                match daemon
+                    .mount_registry
+                    .dispatch_webhook_checked(&req.method, path, query, req.headers.clone(), &req.body, true)
+                    .await
+                {
+                    Ok(Some(resp)) => {
+                        let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, 502, &json!({ "error": format!("{e:#}") })).await;
+                        return;
+                    }
+                }
+            }
             let _ = write_http_json(
                 &mut stream,
                 404,
@@ -2343,6 +2557,8 @@ struct ParsedHttpRequest {
     person_key: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
+    #[cfg(feature = "mounts")]
+    headers: std::collections::BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -2374,17 +2590,28 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let path = parts.next().ok_or((400, "request"))?.to_string();
 
     let mut content_length: usize = 0;
+    let mut seen_content_length = false;
     let mut authorization: Option<String> = None;
     let mut x_api_key: Option<String> = None;
     let mut person_key: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
+    #[cfg(feature = "mounts")]
+    let mut headers = std::collections::BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == "content-length" {
-                content_length = val.parse().map_err(|_| (400, "request"))?;
+            if key == "transfer-encoding" {
+                // Reject chunked/ambiguous HTTP framing fail-closed (RFC 9112 §6.3).
+                return Err((400, "request"));
+            } else if key == "content-length" {
+                let parsed_len: usize = val.parse().map_err(|_| (400, "request"))?;
+                if seen_content_length && parsed_len != content_length {
+                    return Err((400, "request"));
+                }
+                seen_content_length = true;
+                content_length = parsed_len;
                 if content_length > MAX_HTTP_BODY_BYTES {
                     return Err((400, "body"));
                 }
@@ -2398,6 +2625,11 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                 upgrade = Some(val.to_string());
             } else if key == "sec-websocket-key" {
                 sec_websocket_key = Some(val.to_string());
+            } else {
+                #[cfg(feature = "mounts")]
+                if !key.is_empty() && key != "cookie" {
+                    headers.insert(key, val.to_string());
+                }
             }
         }
     }
@@ -2426,6 +2658,8 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         person_key,
         upgrade,
         sec_websocket_key,
+        #[cfg(feature = "mounts")]
+        headers,
         body,
     })
 }
