@@ -499,7 +499,7 @@
 .diag-btn-accent {
   border: 1px solid color-mix(in srgb, var(--accent) 80%, var(--ink) 20%);
   background: var(--accent);
-  color: var(--bg);
+  color: var(--rfc7-btn-ink, var(--bg));
 }
 
 .diag-btn-accent:disabled {

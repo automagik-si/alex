@@ -223,25 +223,67 @@ export const catalog = defineCatalog(schema, {
     // RFC 0008 PR 8C — First-class Diagnostic UI Cards rendered inline via @json-render.
     DiagnosticWaterfallCard: {
       props: z.object({
-        turn: z.any(),
-        incident: z.any().nullable().optional(),
+        turn: z
+          .object({
+            turn_id: z.string(),
+            seq: z.number().optional(),
+            ts_ms: z.number().optional(),
+            turn_t0_monotonic_ms: z.number().optional(),
+            principal_id: z.string().optional(),
+            session_id: z.string().optional(),
+            mic_vad: z.record(z.string(), z.any()).optional(),
+            stt: z.record(z.string(), z.any()).optional(),
+            dataguard: z.record(z.string(), z.any()).optional(),
+            llm: z.record(z.string(), z.any()).optional(),
+            tts: z.record(z.string(), z.any()).optional(),
+            transport: z.record(z.string(), z.any()).optional(),
+            late_fault: z.boolean().optional(),
+            late_fault_code: z.string().nullable().optional(),
+          })
+          .passthrough(),
+        incident: z
+          .object({
+            incident_id: z.string(),
+            fault_fingerprint: z.string().optional(),
+            subsystem: z.string().optional(),
+            primary_code: z.string().optional(),
+          })
+          .passthrough()
+          .nullable()
+          .optional(),
         canDiagnose: z.boolean().optional(),
       }),
       description: 'Six-stage overlapping voice waterfall card with n/a chips and deep diagnosis trigger.',
     },
     DiagnosticRunCard: {
       props: z.object({
-        job: z.any(),
+        job: z
+          .object({
+            id: z.string(),
+            title: z.string(),
+            status: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']),
+            created_at_ms: z.number().optional(),
+            updated_at_ms: z.number().optional(),
+            metadata: z.record(z.string(), z.any()).optional(),
+          })
+          .passthrough(),
         previewLogLines: z.array(z.string()).optional(),
       }),
       description: 'Autonomous self-diagnose state machine card with embedded themed observe-only terminal.',
     },
     GitHubIssueCard: {
       props: z.object({
-        job: z.any(),
+        job: z
+          .object({
+            id: z.string(),
+            title: z.string(),
+            status: z.enum(['queued', 'running', 'succeeded', 'failed', 'cancelled']),
+            metadata: z.record(z.string(), z.any()).optional(),
+          })
+          .passthrough(),
         initialApprovalPreview: z.any().nullable().optional(),
       }),
-      description: 'Host-controlled GitHub issue dispatch card with target repo/visibility and owner approval gate.',
+      description: 'Host-controlled GitHub issue dispatch preview card (preview-only inline; Owner approval via Jobs drawer).',
     },
   },
   actions: {

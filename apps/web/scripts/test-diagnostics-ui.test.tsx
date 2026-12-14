@@ -2,7 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DiagnosticRunCard } from '../src/components/diagnostics/DiagnosticRunCard';
 import { DiagnosticWaterfallCard } from '../src/components/diagnostics/DiagnosticWaterfallCard';
-import { GitHubIssueCard } from '../src/components/diagnostics/GitHubIssueCard';
+import {
+  applyApprovalPreviewFetchResult,
+  createResetIssueCardPreviewState,
+  GitHubIssueCard,
+} from '../src/components/diagnostics/GitHubIssueCard';
 import {
   applyFlightEvent,
   applyFlightSnapshot,
@@ -154,7 +158,11 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     const t1 = mkVoiceTurn({ seq: 5, turn_id: 'vt_turn_1' });
     const t2 = mkVoiceTurn({ seq: 8, turn_id: 'vt_turn_2' });
 
-    state = applyFlightSnapshot(state, { seq: 8, voice_turns: [t2, t1], incidents: [] });
+    state = applyFlightSnapshot(state, {
+      snapshot_max_incident_seq: 8,
+      voice_turns: [t2, t1],
+      incidents: [],
+    });
     expect(state.lastFlightSeq).toBe(8);
     expect(state.voiceTurns.length).toBe(2);
 
@@ -176,7 +184,7 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     const jobA = mkDiagnoseJob({ id: 'job-a', status: 'running' });
     state = recoverDiagnosticsAfterDisconnect(
       state,
-      { seq: 10, voice_turns: [t2, t1], incidents: [] },
+      { snapshot_max_incident_seq: 10, voice_turns: [t2, t1], incidents: [] },
       { seq: 4, jobs: [jobA], reconciled_on_boot: 0 },
     );
     expect(state.connected).toBe(true);
@@ -315,5 +323,129 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     expect(html).toContain('plugins/serve/src/live_voice/studio.rs:748');
     expect(html).toContain('Show Proposed Diff');
     expect(html).toContain('Approve &amp; Publish to automagik-si/alex');
+
+    // Inline @json-render mode (`allowApprove={false}`) MUST NOT render an active Approve button.
+    const inlineHtml = renderToStaticMarkup(
+      <GitHubIssueCard job={job} allowApprove={false} initialApprovalPreview={approval} />,
+    );
+    expect(inlineHtml).not.toContain('Approve &amp; Publish');
+    expect(inlineHtml).toContain('Preview only');
+  });
+
+  test('snapshot_max_incident_seq ignores vt.seq and preserves late_fault across reconnect snapshots', () => {
+    let state = createDiagnosticsState();
+    // Voice turn has higher `vt.seq = 50`, while `snapshot_max_incident_seq = 4`!
+    const highTurn = mkVoiceTurn({ seq: 50, turn_id: 'vt_high_seq' });
+    state = applyFlightSnapshot(state, {
+      snapshot_max_incident_seq: 4,
+      voice_turns: [highTurn],
+      incidents: [],
+    });
+    // Cursor MUST stay at 4 (NOT 50!), so live incident seq=5 is NEVER dropped!
+    expect(state.lastFlightSeq).toBe(4);
+
+    const lateIncident: IncidentSnapshot = {
+      incident_id: 'inc-late-5',
+      fault_fingerprint: 'fp-late-5',
+      seq: 5,
+      ts_ms: 1_765_000_050_000,
+      principal_id: 'owner:primary',
+      session_id: 'sess:main',
+      turn_id: 'vt_high_seq',
+      subsystem: 'voice',
+      primary_code: 'playback_underruns',
+      metrics_summary: 'playback_underruns=4 ws_rtt_ms=185',
+      late_fault: true,
+    };
+    // Real wire payload from `flight_recorder.rs` puts ONLY `{ incident, notice }` (no top-level underruns!)
+    state = applyFlightEvent(state, {
+      seq: 5,
+      ts_ms: 1_765_000_050_000,
+      event: 'fault.late',
+      payload: { incident: lateIncident, notice: '[runtime_fault]' },
+    });
+    expect(state.lastFlightSeq).toBe(5);
+    let vt = state.voiceTurns.find((t) => t.turn_id === 'vt_high_seq')!;
+    expect(vt.late_fault).toBe(true);
+    expect(vt.late_fault_code).toBe('playback_underruns');
+    expect(vt.transport.playback_underruns).toBe(4);
+    expect(vt.transport.ws_rtt_ms).toBe(185);
+
+    // Reconnect snapshot delivers a fresh wire VoiceTurnRecord (which omits `late_fault`) plus
+    // `incidents: [lateIncident]` -> MUST reconcile and preserve `late_fault` & `late_fault_code`!
+    state = recoverDiagnosticsAfterDisconnect(
+      markDiagnosticsDisconnected(state),
+      {
+        snapshot_max_incident_seq: 5,
+        voice_turns: [
+          mkVoiceTurn({
+            seq: 50,
+            turn_id: 'vt_high_seq',
+            transport: { playback_underruns: 4, ws_rtt_ms: 185 },
+          }),
+        ],
+        incidents: [lateIncident],
+      },
+      null,
+    );
+    vt = state.voiceTurns.find((t) => t.turn_id === 'vt_high_seq')!;
+    expect(vt.late_fault).toBe(true);
+    expect(vt.late_fault_code).toBe('playback_underruns');
+    expect(vt.transport.playback_underruns).toBe(4);
+  });
+
+  test('GitHubIssueCard resets stale preview across job.id transitions, surfaces fetch errors, and guards partial @json-render props', () => {
+    const approvalA: ApprovalPreview = {
+      job_id: 'job-a',
+      incident_id: 'inc-a',
+      fault_fingerprint: 'fp-a',
+      approval_token: 'tok-a',
+      payload_sha256: 'hash-a',
+      target_repo: 'automagik-si/alex',
+      target_repo_class: 'harness',
+      operation: 'publish',
+      sanitized_title: 'Job A',
+      sanitized_body: 'Body A',
+      has_proposed_diff: false,
+      expires_at_ms: Date.now() + 60_000,
+    };
+    let s = createResetIssueCardPreviewState('job-a', approvalA);
+    expect(s.preview?.approval_token).toBe('tok-a');
+
+    // Transition to `job-b` MUST clear stale `preview`, `diffOpen`, and `actionError`!
+    s = createResetIssueCardPreviewState('job-b', null);
+    expect(s.jobId).toBe('job-b');
+    expect(s.preview).toBeNull();
+    expect(s.diffOpen).toBe(false);
+    expect(s.actionError).toBe('');
+
+    // Late response for `job-a` MUST be ignored when state is already on `job-b`!
+    s = applyApprovalPreviewFetchResult(s, 'job-a', { ok: true, data: { approval: approvalA } });
+    expect(s.preview).toBeNull();
+
+    // Error response for `job-b` MUST surface visibly in `actionError`!
+    s = applyApprovalPreviewFetchResult(s, 'job-b', { ok: false, error: 'HTTP 410: approval expired' });
+    expect(s.preview).toBeNull();
+    expect(s.actionError).toBe('HTTP 410: approval expired');
+
+    // Defensive @json-render props (missing fault_fingerprint, transport, created_at_ms) MUST NOT crash or emit NaN!
+    const partialWfHtml = renderToStaticMarkup(
+      <DiagnosticWaterfallCard
+        turn={{ turn_id: 'vt_partial' } as unknown as VoiceTurnRecord}
+        incident={{ incident_id: 'inc_partial' } as unknown as IncidentSnapshot}
+      />,
+    );
+    expect(partialWfHtml).toContain('vt_partial');
+    expect(partialWfHtml).not.toContain('NaN');
+
+    const partialRunHtml = renderToStaticMarkup(
+      <DiagnosticRunCard
+        job={{ id: 'job-partial', kind: 'diagnose.incident', title: 'Partial', status: 'running', terminal_id: 'term-p' } as unknown as AlexJob}
+        hideEmbeddedTerminal
+      />,
+    );
+    expect(partialRunHtml).toContain('Partial');
+    expect(partialRunHtml).not.toContain('NaN');
+    expect(partialRunHtml).toContain('split pane');
   });
 });

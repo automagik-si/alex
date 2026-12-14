@@ -108,6 +108,7 @@ export interface IncidentSnapshot {
 
 export interface FlightRecorderSnapshot {
   schema?: string;
+  snapshot_max_incident_seq?: number;
   seq?: number;
   voice_turns: VoiceTurnRecord[];
   incidents: IncidentSnapshot[];
@@ -273,16 +274,78 @@ function mergeDiagnoseJob(list: AlexJob[], job: AlexJob): AlexJob[] {
   return next.slice(0, 32);
 }
 
+function parseLateIncidentMetrics(summary: string | undefined): {
+  playback_underruns?: number;
+  ws_rtt_ms?: number;
+} {
+  if (typeof summary !== 'string' || !summary) return {};
+  const out: { playback_underruns?: number; ws_rtt_ms?: number } = {};
+  const uMatch = summary.match(/(?:playback_)?underruns\s*=\s*(\d+)/i);
+  if (uMatch) out.playback_underruns = Number(uMatch[1]);
+  const rMatch = summary.match(/ws_rtt_ms\s*=\s*(\d+(?:\.\d+)?)/i);
+  if (rMatch) out.ws_rtt_ms = Number(rMatch[1]);
+  return out;
+}
+
+function reconcileTurnLateFaults(
+  turns: VoiceTurnRecord[],
+  incidents: IncidentSnapshot[],
+  prevTurns: VoiceTurnRecord[],
+): VoiceTurnRecord[] {
+  const prevById = new Map(prevTurns.map((t) => [t.turn_id, t]));
+  const lateByTurn = new Map<string, IncidentSnapshot>();
+  for (const inc of incidents) {
+    if (inc.late_fault && inc.turn_id && !lateByTurn.has(inc.turn_id)) {
+      lateByTurn.set(inc.turn_id, inc);
+    }
+  }
+  return turns.map((vt) => {
+    const safeTransport: TransportStage = vt.transport ?? {};
+    const inc = lateByTurn.get(vt.turn_id);
+    const prev = prevById.get(vt.turn_id);
+    if (!inc && !vt.late_fault && !prev?.late_fault) {
+      return vt.transport ? vt : { ...vt, transport: safeTransport };
+    }
+    const parsed = inc ? parseLateIncidentMetrics(inc.metrics_summary) : {};
+    const underruns =
+      safeTransport.playback_underruns ??
+      parsed.playback_underruns ??
+      prev?.transport?.playback_underruns;
+    const wsRtt =
+      safeTransport.ws_rtt_ms ??
+      parsed.ws_rtt_ms ??
+      prev?.transport?.ws_rtt_ms;
+    return {
+      ...vt,
+      late_fault: true,
+      late_fault_code: inc?.primary_code ?? vt.late_fault_code ?? prev?.late_fault_code ?? null,
+      transport: {
+        ...safeTransport,
+        ...(underruns !== undefined ? { playback_underruns: underruns } : {}),
+        ...(wsRtt !== undefined ? { ws_rtt_ms: wsRtt } : {}),
+      },
+    };
+  });
+}
+
 export function applyFlightSnapshot(
   state: DiagnosticsStoreState,
   snap: FlightRecorderSnapshot,
 ): DiagnosticsStoreState {
-  const snapSeq = typeof snap.seq === 'number' && Number.isFinite(snap.seq) ? snap.seq : 0;
-  let maxSeq = Math.max(state.lastFlightSeq, snapSeq);
+  // Backend `GET /_alex/flight-recorder` and SSE `event: snapshot` emit `snapshot_max_incident_seq`
+  // as the incident-event SSE cursor. Never advance `lastFlightSeq` using `vt.seq`, which lives on
+  // a separate counter and can outpace concurrent incident seqs and silently drop `fault.*` events!
+  const snapCursor =
+    typeof snap.snapshot_max_incident_seq === 'number' &&
+    Number.isFinite(snap.snapshot_max_incident_seq)
+      ? snap.snapshot_max_incident_seq
+      : typeof snap.seq === 'number' && Number.isFinite(snap.seq)
+        ? snap.seq
+        : 0;
+  let maxSeq = Math.max(state.lastFlightSeq, snapCursor);
   let turns = [...state.voiceTurns];
   for (const vt of snap.voice_turns ?? []) {
     if (vt && typeof vt.turn_id === 'string') {
-      maxSeq = Math.max(maxSeq, vt.seq ?? 0);
       turns = mergeVoiceTurn(turns, vt);
     }
   }
@@ -293,6 +356,7 @@ export function applyFlightSnapshot(
       incidents = mergeIncident(incidents, inc);
     }
   }
+  turns = reconcileTurnLateFaults(turns, incidents, state.voiceTurns);
   return {
     ...state,
     lastFlightSeq: maxSeq,
@@ -315,14 +379,19 @@ export function applyFlightEvent(
 
   if (ev.event === 'voice.turn' && payload.turn && typeof payload.turn === 'object') {
     voiceTurns = mergeVoiceTurn(voiceTurns, payload.turn as VoiceTurnRecord);
+    voiceTurns = reconcileTurnLateFaults(voiceTurns, incidents, state.voiceTurns);
   } else if (ev.event === 'fault.detected' || ev.event === 'fault.late') {
     const inc = payload.incident as IncidentSnapshot | undefined;
     if (inc && typeof inc.incident_id === 'string') {
       incidents = mergeIncident(incidents, inc);
-      if (ev.event === 'fault.late' && inc.turn_id) {
+      if ((ev.event === 'fault.late' || inc.late_fault) && inc.turn_id) {
+        const parsed = parseLateIncidentMetrics(inc.metrics_summary);
         const underruns =
-          typeof payload.playback_underruns === 'number' ? payload.playback_underruns : undefined;
-        const rtt = typeof payload.ws_rtt_ms === 'number' ? payload.ws_rtt_ms : undefined;
+          typeof payload.playback_underruns === 'number'
+            ? payload.playback_underruns
+            : parsed.playback_underruns;
+        const rtt =
+          typeof payload.ws_rtt_ms === 'number' ? payload.ws_rtt_ms : parsed.ws_rtt_ms;
         voiceTurns = voiceTurns.map((vt) =>
           vt.turn_id === inc.turn_id
             ? {
@@ -330,10 +399,10 @@ export function applyFlightEvent(
                 late_fault: true,
                 late_fault_code: inc.primary_code,
                 transport: {
-                  ...vt.transport,
+                  ...(vt.transport ?? {}),
                   playback_underruns:
-                    underruns !== undefined ? underruns : vt.transport.playback_underruns,
-                  ws_rtt_ms: rtt !== undefined ? rtt : vt.transport.ws_rtt_ms,
+                    underruns !== undefined ? underruns : vt.transport?.playback_underruns,
+                  ws_rtt_ms: rtt !== undefined ? rtt : vt.transport?.ws_rtt_ms,
                 },
               }
             : vt,

@@ -137,12 +137,15 @@ export function DiagnosticWaterfallCard({
       {incident && (
         <div className="diag-incident-banner">
           <span>
-            Incident <code>{incident.incident_id}</code> · <strong>{incident.primary_code}</strong>{' '}
-            ({incident.subsystem})
+            Incident <code>{incident.incident_id ?? 'unknown'}</code> ·{' '}
+            <strong>{incident.primary_code ?? 'fault'}</strong>{' '}
+            ({incident.subsystem ?? 'voice'})
           </span>
-          <span className="diag-fp-chip" title={incident.fault_fingerprint}>
-            fp {incident.fault_fingerprint.slice(0, 8)}
-          </span>
+          {typeof incident.fault_fingerprint === 'string' && incident.fault_fingerprint.length > 0 && (
+            <span className="diag-fp-chip" title={incident.fault_fingerprint}>
+              fp {incident.fault_fingerprint.slice(0, 8)}
+            </span>
+          )}
         </div>
       )}
 

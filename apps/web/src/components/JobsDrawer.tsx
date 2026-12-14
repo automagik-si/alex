@@ -105,24 +105,47 @@ export function JobsDrawer({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    let authRevoked = false;
+    let unsubFlight = () => {};
+
+    const syncFlightSnapshot = () =>
+      fetchFlightRecorder().then((res) => {
+        if (cancelled) return;
+        if (res.status === 401 || res.status === 403) {
+          authRevoked = true;
+          unsubFlight();
+          unsubFlight = () => {};
+          setDiagState((prev) => ({ ...prev, connected: false }));
+          setNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
+          return;
+        }
+        if (res.ok && res.data) {
+          setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
+        }
+      });
+
     void loadAgents();
-    void fetchFlightRecorder().then((res) => {
-      if (res.ok && res.data) {
-        setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
-      }
-    });
-    const unsubFlight = subscribeFlightRecorderEvents({
-      onSnapshot: (snap) =>
-        setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null)),
-      onEvent: (ev) => setDiagState((prev) => applyFlightEvent(prev, ev)),
+    void syncFlightSnapshot();
+    unsubFlight = subscribeFlightRecorderEvents({
+      onSnapshot: (snap) => {
+        if (cancelled || authRevoked) return;
+        setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
+      },
+      onEvent: (ev) => {
+        if (cancelled || authRevoked) return;
+        setDiagState((prev) => applyFlightEvent(prev, ev));
+        // Re-sync snapshot on `fault.late` so server-updated transport underruns/ws_rtt_ms
+        // stay consistent with `GET /_alex/flight-recorder`.
+        if (ev.event === 'fault.late') {
+          void syncFlightSnapshot();
+        }
+      },
       onConnectionChange: (live) => {
+        if (cancelled || authRevoked) return;
         if (!live) {
           setDiagState((prev) => markDiagnosticsDisconnected(prev));
-          void fetchFlightRecorder().then((res) => {
-            if (res.ok && res.data) {
-              setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
-            }
-          });
+          void syncFlightSnapshot();
         } else {
           setDiagState((prev) => ({ ...prev, connected: true }));
         }
@@ -138,6 +161,7 @@ export function JobsDrawer({
     };
     document.addEventListener('keydown', onKey);
     return () => {
+      cancelled = true;
       unsubFlight();
       document.removeEventListener('keydown', onKey);
     };
@@ -340,12 +364,22 @@ export function JobsDrawer({
                 ) : (
                   jobs.map((job) => {
                     if (job.kind === 'diagnose.incident') {
+                      const showIssueCard = Boolean(
+                        job.metadata &&
+                          (job.metadata['outcome'] === 'awaiting_approval' ||
+                            job.metadata['issue_number'] != null ||
+                            job.metadata['local_report_path'] != null ||
+                            job.metadata['outcome'] === 'privacy_blocked' ||
+                            job.metadata['outcome'] === 'publish_failed' ||
+                            job.metadata['outcome'] === 'approval_expired'),
+                      );
                       return (
                         <div key={job.id} className="diag-stack">
                           <DiagnosticRunCard
                             job={job}
                             csrfToken={csrfToken}
                             cancelBusy={busyAction === `cancel:${job.id}`}
+                            hideEmbeddedTerminal={watching?.targetId === job.id}
                             onCancel={(id) => void handleCancel(id)}
                             onOpenSplitTerminal={(j) =>
                               setWatching({
@@ -356,14 +390,7 @@ export function JobsDrawer({
                               })
                             }
                           />
-                          {Boolean(
-                            job.metadata &&
-                              (job.metadata['outcome'] === 'awaiting_approval' ||
-                                job.metadata['issue_number'] != null ||
-                                job.metadata['local_report_path'] != null ||
-                                job.metadata['outcome'] === 'privacy_blocked' ||
-                                job.metadata['outcome'] === 'publish_failed'),
-                          ) && (
+                          {showIssueCard && (
                             <GitHubIssueCard
                               job={job}
                               csrfToken={csrfToken}
@@ -457,29 +484,43 @@ export function JobsDrawer({
                         />
                       );
                     })}
-                    {diagnoseJobs.map((job) => (
-                      <div key={job.id} className="diag-stack">
-                        <DiagnosticRunCard
-                          job={job}
-                          csrfToken={csrfToken}
-                          cancelBusy={busyAction === `cancel:${job.id}`}
-                          onCancel={(id) => void handleCancel(id)}
-                          onOpenSplitTerminal={(j) =>
-                            setWatching({
-                              targetId: j.id,
-                              title: j.title,
-                              authMode: false,
-                              observeOnly: true,
-                            })
-                          }
-                        />
-                        <GitHubIssueCard
-                          job={job}
-                          csrfToken={csrfToken}
-                          onApproved={() => onRefreshJobs()}
-                        />
-                      </div>
-                    ))}
+                    {diagnoseJobs.map((job) => {
+                      const showIssueCard = Boolean(
+                        job.metadata &&
+                          (job.metadata['outcome'] === 'awaiting_approval' ||
+                            job.metadata['issue_number'] != null ||
+                            job.metadata['local_report_path'] != null ||
+                            job.metadata['outcome'] === 'privacy_blocked' ||
+                            job.metadata['outcome'] === 'publish_failed' ||
+                            job.metadata['outcome'] === 'approval_expired'),
+                      );
+                      return (
+                        <div key={job.id} className="diag-stack">
+                          <DiagnosticRunCard
+                            job={job}
+                            csrfToken={csrfToken}
+                            cancelBusy={busyAction === `cancel:${job.id}`}
+                            hideEmbeddedTerminal={watching?.targetId === job.id}
+                            onCancel={(id) => void handleCancel(id)}
+                            onOpenSplitTerminal={(j) =>
+                              setWatching({
+                                targetId: j.id,
+                                title: j.title,
+                                authMode: false,
+                                observeOnly: true,
+                              })
+                            }
+                          />
+                          {showIssueCard && (
+                            <GitHubIssueCard
+                              job={job}
+                              csrfToken={csrfToken}
+                              onApproved={() => onRefreshJobs()}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
                   </>
                 )}
               </div>

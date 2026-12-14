@@ -154,6 +154,9 @@ export function TerminalPane({
           if (msg.type === 'attached') {
             const enforced = observeOnly || msg.observe_only === true;
             const obs = enforced ? true : msg.observe !== false;
+            observeRef.current = enforced ? true : obs;
+            term.options.disableStdin = enforced;
+            term.options.cursorBlink = !enforced;
             setServerObserveOnly(enforced);
             setObserve(obs);
             if (typeof msg.auth_mode === 'boolean') setIsAuthMode(msg.auth_mode);
@@ -206,7 +209,21 @@ export function TerminalPane({
     const ro = new ResizeObserver(onResize);
     ro.observe(container);
 
+    const mo =
+      typeof MutationObserver !== 'undefined' && typeof document !== 'undefined'
+        ? new MutationObserver(() => {
+            term.options.theme = readActivePaletteTerminalTheme();
+          })
+        : null;
+    if (mo && document.documentElement) {
+      mo.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['style', 'class', 'data-theme', 'data-palette'],
+      });
+    }
+
     return () => {
+      mo?.disconnect();
       ro.disconnect();
       dataSub.dispose();
       if (ws.readyState === WebSocket.OPEN) {

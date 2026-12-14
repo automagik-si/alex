@@ -13,6 +13,8 @@ import type { AlexJob } from '../../lib/identityApi';
 export interface GitHubIssueCardProps {
   job: AlexJob;
   csrfToken?: string;
+  /** Disable interactive approval POST when rendered inline without a live CSRF session (e.g. @json-render). */
+  allowApprove?: boolean;
   /** Optional pre-loaded approval preview (for confirm-mode cards / tests). */
   initialApprovalPreview?: ApprovalPreview | null;
   onApproved?: (result: ApprovalPublishResult) => void;
@@ -45,14 +47,60 @@ function isSafeGithubUrl(url: string | null): url is string {
   }
 }
 
+export interface IssueCardPreviewState {
+  jobId: string;
+  preview: ApprovalPreview | null;
+  loadingPreview: boolean;
+  diffOpen: boolean;
+  actionError: string;
+}
+
+export function createResetIssueCardPreviewState(
+  jobId: string,
+  initialApprovalPreview: ApprovalPreview | null = null,
+): IssueCardPreviewState {
+  return {
+    jobId,
+    preview: initialApprovalPreview,
+    loadingPreview: false,
+    diffOpen: false,
+    actionError: '',
+  };
+}
+
+export function applyApprovalPreviewFetchResult(
+  prev: IssueCardPreviewState,
+  targetJobId: string,
+  res: { ok: boolean; data?: { approval?: ApprovalPreview }; error?: string },
+): IssueCardPreviewState {
+  // Ignore stale responses if `job.id` changed while fetch was in flight.
+  if (prev.jobId !== targetJobId) return prev;
+  if (res.ok && res.data?.approval) {
+    return {
+      ...prev,
+      loadingPreview: false,
+      preview: res.data.approval,
+      actionError: '',
+    };
+  }
+  return {
+    ...prev,
+    loadingPreview: false,
+    preview: null,
+    actionError: res.error ?? 'Could not load approval preview',
+  };
+}
+
 export function GitHubIssueCard({
   job,
   csrfToken,
+  allowApprove = true,
   initialApprovalPreview = null,
   onApproved,
 }: GitHubIssueCardProps) {
-  const meta = job.metadata ?? {};
-  const outcome = typeof meta.outcome === 'string' ? meta.outcome : job.status;
+  const safeJobId = typeof job?.id === 'string' ? job.id : 'unknown';
+  const meta = (job?.metadata && typeof job.metadata === 'object' ? job.metadata : {}) as Record<string, unknown>;
+  const outcome = typeof meta.outcome === 'string' ? meta.outcome : job?.status ?? 'queued';
   const targetRepo = typeof meta.target_repo === 'string' ? meta.target_repo : null;
   const targetRepoClass: TargetRepoClass | null =
     meta.target_repo_class === 'harness' || meta.target_repo_class === 'agent_repo'
@@ -83,28 +131,29 @@ export function GitHubIssueCard({
   const locations = parseLocations(meta.suspected_locations);
   const awaitingApproval = outcome === 'awaiting_approval';
 
-  const [preview, setPreview] = useState<ApprovalPreview | null>(initialApprovalPreview);
-  const [loadingPreview, setLoadingPreview] = useState<boolean>(false);
+  const [cardState, setCardState] = useState<IssueCardPreviewState>(() =>
+    createResetIssueCardPreviewState(safeJobId, initialApprovalPreview),
+  );
   const [approving, setApproving] = useState<boolean>(false);
-  const [diffOpen, setDiffOpen] = useState<boolean>(false);
-  const [actionError, setActionError] = useState<string>('');
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const { preview, loadingPreview, diffOpen, actionError } = cardState;
 
   useEffect(() => {
-    if (!awaitingApproval || initialApprovalPreview) return;
+    const reset = createResetIssueCardPreviewState(safeJobId, initialApprovalPreview);
+    if (!awaitingApproval || initialApprovalPreview || !allowApprove) {
+      setCardState(reset);
+      return;
+    }
     let cancelled = false;
-    setLoadingPreview(true);
-    void fetchJobApprovalPreview(job.id).then((res) => {
+    setCardState({ ...reset, loadingPreview: true });
+    void fetchJobApprovalPreview(safeJobId).then((res) => {
       if (cancelled) return;
-      setLoadingPreview(false);
-      if (res.ok && res.data?.approval) {
-        setPreview(res.data.approval);
-      }
+      setCardState((prev) => applyApprovalPreviewFetchResult(prev, safeJobId, res));
     });
     return () => {
       cancelled = true;
     };
-  }, [awaitingApproval, job.id, initialApprovalPreview]);
+  }, [awaitingApproval, safeJobId, initialApprovalPreview, allowApprove]);
 
   useEffect(() => {
     if (!awaitingApproval) return;
@@ -146,11 +195,11 @@ export function GitHubIssueCard({
               : { label: 'Local Only', tone: 'neutral' as const };
 
   const handleApprove = async () => {
-    if (!preview || approving || expiredLocally) return;
+    if (!allowApprove || !preview || approving || expiredLocally) return;
     setApproving(true);
-    setActionError('');
+    setCardState((prev) => ({ ...prev, actionError: '' }));
     const res = await approveDiagnoseJob(
-      job.id,
+      safeJobId,
       {
         approval_token: preview.approval_token,
         payload_sha256: preview.payload_sha256,
@@ -162,7 +211,7 @@ export function GitHubIssueCard({
     if (res.ok && res.data?.result) {
       onApproved?.(res.data.result);
     } else {
-      setActionError(res.error ?? 'Approval failed');
+      setCardState((prev) => ({ ...prev, actionError: res.error ?? 'Approval failed' }));
     }
   };
 
@@ -231,7 +280,7 @@ export function GitHubIssueCard({
             type="button"
             className="diag-btn-ghost"
             aria-expanded={diffOpen}
-            onClick={() => setDiffOpen((v) => !v)}
+            onClick={() => setCardState((prev) => ({ ...prev, diffOpen: !prev.diffOpen }))}
           >
             {diffOpen ? 'Hide Proposed Diff' : 'Show Proposed Diff'}
           </button>
@@ -271,20 +320,26 @@ export function GitHubIssueCard({
             </p>
           )}
           <div className="diag-approval-actions">
-            <button
-              type="button"
-              className="diag-btn-accent"
-              disabled={loadingPreview || approving || !preview || expiredLocally}
-              onClick={() => void handleApprove()}
-            >
-              {approving
-                ? 'Publishing…'
-                : loadingPreview
-                  ? 'Loading token…'
-                  : expiredLocally
-                    ? 'Approval Expired'
-                    : `Approve & Publish to ${preview?.target_repo ?? targetRepo ?? 'GitHub'}`}
-            </button>
+            {allowApprove ? (
+              <button
+                type="button"
+                className="diag-btn-accent"
+                disabled={loadingPreview || approving || !preview || expiredLocally}
+                onClick={() => void handleApprove()}
+              >
+                {approving
+                  ? 'Publishing…'
+                  : loadingPreview
+                    ? 'Loading token…'
+                    : expiredLocally
+                      ? 'Approval Expired'
+                      : `Approve & Publish to ${preview?.target_repo ?? targetRepo ?? 'GitHub'}`}
+              </button>
+            ) : (
+              <span className="diag-foot-note">
+                Preview only · open Jobs &amp; Diagnostics drawer to approve with Owner session
+              </span>
+            )}
           </div>
         </div>
       )}

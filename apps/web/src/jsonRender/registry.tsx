@@ -204,22 +204,23 @@ export function createAlexRegistry(actions: AlexActions) {
 
       DiagnosticWaterfallCard: ({ props }) => (
         <DiagnosticWaterfallCard
-          turn={props.turn}
-          incident={props.incident ?? null}
+          turn={props.turn as never}
+          incident={(props.incident ?? null) as never}
           canDiagnose={Boolean(props.canDiagnose)}
         />
       ),
 
       DiagnosticRunCard: ({ props }) => (
         <DiagnosticRunCard
-          job={props.job}
+          job={props.job as never}
           previewLogLines={props.previewLogLines}
         />
       ),
 
       GitHubIssueCard: ({ props }) => (
         <GitHubIssueCard
-          job={props.job}
+          job={props.job as never}
+          allowApprove={false}
           initialApprovalPreview={props.initialApprovalPreview ?? null}
         />
       ),

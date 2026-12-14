@@ -10,6 +10,8 @@ export interface DiagnosticRunCardProps {
   job: AlexJob;
   csrfToken?: string;
   cancelBusy?: boolean;
+  /** Collapse/unmount embedded live PTY when the same job is open in the split terminal pane. */
+  hideEmbeddedTerminal?: boolean;
   /** Render a static preview transcript instead of opening a live WebSocket (used in visual snapshots/tests). */
   previewLogLines?: string[];
   onCancel?: (jobId: string) => void;
@@ -28,6 +30,7 @@ export function DiagnosticRunCard({
   job,
   csrfToken,
   cancelBusy = false,
+  hideEmbeddedTerminal = false,
   previewLogLines,
   onCancel,
   onOpenSplitTerminal,
@@ -42,8 +45,17 @@ export function DiagnosticRunCard({
     return () => window.clearInterval(id);
   }, [phase.isTerminal]);
 
-  const endMs = phase.isTerminal && job.finished_at_ms ? job.finished_at_ms : nowMs;
-  const elapsedS = Math.max(0, Math.round((endMs - job.created_at_ms) / 1000));
+  const createdMs =
+    typeof job.created_at_ms === 'number' && Number.isFinite(job.created_at_ms)
+      ? job.created_at_ms
+      : nowMs;
+  const endMs =
+    phase.isTerminal &&
+    typeof job.finished_at_ms === 'number' &&
+    Number.isFinite(job.finished_at_ms)
+      ? job.finished_at_ms
+      : nowMs;
+  const elapsedS = Math.max(0, Math.round((endMs - createdMs) / 1000));
   const budgetPct = Math.min(100, Math.round((elapsedS / Math.max(1, phase.maxWallS)) * 100));
   const activeStepIdx = STEPS.findIndex((s) => s.id === phase.activeStep);
   const hasTerminal = Boolean(job.terminal_id || previewLogLines);
@@ -154,7 +166,13 @@ export function DiagnosticRunCard({
           </div>
 
           {terminalExpanded && (
-            previewLogLines ? (
+            hideEmbeddedTerminal ? (
+              <div className="diag-terminal-preview" role="status">
+                <div className="diag-terminal-line">
+                  Live observe-only terminal is open in the split pane →
+                </div>
+              </div>
+            ) : previewLogLines ? (
               <div
                 className="diag-terminal-preview"
                 role="region"
