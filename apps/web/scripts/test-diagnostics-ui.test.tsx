@@ -670,4 +670,84 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
     expect(diagCss).not.toMatch(/\.diag-metric-chip\[data-muted='true'\]\s*\{[^}]*opacity:/);
     expect(rfc7Css).not.toMatch(/\.rfc7-terminal-meta\s*\{[^}]*rgb\(0 0 0 \/ 0\.25\)/);
   });
+
+  test('R5 regressions: 401/403 revocation beats SSE reqGen race, diagAuthorized defaults false until verified, and object-valued job.stage never crashes', async () => {
+    const {
+      applyFlightFetchAuthTransition,
+      applyFlightSseSnapshotAuthTransition,
+      createInitialFlightAuthState,
+    } = await import('../src/components/JobsDrawer');
+
+    // 1. Auth gate defaults `authorized: false` until fetch or SSE confirms authorization.
+    let auth = createInitialFlightAuthState();
+    expect(auth.authorized).toBe(false);
+    expect(auth.revoked).toBe(false);
+
+    // Start HTTP fetch at reqGen=1; BEFORE it finishes, an SSE snapshot arrives & bumps reqGen -> 2.
+    const inflightReqGen = 1;
+    auth = { ...auth, reqGen: inflightReqGen };
+    const sse1 = applyFlightSseSnapshotAuthTransition(auth);
+    expect(sse1.accepted).toBe(true);
+    auth = sse1.next;
+    expect(auth.authorized).toBe(true);
+    expect(auth.reqGen).toBe(2);
+
+    // Delayed HTTP fetch (reqGen=1) returns 200 -> ignored as stale (never overwrites newer SSE snapshot).
+    const staleOk = applyFlightFetchAuthTransition(auth, inflightReqGen, {
+      ok: true,
+      status: 200,
+      hasData: true,
+    });
+    expect(staleOk.action).toBe('ignore');
+    expect(staleOk.next.authorized).toBe(true);
+
+    // Delayed HTTP fetch (reqGen=1) returns 401/403 -> MUST STILL REVOKE immediately even though reqGen advanced!
+    const revoke = applyFlightFetchAuthTransition(auth, inflightReqGen, {
+      ok: false,
+      status: 403,
+      hasData: false,
+    });
+    expect(revoke.action).toBe('revoke');
+    expect(revoke.next.authorized).toBe(false);
+    expect(revoke.next.revoked).toBe(true);
+    auth = revoke.next;
+
+    // Subsequent SSE snapshots after revocation MUST be rejected until drawer reopens fresh!
+    const postRevokeSse = applyFlightSseSnapshotAuthTransition(auth);
+    expect(postRevokeSse.accepted).toBe(false);
+
+    // Reopening drawer resets auth state cleanly to `{ authorized: false, revoked: false }`!
+    const reopened = createInitialFlightAuthState();
+    expect(reopened.authorized).toBe(false);
+    expect(reopened.revoked).toBe(false);
+
+    // 2. Direct malformed job with object-valued `stage` and non-string `sanitization_hits` MUST NOT crash!
+    const badStageJob = mkDiagnoseJob({
+      id: 'job-bad-stage',
+      status: 'running',
+      stage: ({ nested: 'boom' } as unknown) as string,
+      metadata: {
+        outcome: 'running',
+        engine: 'codex',
+        sanitization_hits: [{ bad: 1 }, 'email'],
+      },
+    });
+    const phase = deriveDiagnosePhase(badStageJob);
+    expect(phase.label).toBe('Analyzing (codex)');
+    const runHtml = renderToStaticMarkup(<DiagnosticRunCard job={badStageJob} />);
+    expect(runHtml).toContain('Analyzing (codex)');
+    expect(runHtml).not.toContain('[object Object]');
+
+    const ghHtml = renderToStaticMarkup(
+      <GitHubIssueCard
+        job={mkDiagnoseJob({
+          id: 'job-bad-hits',
+          status: 'failed',
+          metadata: { outcome: 'privacy_blocked', sanitization_hits: [{ bad: 1 }, 'secret_token'] },
+        })}
+      />,
+    );
+    expect(ghHtml).toContain('secret_token');
+    expect(ghHtml).not.toContain('[object Object]');
+  });
 });

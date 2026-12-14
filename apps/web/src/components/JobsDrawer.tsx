@@ -47,6 +47,58 @@ const KIND_LABELS: Record<AlexJob['kind'], string> = {
   'diagnose.incident': 'Self-Diagnose',
 };
 
+export interface FlightAuthState {
+  authorized: boolean;
+  revoked: boolean;
+  reqGen: number;
+}
+
+export function createInitialFlightAuthState(): FlightAuthState {
+  return { authorized: false, revoked: false, reqGen: 0 };
+}
+
+/**
+ * Pure state transition for `fetchFlightRecorder()` responses & SSE snapshots:
+ * - Auth revocations (`401`/`403`) ALWAYS win over `reqGen` staleness (gated only on drawer-open
+ *   cancellation) so an SSE snapshot race can never swallow a revoked session!
+ * - Diagnostic cards/PTYs stay hidden until `authorized === true` is confirmed.
+ */
+export function applyFlightFetchAuthTransition(
+  prev: FlightAuthState,
+  reqGen: number,
+  res: { ok: boolean; status?: number; hasData: boolean },
+): { next: FlightAuthState; action: 'revoke' | 'apply' | 'ignore' } {
+  if (res.status === 401 || res.status === 403) {
+    return {
+      next: { authorized: false, revoked: true, reqGen: prev.reqGen + 1 },
+      action: 'revoke',
+    };
+  }
+  if (prev.revoked || reqGen !== prev.reqGen) {
+    return { next: prev, action: 'ignore' };
+  }
+  if (res.ok && res.hasData) {
+    return {
+      next: { authorized: true, revoked: false, reqGen: prev.reqGen },
+      action: 'apply',
+    };
+  }
+  return { next: prev, action: 'ignore' };
+}
+
+export function applyFlightSseSnapshotAuthTransition(prev: FlightAuthState): {
+  next: FlightAuthState;
+  accepted: boolean;
+} {
+  if (prev.revoked) {
+    return { next: prev, accepted: false };
+  }
+  return {
+    next: { authorized: true, revoked: false, reqGen: prev.reqGen + 1 },
+    accepted: true,
+  };
+}
+
 export function JobsDrawer({
   open,
   jobs,
@@ -58,6 +110,7 @@ export function JobsDrawer({
 }: JobsDrawerProps) {
   const [tab, setTab] = useState<'jobs' | 'diagnostics' | 'delegate'>('jobs');
   const [diagState, setDiagState] = useState<DiagnosticsStoreState>(() => createDiagnosticsState());
+  const [diagAuthorized, setDiagAuthorized] = useState<boolean>(false);
   const [diagAuthRevoked, setDiagAuthRevoked] = useState<boolean>(false);
   const [agents, setAgents] = useState<AgentStatus[]>([]);
   const [delegationOn, setDelegationOn] = useState<boolean>(false);
@@ -94,6 +147,7 @@ export function JobsDrawer({
     if (!open) {
       openGenRef.current += 1;
       setWatching(null);
+      setDiagAuthorized(false);
     }
   }, [open]);
 
@@ -110,26 +164,38 @@ export function JobsDrawer({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    let authRevoked = false;
+    let authState: FlightAuthState = createInitialFlightAuthState();
     let unsubFlight = () => {};
+    setDiagAuthorized(false);
     setDiagAuthRevoked(false);
 
     const syncFlightSnapshot = () => {
-      const reqGen = ++flightReqGenRef.current;
+      const reqGen = authState.reqGen + 1;
+      authState = { ...authState, reqGen };
+      flightReqGenRef.current = reqGen;
       return fetchFlightRecorder().then((res) => {
-        if (cancelled || reqGen !== flightReqGenRef.current) return;
-        if (res.status === 401 || res.status === 403) {
-          authRevoked = true;
-          flightReqGenRef.current += 1;
+        if (cancelled) return;
+        // Handle 401/403 revocation BEFORE `reqGen` staleness so an interleaved SSE snapshot
+        // bumping `reqGen` can NEVER swallow an auth-revocation response!
+        const transition = applyFlightFetchAuthTransition(authState, reqGen, {
+          ok: res.ok,
+          status: res.status,
+          hasData: Boolean(res.data),
+        });
+        authState = transition.next;
+        flightReqGenRef.current = authState.reqGen;
+        if (transition.action === 'revoke') {
           unsubFlight();
           unsubFlight = () => {};
+          setDiagAuthorized(false);
           setDiagAuthRevoked(true);
           setDiagState(createDiagnosticsState());
           setWatching(null);
           setNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
           return;
         }
-        if (res.ok && res.data) {
+        if (transition.action === 'apply' && res.data) {
+          setDiagAuthorized(true);
           setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
         }
       });
@@ -139,14 +205,16 @@ export function JobsDrawer({
     void syncFlightSnapshot();
     unsubFlight = subscribeFlightRecorderEvents({
       onSnapshot: (snap) => {
-        if (cancelled || authRevoked) return;
-        // Invalidate any older in-flight HTTP snapshot fetch so a delayed pre-restart response
-        // can never overwrite a fresher SSE snapshot!
-        flightReqGenRef.current += 1;
+        if (cancelled) return;
+        const t = applyFlightSseSnapshotAuthTransition(authState);
+        if (!t.accepted) return;
+        authState = t.next;
+        flightReqGenRef.current = authState.reqGen;
+        setDiagAuthorized(true);
         setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
       },
       onEvent: (ev) => {
-        if (cancelled || authRevoked) return;
+        if (cancelled || authState.revoked) return;
         setDiagState((prev) => applyFlightEvent(prev, ev));
         // Re-sync snapshot on BOTH `fault.detected` and `fault.late` because `flight_recorder.rs`
         // broadcasts incident events (not `voice.turn`) so newly faulting turns stay visible live!
@@ -155,7 +223,7 @@ export function JobsDrawer({
         }
       },
       onConnectionChange: (live) => {
-        if (cancelled || authRevoked) return;
+        if (cancelled || authState.revoked) return;
         if (!live) {
           setDiagState((prev) => markDiagnosticsDisconnected(prev));
           void syncFlightSnapshot();
@@ -382,7 +450,7 @@ export function JobsDrawer({
                 ) : (
                   jobs.map((job) => {
                     if (job.kind === 'diagnose.incident') {
-                      if (diagAuthRevoked) {
+                      if (!diagAuthorized || diagAuthRevoked) {
                         return null;
                       }
                       const showIssueCard = Boolean(
@@ -486,6 +554,11 @@ export function JobsDrawer({
                   <div className="rfc7-empty">
                     <p>Diagnostics session unauthorized.</p>
                     <span>Sign in with an Owner or Operator session to view waterfalls and diagnostic runs.</span>
+                  </div>
+                ) : !diagAuthorized ? (
+                  <div className="rfc7-empty">
+                    <p>Verifying diagnostics session…</p>
+                    <span>Confirming Owner or Operator authorization before showing diagnostic runs.</span>
                   </div>
                 ) : diagState.voiceTurns.length === 0 && diagnoseJobs.length === 0 ? (
                   <div className="rfc7-empty">

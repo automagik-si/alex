@@ -548,7 +548,10 @@ export function deriveDiagnosePhase(job: AlexJob): DiagnosePhaseInfo {
 
   const labels: Record<DiagnoseOutcomeKind, string> = {
     queued: 'Queued',
-    running: job.stage || `Analyzing (${engine})`,
+    running:
+      typeof job?.stage === 'string' && job.stage.trim()
+        ? job.stage
+        : `Analyzing (${engine})`,
     awaiting_approval: 'Awaiting Owner Approval',
     completed: meta.local_only === true ? 'Completed (Local Only)' : 'Completed',
     cancelled: 'Cancelled',
