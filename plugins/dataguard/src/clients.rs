@@ -10,7 +10,7 @@ use std::error::Error as StdError;
 use std::fs;
 use std::io::ErrorKind;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use alex_protocol::dataguard::{
@@ -85,24 +85,42 @@ pub fn install_pq_provider() {
 /// while preserving socket reuse across parallel fan-out and rapid back-to-back calls.
 const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
-pub fn build_http_client() -> Result<Client> {
+fn build_http_client_with_idle(pool_max_idle_per_host: Option<usize>) -> Result<Client> {
     install_pq_provider();
     let tls = rustls::ClientConfig::builder()
         .with_platform_verifier()
         .context("failed initializing rustls platform verifier")?
         .with_no_client_auth();
-    Client::builder()
+    let mut builder = Client::builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(10))
-        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
-        .build()
-        .context("failed building reqwest client")
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT);
+    if let Some(max_idle) = pool_max_idle_per_host {
+        builder = builder.pool_max_idle_per_host(max_idle);
+    }
+    builder.build().context("failed building reqwest client")
 }
 
-/// Detect transport errors caused by reusing an idle keep-alive socket that the upstream server
-/// closed mid-FIN (e.g. uvicorn `--timeout-keep-alive 5s` vs reqwest idle pool). Never classifies
-/// timeouts, connect failures, or HTTP status errors as stale-pool reuse.
+/// Build an HTTP client using `rustls` with `aws-lc-rs` PQ TLS 1.3 + OS root certs.
+pub fn build_http_client() -> Result<Client> {
+    build_http_client_with_idle(None)
+}
+
+/// Shared non-pooling retry client (`pool_max_idle_per_host(0)`) so a stale-socket retry is
+/// guaranteed to dial a brand-new TCP connection instead of picking another stale pooled socket
+/// (RFC 9112 §9.6: `Connection: close` governs post-response persistence, not pool selection).
+fn fresh_connection_retry_client() -> Result<&'static Client> {
+    static RETRY_CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = RETRY_CLIENT.get() {
+        return Ok(c);
+    }
+    let built = build_http_client_with_idle(Some(0))?;
+    Ok(RETRY_CLIENT.get_or_init(|| built))
+}
+
+/// Detect transport errors caused by a pooled keep-alive socket closing mid-FIN before any HTTP
+/// response arrives (e.g. uvicorn `--timeout-keep-alive 5s` vs reqwest idle pool). Never classifies
+/// timeouts, connect failures, redirects, builder, decode, or HTTP status errors as stale reuse.
 fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
     if err.is_timeout()
         || err.is_connect()
@@ -129,10 +147,6 @@ fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
         let msg = e.to_string().to_ascii_lowercase();
         if msg.contains("connection closed before message completed")
             || msg.contains("channel closed")
-            || msg.contains("connection reset")
-            || msg.contains("broken pipe")
-            || msg.contains("unexpected eof")
-            || msg.contains("connection closed")
         {
             return true;
         }
@@ -141,18 +155,32 @@ fn is_stale_keepalive_error(err: &reqwest::Error) -> bool {
     false
 }
 
-/// Send an idempotent System-1 JSON POST with at most one fresh-connection retry (`Connection: close`)
-/// when an idle pooled keep-alive socket closes mid-request, strictly bounded by `timeout`.
+/// Send a stateless, read-only System-1 inference JSON POST (all three System-1 endpoints —
+/// `openai_compat`, `martelo_code`, `d3_system1` — are pure classification/scoring calls with zero
+/// server-side state mutation and are strictly replay-safe).
+///
+/// Serializes JSON once up front and enforces an absolute wall-clock `deadline` via
+/// `tokio::time::timeout_at` across both attempts. On a premature keep-alive socket close, retries
+/// at most once on `fresh_connection_retry_client()` (`pool_max_idle_per_host(0)` +
+/// `Connection: close`) so a second stale pooled socket can never be selected.
 async fn send_json_post_with_stale_pool_retry(
     http: &Client,
     url: &str,
     body: &Value,
     bearer_key: Option<&str>,
     timeout: Duration,
-) -> std::result::Result<reqwest::Response, reqwest::Error> {
+) -> Result<reqwest::Response> {
     let deadline = Instant::now() + timeout;
-    let build_req = |rem: Duration, force_close: bool| {
-        let mut req = http.post(url).timeout(rem).json(body);
+    let deadline_tokio = tokio::time::Instant::from_std(deadline);
+    let payload_bytes =
+        serde_json::to_vec(body).context("failed serializing System-1 JSON payload")?;
+
+    let build_req = |client: &Client, bytes: Vec<u8>, rem: Duration, force_close: bool| {
+        let mut req = client
+            .post(url)
+            .timeout(rem)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes);
         if let Some(key) = bearer_key {
             req = req.bearer_auth(key);
         }
@@ -161,14 +189,35 @@ async fn send_json_post_with_stale_pool_retry(
         }
         req
     };
-    match build_req(timeout, false).send().await {
-        Ok(resp) => Ok(resp),
-        Err(first_err) => {
+
+    let rem0 = deadline.saturating_duration_since(Instant::now());
+    if rem0.is_zero() {
+        bail!("System-1 request timed out after {}ms before send", timeout.as_millis());
+    }
+    let first_attempt = tokio::time::timeout_at(
+        deadline_tokio,
+        build_req(http, payload_bytes.clone(), rem0, false).send(),
+    )
+    .await;
+    match first_attempt {
+        Ok(Ok(resp)) => Ok(resp),
+        Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
+        Ok(Err(first_err)) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() && is_stale_keepalive_error(&first_err) {
-                build_req(remaining, true).send().await
+                let retry_client = fresh_connection_retry_client()?;
+                match tokio::time::timeout_at(
+                    deadline_tokio,
+                    build_req(retry_client, payload_bytes, remaining, true).send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => Ok(resp),
+                    Ok(Err(retry_err)) => Err(retry_err.into()),
+                    Err(_) => bail!("System-1 request timed out after {}ms", timeout.as_millis()),
+                }
             } else {
-                Err(first_err)
+                Err(first_err.into())
             }
         }
     }
@@ -2276,101 +2325,162 @@ mod tests {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
-        // 1. Reproduce uvicorn mid-FIN keep-alive close: socket 1 serves req 1 with keep-alive,
-        //    then drops socket 1 mid-reuse on req 2; client retries once on socket 2 with
-        //    `Connection: close` and succeeds cleanly!
+        // 1. Populate TWO idle keep-alive sockets in the shared pool concurrently, then close BOTH
+        //    idle sockets mid-FIN on reuse. Even with a second stale socket sitting in the pool,
+        //    the retry MUST dial a brand-new connection via `fresh_connection_retry_client()`
+        //    (`pool_max_idle_per_host(0)` + `Connection: close`) and succeed on accept #3!
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_srv = Arc::clone(&accepts);
         let server = tokio::spawn(async move {
-            // Connection 1: serve request 1 with keep-alive, then immediately close on request 2.
             let (mut s1, _) = listener.accept().await.unwrap();
             accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = vec![0u8; 4096];
-            let _ = s1.read(&mut buf).await.unwrap();
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+
+            let mut buf1 = vec![0u8; 4096];
+            let mut buf2 = vec![0u8; 4096];
+            let _ = s1.read(&mut buf1).await.unwrap();
+            let _ = s2.read(&mut buf2).await.unwrap();
+
             let ok_body = r#"{"ok":1}"#;
-            let resp1 = format!(
+            let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{ok_body}",
                 ok_body.len()
             );
-            s1.write_all(resp1.as_bytes()).await.unwrap();
+            s1.write_all(resp.as_bytes()).await.unwrap();
             s1.flush().await.unwrap();
-            // Simulate uvicorn closing the idle keep-alive socket right as request 2 arrives.
-            let _ = s1.read(&mut buf).await;
-            drop(s1);
+            s2.write_all(resp.as_bytes()).await.unwrap();
+            s2.flush().await.unwrap();
 
-            // Connection 2 (fresh retry): must carry `connection: close` and succeed!
-            let (mut s2, _) = listener.accept().await.unwrap();
+            // Simulate uvicorn expiring BOTH pooled keep-alive sockets concurrently: whichever
+            // socket request #3 grabs closes without responding, and the other stays closed too.
+            let drop_s1 = tokio::spawn(async move {
+                let _ = s1.read(&mut buf1).await;
+                drop(s1);
+            });
+            let drop_s2 = tokio::spawn(async move {
+                let _ = s2.read(&mut buf2).await;
+                drop(s2);
+            });
+
+            // Connection #3 (fresh non-pooled retry): must carry `connection: close` and succeed!
+            let (mut s3, _) = listener.accept().await.unwrap();
             accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let n2 = s2.read(&mut buf).await.unwrap();
-            let req2 = String::from_utf8_lossy(&buf[..n2]).to_ascii_lowercase();
+            let mut buf3 = vec![0u8; 4096];
+            let n3 = s3.read(&mut buf3).await.unwrap();
+            let req3 = String::from_utf8_lossy(&buf3[..n3]).to_ascii_lowercase();
             assert!(
-                req2.contains("connection: close"),
-                "stale-pool retry must force a fresh non-pooled connection: {req2}"
+                req3.contains("connection: close"),
+                "stale-pool retry must dial fresh non-pooled connection with Connection: close: {req3}"
             );
-            let ok_body2 = r#"{"ok":2}"#;
-            let resp2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body2}",
-                ok_body2.len()
+            assert!(
+                req3.contains("content-type: application/json"),
+                "retry must preserve application/json content type: {req3}"
             );
-            s2.write_all(resp2.as_bytes()).await.unwrap();
+            let ok_body3 = r#"{"ok":3}"#;
+            let resp3 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body3}",
+                ok_body3.len()
+            );
+            s3.write_all(resp3.as_bytes()).await.unwrap();
+            drop_s1.abort();
+            drop_s2.abort();
         });
 
         let client = build_http_client().unwrap();
         let url = format!("http://{addr}/v1/chat/completions");
-        let r1 = send_json_post_with_stale_pool_retry(
-            &client,
-            &url,
-            &json!({"n": 1}),
-            None,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
+        let b1 = json!({"n": 1});
+        let b2 = json!({"n": 2});
+        let (r1, r2) = tokio::join!(
+            send_json_post_with_stale_pool_retry(
+                &client,
+                &url,
+                &b1,
+                None,
+                Duration::from_secs(2),
+            ),
+            send_json_post_with_stale_pool_retry(
+                &client,
+                &url,
+                &b2,
+                None,
+                Duration::from_secs(2),
+            ),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
         assert_eq!(r1.status(), 200);
+        assert_eq!(r2.status(), 200);
         assert_eq!(r1.text().await.unwrap(), r#"{"ok":1}"#);
+        assert_eq!(r2.text().await.unwrap(), r#"{"ok":1}"#);
 
-        let r2 = send_json_post_with_stale_pool_retry(
+        let r3 = send_json_post_with_stale_pool_retry(
             &client,
             &url,
-            &json!({"n": 2}),
+            &json!({"n": 3}),
             None,
             Duration::from_secs(2),
         )
         .await
         .unwrap();
-        assert_eq!(r2.status(), 200);
-        assert_eq!(r2.text().await.unwrap(), r#"{"ok":2}"#);
+        assert_eq!(r3.status(), 200);
+        assert_eq!(r3.text().await.unwrap(), r#"{"ok":3}"#);
         server.await.unwrap();
-        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            3,
+            "must recover in exactly 1 fresh connection even with 2 stale sockets in the pool"
+        );
 
-        // 2. Timeouts MUST fail closed on attempt 1 without retrying!
+        // 2. Timeouts MUST fail closed on attempt 1 without retrying (continuous accept loop
+        //    verifies zero queued or second retry connections during the full observation window).
         let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_addr = slow_listener.local_addr().unwrap();
         let slow_accepts = Arc::new(AtomicUsize::new(0));
         let slow_accepts_srv = Arc::clone(&slow_accepts);
         let slow_srv = tokio::spawn(async move {
-            let (mut s, _) = slow_listener.accept().await.unwrap();
-            slow_accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut buf = vec![0u8; 4096];
-            let _ = s.read(&mut buf).await;
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            loop {
+                if let Ok((mut s, _)) = slow_listener.accept().await {
+                    slow_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    });
+                }
+            }
         });
 
         let slow_url = format!("http://{slow_addr}/v1/chat/completions");
+        let started = Instant::now();
         let err = send_json_post_with_stale_pool_retry(
             &client,
             &slow_url,
-            &json!({"n": 3}),
+            &json!({"n": 4}),
             None,
             Duration::from_millis(120),
         )
         .await
         .unwrap_err();
-        assert!(err.is_timeout(), "expected timeout error, got: {err}");
-        assert!(!is_stale_keepalive_error(&err));
-        slow_srv.await.unwrap();
-        assert_eq!(slow_accepts.load(Ordering::SeqCst), 1, "timeout must NOT retry");
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            msg.contains("timed out") || msg.contains("timeout"),
+            "expected timeout error, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "absolute deadline must bound total wait (elapsed={elapsed:?})"
+        );
+        // Keep accept loop open for a grace window to catch any spurious background retry.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        slow_srv.abort();
+        assert_eq!(
+            slow_accepts.load(Ordering::SeqCst),
+            1,
+            "timeout must NEVER open a second retry connection"
+        );
     }
 }
