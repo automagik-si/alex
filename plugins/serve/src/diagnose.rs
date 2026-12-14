@@ -2131,6 +2131,10 @@ pub struct DiagnoseManager {
     /// and durable `jobs.update(Succeeded)` still returns `409 Conflict`.
     #[cfg(test)]
     post_github_write_barrier: Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>,
+    /// Test-only barrier between `ConfirmedPublishPersistFailed` and the Auto recovery retry,
+    /// proving `committing_jobs` stays held across the recovery window so `cancel()` returns 409!
+    #[cfg(test)]
+    post_persist_error_barrier: Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>,
 }
 
 impl DiagnoseManager {
@@ -2184,12 +2188,35 @@ impl DiagnoseManager {
             now_override_ms: Mutex::new(None),
             #[cfg(test)]
             post_github_write_barrier: Mutex::new(None),
+            #[cfg(test)]
+            post_persist_error_barrier: Mutex::new(None),
         }))
     }
 
     #[cfg(test)]
     pub async fn set_test_clock_ms(&self, ts_ms: Option<u64>) {
         *self.now_override_ms.lock().await = ts_ms;
+    }
+
+    #[cfg(test)]
+    pub async fn set_post_persist_error_barrier(
+        &self,
+        barrier: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+    ) {
+        *self.post_persist_error_barrier.lock().await = barrier;
+    }
+
+    #[cfg(test)]
+    async fn hit_post_persist_error_barrier(&self) {
+        let pair = self.post_persist_error_barrier.lock().await.take();
+        if let Some((entered_tx, mut release_rx)) = pair {
+            let _ = entered_tx.send(true);
+            while !*release_rx.borrow_and_update() {
+                if release_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -3027,11 +3054,12 @@ impl DiagnoseManager {
                     .await
                 {
                     eprintln!("alex-serve diagnose: Auto-mode Gate 2/3 transition error for {job_id}: {e}");
-                    self.jobs.end_publish_commit(&job_id).await;
                     self.release_active_slot(&job_id, &incident.fault_fingerprint).await;
                     // Never overwrite an already-confirmed GitHub publication with `local_only: true`!
                     // Prefer confirmed issue details carried directly in `ConfirmedPublishPersistFailed`
                     // because `JobStore::update` persists JSONL BEFORE mutating in-memory metadata.
+                    // Keep `committing_jobs` held across the recovery `jobs.update(Succeeded)` so
+                    // no concurrent `cancel()` can slip in and mark a published issue `Cancelled`!
                     let (confirmed_issue, confirmed_url) = match &e {
                         DiagnoseError::ConfirmedPublishPersistFailed {
                             issue_number,
@@ -3055,6 +3083,8 @@ impl DiagnoseManager {
                         }
                     };
                     if let Some(num) = confirmed_issue {
+                        #[cfg(test)]
+                        self.hit_post_persist_error_barrier().await;
                         let _ = self
                             .jobs
                             .update(
@@ -3076,7 +3106,9 @@ impl DiagnoseManager {
                                 },
                             )
                             .await;
+                        self.jobs.end_publish_commit(&job_id).await;
                     } else {
+                        self.jobs.end_publish_commit(&job_id).await;
                         let _ = self
                             .jobs
                             .update(
@@ -3307,16 +3339,71 @@ impl DiagnoseManager {
             approved.sanitized_title.clone(),
             approved.sanitized_body.clone(),
         );
-        self.execute_gates_2_and_3(
-            job_id,
-            &approved.incident,
-            &approved.report,
-            engine,
-            &policy,
-            &local_report_rel,
-            Some(pinned_approval),
-        )
-        .await
+        let res = self
+            .execute_gates_2_and_3(
+                job_id,
+                &approved.incident,
+                &approved.report,
+                engine,
+                &policy,
+                &local_report_rel,
+                Some(pinned_approval),
+            )
+            .await;
+        match res {
+            Ok(ok) => Ok(ok),
+            Err(DiagnoseError::ConfirmedPublishPersistFailed {
+                issue_number,
+                issue_url,
+                detail,
+            }) => {
+                // Keep `committing_jobs` held through our bounded recovery persist attempt so
+                // `cancel()` cannot race and mark a confirmed manual publication `Cancelled`!
+                let safe_url = truncate_utf8_bytes_clean(&issue_url, 512);
+                let retry_res = self
+                    .jobs
+                    .update(
+                        job_id,
+                        JobUpdate {
+                            status: Some(JobStatus::Succeeded),
+                            stage: Some(Some(format!(
+                                "Published #{issue_number} (local state warning)"
+                            ))),
+                            progress_pct: Some(Some(100)),
+                            metadata: Some(json!({
+                                "outcome": "completed",
+                                "engine": engine.as_str(),
+                                "local_only": false,
+                                "issue_number": issue_number,
+                                "issue_url": safe_url,
+                                "local_report_path": truncate_utf8_bytes_clean(&local_report_rel, 256),
+                                "ledger_persist_warning": true,
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                self.jobs.end_publish_commit(job_id).await;
+                match retry_res {
+                    Ok(job) => Ok(ApprovalPublishResult {
+                        job,
+                        outcome: "completed".into(),
+                        target_repo: Some(approved.target_repo),
+                        visibility: None,
+                        issue_number: Some(issue_number),
+                        issue_url: Some(issue_url),
+                        local_only: false,
+                        local_report_path: Some(local_report_rel),
+                    }),
+                    Err(_) => Err(DiagnoseError::ConfirmedPublishPersistFailed {
+                        issue_number,
+                        issue_url,
+                        detail,
+                    }),
+                }
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Execute Gate 2 (Repo Routing, Live Visibility Check, Allowlisted Sanitization) followed by
@@ -3732,7 +3819,8 @@ impl DiagnoseManager {
             {
                 Ok(j) => j,
                 Err(e) => {
-                    self.jobs.end_publish_commit(job_id).await;
+                    // Intentionally keep `committing_jobs` held so caller's recovery `jobs.update(Succeeded)`
+                    // completes atomically without racing a concurrent `cancel()`!
                     return Err(DiagnoseError::ConfirmedPublishPersistFailed {
                         issue_number: open_issue.number,
                         issue_url,
@@ -3916,7 +4004,8 @@ impl DiagnoseManager {
         {
             Ok(j) => j,
             Err(e) => {
-                self.jobs.end_publish_commit(job_id).await;
+                // Intentionally keep `committing_jobs` held so caller's recovery `jobs.update(Succeeded)`
+                // completes atomically without racing a concurrent `cancel()`!
                 return Err(DiagnoseError::ConfirmedPublishPersistFailed {
                     issue_number: created.number,
                     issue_url: created.html_url,
@@ -7288,6 +7377,14 @@ mod tests {
             mgr_t.update_policy(&owner_scope(), pol_t).await.unwrap();
             jobs_t.inject_next_succeeded_update_failure().await;
 
+            // R12: pause right between the first persist error and the recovery retry, inject a
+            // concurrent `cancel()` and assert 409 Conflict while `committing_jobs` stays held!
+            let (err_entered_tx, mut err_entered_rx) = watch::channel(false);
+            let (err_release_tx, err_release_rx) = watch::channel(false);
+            mgr_t
+                .set_post_persist_error_barrier(Some((err_entered_tx, err_release_rx)))
+                .await;
+
             let DiagnoseTriggerOutcome::Started { job_id: j_t, .. } = mgr_t
                 .trigger_diagnose(DiagnoseTriggerRequest {
                     incident: mk_incident("inc-r11-h4", "fp-r11-h4", "owner:primary", "sess:main"),
@@ -7299,6 +7396,25 @@ mod tests {
             else {
                 panic!("expected Started");
             };
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !*err_entered_rx.borrow_and_update() {
+                    err_entered_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("must hit post-persist-error recovery barrier");
+
+            let cancel_err = jobs_t
+                .cancel(&j_t)
+                .await
+                .expect_err("cancel between ConfirmedPublishPersistFailed and recovery retry MUST fail 409");
+            assert!(
+                matches!(cancel_err, crate::jobs::JobError::Conflict(_)),
+                "expected JobError::Conflict (409), got {cancel_err:?}"
+            );
+            let _ = err_release_tx.send(true);
+
             let settled_t = wait_for_job_stage_or_terminal(&jobs_t, &j_t, "completed").await;
             assert_eq!(
                 settled_t.status,
