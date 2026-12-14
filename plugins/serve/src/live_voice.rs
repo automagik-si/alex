@@ -1239,12 +1239,13 @@ Strict spoken-channel rules (take precedence over any text-chat formatting rules
 - NEVER use text-chat abbreviations or internet shorthand (for example: vc, vcs, tb, tbm, pq, blz, msg, qdo, hj, obg, vlw, pfv, pls, thx, idk). Always use full spoken words.\n\
 - NEVER output markdown (*bold*, _italic_, # headings, bullet lists, code ticks), emojis, raw URLs, file paths, JSON, or tables in spoken speech.\n\
 - Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.\n\
-- Turn-taking / incomplete-clause hold: when the caller pauses mid-sentence on an incomplete clause (for example \"Eu tenho.\", a trailing conjunction/preposition, or while enumerating ages/family members/items), emit the `silence` tool and wait quietly for them to finish instead of interrupting.";
+- Turn-taking / incomplete-clause hold: when the caller pauses mid-sentence on an incomplete clause (for example \"Eu tenho.\", a trailing conjunction/preposition, or while enumerating ages/family members/items), return an empty response (stay silent) and wait quietly for them to finish instead of interrupting.";
 
 /// Detect syntactically incomplete spoken clauses where a live caller paused mid-thought or
-/// mid-enumeration (e.g. "Eu tenho.", "Minha esposa tem...", "43 anos e", "I have...").
-/// Complete questions (`?`), greetings, and short confirmations (`sim`, `não`, `ok`, `yes`, `no`)
-/// ALWAYS return `false` so quick turns remain snappy.
+/// mid-enumeration (e.g. "Eu tenho.", "Minha esposa tem...", "43 anos e", "Quero cotar para").
+/// Complete questions (`?`), exclamations (`!`), greetings, commands, negations, and short
+/// confirmations (`Sim, quero.`, `Não tenho.`, `Nao tenho.`, `I do.`, `Please cancel that.`)
+/// ALWAYS return `false` so quick turns remain snappy and are never unnecessarily held.
 pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('!') {
@@ -1252,20 +1253,30 @@ pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
     }
     // Explicit trailing comma / ellipsis / dash strongly signals continuation.
     if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') || trimmed.ends_with('-') {
-        return true;
+        let stem = trimmed.trim_end_matches(|c: char| matches!(c, ',' | '.' | '…' | '-' | ' '));
+        return !stem.is_empty();
     }
     let clean_lower = trimmed
         .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
         .trim()
-        .to_ascii_lowercase();
+        .to_lowercase();
     if clean_lower.is_empty() {
         return false;
     }
     let words: Vec<&str> = clean_lower.split_whitespace().collect();
-    let Some(&last) = words.last() else {
+    let Some(&last_raw) = words.last() else {
         return false;
     };
-    // Never hold short complete greetings/confirmations/commands.
+    let last = last_raw.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''));
+    let first = words[0].trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''));
+    let prev = if words.len() >= 2 {
+        Some(words[words.len() - 2].trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'')))
+    } else {
+        None
+    };
+
+    // Never hold short complete greetings, commands, or affirmative/negative replies
+    // (e.g. "Sim, quero.", "Não tenho.", "Nao tenho.", "I do.", "Please cancel that.").
     if words.len() <= 2
         && matches!(
             clean_lower.as_str(),
@@ -1276,16 +1287,63 @@ pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
     {
         return false;
     }
-    // Trailing conjunction, preposition, possessive, or transitive starter verb without object
-    // (e.g. "Eu tenho.", "Minha esposa tem.", "Quero cotar para", "43 anos e").
+    if words.len() <= 4
+        && matches!(
+            first,
+            "sim" | "não" | "nao" | "claro" | "ok" | "okay" | "obrigado" | "obrigada"
+                | "valeu" | "tchau" | "yes" | "no" | "sure" | "thanks" | "please" | "bye"
+        )
+    {
+        return false;
+    }
+
+    // Disambiguate English verb "do" ("I do.", "We do.", "Please do.") vs PT-BR preposition "do".
+    if last == "do" {
+        if words.len() < 2
+            || matches!(
+                prev,
+                Some(
+                    "i" | "we" | "you" | "they" | "please" | "to" | "can" | "will" | "would"
+                        | "could" | "should" | "don't" | "dont" | "didn't" | "didnt" | "let's"
+                        | "lets"
+                )
+            )
+        {
+            return false;
+        }
+        return words.len() <= 14;
+    }
+
+    // Transitive starter verbs ("tenho", "tem", "quero", "preciso", "have", "want", "need") are
+    // ONLY incomplete when not negated ("Eu não tenho.", "I don't have." are complete answers!).
+    let is_starter_verb = matches!(
+        last,
+        "tenho" | "tem" | "estou" | "tô" | "to" | "quero" | "preciso" | "vou"
+            | "have" | "has" | "want" | "need"
+    );
+    if is_starter_verb {
+        if matches!(
+            prev,
+            Some(
+                "não" | "nao" | "nunca" | "nem" | "not" | "never" | "don't" | "dont"
+                    | "doesn't" | "doesnt" | "didn't" | "didnt" | "can't" | "cant"
+                    | "won't" | "wont"
+            )
+        ) {
+            return false;
+        }
+        // Single-word "to" / "quero" without subject can be a short reply; require >= 2 words for
+        // starter verbs (e.g. "Eu tenho.", "Minha esposa tem.", "Eu quero").
+        return words.len() >= 2 && words.len() <= 14;
+    }
+
+    // Trailing conjunction, preposition, or possessive (e.g. "43 anos e", "Quero cotar para").
     let trailing_connector = matches!(
         last,
-        "e" | "ou" | "mas" | "com" | "de" | "da" | "do" | "das" | "dos" | "para" | "pra" | "pro"
+        "e" | "ou" | "mas" | "com" | "de" | "da" | "das" | "dos" | "para" | "pra" | "pro"
             | "em" | "no" | "na" | "nos" | "nas" | "que" | "porque" | "então" | "entao" | "tipo"
             | "aí" | "ai" | "meu" | "minha" | "meus" | "minhas" | "um" | "uma" | "uns" | "umas"
-            | "tenho" | "tem" | "estou" | "tô" | "quero" | "preciso" | "vou"
-            | "and" | "or" | "but" | "with" | "for" | "to" | "of" | "in" | "that" | "because"
-            | "my" | "our" | "have" | "has" | "want" | "need"
+            | "and" | "or" | "but" | "with" | "for" | "of" | "in" | "because" | "my" | "our"
     );
     if trailing_connector && words.len() <= 14 {
         return true;

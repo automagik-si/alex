@@ -236,6 +236,7 @@ export function doubleTalkDetector(opts?: {
   const tailMs = opts?.tailMs ?? 200;
 
   let residualEchoFloorDb = -62;
+  let echoFloorSeeded = false;
   let lastRenderMs = -1e9;
   let streak = 0;
   let bargeInLatched = false;
@@ -243,6 +244,7 @@ export function doubleTalkDetector(opts?: {
   return {
     reset() {
       residualEchoFloorDb = -62;
+      echoFloorSeeded = false;
       lastRenderMs = -1e9;
       streak = 0;
       bargeInLatched = false;
@@ -260,11 +262,13 @@ export function doubleTalkDetector(opts?: {
         lastRenderMs = input.nowMs;
       } else if (input.nowMs - lastRenderMs >= tailMs) {
         residualEchoFloorDb = -62;
+        echoFloorSeeded = false;
       }
 
       if (!input.playbackActive) {
         streak = 0;
         bargeInLatched = false;
+        echoFloorSeeded = false;
         const vadTriggerSource = residualDb >= -46 ? 'near_end' : 'silence';
         return {
           suppressed: false,
@@ -275,22 +279,16 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
-      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
       const rho = input.estimate?.correlation ?? 0;
-      // Ultra-high linear render correlation (`rho >= 0.985`, >97% of mic energy explained by
-      // playback) indicates pure single-path or multipath room echo (e.g. 40% direct + 5% delayed
-      // reflection): suppress immediately AND fast-seed `residualEchoFloorDb` so uncancelled
-      // reflection tails never trip barge-in while real callers (typically rho <= 0.975) still
-      // break through immediately!
-      const ultraPureEcho = !!input.estimate?.suppressed && rho >= 0.985;
-      if (ultraPureEcho) {
-        if (residualDb > -88) {
-          const seeded =
-            residualEchoFloorDb <= -58
-              ? residualDb
-              : residualEchoFloorDb * 0.7 + residualDb * 0.3;
-          residualEchoFloorDb = Math.max(-72, Math.min(-28, seeded));
-        }
+      // Warmup-only initial echo-floor seeding: on the first high-correlation echo hop of a
+      // playback segment (`!echoFloorSeeded`), immediately seed `residualEchoFloorDb` to the
+      // observed residual (handling both clean single-path echo at -72 dB AND multipath room
+      // reflections at ~-32 dB). Once seeded, NEVER unconditionally suppress `clearlyNearEnd`
+      // so quiet near-end callers (e.g. -32 dBFS against a 32,000 render peak) still break
+      // through cleanly!
+      if (!echoFloorSeeded && !!input.estimate?.suppressed && rho >= 0.92 && refDb > -65) {
+        residualEchoFloorDb = Math.max(-72, Math.min(-24, residualDb));
+        echoFloorSeeded = true;
         streak = 0;
         return {
           suppressed: true,
@@ -301,18 +299,23 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
+      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
       const clearlyNearEnd = residualDb >= thresholdDb;
 
       // Only adapt the residual echo floor from high-confidence echo hops (`rho >= 0.92` and
-      // cancelled energy) so borderline near-end speech (e.g. -3 dB double-talk) can never
-      // poison the echo floor upward and mask subsequent speech hops.
+      // cancelled energy) when below threshold, so borderline near-end speech (e.g. -3 dB
+      // double-talk) can never poison the echo floor upward and mask subsequent speech hops.
       const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
       if (stronglyCorrelated && !clearlyNearEnd) {
         if (residualDb > -88 && !!input.estimate?.suppressed && rho >= 0.92) {
+          // Asymmetric envelope tracking (fast attack, slow decay): track rising multipath
+          // residual quickly while preventing momentary LMS dips from collapsing the echo floor.
+          const alpha = residualDb > residualEchoFloorDb ? 0.25 : 0.03;
           residualEchoFloorDb = Math.max(
             -72,
-            Math.min(-28, residualEchoFloorDb * 0.75 + residualDb * 0.25),
+            Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
           );
+          echoFloorSeeded = true;
         }
         streak = 0;
         return {

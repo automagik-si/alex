@@ -1130,7 +1130,32 @@ struct JobSummaryContext {
     workspace_tool_count: u64,
 }
 
+const DEFAULT_CLAUSE_HOLD_FLUSH_MS: u64 = 2_000;
+
 async fn serve_v2(
+    cfg: LiveVoiceConfig,
+    api_key: Option<String>,
+    profile: Profile,
+    brain_starter: Option<VoiceBrainStarter>,
+    initial_session: Option<Value>,
+    input: mpsc::UnboundedReceiver<Value>,
+    out: mpsc::UnboundedSender<Value>,
+) {
+    serve_v2_with_clause_hold_flush(
+        cfg,
+        api_key,
+        profile,
+        brain_starter,
+        initial_session,
+        input,
+        out,
+        Duration::from_millis(DEFAULT_CLAUSE_HOLD_FLUSH_MS),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_v2_with_clause_hold_flush(
     cfg: LiveVoiceConfig,
     api_key: Option<String>,
     profile: Profile,
@@ -1138,6 +1163,7 @@ async fn serve_v2(
     initial_session: Option<Value>,
     mut input: mpsc::UnboundedReceiver<Value>,
     out: mpsc::UnboundedSender<Value>,
+    clause_hold_flush: Duration,
 ) {
     ensure_rustls_provider();
     let cfg = Arc::new(cfg);
@@ -1205,6 +1231,7 @@ async fn serve_v2(
     // working ack TTS is still playing; invalidated immediately on any newer user turn / cancel.
     let mut pending_summary: Option<(JobSummaryContext, String)> = None;
     let mut pending_clause_buffer: Option<(String, Instant)> = None;
+    let mut clause_flush_deadline: Option<tokio::time::Instant> = None;
     let epoch_out = EpochOut::new(out.clone());
 
     let cancel_mouth = |epoch: &mut u64,
@@ -1283,6 +1310,18 @@ async fn serve_v2(
                         enabled = true;
                         let _ = out.send(json!({"type": "studio.started", "mode": "studio.voice.v2"}));
                     }
+                    "studio.stop" if enabled => {
+                        enabled = false;
+                        capture_gen += 1;
+                        capture = Capture::new(0);
+                        asr = JoinSet::new();
+                        pending_candidates.clear();
+                        pending_clause_buffer = None;
+                        clause_flush_deadline = None;
+                        pending_summary = None;
+                        cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
+                        let _ = out.send(json!({"type": "studio.stopped"}));
+                    }
                     "session.instructions" => {
                         apply_v2_session_fields(&event, &mut instructions, &mut history);
                     }
@@ -1313,13 +1352,14 @@ async fn serve_v2(
                                 continue;
                             }
                             pending_summary = None;
+                            pending_clause_buffer = None;
+                            clause_flush_deadline = None;
                             cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
                                 capture_gen += 1;
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
                                 pending_candidates.clear();
-                                pending_clause_buffer = None;
                             }
                             if let Some(brain) = active_brain.take() {
                                 let _ = brain.cancel_tx.send(true);
@@ -1342,13 +1382,14 @@ async fn serve_v2(
                                 false
                             };
                             pending_summary = None;
+                            pending_clause_buffer = None;
+                            clause_flush_deadline = None;
                             cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                             if event["reset_input"] == true {
                                 capture_gen += 1;
                                 capture = Capture::new(0);
                                 asr = JoinSet::new();
                                 pending_candidates.clear();
-                                pending_clause_buffer = None;
                             }
                             // Only emit `voice.tap.barge_in` on genuine barge-in events (not mute!).
                             if event["barge_in"] == true {
@@ -1377,6 +1418,8 @@ async fn serve_v2(
                         capture = Capture::new(0);
                         asr = JoinSet::new();
                         pending_candidates.clear();
+                        pending_clause_buffer = None;
+                        clause_flush_deadline = None;
                     }
                     "input_audio.append" if enabled => {
                         let data = event["audio"]
@@ -1394,6 +1437,8 @@ async fn serve_v2(
                             capture = Capture::new(offset);
                             asr = JoinSet::new();
                             pending_candidates.clear();
+                            pending_clause_buffer = None;
+                            clause_flush_deadline = None;
                         }
                         if let Some((start, end, overlap, pcm)) = capture.append(
                             &samples_from_le(&data),
@@ -1466,7 +1511,10 @@ async fn serve_v2(
                         // If a previous incomplete fragment was held within 8s, combine it with this
                         // continuation turn; if the combined utterance still ends on an incomplete
                         // clause ("Eu tenho.", "43 anos e", trailing connector), hold silently (0 TTS!)
-                        // and wait for the caller to finish their thought!
+                        // with a bounded flush timer (~2s) so it NEVER hangs permanently if the caller
+                        // stops speaking — and STILL advance `turn_seq` + cancel Mouth + clear
+                        // `pending_summary` so stale Brain completions never talk over the hold!
+                        clause_flush_deadline = None;
                         let combined_text = if let Some((prev_frag, held_at)) = pending_clause_buffer.take() {
                             if held_at.elapsed() <= Duration::from_secs(8) {
                                 format!("{prev_frag} {text}")
@@ -1477,7 +1525,11 @@ async fn serve_v2(
                             text
                         };
                         if super::is_incomplete_spoken_clause(&combined_text) {
+                            turn_seq += 1;
+                            pending_summary = None;
+                            cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
                             pending_clause_buffer = Some((combined_text, Instant::now()));
+                            clause_flush_deadline = Some(tokio::time::Instant::now() + clause_hold_flush);
                             let _ = out.send(json!({
                                 "type": "voice.mouth.silence",
                                 "epoch": epoch,
@@ -2010,6 +2062,52 @@ async fn serve_v2(
                             let _ = m_tx.send((cur_epoch, Some(jctx), res));
                         }));
                     }
+                }
+            }
+            _ = async {
+                if let Some(dl) = clause_flush_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if clause_flush_deadline.is_some() => {
+                clause_flush_deadline = None;
+                if let Some((held_text, _)) = pending_clause_buffer.take()
+                    && enabled
+                {
+                    turn_seq += 1;
+                    utterance_started_at = Some(Instant::now());
+                    utterance_ttfa_claimed = Arc::new(AtomicBool::new(false));
+                    brain_call_count = 0;
+                    workspace_tool_count = 0;
+                    summary_count = 0;
+                    pending_summary = None;
+                    cancel_mouth(&mut epoch, &mut mouth_cancel, &mut mouth_llm_task, &mut tts_task, &epoch_out, next_cue.saturating_sub(1));
+                    push_v2_history(&mut history, "user", held_text);
+                    let (c_tx, _c_rx) = watch::channel(false);
+                    mouth_cancel = Some(c_tx);
+                    let cur_epoch = epoch;
+                    let http_c = http.clone();
+                    let cfg_c = Arc::clone(&cfg);
+                    let inst_c = instructions.clone();
+                    let hist_c = history.clone();
+                    let expr_state = inertia.snapshot();
+                    let allow_del = brain_starter.is_some();
+                    let key_c = api_key.clone();
+                    let m_tx = mouth_tx.clone();
+                    mouth_llm_task = Some(tokio::spawn(async move {
+                        let res = decide_voice_action(
+                            &http_c,
+                            &cfg_c,
+                            &inst_c,
+                            &hist_c,
+                            expr_state,
+                            allow_del,
+                            key_c.as_deref(),
+                        )
+                        .await;
+                        let _ = m_tx.send((cur_epoch, None, res));
+                    }));
                 }
             }
             _ = async {
@@ -3575,21 +3673,41 @@ mod gateway_tests {
         in_tx.send(json!({"type": "studio.start"})).unwrap();
         assert_eq!(out_rx.recv().await.unwrap()["type"], "studio.started");
 
-        // Fragment 1: "Eu tenho." -> MUST hold silently with `incomplete_clause_hold`, 0 Mouth calls!
+        // Fragment 1: "Eu tenho." -> MUST advance turn_seq + cancel Mouth + emit cleared + silence!
         in_tx
             .send(json!({"type": "voice.utterance", "utterance_id": "f1", "epoch": 0, "text": "Eu tenho."}))
             .unwrap();
-        let ev1 = out_rx.recv().await.unwrap();
-        assert_eq!(ev1["type"], "voice.mouth.silence");
-        assert_eq!(ev1["reason"], "incomplete_clause_hold");
+        let mut ep_after_f1 = 0u64;
+        let mut saw_hold1 = false;
+        for _ in 0..4 {
+            let ev = out_rx.recv().await.unwrap();
+            if let Some(ep) = ev["epoch"].as_u64() {
+                ep_after_f1 = ep;
+            }
+            if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                saw_hold1 = true;
+                break;
+            }
+        }
+        assert!(saw_hold1, "Fragment 1 must trigger incomplete_clause_hold");
 
         // Fragment 2: "43 anos e" -> STILL incomplete, held silently!
         in_tx
-            .send(json!({"type": "voice.utterance", "utterance_id": "f2", "epoch": 0, "text": "43 anos e"}))
+            .send(json!({"type": "voice.utterance", "utterance_id": "f2", "epoch": ep_after_f1, "text": "43 anos e"}))
             .unwrap();
-        let ev2 = out_rx.recv().await.unwrap();
-        assert_eq!(ev2["type"], "voice.mouth.silence");
-        assert_eq!(ev2["reason"], "incomplete_clause_hold");
+        let mut ep_after_f2 = ep_after_f1;
+        let mut saw_hold2 = false;
+        for _ in 0..4 {
+            let ev = out_rx.recv().await.unwrap();
+            if let Some(ep) = ev["epoch"].as_u64() {
+                ep_after_f2 = ep;
+            }
+            if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                saw_hold2 = true;
+                break;
+            }
+        }
+        assert!(saw_hold2, "Fragment 2 must trigger incomplete_clause_hold");
         assert!(seen_user_prompts.lock().unwrap().is_empty(), "incomplete fragments must not invoke Mouth");
 
         // Fragment 3: finishes the 4-person family list -> combines all 3 fragments & speaks fallback ack!
@@ -3597,13 +3715,13 @@ mod gateway_tests {
             .send(json!({
                 "type": "voice.utterance",
                 "utterance_id": "f3",
-                "epoch": 0,
+                "epoch": ep_after_f2,
                 "text": "minha esposa tem 35 e dois filhos de 5 e 8 anos em Fortaleza."
             }))
             .unwrap();
         let mut saw_ack = false;
         let mut saw_audio = false;
-        let mut cur_epoch = 0u64;
+        let mut cur_epoch = ep_after_f2;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && (!saw_ack || !saw_audio) {
             if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
@@ -3641,6 +3759,315 @@ mod gateway_tests {
                 .any(|t| t.contains("Oi") && !t.contains("**")),
             "studio.speak must normalize markdown before filtering: {:?}",
             tts_texts.lock().unwrap()
+        );
+
+        in_tx.send(json!({"type": "session.close"})).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn r9_clause_classifier_bounded_flush_timer_brain_isolation_and_cancel_resync_cleanup() {
+        use super::super::is_incomplete_spoken_clause;
+
+        // 1. Classifier precision: complete PT-BR/EN confirmations, negations & commands MUST NEVER
+        //    be held; genuine mid-sentence pauses (incl. accent-free PT-BR) MUST be held!
+        for complete in [
+            "Sim, quero.",
+            "Não tenho.",
+            "Nao tenho.",
+            "Eu não tenho.",
+            "Eu nao tenho.",
+            "I do.",
+            "Yes, I do.",
+            "Please cancel that.",
+            "I don't have.",
+            "Ok.",
+            "Pode seguir.",
+            "Qual o valor?",
+        ] {
+            assert!(
+                !is_incomplete_spoken_clause(complete),
+                "complete utterance `{complete}` must NOT be held"
+            );
+        }
+        for incomplete in [
+            "Eu tenho.",
+            "Minha esposa tem.",
+            "43 anos e",
+            "Quero cotar para",
+            "O plano do",
+            "Entao,",
+            "Eu quero...",
+        ] {
+            assert!(
+                is_incomplete_spoken_clause(incomplete),
+                "incomplete utterance `{incomplete}` MUST be held"
+            );
+        }
+        // Prompt contract must NOT reference nonexistent `silence` tool.
+        assert!(!super::super::VOICE_CALL_CHANNEL_REGISTER.contains("`silence` tool"));
+
+        // 2. Live serve_v2 test with fast 90ms bounded flush timer:
+        //    (a) Held incomplete clause flushes automatically when caller stays silent (never hangs!).
+        //    (b) Overlapping Brain completion during hold emits `brain.done` WITHOUT interrupting hold!
+        //    (c) `response.cancel`, `input_audio.resync`, and `input_audio.append` offset jump ALL
+        //        wipe `pending_clause_buffer` so subsequent turns NEVER concatenate stale fragments!
+        let seen_user_prompts: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_user_prompts);
+        let brain_ev_holder: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<VoiceBrainEvent>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let brain_ev_c = Arc::clone(&brain_ev_holder);
+        let mouth_mode = Arc::new(std::sync::Mutex::new(String::from("speak")));
+        let mouth_mode_c = Arc::clone(&mouth_mode);
+
+        let origin = super::super::tests::spawn_mock_http_server(move |header, raw_body| {
+            if header.starts_with("POST /say ") {
+                return (200, "audio/wav", encode_mono_wav_16bit(&[120i16; 400], RATE));
+            }
+            let req_json: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+            if let Some(last_u) = req_json["messages"]
+                .as_array()
+                .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+            {
+                seen_c.lock().unwrap().push(last_u.to_string());
+            }
+            let mode = mouth_mode_c.lock().unwrap().clone();
+            if mode == "delegate_unspeakable" {
+                // Unspeakable raw JSON ack -> normalize/fallback must synthesize clean spoken ack!
+                let payload = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_r9_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate",
+                                    "arguments": "{\"prompt\":\"check plan\",\"ack\":\"{\\\"raw\\\":1}\"}"
+                                }
+                            }]
+                        }
+                    }]
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            } else {
+                let payload = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Entendido, vou te ajudar."
+                        }
+                    }]
+                });
+                (200, "application/json", payload.to_string().into_bytes())
+            }
+        })
+        .await;
+
+        let cfg = config(&origin, &format!("{origin}/asr"), &format!("{origin}/say"));
+        let prof = Profile {
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None).unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None).unwrap(),
+            model: "fixture".into(),
+            language: "pt".into(),
+            local: true,
+            tts_model: None,
+            voice: None,
+            stream_tts: false,
+            stream_pcm_rate: RATE,
+        };
+        let brain_starter: VoiceBrainStarter = Arc::new(move |_prompt, _hist, _inst| {
+            let holder = Arc::clone(&brain_ev_c);
+            Box::pin(async move {
+                let (tx, rx) = mpsc::unbounded_channel();
+                *holder.lock().unwrap() = Some(tx);
+                let (c_tx, _c_rx) = watch::channel(false);
+                Ok(("job-r9-1".to_string(), rx, c_tx))
+            })
+        });
+
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_v2_with_clause_hold_flush(
+            cfg,
+            None,
+            prof,
+            Some(brain_starter),
+            None,
+            in_rx,
+            out_tx,
+            Duration::from_millis(90),
+        ));
+
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "studio.ready");
+        in_tx.send(json!({"type": "studio.start"})).unwrap();
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "studio.started");
+
+        // (a) Bounded flush timer: send lone "Eu tenho." -> holds immediately, then flushes at ~90ms!
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-flush-1", "epoch": 0, "text": "Eu tenho."}))
+            .unwrap();
+        let mut cur_epoch = 0u64;
+        let mut saw_hold = false;
+        let mut saw_flushed_speech = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (!saw_hold || !saw_flushed_speech) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(250), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                    saw_hold = true;
+                }
+                if ev["type"] == "voice.mouth.reply" {
+                    saw_flushed_speech = true;
+                }
+            }
+        }
+        assert!(saw_hold, "lone incomplete clause must emit hold");
+        assert!(saw_flushed_speech, "bounded flush timer MUST auto-flush held clause into Mouth");
+        assert_eq!(seen_user_prompts.lock().unwrap().as_slice(), &["Eu tenho."]);
+
+        // (b) Overlapping Brain completion during incomplete-clause hold + unspeakable Delegate ack:
+        //     Start Brain on Turn 2, then hold Turn 3 ("Quero cotar para"), finish Brain during hold
+        //     -> `brain.done` arrives, ZERO summary TTS talks over the silent hold!
+        *mouth_mode.lock().unwrap() = "delegate_unspeakable".into();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-brain-1", "epoch": cur_epoch, "text": "Verifica meu plano."}))
+            .unwrap();
+        let mut saw_brain_ack = false;
+        let dl2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl2 && !saw_brain_ack {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(250), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "voice.mouth.ack" {
+                    let ack_txt = ev["text"].as_str().unwrap_or("");
+                    assert!(
+                        !ack_txt.contains("{\"raw\""),
+                        "unspeakable JSON delegate ack must fall back to clean speech, got: {ack_txt}"
+                    );
+                    saw_brain_ack = true;
+                }
+            }
+        }
+        assert!(saw_brain_ack, "delegate with unspeakable ack must emit clean spoken fallback ack");
+
+        *mouth_mode.lock().unwrap() = "speak".into();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-hold-brain", "epoch": cur_epoch, "text": "Quero cotar para"}))
+            .unwrap();
+        // Wait for hold event, then immediately finish old Brain job while still inside hold!
+        let mut hold_ok = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+            if let Some(ep) = ev["epoch"].as_u64() {
+                cur_epoch = ep;
+            }
+            if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                hold_ok = true;
+                break;
+            }
+        }
+        assert!(hold_ok);
+        if let Some(btx) = brain_ev_holder.lock().unwrap().take() {
+            let _ = btx.send(VoiceBrainEvent::Finished {
+                ok: true,
+                cancelled: false,
+                content: "Old brain result that must NOT talk over silent hold.".into(),
+                error: None,
+            });
+        }
+        // Cancel hold immediately via `response.cancel` so `pending_clause_buffer` is wiped before flush!
+        in_tx
+            .send(json!({"type": "response.cancel", "barge_in": false}))
+            .unwrap();
+        let mut saw_brain_done = false;
+        let mut saw_brain_summary_prompt = false;
+        let dl3 = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < dl3 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "brain.done" {
+                    saw_brain_done = true;
+                }
+            }
+        }
+        if seen_user_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("Old brain result"))
+        {
+            saw_brain_summary_prompt = true;
+        }
+        assert!(saw_brain_done, "brain.done must still be forwarded to chat");
+        assert!(
+            !saw_brain_summary_prompt,
+            "old Brain completion must NEVER interrupt a newer incomplete-clause hold"
+        );
+
+        // (c) `input_audio.resync` and offset jump MUST wipe `pending_clause_buffer` so the next
+        //     complete turn NEVER concatenates the pre-resync fragment!
+        seen_user_prompts.lock().unwrap().clear();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-stale-1", "epoch": cur_epoch, "text": "Eu tenho."}))
+            .unwrap();
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+            if let Some(ep) = ev["epoch"].as_u64() {
+                cur_epoch = ep;
+            }
+            if ev["type"] == "voice.mouth.silence" {
+                break;
+            }
+        }
+        in_tx.send(json!({"type": "input_audio.resync"})).unwrap();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-fresh-1", "epoch": cur_epoch, "text": "Sim, quero."}))
+            .unwrap();
+        let dl4 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl4 && seen_user_prompts.lock().unwrap().is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await;
+        }
+        assert_eq!(
+            seen_user_prompts.lock().unwrap().as_slice(),
+            &["Sim, quero."],
+            "input_audio.resync must wipe pending_clause_buffer and Sim, quero. must dispatch immediately"
+        );
+
+        // Also test offset jump in `input_audio.append` clears `pending_clause_buffer`!
+        seen_user_prompts.lock().unwrap().clear();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-stale-2", "epoch": cur_epoch, "text": "43 anos e"}))
+            .unwrap();
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+            if let Some(ep) = ev["epoch"].as_u64() {
+                cur_epoch = ep;
+            }
+            if ev["type"] == "voice.mouth.silence" {
+                break;
+            }
+        }
+        let silent_hop = B64.encode(vec![0u8; HOP * 2]);
+        in_tx
+            .send(json!({"type": "input_audio.append", "offset": 99999u64, "audio": silent_hop}))
+            .unwrap();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-fresh-2", "epoch": cur_epoch, "text": "Nao tenho."}))
+            .unwrap();
+        let dl5 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl5 && seen_user_prompts.lock().unwrap().is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await;
+        }
+        assert_eq!(
+            seen_user_prompts.lock().unwrap().as_slice(),
+            &["Nao tenho."],
+            "offset jump must wipe pending_clause_buffer and Nao tenho. must dispatch immediately"
         );
 
         in_tx.send(json!({"type": "session.close"})).unwrap();

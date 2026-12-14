@@ -990,6 +990,7 @@ test('R6 doubleTalkDetector catches -3 dB quiet near-end barge-in (<100ms) with 
   for (const [renderPeak, callerPeak] of [
     [32000, 3600], // ~ -22 dBFS near-end against full-scale 45% render
     [11500, 1150], // ~ -32 dBFS near-end against moderate 45% render
+    [32000, 1150], // ~ -32 dBFS near-end against full-scale 32000 45% render (rho ~ 0.9968!)
   ] as const) {
     let echoFalseReal = 0;
     let dtHitsReal = 0;
