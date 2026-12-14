@@ -1720,23 +1720,28 @@ impl SimulatedApiRuntime {
             );
             let ref_responses: Vec<&Value> = sel.examples.iter().map(|e| &e.response).collect();
             let resolved_effort = resolve_effort_for_endpoint(&self.config.effort, ep, &truth);
-            // For Tier-1 DeterministicTable misses falling through to SLM Telescope, pin request
-            // identity keys (e.g. `branch`) into effective truth facts so generated output cannot
-            // invent or drift request identity fields.
+            // Sanitize caller request payload ONCE before both schema identity pinning and prompt
+            // construction so raw sensitive/PII request values can NEVER bypass redaction via
+            // inlined schema `const` literals!
+            let sanitized_request = sanitize_request_for_slm_prompt(request_payload);
+
+            // For Tier-1 DeterministicTable misses falling through to SLM Telescope, pin sanitized
+            // request identity keys (including nested JSON Pointer paths like `/customer/branch`)
+            // into effective truth facts so generated output cannot invent or drift identity fields.
             let mut effective_fact_fields = truth.fact_fields.clone();
             if ep.tier == EndpointTier::DeterministicTable && !truth.is_error {
-                let schema_props = active_schema.get("properties").and_then(Value::as_object);
                 for row in &ep.table_rows {
                     for match_key in row.match_fields.keys() {
-                        if let Some(req_val) = get_by_path(request_payload, match_key) {
+                        if let Some(req_val) = get_by_path(&sanitized_request, match_key) {
                             let pointer = if match_key.starts_with('/') {
                                 match_key.clone()
                             } else {
                                 format!("/{match_key}")
                             };
-                            let top_key = match_key.trim_start_matches('/');
-                            if schema_props.is_some_and(|p| p.contains_key(top_key)) {
-                                effective_fact_fields.entry(pointer).or_insert_with(|| req_val.clone());
+                            if schema_has_pointer_property(active_schema, &pointer) {
+                                effective_fact_fields
+                                    .entry(pointer)
+                                    .or_insert_with(|| req_val.clone());
                             }
                         }
                     }
@@ -1782,7 +1787,7 @@ impl SimulatedApiRuntime {
                         temp,
                         &inlined_schema,
                         &sel.examples,
-                        request_payload,
+                        &sanitized_request,
                         &state_slice,
                         &truth,
                         feedback.as_deref(),
@@ -1828,7 +1833,11 @@ impl SimulatedApiRuntime {
                                             .and_then(Value::as_f64)
                                     {
                                         let expected_dec = (minor_v as f64) / 100.0;
-                                        if !dec_v.is_finite() || (dec_v - expected_dec).abs() > 0.011 {
+                                        let dec_minor = (dec_v * 100.0).round() as i64;
+                                        if !dec_v.is_finite()
+                                            || dec_minor != minor_v
+                                            || (dec_v - expected_dec).abs() > 1e-6
+                                        {
                                             check.distribution_ok = false;
                                             check.errors.push("inconsistent_minor_decimal_total".into());
                                         }
@@ -1961,7 +1970,12 @@ impl SimulatedApiRuntime {
             effort: resolved_effort,
             temperature: self.config.temperature,
             model: if use_llm_shell {
-                self.config.model.clone()
+                Some(
+                    self.config
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "qwen4-35b-a3b-nvfp4".into()),
+                )
             } else {
                 None
             },
@@ -2135,6 +2149,8 @@ impl SimulatedApiRuntime {
             }
         }
 
+        // `request_payload` is already sanitized before schema pinning & prompt assembly, and we
+        // still apply the bounded sanitizer defensively here so direct callers stay protected.
         let safe_request_data = sanitize_request_for_slm_prompt(request_payload);
         let mut user_data = json!({
             "endpoint_id": ep.id,
@@ -3050,12 +3066,40 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(digest))
 }
 
-/// Sanitize caller request payloads before embedding them into SLM Telescope prompts:
+/// Returns `true` when `schema` defines an object property reachable at JSON Pointer `pointer`
+/// (supporting both top-level `/branch` and nested `/customer/branch` object paths).
+fn schema_has_pointer_property(schema: &Value, pointer: &str) -> bool {
+    let trimmed = pointer.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut cur = schema;
+    for seg in trimmed.split('/') {
+        let key = seg.replace("~1", "/").replace("~0", "~");
+        let Some(next) = cur
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|props| props.get(&key))
+        else {
+            return false;
+        };
+        cur = next;
+    }
+    true
+}
+
+/// Sanitize caller request payloads before embedding them into SLM Telescope prompts or inlined
+/// schema constants:
 /// - Redacts sensitive/PII keys (`token`, `password`, `authorization`, `secret`, `api_key`, `cpf`, `email`, `cookie`, `credential`).
 /// - Masks email addresses and long digit runs (`>= 9` digits, e.g. phone/tax/card numbers) inside string values.
-/// - Caps individual string values to 256 UTF-8 bytes so untrusted payloads cannot blow up prompts.
+/// - Enforces strict bounds: string length `<= 256 B`, recursion depth `<= 8`, object keys `<= 64`,
+///   array items `<= 64`, and total serialized JSON budget `<= 16 KiB`.
 fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
     const MAX_STR_BYTES: usize = 256;
+    const MAX_DEPTH: usize = 8;
+    const MAX_KEYS: usize = 64;
+    const MAX_ARRAY_ITEMS: usize = 64;
+    const MAX_TOTAL_BUDGET_BYTES: usize = 16 * 1024;
     fn is_sensitive_key(k: &str) -> bool {
         let lower = k.to_ascii_lowercase();
         lower.contains("token")
@@ -3157,22 +3201,64 @@ fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
         }
         out
     }
-    match val {
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (k, v) in map {
-                if is_sensitive_key(k) {
-                    out.insert(k.clone(), Value::String("[REDACTED]".into()));
+    fn walk(v: &Value, depth: usize, budget: &mut usize) -> Value {
+        if *budget == 0 {
+            return Value::String("[TRUNCATED_BUDGET]".into());
+        }
+        if depth >= MAX_DEPTH {
+            *budget = budget.saturating_sub(18);
+            return Value::String("[TRUNCATED_DEPTH]".into());
+        }
+        match v {
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (count, (k, child)) in map.iter().enumerate() {
+                    if count >= MAX_KEYS || *budget == 0 {
+                        out.insert("_truncated".into(), Value::Bool(true));
+                        break;
+                    }
+                    let key_cost = k.len().min(64).saturating_add(4);
+                    *budget = budget.saturating_sub(key_cost);
+                    if is_sensitive_key(k) {
+                        *budget = budget.saturating_sub(12);
+                        out.insert(k.clone(), Value::String("[REDACTED]".into()));
+                    } else {
+                        out.insert(k.clone(), walk(child, depth + 1, budget));
+                    }
+                }
+                Value::Object(out)
+            }
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len().min(MAX_ARRAY_ITEMS));
+                for (count, item) in arr.iter().enumerate() {
+                    if count >= MAX_ARRAY_ITEMS || *budget == 0 {
+                        out.push(Value::String("[TRUNCATED_ARRAY]".into()));
+                        break;
+                    }
+                    *budget = budget.saturating_sub(2);
+                    out.push(walk(item, depth + 1, budget));
+                }
+                Value::Array(out)
+            }
+            Value::String(s) => {
+                let clean = sanitize_str(s);
+                let cost = clean.len().saturating_add(2);
+                if cost > *budget {
+                    *budget = 0;
+                    Value::String("[TRUNCATED_BUDGET]".into())
                 } else {
-                    out.insert(k.clone(), sanitize_request_for_slm_prompt(v));
+                    *budget -= cost;
+                    Value::String(clean)
                 }
             }
-            Value::Object(out)
+            other => {
+                *budget = budget.saturating_sub(8);
+                other.clone()
+            }
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_request_for_slm_prompt).collect()),
-        Value::String(s) => Value::String(sanitize_str(s)),
-        other => other.clone(),
     }
+    let mut budget = MAX_TOTAL_BUDGET_BYTES;
+    walk(val, 0, &mut budget)
 }
 
 #[cfg(test)]
@@ -3788,7 +3874,8 @@ mod tests {
                         "bad_decimal" => (
                             "HTTP/1.1 200 OK",
                             json!({
-                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":999.99}"# } }],
+                                // 1-cent boundary mismatch (34500 minor != 345.01 decimal) MUST be rejected!
+                                "choices": [{ "message": { "content": r#"{"branch":"216","total_minor":34500,"total_decimal":345.01}"# } }],
                                 "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
                             })
                             .to_string(),
@@ -3964,6 +4051,70 @@ mod tests {
                 .any(|e| e.contains("INTERNAL_SECRET_UPSTREAM")),
             "raw upstream error body leaked into receipt!"
         );
+
+        // D. `cfg.model: None` MUST still record resolved default model & count under `tier2_llm_calls`!
+        *mode.lock().unwrap() = "ok".into();
+        let cfg_default_model = SimulatedApiConfig {
+            enabled: true,
+            bundle_path: Some(bundle_path.to_string_lossy().into_owned()),
+            telescope_mode: TelescopeMode::T1Static,
+            telescope_k: 1,
+            max_retries: 0,
+            router_base_url: Some(format!("http://{addr}")),
+            model: None,
+            ..SimulatedApiConfig::default()
+        };
+        let rt_default_model =
+            SimulatedApiRuntime::new(cfg_default_model, &tmp_dir, &BTreeSet::new()).unwrap();
+        let r_def = rt_default_model
+            .invoke_endpoint(
+                "quote_plans",
+                "s-def",
+                "sc-def",
+                None,
+                1,
+                &json!({"branch": "216", "ages": [30]}),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(r_def.receipt.model.is_some(), "resolved default model must be recorded on receipt");
+        let m_def = rt_default_model.metrics.lock().unwrap().clone();
+        assert_eq!(m_def.tier2_llm_calls, 1, "model=None SLM call must still count under tier2_llm_calls");
+        assert_eq!(m_def.tier1_deterministic_calls, 0);
+
+        // E. Nested match_fields schema pointer helper + bounded sanitizer (depth, keys, array, budget).
+        let nested_schema = json!({
+            "type": "object",
+            "properties": {
+                "customer": {
+                    "type": "object",
+                    "properties": { "branch": { "type": "string" } }
+                }
+            }
+        });
+        assert!(schema_has_pointer_property(&nested_schema, "/customer/branch"));
+        assert!(!schema_has_pointer_property(&nested_schema, "/customer/unknown"));
+
+        let mut deep = json!("leaf");
+        for _ in 0..16 {
+            deep = json!({ "n": deep });
+        }
+        let mut wide = Map::new();
+        for i in 0..120 {
+            wide.insert(format!("k{i:03}"), Value::String("x".repeat(220)));
+        }
+        let sanitized_wide = sanitize_request_for_slm_prompt(&json!({
+            "deep": deep,
+            "wide": Value::Object(wide),
+            "big_arr": vec![json!("a"); 120],
+        }));
+        let serialized_len = serde_json::to_vec(&sanitized_wide).unwrap().len();
+        assert!(
+            serialized_len <= 18 * 1024,
+            "sanitized prompt payload must stay strictly bounded, got {serialized_len}B"
+        );
+        assert!(serde_json::to_string(&sanitized_wide).unwrap().contains("[TRUNCATED_DEPTH]"));
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp_dir);
