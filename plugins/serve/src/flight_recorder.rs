@@ -352,6 +352,12 @@ pub type ProbeExecutor = Arc<
     dyn Fn() -> Pin<Box<dyn Future<Output = Vec<ProbeTargetResult>> + Send>> + Send + Sync,
 >;
 
+pub type WorkflowTriggerExecutor = Arc<
+    dyn Fn(SessionScope, IncidentSnapshot) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Canonical allowlisted error subsystems (RFC 0008 §2.3 & §4).
 fn allowlisted_subsystem(raw: &str) -> &'static str {
     match raw.trim() {
@@ -1442,12 +1448,53 @@ impl FlightRecorder {
         }))
     }
 
+    /// Fetch a specific or most-recent `IncidentSnapshot` strictly within `scope`.
+    pub async fn get_incident_for_scope(
+        &self,
+        scope: &SessionScope,
+        incident_id: Option<&str>,
+    ) -> Option<IncidentSnapshot> {
+        if !scope.is_privileged() {
+            return None;
+        }
+        let g = self.inner.lock().await;
+        if let Some(id) = incident_id.map(str::trim).filter(|s| !s.is_empty()) {
+            g.incidents
+                .iter()
+                .rev()
+                .find(|(inc, _)| {
+                    inc.incident_id == id
+                        && scope.can_read_record(&inc.principal_id, &inc.session_id)
+                })
+                .map(|(inc, _)| inc.clone())
+        } else {
+            g.incidents
+                .iter()
+                .rev()
+                .find(|(inc, _)| scope.can_read_record(&inc.principal_id, &inc.session_id))
+                .map(|(inc, _)| inc.clone())
+        }
+    }
+
     /// Execute the read-only `self_diagnose` tool strictly within `scope` (RFC 0008 §5).
     pub async fn execute_self_diagnose(
         &self,
         scope: &SessionScope,
         args_json: &str,
         probe_exec: Option<&ProbeExecutor>,
+    ) -> Result<Value, String> {
+        self.execute_self_diagnose_with_workflow(scope, args_json, probe_exec, None)
+            .await
+    }
+
+    /// Execute the read-only `self_diagnose` tool with an optional host workflow trigger callback
+    /// for `trigger_workflow: true` (RFC 0008 §5 & §6).
+    pub async fn execute_self_diagnose_with_workflow(
+        &self,
+        scope: &SessionScope,
+        args_json: &str,
+        probe_exec: Option<&ProbeExecutor>,
+        workflow_exec: Option<&WorkflowTriggerExecutor>,
     ) -> Result<Value, String> {
         if !scope.is_privileged() {
             return Err("forbidden: self_diagnose requires Owner or Operator scope".to_string());
@@ -1623,14 +1670,27 @@ impl FlightRecorder {
 
         if trigger_workflow {
             let mut out = result;
-            if let Some(m) = out.as_object_mut() {
-                m.insert(
-                    "workflow".to_string(),
-                    json!({
+            let wf_val = match workflow_exec {
+                Some(exec) => match self.get_incident_for_scope(scope, incident_id).await {
+                    Some(inc) => match exec(scope.clone(), inc).await {
+                        Ok(v) => v,
+                        Err(err) => json!({
+                            "queued": false,
+                            "reason": err,
+                        }),
+                    },
+                    None => json!({
                         "queued": false,
-                        "reason": "diagnose_workflow_not_configured",
+                        "reason": "no_incident_found_in_scope",
                     }),
-                );
+                },
+                None => json!({
+                    "queued": false,
+                    "reason": "diagnose_workflow_not_configured",
+                }),
+            };
+            if let Some(m) = out.as_object_mut() {
+                m.insert("workflow".to_string(), wf_val);
             }
             return Ok(out);
         }

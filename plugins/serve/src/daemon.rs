@@ -62,13 +62,17 @@ use crate::coding_agents::{
     CodingAgentId, CodingAgentManager, CompleteOAuthRelayRequest, DelegateTaskRequest,
     RegisterOAuthRelayRequest,
 };
+use crate::diagnose::{
+    ApproveJobRequest, DiagnoseManager, DiagnosePolicy, DiagnoseTriggerOutcome,
+    DiagnoseTriggerRequest, HcDiagnoseWorkerRunner, LiveGitHubIssueTransport,
+};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::flight_recorder::{
     FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope, SpanProvenance,
-    self_diagnose_tool_def,
+    WorkflowTriggerExecutor, self_diagnose_tool_def,
 };
 use crate::live_voice::{
     LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
@@ -307,6 +311,7 @@ struct Daemon {
     coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
     flight_recorder: Arc<FlightRecorder>,
+    diagnose: Arc<DiagnoseManager>,
 }
 
 impl Daemon {
@@ -501,9 +506,27 @@ impl Daemon {
     ) -> alex_harness::tools::ToolOutcome {
         if name == "self_diagnose" {
             let probe = self.build_probe_executor();
+            let diag = Arc::clone(&self.diagnose);
+            let wf_exec: WorkflowTriggerExecutor = Arc::new(move |wf_scope, inc| {
+                let diag_c = Arc::clone(&diag);
+                Box::pin(async move {
+                    match diag_c
+                        .trigger_diagnose(DiagnoseTriggerRequest {
+                            incident: inc,
+                            provenance: SpanProvenance::UserTurn,
+                            scope: wf_scope,
+                        })
+                        .await
+                    {
+                        Ok(outcome) => serde_json::to_value(&outcome)
+                            .map_err(|e| format!("serializing workflow outcome: {e}")),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+            });
             return match self
                 .flight_recorder
-                .execute_self_diagnose(scope, args, Some(&probe))
+                .execute_self_diagnose_with_workflow(scope, args, Some(&probe), Some(&wf_exec))
                 .await
             {
                 Ok(val) => alex_harness::tools::ToolOutcome::ok(
@@ -1903,6 +1926,20 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         None => None,
     };
     let flight_recorder = Arc::new(FlightRecorder::new(&binary_sha256));
+    let diagnose_worker = Arc::new(HcDiagnoseWorkerRunner::new(
+        identity_repo.layout().clone(),
+        Arc::clone(&coding_agents),
+        Arc::clone(&jobs),
+        cfg.cwd.clone(),
+    ));
+    let diagnose_github = Arc::new(LiveGitHubIssueTransport::new());
+    let diagnose = DiagnoseManager::open(
+        identity_repo.layout().clone(),
+        Arc::clone(&jobs),
+        diagnose_worker,
+        diagnose_github,
+    )
+    .context("initializing /alex/runtime/diagnose_policy.json & incidents ledger")?;
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -1951,6 +1988,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         coding_agents,
         sessions: Arc::new(OwnerSessionStore::new()),
         flight_recorder,
+        diagnose,
     });
 
     daemon.stamp_and_publish(
@@ -2257,12 +2295,27 @@ where
                 .await;
                 return;
             };
+            let ws_cookie = match cookie_token {
+                Some(raw) => daemon.sessions.verify(raw).await,
+                None => None,
+            };
+            let ws_scope = daemon.resolve_caller_scope(ws_cookie.as_ref(), &req);
+            if meta.observe_only && !ws_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: diagnostic terminal requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
             serve_job_terminal_websocket(
                 Arc::clone(daemon.coding_agents.hc()),
                 stream,
                 ws_key,
                 meta.terminal_id,
                 meta.auth_mode,
+                meta.observe_only,
             )
             .await;
             return;
@@ -2286,13 +2339,15 @@ where
                 None => None,
             };
             let ws_scope = daemon.resolve_caller_scope(ws_cookie.as_ref(), &req);
-            let browser_opt_in = std::env::var("ALEX_BROWSER_AUDIO_TELEMETRY_OPT_IN")
+            let env_opt_in = std::env::var("ALEX_BROWSER_AUDIO_TELEMETRY_OPT_IN")
                 .ok()
                 .map(|v| {
                     let t = v.trim();
                     t == "1" || t.eq_ignore_ascii_case("true")
                 })
                 .unwrap_or(false);
+            let policy_opt_in = daemon.diagnose.get_policy().await.browser_audio_telemetry_opt_in;
+            let browser_opt_in = env_opt_in || policy_opt_in;
             let sink = VoiceTelemetrySink {
                 recorder: Arc::clone(&daemon.flight_recorder),
                 scope: ws_scope.clone(),
@@ -2988,13 +3043,22 @@ where
         ("POST", "/_alex/jobs") => {
             match serde_json::from_slice::<CreateJobRequest>(&req.body) {
                 Ok(create_req) => {
+                    if create_req.kind == JobKind::DiagnoseIncident {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": "use POST /_alex/diagnose/run or self_diagnose(trigger_workflow=true) to start diagnose.incident jobs" }),
+                        )
+                        .await;
+                        return;
+                    }
                     if let Some(ref tid) = create_req.terminal_id
-                        && daemon.coding_agents.is_auth_terminal(tid.trim()).await
+                        && daemon.coding_agents.is_protected_terminal(tid.trim()).await
                     {
                         let _ = write_http_json(
                             &mut stream,
                             409,
-                            &json!({ "error": "cannot attach a custom job to an active sign-in terminal" }),
+                            &json!({ "error": "cannot attach a custom job to an active sign-in or observe-only terminal" }),
                         )
                         .await;
                         return;
@@ -3122,7 +3186,155 @@ where
             }
             match daemon.jobs.cancel(job_id).await {
                 Ok(job) => {
+                    daemon.diagnose.on_job_cancelled(job_id).await;
                     let _ = write_http_json(&mut stream, 200, &json!({ "job": job })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("GET", p) if p.starts_with("/_alex/jobs/") && p.ends_with("/approval") => {
+            let job_id = p
+                .strip_prefix("/_alex/jobs/")
+                .and_then(|rest| rest.strip_suffix("/approval"))
+                .unwrap_or("");
+            if job_id.is_empty() || job_id.contains('/') {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid job id" })).await;
+                return;
+            }
+            match daemon.diagnose.get_owner_approval_preview(&caller_scope, job_id).await {
+                Ok(preview) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "approval": preview })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/jobs/") && p.ends_with("/approve") => {
+            let job_id = p
+                .strip_prefix("/_alex/jobs/")
+                .and_then(|rest| rest.strip_suffix("/approve"))
+                .unwrap_or("");
+            if job_id.is_empty() || job_id.contains('/') {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid job id" })).await;
+                return;
+            }
+            let approve_req = match serde_json::from_slice::<ApproveJobRequest>(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid approve payload: {e}") })).await;
+                    return;
+                }
+            };
+            match daemon
+                .diagnose
+                .approve_pending_job(&caller_scope, job_id, approve_req)
+                .await
+            {
+                Ok(res) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "result": res })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("GET", "/_alex/diagnose/policy") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: diagnose policy requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
+            let policy = daemon.diagnose.get_policy().await;
+            let _ = write_http_json(&mut stream, 200, &json!({ "policy": policy })).await;
+        }
+        ("PUT", "/_alex/diagnose/policy") => {
+            let next_policy = match serde_json::from_slice::<DiagnosePolicy>(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        400,
+                        &json!({ "error": format!("invalid diagnose policy payload: {e}") }),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            match daemon.diagnose.update_policy(&caller_scope, next_policy).await {
+                Ok(saved) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "policy": saved })).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("POST", "/_alex/diagnose/run") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: diagnose run requires Owner or Operator scope" }),
+                )
+                .await;
+                return;
+            }
+            let body_val: Value = if req.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid diagnose run payload: {e}") }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            let incident_id = body_val.get("incident_id").and_then(Value::as_str);
+            let Some(inc) = daemon
+                .flight_recorder
+                .get_incident_for_scope(&caller_scope, incident_id)
+                .await
+            else {
+                let _ = write_http_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": "no matching incident found in caller scope" }),
+                )
+                .await;
+                return;
+            };
+            match daemon
+                .diagnose
+                .trigger_diagnose(DiagnoseTriggerRequest {
+                    incident: inc,
+                    provenance: SpanProvenance::UserTurn,
+                    scope: caller_scope.clone(),
+                })
+                .await
+            {
+                Ok(outcome) => {
+                    let code = match &outcome {
+                        DiagnoseTriggerOutcome::Started { .. } => 201,
+                        DiagnoseTriggerOutcome::DedupedActive { .. } => 200,
+                        DiagnoseTriggerOutcome::SuppressedRecursive { .. } => 409,
+                        DiagnoseTriggerOutcome::CircuitBreakerOpen { .. }
+                        | DiagnoseTriggerOutcome::QueueFull { .. }
+                        | DiagnoseTriggerOutcome::DailyBudgetExhausted { .. } => 429,
+                    };
+                    let _ = write_http_json(&mut stream, code, &json!({ "workflow": outcome })).await;
                 }
                 Err(e) => {
                     let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
@@ -6209,6 +6421,48 @@ mod tests {
         assert_eq!(code, 200);
         let body: Value = serde_json::from_str(&body_raw).unwrap();
         assert_eq!(body["schema"], json!(crate::flight_recorder::FLIGHT_RECORDER_SCHEMA_V1));
+
+        // 4. RFC 0008 PR 8B HTTP gates:
+        //    - GET /_alex/diagnose/policy returns safe defaults (confirm, allow_external=false)
+        //    - EndUser is 403 on GET/PUT /_alex/diagnose/policy & POST /_alex/diagnose/run
+        //    - Owner PUT /_alex/diagnose/policy persists strictly at /alex/runtime/diagnose_policy.json (outside /alex/repo)
+        //    - Raw POST /_alex/jobs refuses spoofed kind="diagnose.incident" (400)
+        let (c_pol, b_pol) = tcp_http_raw(addr, "GET", "/_alex/diagnose/policy", secret, None).await;
+        assert_eq!(c_pol, 200, "GET /_alex/diagnose/policy: {b_pol}");
+        let pol_json: Value = serde_json::from_str(&b_pol).unwrap();
+        assert_eq!(pol_json["policy"]["mode"], json!("confirm"));
+        assert_eq!(pol_json["policy"]["allow_external_provider_analysis"], json!(false));
+
+        let bearer_hdr = format!("Bearer {secret}");
+        let (c_eu_pol, _, _) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/diagnose/policy",
+            &[("Authorization", &bearer_hdr), ("X-Alex-Caller-Role", "end_user")],
+            None,
+        )
+        .await;
+        assert_eq!(c_eu_pol, 403);
+
+        let mut next_pol = pol_json["policy"].clone();
+        next_pol["pinned_agent_repo"] = json!("acme-org/private-agent");
+        let (c_put, b_put) = tcp_http_raw(addr, "PUT", "/_alex/diagnose/policy", secret, Some(next_pol)).await;
+        assert_eq!(c_put, 200, "PUT /_alex/diagnose/policy: {b_put}");
+        assert!(tmp.join("alex/runtime/diagnose_policy.json").is_file());
+        assert!(!tmp.join("alex/repo/diagnose_policy.json").exists());
+
+        let (c_spoof_diag, _) = tcp_http_raw(
+            addr,
+            "POST",
+            "/_alex/jobs",
+            secret,
+            Some(json!({ "kind": "diagnose.incident", "title": "bypass" })),
+        )
+        .await;
+        assert_eq!(c_spoof_diag, 400, "POST /_alex/jobs must refuse spoofed diagnose.incident");
+
+        let (c_no_inc, _) = tcp_http_raw(addr, "POST", "/_alex/diagnose/run", secret, Some(json!({}))).await;
+        assert_eq!(c_no_inc, 404);
 
         let _ = stx.send(true);
         h.wait().await;

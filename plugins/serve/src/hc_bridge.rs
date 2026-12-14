@@ -1511,6 +1511,7 @@ struct WsAttachedEvent<'a> {
     kind: &'static str,
     terminal_id: &'a str,
     observe: bool,
+    observe_only: bool,
     cols: u16,
     rows: u16,
     auth_mode: bool,
@@ -1519,14 +1520,17 @@ struct WsAttachedEvent<'a> {
 /// Serve `WSS /_alex/jobs/terminal/:id` bridging `xterm.js` <-> `hc connect -> terminal.attach`.
 ///
 /// Defaults strictly to `observe: true` (read-only watch). Input and resize frames are refused
-/// until the owner explicitly sends `{"type":"take_over"}`. Closing the WebSocket detaches cleanly
-/// without terminating the underlying `herdr-core` terminal.
+/// until the owner explicitly sends `{"type":"take_over"}` — UNLESS `observe_only == true`
+/// (e.g. RFC 0008 diagnostic terminals), in which case `take_over` and all stdin/resize writes
+/// are unconditionally rejected server-side. Closing the WebSocket detaches cleanly without
+/// terminating the underlying `herdr-core` terminal.
 pub async fn serve_job_terminal_websocket<S>(
     runtime: Arc<HcRuntime>,
     mut stream: S,
     ws_key: &str,
     terminal_id: String,
     auth_mode: bool,
+    observe_only: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1543,7 +1547,7 @@ pub async fn serve_job_terminal_websocket<S>(
     ws_cfg.max_frame_size = Some(MAX_WS_TERMINAL_MESSAGE_BYTES);
     let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
 
-    let mut client = match runtime.connect_framed().await {
+    let client = match runtime.connect_framed().await {
         Ok(c) => c,
         Err(e) => {
             let _ = ws
@@ -1557,6 +1561,44 @@ pub async fn serve_job_terminal_websocket<S>(
             return;
         }
     };
+    serve_job_terminal_ws_loop(client, ws, terminal_id, auth_mode, observe_only).await;
+}
+
+#[cfg(test)]
+async fn serve_job_terminal_websocket_with_client<S>(
+    client: HcFramedClient,
+    mut stream: S,
+    ws_key: &str,
+    terminal_id: String,
+    auth_mode: bool,
+    observe_only: bool,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let accept = compute_ws_accept(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = stream.flush().await;
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_TERMINAL_MESSAGE_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_TERMINAL_MESSAGE_BYTES);
+    let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(ws_cfg)).await;
+    serve_job_terminal_ws_loop(client, ws, terminal_id, auth_mode, observe_only).await;
+}
+
+async fn serve_job_terminal_ws_loop<S>(
+    mut client: HcFramedClient,
+    mut ws: WebSocketStream<S>,
+    terminal_id: String,
+    auth_mode: bool,
+    observe_only: bool,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
 
     let mut observe = true;
     let mut cols = DEFAULT_COLS;
@@ -1584,6 +1626,7 @@ pub async fn serve_job_terminal_websocket<S>(
         kind: "attached",
         terminal_id: &terminal_id,
         observe,
+        observe_only,
         cols,
         rows,
         auth_mode,
@@ -1645,6 +1688,20 @@ pub async fn serve_job_terminal_websocket<S>(
                         };
                         match ctrl {
                             WsClientControl::TakeOver { cols: c, rows: r } => {
+                                if observe_only {
+                                    let _ = ws
+                                        .send(Message::Text(
+                                            json!({
+                                                "type": "error",
+                                                "code": "observe_only",
+                                                "message": "terminal is server-enforced observe_only; take_over is prohibited"
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ))
+                                        .await;
+                                    continue;
+                                }
                                 if let Some(v) = c {
                                     cols = v.clamp(10, 500);
                                 }
@@ -1663,6 +1720,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                                 kind: "attached",
                                                 terminal_id: &terminal_id,
                                                 observe,
+                                                observe_only,
                                                 cols,
                                                 rows,
                                                 auth_mode,
@@ -1703,6 +1761,7 @@ pub async fn serve_job_terminal_websocket<S>(
                                                 kind: "attached",
                                                 terminal_id: &terminal_id,
                                                 observe,
+                                                observe_only,
                                                 cols,
                                                 rows,
                                                 auth_mode,
@@ -2068,6 +2127,134 @@ mod tests {
 
         let _ = rt.kill_terminal(&tid).await;
         let _ = rt.stop_server().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observe_only_terminal_ws_refuses_takeover_and_stdin_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("alex-hc-ro-ws-{}", uuid::Uuid::new_v4()));
+        let layout = AlexVolumeLayout::new(tmp.clone());
+        layout.ensure_dirs().unwrap();
+
+        // Self-contained fake framed `herdr-core` binary that speaks generation-1 framed protocol
+        // so this test runs deterministically on every Linux/macOS CI runner without network/hc.
+        let mock_hc = tmp.join("mock-hc.py");
+        let script = r#"#!/usr/bin/env python3
+import json, struct, sys
+
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    print("hc 0.1.23")
+    sys.exit(0)
+if len(sys.argv) >= 3 and sys.argv[1] == "server" and sys.argv[2] == "status":
+    sys.exit(0)
+if len(sys.argv) >= 2 and sys.argv[1] == "connect":
+    hello_line = sys.stdin.buffer.readline()
+    req = json.loads(hello_line.decode("utf-8"))
+    reply = json.dumps({"jsonrpc":"2.0","id":req["id"],"result":{"framed":True,"generation":1}}) + "\n"
+    sys.stdout.buffer.write(reply.encode("utf-8"))
+    sys.stdout.buffer.flush()
+    while True:
+        hdr = sys.stdin.buffer.read(9)
+        if len(hdr) < 9:
+            break
+        ch, kind, length = struct.unpack("<iBi", hdr)
+        payload = sys.stdin.buffer.read(length) if length > 0 else b""
+        if ch == 0 and kind == 0:
+            msg = json.loads(payload.decode("utf-8"))
+            if msg.get("method") == "terminal.attach":
+                if not msg.get("params", {}).get("observe", True):
+                    resp = json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"message":"takeover_should_never_reach_hc"}}).encode("utf-8")
+                else:
+                    resp = json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"channel":1}}).encode("utf-8")
+                sys.stdout.buffer.write(struct.pack("<iBi", 0, 0, len(resp)) + resp)
+                banner = b"DIAG_SANDBOX_OUTPUT\r\n"
+                sys.stdout.buffer.write(struct.pack("<iBi", 1, 0, len(banner)) + banner)
+                sys.stdout.buffer.flush()
+        elif ch == 1 and kind == 2:
+            break
+"#;
+        fs::write(&mock_hc, script).unwrap();
+        fs::set_permissions(&mock_hc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state_dir = tmp.join("state");
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        let client_hc = HcFramedClient::connect(
+            &VerifiedHcBinary::from_external_path(mock_hc),
+            &tmp.join("hc.sock"),
+            &state_dir,
+            &cfg_dir,
+        )
+        .await
+        .expect("connect mock framed hc");
+
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let server_task = tokio::spawn(async move {
+            serve_job_terminal_websocket_with_client(
+                client_hc,
+                server_io,
+                ws_key,
+                "term-diag-1".into(),
+                false,
+                true, // server-enforced observe_only!
+            )
+            .await;
+        });
+
+        // Read HTTP 101 handshake from server
+        let mut hdr_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !hdr_buf.ends_with(b"\r\n\r\n") {
+            client_io.read_exact(&mut byte).await.unwrap();
+            hdr_buf.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr_buf).starts_with("HTTP/1.1 101 "));
+
+        let mut ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+
+        // 1. Expect attached event with observe=true AND observe_only=true
+        let first = ws.next().await.unwrap().unwrap();
+        let first_json: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(first_json["type"], "attached");
+        assert_eq!(first_json["observe"], true);
+        assert_eq!(first_json["observe_only"], true);
+
+        // Drain initial PTY output frame
+        let out_frame = ws.next().await.unwrap().unwrap();
+        assert!(matches!(out_frame, Message::Binary(b) if String::from_utf8_lossy(&b).contains("DIAG_SANDBOX_OUTPUT")));
+
+        // 2. Attempt `take_over` -> MUST be refused with code="observe_only"!
+        ws.send(Message::Text(json!({ "type": "take_over" }).to_string().into()))
+            .await
+            .unwrap();
+        let err1 = ws.next().await.unwrap().unwrap();
+        let err1_json: Value = serde_json::from_str(err1.to_text().unwrap()).unwrap();
+        assert_eq!(err1_json["type"], "error");
+        assert_eq!(err1_json["code"], "observe_only");
+
+        // 3. Attempt text input & binary input -> BOTH MUST be refused!
+        ws.send(Message::Text(json!({ "type": "input", "data": "rm -rf /\n" }).to_string().into()))
+            .await
+            .unwrap();
+        let err2 = ws.next().await.unwrap().unwrap();
+        let err2_json: Value = serde_json::from_str(err2.to_text().unwrap()).unwrap();
+        assert_eq!(err2_json["type"], "error");
+
+        ws.send(Message::Binary(b"ls\n".to_vec().into())).await.unwrap();
+        let err3 = ws.next().await.unwrap().unwrap();
+        let err3_json: Value = serde_json::from_str(err3.to_text().unwrap()).unwrap();
+        assert_eq!(err3_json["type"], "error");
+
+        ws.send(Message::Text(json!({ "type": "detach" }).to_string().into()))
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), server_task).await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }

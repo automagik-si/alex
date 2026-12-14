@@ -132,6 +132,7 @@ pub struct AlexVolumeLayout {
     pub voice_raw_dir: PathBuf,
     pub pet_drafts_dir: PathBuf,
     pub daemon_dir: PathBuf,
+    pub incidents_dir: PathBuf,
 }
 
 impl AlexVolumeLayout {
@@ -150,6 +151,7 @@ impl AlexVolumeLayout {
             voice_raw_dir: runtime_dir.join("voice-raw"),
             pet_drafts_dir: runtime_dir.join("pet-drafts"),
             daemon_dir: runtime_dir.join("daemon"),
+            incidents_dir: runtime_dir.join("incidents"),
             repo_dir,
             runtime_dir,
             root,
@@ -180,6 +182,14 @@ impl AlexVolumeLayout {
         self.daemon_dir.join("volume.lock")
     }
 
+    pub fn diagnose_policy_path(&self) -> PathBuf {
+        self.runtime_dir.join("diagnose_policy.json")
+    }
+
+    pub fn incidents_ledger_path(&self) -> PathBuf {
+        self.incidents_dir.join("ledger.json")
+    }
+
     /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions
     /// and symlink confinement.
     pub fn ensure_dirs(&self) -> Result<()> {
@@ -191,7 +201,7 @@ impl AlexVolumeLayout {
         ensure_confined_dir(&self.root, &["repo", "memory"], None)?;
         ensure_confined_dir(&self.root, &["runtime"], None)?;
         ensure_confined_dir(&self.root, &["runtime", "tools"], None)?;
-        for private in ["auth", "jobs", "traces", "voice-raw", "pet-drafts", "daemon"] {
+        for private in ["auth", "jobs", "traces", "voice-raw", "pet-drafts", "daemon", "incidents"] {
             ensure_confined_dir(&self.root, &["runtime", private], Some(0o700))?;
         }
         Ok(())
@@ -1565,6 +1575,14 @@ fn read_existing_regular_optional(repo_root: &Path, rel_path: &str) -> Result<Op
             Err(e) => Err(e.into()),
         }
     }
+}
+
+pub(crate) fn read_confined_regular_optional(root: &Path, rel_path: &str) -> Result<Option<Vec<u8>>> {
+    read_existing_regular_optional(root, rel_path)
+}
+
+pub(crate) fn write_confined_atomic(root: &Path, rel_path: &str, data: &[u8], file_mode: u32) -> Result<()> {
+    StagedWrite::prepare(root, rel_path, data, file_mode)?.commit()
 }
 
 fn read_existing_regular_or_default(repo_root: &Path, rel_path: &str, default_bytes: &[u8]) -> Result<Vec<u8>> {

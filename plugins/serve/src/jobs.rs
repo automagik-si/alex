@@ -4,7 +4,7 @@
 //! - Live cursor-coupled SSE broadcast stream (`snapshot` replay on connect + strictly ordered real-time updates)
 //! - Cancellation hook registry for running tasks
 //!
-//! Kinds: `agent.install`, `pet.studio`, `voice.train`, `code.delegate`, `simworld.eval`
+//! Kinds: `agent.install`, `pet.studio`, `voice.train`, `code.delegate`, `simworld.eval`, `diagnose.incident`
 //! States: `queued` -> `running` -> `succeeded | failed | cancelled`
 
 use std::collections::HashMap;
@@ -82,6 +82,8 @@ pub enum JobKind {
     CodeDelegate,
     #[serde(rename = "simworld.eval")]
     SimworldEval,
+    #[serde(rename = "diagnose.incident")]
+    DiagnoseIncident,
 }
 
 impl JobKind {
@@ -92,6 +94,7 @@ impl JobKind {
             Self::VoiceTrain => "voice.train",
             Self::CodeDelegate => "code.delegate",
             Self::SimworldEval => "simworld.eval",
+            Self::DiagnoseIncident => "diagnose.incident",
         }
     }
 
@@ -102,6 +105,7 @@ impl JobKind {
             "voice.train" => Some(Self::VoiceTrain),
             "code.delegate" => Some(Self::CodeDelegate),
             "simworld.eval" => Some(Self::SimworldEval),
+            "diagnose.incident" => Some(Self::DiagnoseIncident),
             _ => None,
         }
     }

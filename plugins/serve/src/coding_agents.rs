@@ -395,6 +395,7 @@ pub struct ManagedTerminalMeta {
     pub terminal_id: String,
     pub agent: Option<CodingAgentId>,
     pub auth_mode: bool,
+    pub observe_only: bool,
     pub job_id: Option<String>,
 }
 
@@ -596,6 +597,18 @@ impl CodingAgentManager {
         auth_mode: bool,
         job_id: Option<String>,
     ) {
+        self.register_terminal_with_policy(terminal_id, agent, auth_mode, false, job_id)
+            .await;
+    }
+
+    pub async fn register_terminal_with_policy(
+        &self,
+        terminal_id: String,
+        agent: Option<CodingAgentId>,
+        auth_mode: bool,
+        observe_only: bool,
+        job_id: Option<String>,
+    ) {
         let mut g = self.managed_terminals.lock().await;
         g.insert(
             terminal_id.clone(),
@@ -603,6 +616,7 @@ impl CodingAgentManager {
                 terminal_id,
                 agent,
                 auth_mode,
+                observe_only,
                 job_id,
             },
         );
@@ -621,6 +635,12 @@ impl CodingAgentManager {
     pub async fn is_auth_terminal(&self, terminal_id: &str) -> bool {
         let g = self.managed_terminals.lock().await;
         g.get(terminal_id).is_some_and(|m| m.auth_mode)
+    }
+
+    pub async fn is_protected_terminal(&self, terminal_id: &str) -> bool {
+        let g = self.managed_terminals.lock().await;
+        g.get(terminal_id)
+            .is_some_and(|m| m.auth_mode || m.observe_only)
     }
 
     /// Register a single-use loopback OAuth relay strictly bound to one active `auth_mode` login
