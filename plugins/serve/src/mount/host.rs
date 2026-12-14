@@ -10,7 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alex_mount_abi::frame::error_codes;
 use alex_mount_abi::{
-    CancelParams, HostHttpRequest, HostHttpResponse, RpcEnvelope, RpcError, RpcId, RpcOrigin,
+    BlobReadRequest, BlobReadResponse, CancelParams, HostHttpRequest, HostHttpResponse,
+    HostMediaFetchRequest, HostMediaFetchResponse, RpcEnvelope, RpcError, RpcId, RpcOrigin,
     encode_rpc_frame, read_rpc_frame,
 };
 use alex_organ::lifecycle::OrganHost;
@@ -69,6 +70,38 @@ pub type HostHttpCallback = Arc<
         + Sync,
 >;
 
+/// Callback used when a mounted plugin initiates a `p:` `host.media.fetch` request.
+pub type HostMediaFetchCallback = Arc<
+    dyn Fn(
+            String,
+            u64,
+            HostMediaFetchRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<HostMediaFetchResponse, RpcError>> + Send>,
+        >
+        + Send
+        + Sync,
+>;
+
+/// Callback used when a mounted plugin initiates a `p:` `blob.read` request.
+pub type BlobReadCallback = Arc<
+    dyn Fn(
+            String,
+            u64,
+            BlobReadRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BlobReadResponse, RpcError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Host-mediated callbacks wired into [`MountRpcClient`] for plugin-initiated `p:` RPC calls.
+#[derive(Clone, Default)]
+pub struct MountHostCallbacks {
+    pub http_send: Option<HostHttpCallback>,
+    pub media_fetch: Option<HostMediaFetchCallback>,
+    pub blob_read: Option<BlobReadCallback>,
+}
+
 type PendingMap = HashMap<String, oneshot::Sender<Result<Value, RpcError>>>;
 
 /// Framed 64 KiB NDJSON JSON-RPC 2.0 client to one sandboxed mount child process (or stream pair).
@@ -116,6 +149,36 @@ impl MountRpcClient {
         R: AsyncBufRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::from_streams_with_callbacks(
+            mount_id,
+            generation,
+            reader,
+            writer,
+            child_pid,
+            max_inflight,
+            MountHostCallbacks {
+                http_send: host_http_cb,
+                media_fetch: None,
+                blob_read: None,
+            },
+        )
+    }
+
+    /// Construct a client with full host-mediated callbacks (`host.http.send`,
+    /// `host.media.fetch`, and `blob.read`).
+    pub fn from_streams_with_callbacks<R, W>(
+        mount_id: impl Into<String>,
+        generation: u64,
+        reader: R,
+        writer: W,
+        child_pid: Option<i32>,
+        max_inflight: usize,
+        callbacks: MountHostCallbacks,
+    ) -> Arc<Self>
+    where
+        R: AsyncBufRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let mount_id_str = mount_id.into();
         let (write_tx, mut write_rx) = mpsc::channel::<RpcEnvelope>(max_inflight.max(1) * 4);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
@@ -150,6 +213,8 @@ impl MountRpcClient {
         let reader_write_tx = write_tx.clone();
         let reader_mount = mount_id_str.clone();
         let cb_sem = Arc::new(Semaphore::new(max_inflight.max(1)));
+        let cb_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let task = tokio::spawn(async move {
             let mut r = reader;
@@ -175,6 +240,16 @@ impl MountRpcClient {
                                     Ok(env.result.unwrap_or(Value::Null))
                                 };
                                 let _ = tx.send(res);
+                            }
+                        } else if env.is_notification() {
+                            // Plugin-initiated cancellation notification for in-flight `p:` callbacks.
+                            if env.method.as_deref() == Some("rpc.cancel")
+                                && env.generation == generation
+                                && let Some(params) = env.params
+                                && let Ok(cancel) = serde_json::from_value::<CancelParams>(params)
+                                && let Some(tx) = cb_cancels.lock().await.remove(&cancel.id)
+                            {
+                                let _ = tx.send(());
                             }
                         } else if env.is_request() {
                             // Plugin-initiated request: enforce `p:` origin and dispatch off-reader!
@@ -208,6 +283,7 @@ impl MountRpcClient {
                                 continue;
                             }
                             let params = env.params.clone().unwrap_or_else(|| json!({}));
+                            let cb_deadline_ms = env.deadline_ms;
                             let Ok(permit) = Arc::clone(&cb_sem).try_acquire_owned() else {
                                 let _ = reader_write_tx.try_send(RpcEnvelope::response_err(
                                     req_id,
@@ -219,78 +295,210 @@ impl MountRpcClient {
                                 ));
                                 continue;
                             };
-                            let cb_opt = host_http_cb.clone();
+                            let (cancel_tx, cancel_rx) = oneshot::channel();
+                            cb_cancels.lock().await.insert(req_id.clone(), cancel_tx);
+                            let cb_cancels_c = Arc::clone(&cb_cancels);
+                            let cbs = callbacks.clone();
                             let tx_c = reader_write_tx.clone();
                             let mount_c = reader_mount.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let resp = if method == "host.http.send" {
-                                    if let Some(cb) = &cb_opt {
-                                        match serde_json::from_value::<HostHttpRequest>(params) {
-                                            Ok(hreq) => match cb(mount_c, req_gen, hreq).await {
-                                                Ok(hresp) => {
-                                                    let candidate = RpcEnvelope::response_ok(
-                                                        req_id.clone(),
-                                                        generation,
-                                                        serde_json::to_value(hresp)
-                                                            .unwrap_or_else(|_| json!({})),
-                                                    );
-                                                    // Enforce 64 KiB NDJSON RPC frame cap per call so an
-                                                    // oversized upstream response fails only this call.
-                                                    if encode_rpc_frame(&candidate).is_ok() {
-                                                        candidate
-                                                    } else {
-                                                        RpcEnvelope::response_err(
-                                                            req_id,
+                                let encode_or_err = |req_id_s: String, val: Value, cap_msg: &str| {
+                                    let candidate = RpcEnvelope::response_ok(
+                                        req_id_s.clone(),
+                                        generation,
+                                        val,
+                                    );
+                                    if encode_rpc_frame(&candidate).is_ok() {
+                                        candidate
+                                    } else {
+                                        RpcEnvelope::response_err(
+                                            req_id_s,
+                                            generation,
+                                            RpcError::new(error_codes::INVALID_PARAMS, cap_msg),
+                                        )
+                                    }
+                                };
+                                let req_id_exec = req_id.clone();
+                                let cb_fut = async move {
+                                    match method.as_str() {
+                                        "host.http.send" => {
+                                            if let Some(cb) = &cbs.http_send {
+                                                match serde_json::from_value::<HostHttpRequest>(params) {
+                                                    Ok(hreq) => match cb(mount_c, req_gen, hreq).await {
+                                                        Ok(hresp) => encode_or_err(
+                                                            req_id_exec,
+                                                            serde_json::to_value(hresp)
+                                                                .unwrap_or_else(|_| json!({})),
+                                                            "host.http.send response exceeds 64 KiB RPC frame cap",
+                                                        ),
+                                                        Err(err) => RpcEnvelope::response_err(
+                                                            req_id_exec,
                                                             generation,
-                                                            RpcError::new(
-                                                                error_codes::INVALID_PARAMS,
-                                                                "host.http.send response exceeds 64 KiB RPC frame cap",
-                                                            ),
-                                                        )
-                                                    }
+                                                            err,
+                                                        ),
+                                                    },
+                                                    Err(e) => RpcEnvelope::response_err(
+                                                        req_id_exec,
+                                                        generation,
+                                                        RpcError::new(
+                                                            error_codes::INVALID_PARAMS,
+                                                            format!("invalid host.http.send params: {e}"),
+                                                        ),
+                                                    ),
                                                 }
-                                                Err(err) => RpcEnvelope::response_err(
-                                                    req_id,
+                                            } else {
+                                                RpcEnvelope::response_err(
+                                                    req_id_exec,
                                                     generation,
-                                                    err,
+                                                    RpcError::new(
+                                                        error_codes::EGRESS_DENIED,
+                                                        "host egress broker not configured (fail-closed)",
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        "host.media.fetch" => {
+                                            if let Some(cb) = &cbs.media_fetch {
+                                                match serde_json::from_value::<HostMediaFetchRequest>(params) {
+                                                    Ok(mreq) => match cb(mount_c, req_gen, mreq).await {
+                                                        Ok(mresp) => encode_or_err(
+                                                            req_id_exec,
+                                                            serde_json::to_value(mresp)
+                                                                .unwrap_or_else(|_| json!({})),
+                                                            "host.media.fetch response exceeds 64 KiB RPC frame cap",
+                                                        ),
+                                                        Err(err) => RpcEnvelope::response_err(
+                                                            req_id_exec,
+                                                            generation,
+                                                            err,
+                                                        ),
+                                                    },
+                                                    Err(e) => RpcEnvelope::response_err(
+                                                        req_id_exec,
+                                                        generation,
+                                                        RpcError::new(
+                                                            error_codes::INVALID_PARAMS,
+                                                            format!("invalid host.media.fetch params: {e}"),
+                                                        ),
+                                                    ),
+                                                }
+                                            } else {
+                                                RpcEnvelope::response_err(
+                                                    req_id_exec,
+                                                    generation,
+                                                    RpcError::new(
+                                                        error_codes::EGRESS_DENIED,
+                                                        "host media fetch broker not configured (fail-closed)",
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        "blob.read" => {
+                                            if let Some(cb) = &cbs.blob_read {
+                                                match serde_json::from_value::<BlobReadRequest>(params) {
+                                                    Ok(breq) => match cb(mount_c, req_gen, breq).await {
+                                                        Ok(bresp) => encode_or_err(
+                                                            req_id_exec,
+                                                            serde_json::to_value(bresp)
+                                                                .unwrap_or_else(|_| json!({})),
+                                                            "blob.read response exceeds 64 KiB RPC frame cap",
+                                                        ),
+                                                        Err(err) => RpcEnvelope::response_err(
+                                                            req_id_exec,
+                                                            generation,
+                                                            err,
+                                                        ),
+                                                    },
+                                                    Err(e) => RpcEnvelope::response_err(
+                                                        req_id_exec,
+                                                        generation,
+                                                        RpcError::new(
+                                                            error_codes::INVALID_PARAMS,
+                                                            format!("invalid blob.read params: {e}"),
+                                                        ),
+                                                    ),
+                                                }
+                                            } else {
+                                                RpcEnvelope::response_err(
+                                                    req_id_exec,
+                                                    generation,
+                                                    RpcError::new(
+                                                        error_codes::METHOD_NOT_FOUND,
+                                                        "host blob store not configured (fail-closed)",
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        _ => RpcEnvelope::response_err(
+                                            req_id_exec,
+                                            generation,
+                                            RpcError::new(
+                                                error_codes::METHOD_NOT_FOUND,
+                                                format!("unsupported plugin->host method `{method}`"),
+                                            ),
+                                        ),
+                                    }
+                                };
+
+                                let resp = if let Some(dl) = cb_deadline_ms {
+                                    let now = now_unix_ms();
+                                    if now >= dl {
+                                        RpcEnvelope::response_err(
+                                            req_id.clone(),
+                                            generation,
+                                            RpcError::new(
+                                                error_codes::DEADLINE_EXCEEDED,
+                                                "plugin callback deadline already expired",
+                                            ),
+                                        )
+                                    } else {
+                                        let wait = Duration::from_millis(dl - now);
+                                        tokio::select! {
+                                            r = tokio::time::timeout(wait, cb_fut) => match r {
+                                                Ok(env) => env,
+                                                Err(_) => RpcEnvelope::response_err(
+                                                    req_id.clone(),
+                                                    generation,
+                                                    RpcError::new(
+                                                        error_codes::DEADLINE_EXCEEDED,
+                                                        "plugin callback deadline exceeded",
+                                                    ),
                                                 ),
                                             },
-                                            Err(e) => RpcEnvelope::response_err(
-                                                req_id,
+                                            _ = cancel_rx => RpcEnvelope::response_err(
+                                                req_id.clone(),
                                                 generation,
                                                 RpcError::new(
-                                                    error_codes::INVALID_PARAMS,
-                                                    format!("invalid host.http.send params: {e}"),
+                                                    error_codes::CANCELLED,
+                                                    "plugin callback cancelled by rpc.cancel",
                                                 ),
                                             ),
                                         }
-                                    } else {
-                                        RpcEnvelope::response_err(
-                                            req_id,
-                                            generation,
-                                            RpcError::new(
-                                                error_codes::EGRESS_DENIED,
-                                                "host egress broker not configured (fail-closed)",
-                                            ),
-                                        )
                                     }
                                 } else {
-                                    RpcEnvelope::response_err(
-                                        req_id,
-                                        generation,
-                                        RpcError::new(
-                                            error_codes::METHOD_NOT_FOUND,
-                                            format!("unsupported plugin->host method `{method}`"),
+                                    tokio::select! {
+                                        env = cb_fut => env,
+                                        _ = cancel_rx => RpcEnvelope::response_err(
+                                            req_id.clone(),
+                                            generation,
+                                            RpcError::new(
+                                                error_codes::CANCELLED,
+                                                "plugin callback cancelled by rpc.cancel",
+                                            ),
                                         ),
-                                    )
+                                    }
                                 };
+                                cb_cancels_c.lock().await.remove(&req_id);
                                 let _ = tx_c.send(resp).await;
                             });
                         }
                     }
                     Ok(None) | Err(_) => break,
                 }
+            }
+            for (_, tx) in cb_cancels.lock().await.drain() {
+                let _ = tx.send(());
             }
             reader_alive.store(false, Ordering::SeqCst);
             let mut map = reader_pending.lock().await;
@@ -539,6 +747,32 @@ pub fn launch_verified_mount_binary(
     generation: u64,
     cfg: &MountLaunchConfig,
     host_http_cb: Option<HostHttpCallback>,
+) -> Result<(Arc<MountRpcClient>, SealedLaunchOutcome)> {
+    launch_verified_mount_binary_with_callbacks(
+        organ_root,
+        rel_binary_path,
+        expected_artifact_sha256,
+        mount_id,
+        generation,
+        cfg,
+        MountHostCallbacks {
+            http_send: host_http_cb,
+            media_fetch: None,
+            blob_read: None,
+        },
+    )
+}
+
+/// Zero-TOCTOU launcher with full host callbacks (`host.http.send`, `host.media.fetch`, `blob.read`).
+#[cfg(target_os = "linux")]
+pub fn launch_verified_mount_binary_with_callbacks(
+    organ_root: &Path,
+    rel_binary_path: &str,
+    expected_artifact_sha256: &str,
+    mount_id: &str,
+    generation: u64,
+    cfg: &MountLaunchConfig,
+    callbacks: MountHostCallbacks,
 ) -> Result<(Arc<MountRpcClient>, SealedLaunchOutcome)> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -820,14 +1054,14 @@ pub fn launch_verified_mount_binary(
         .map_err(|e| anyhow!("wrapping mount stdout pipe: {e}"))?;
 
     let owned_pid = pid_guard.0.take();
-    let client = MountRpcClient::from_streams(
+    let client = MountRpcClient::from_streams_with_callbacks(
         mount_id,
         generation,
         BufReader::new(rx),
         tx,
         owned_pid,
         cfg.max_inflight,
-        host_http_cb,
+        callbacks,
     );
 
     Ok((
@@ -970,6 +1204,21 @@ pub fn launch_verified_mount_binary(
     _generation: u64,
     _cfg: &MountLaunchConfig,
     _host_http_cb: Option<HostHttpCallback>,
+) -> Result<(Arc<MountRpcClient>, SealedLaunchOutcome)> {
+    bail!(
+        "zero-TOCTOU openat2 + sealed memfd + execveat(AT_EMPTY_PATH) mount launch requires Linux (fail-closed; never falling back to a weaker path-based loader)"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn launch_verified_mount_binary_with_callbacks(
+    _organ_root: &Path,
+    _rel_binary_path: &str,
+    _expected_artifact_sha256: &str,
+    _mount_id: &str,
+    _generation: u64,
+    _cfg: &MountLaunchConfig,
+    _callbacks: MountHostCallbacks,
 ) -> Result<(Arc<MountRpcClient>, SealedLaunchOutcome)> {
     bail!(
         "zero-TOCTOU openat2 + sealed memfd + execveat(AT_EMPTY_PATH) mount launch requires Linux (fail-closed; never falling back to a weaker path-based loader)"

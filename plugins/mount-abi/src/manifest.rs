@@ -383,6 +383,17 @@ impl MountSpec {
     }
 }
 
+/// Explicit destination-host and HTTP-header binding for a granted `__alex_secret_ref`.
+/// Prevents a mounted plugin from exfiltrating a granted secret to another allowed egress host
+/// or an unauthorized HTTP header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBindingSpec {
+    pub secret: String,
+    pub hosts: Vec<String>,
+    pub headers: Vec<String>,
+}
+
 /// Capability grants enforced by the host broker for a mount.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +404,10 @@ pub struct MountGrants {
     pub allow_http_write: bool,
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Optional explicit destination+header bindings for granted secrets.
+    /// `HostEgressBroker` enforces these bindings fail-closed on every `__alex_secret_ref`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_bindings: Vec<SecretBindingSpec>,
     #[serde(default)]
     pub logical_destinations: Vec<String>,
     #[serde(default = "default_true")]
@@ -430,6 +445,64 @@ impl MountGrants {
                 bail!(
                     "mount `{mount_id}` has invalid secret name `{s}` (must match ^[A-Z][A-Z0-9_]{{0,63}}$)"
                 );
+            }
+        }
+        let mut seen_bound = BTreeSet::new();
+        for binding in &self.secret_bindings {
+            if !is_valid_secret_name(&binding.secret) {
+                bail!(
+                    "mount `{mount_id}` secret_binding has invalid secret name `{}`",
+                    binding.secret
+                );
+            }
+            if !self.secrets.iter().any(|s| s == &binding.secret) {
+                bail!(
+                    "mount `{mount_id}` secret_binding references ungranted secret `{}`",
+                    binding.secret
+                );
+            }
+            if !seen_bound.insert(binding.secret.clone()) {
+                bail!(
+                    "mount `{mount_id}` has duplicate secret_binding for `{}`",
+                    binding.secret
+                );
+            }
+            if binding.hosts.is_empty() {
+                bail!(
+                    "mount `{mount_id}` secret_binding for `{}` must declare at least one host",
+                    binding.secret
+                );
+            }
+            for host in &binding.hosts {
+                validate_hostname("secret_binding.host", host)?;
+                if !self.egress_hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+                    bail!(
+                        "mount `{mount_id}` secret_binding for `{}` references host `{host}` not in egress_hosts",
+                        binding.secret
+                    );
+                }
+            }
+            if binding.headers.is_empty() {
+                bail!(
+                    "mount `{mount_id}` secret_binding for `{}` must declare at least one header",
+                    binding.secret
+                );
+            }
+            for header in &binding.headers {
+                if header.is_empty()
+                    || header.len() > 64
+                    || header != &header.to_ascii_lowercase()
+                    || !header
+                        .bytes()
+                        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+                    || header.starts_with('-')
+                    || header.ends_with('-')
+                {
+                    bail!(
+                        "mount `{mount_id}` secret_binding for `{}` has invalid lowercase header `{header}`",
+                        binding.secret
+                    );
+                }
             }
         }
         Ok(())
@@ -853,14 +926,42 @@ pub fn compute_grants_sha256(grants: &MountGrants) -> String {
     let mut dests = grants.logical_destinations.clone();
     dests.sort();
     dests.dedup();
-    let val = json!({
-        "allow_http_write": grants.allow_http_write,
-        "allow_pii_unscrub": grants.allow_pii_unscrub,
-        "egress_hosts": hosts,
-        "logical_destinations": dests,
-        "require_egress_guard": grants.require_egress_guard,
-        "secrets": secrets,
-    });
+    let mut obj = serde_json::Map::new();
+    obj.insert("allow_http_write".into(), json!(grants.allow_http_write));
+    obj.insert("allow_pii_unscrub".into(), json!(grants.allow_pii_unscrub));
+    obj.insert("egress_hosts".into(), json!(hosts));
+    obj.insert("logical_destinations".into(), json!(dests));
+    obj.insert(
+        "require_egress_guard".into(),
+        json!(grants.require_egress_guard),
+    );
+    obj.insert("secrets".into(), json!(secrets));
+    if !grants.secret_bindings.is_empty() {
+        let mut norm_bindings: Vec<Value> = grants
+            .secret_bindings
+            .iter()
+            .map(|b| {
+                let mut bh = b.hosts.clone();
+                bh.sort();
+                bh.dedup();
+                let mut bhd = b.headers.clone();
+                bhd.sort();
+                bhd.dedup();
+                json!({
+                    "headers": bhd,
+                    "hosts": bh,
+                    "secret": b.secret,
+                })
+            })
+            .collect();
+        norm_bindings.sort_by(|a, b| {
+            a.get("secret")
+                .and_then(Value::as_str)
+                .cmp(&b.get("secret").and_then(Value::as_str))
+        });
+        obj.insert("secret_bindings".into(), Value::Array(norm_bindings));
+    }
+    let val = Value::Object(obj);
     sha256_prefixed(canonical_json_value(&val).as_bytes())
 }
 

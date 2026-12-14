@@ -11,11 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
 
 use crate::frame::{
-    BlobHandle, CancelParams, RpcEnvelope, RpcError, error_codes, read_rpc_frame, write_rpc_frame,
+    BlobHandle, CancelParams, RpcEnvelope, RpcError, RpcId, RpcOrigin, encode_rpc_frame,
+    error_codes, read_rpc_frame,
 };
 use crate::manifest::{
     MOUNT_ABI_VERSION, MountCapability, PROMPT_ABI_V1, compute_catalog_sha256,
@@ -25,6 +26,8 @@ use crate::manifest::{
 pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_TOOL_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_MAX_INFLIGHT_REQUESTS: usize = 64;
+pub const MAX_MEDIA_FETCH_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+pub const MAX_BLOB_READ_CHUNK_BYTES: usize = 32 * 1024; // 32 KiB raw -> <=44 KiB base64 inside 64 KiB frame
 
 /// First-class native tool descriptor exposed via `tools.list` and pinned in `mounts.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +242,53 @@ pub struct HostHttpResponse {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     pub body_text: String,
+}
+
+/// Plugin -> Host mediated binary media fetch (`host.media.fetch`).
+/// Enforces HTTPS exact host allowlist, no proxy/redirects, public DNS pinning, PQ TLS 1.3,
+/// and `<= 2 MiB` streaming cap; returns a TTL-scoped host blob handle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostMediaFetchRequest {
+    pub caller_tool: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostMediaFetchResponse {
+    pub blob_ref: String,
+    pub expires_at_ms: u64,
+    pub mime: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Plugin -> Host bounded chunk read from a host-owned ephemeral blob (`blob.read`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobReadRequest {
+    pub blob_ref: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobReadResponse {
+    pub blob_ref: String,
+    pub offset: u64,
+    pub size: u64,
+    pub data_base64: String,
+    pub eof: bool,
 }
 
 /// Host `HttpTransport` logical-destination local invocation (`logical.handle`).
@@ -647,6 +697,212 @@ fn validate_node(
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+type PendingHostReplyMap = HashMap<(u64, String), oneshot::Sender<Result<Value, RpcError>>>;
+
+/// Duplex plugin -> host RPC client sharing the single serialized stdout writer and
+/// `(generation, p:seq)` pending reply map inside [`serve_rpc_streams`].
+#[derive(Clone)]
+pub struct HostRpcClient {
+    write_tx: mpsc::Sender<RpcEnvelope>,
+    active_generation: Arc<AtomicU64>,
+    next_seq: Arc<AtomicU64>,
+    pending: Arc<Mutex<PendingHostReplyMap>>,
+    max_pending: usize,
+    closed: Arc<AtomicBool>,
+}
+
+struct PendingHostCallGuard {
+    key: (u64, String),
+    pending: Arc<Mutex<PendingHostReplyMap>>,
+    write_tx: mpsc::Sender<RpcEnvelope>,
+    completed: bool,
+    cancel_reason: Option<&'static str>,
+}
+
+impl Drop for PendingHostCallGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let pending = Arc::clone(&self.pending);
+        let key = self.key.clone();
+        let tx = self.write_tx.clone();
+        let reason = self.cancel_reason.unwrap_or("plugin_caller_dropped");
+        if let Ok(mut map) = pending.try_lock() {
+            map.remove(&key);
+        } else {
+            let key_c = key.clone();
+            tokio::spawn(async move {
+                pending.lock().await.remove(&key_c);
+            });
+        }
+        let cancel = RpcEnvelope::notification(
+            key.0,
+            "rpc.cancel",
+            serde_json::to_value(CancelParams {
+                id: key.1,
+                reason: Some(reason.into()),
+            })
+            .unwrap_or_else(|_| json!({})),
+        );
+        let _ = tx.try_send(cancel);
+    }
+}
+
+impl HostRpcClient {
+    pub fn active_generation(&self) -> u64 {
+        self.active_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Invoke a host-mediated RPC method (e.g. `host.http.send`, `host.media.fetch`, `blob.read`)
+    /// using origin-prefixed `p:<seq>` IDs, per-call `deadline_ms`, bounded pending replies,
+    /// and automatic cancel/deadline/EOF cleanup.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        if self.is_closed() {
+            return Err(RpcError::new(
+                error_codes::INTERNAL_ERROR,
+                "host IPC transport is closed",
+            ));
+        }
+        let generation = self.active_generation.load(Ordering::SeqCst);
+        if generation == 0 {
+            return Err(RpcError::new(
+                error_codes::STALE_GENERATION,
+                "plugin generation not yet initialized via hello",
+            ));
+        }
+
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let rpc_id = RpcId::plugin(seq);
+        let id_str = rpc_id.to_string();
+        let deadline_ms = now_unix_ms().saturating_add(timeout.as_millis() as u64);
+        let deadline_instant = tokio::time::Instant::now() + timeout;
+
+        let env = RpcEnvelope::request(rpc_id, generation, Some(deadline_ms), method, params);
+        // Validate <= 64 KiB frame cap BEFORE reserving a pending slot or touching the writer.
+        if let Err(err) = encode_rpc_frame(&env) {
+            return Err(RpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!("outbound host RPC frame invalid or exceeds 64 KiB: {err:#}"),
+            ));
+        }
+
+        let key = (generation, id_str.clone());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending.lock().await;
+            if self.is_closed() {
+                return Err(RpcError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "host IPC transport is closed",
+                ));
+            }
+            if map.len() >= self.max_pending {
+                return Err(RpcError::new(
+                    error_codes::QUEUE_FULL,
+                    "plugin outbound host RPC pending queue full",
+                ));
+            }
+            map.insert(key.clone(), tx);
+        }
+
+        let mut guard = PendingHostCallGuard {
+            key: key.clone(),
+            pending: Arc::clone(&self.pending),
+            write_tx: self.write_tx.clone(),
+            completed: false,
+            cancel_reason: None,
+        };
+
+        let full_call = async {
+            self.write_tx.send(env).await.map_err(|_| {
+                RpcError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "plugin stdout writer task closed",
+                )
+            })?;
+            match rx.await {
+                Ok(inner) => inner,
+                Err(_) => Err(RpcError::new(
+                    error_codes::INTERNAL_ERROR,
+                    "host closed IPC stream before replying",
+                )),
+            }
+        };
+
+        match tokio::time::timeout_at(deadline_instant, full_call).await {
+            Ok(inner) => {
+                guard.completed = true;
+                self.pending.lock().await.remove(&key);
+                inner
+            }
+            Err(_) => {
+                guard.cancel_reason = Some("plugin_deadline_exceeded");
+                Err(RpcError::new(
+                    error_codes::DEADLINE_EXCEEDED,
+                    format!("host RPC `{method}` timed out after {}ms", timeout.as_millis()),
+                ))
+            }
+        }
+    }
+
+    /// Execute a host-mediated `host.http.send` call over the duplex stdio pipe.
+    pub async fn http_send(
+        &self,
+        req: HostHttpRequest,
+        timeout: Duration,
+    ) -> Result<HostHttpResponse, RpcError> {
+        let params = serde_json::to_value(req)
+            .map_err(|e| RpcError::new(error_codes::INVALID_PARAMS, e.to_string()))?;
+        let val = self.call("host.http.send", params, timeout).await?;
+        serde_json::from_value(val)
+            .map_err(|e| RpcError::new(error_codes::INTERNAL_ERROR, format!("invalid HostHttpResponse: {e}")))
+    }
+
+    /// Execute a host-mediated `host.media.fetch` call returning a TTL-scoped blob handle.
+    pub async fn media_fetch(
+        &self,
+        req: HostMediaFetchRequest,
+        timeout: Duration,
+    ) -> Result<HostMediaFetchResponse, RpcError> {
+        let params = serde_json::to_value(req)
+            .map_err(|e| RpcError::new(error_codes::INVALID_PARAMS, e.to_string()))?;
+        let val = self.call("host.media.fetch", params, timeout).await?;
+        serde_json::from_value(val).map_err(|e| {
+            RpcError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("invalid HostMediaFetchResponse: {e}"),
+            )
+        })
+    }
+
+    /// Read a bounded `<= 32 KiB` base64 chunk from a host-owned ephemeral blob (`blob.read`).
+    pub async fn blob_read(
+        &self,
+        req: BlobReadRequest,
+        timeout: Duration,
+    ) -> Result<BlobReadResponse, RpcError> {
+        let params = serde_json::to_value(req)
+            .map_err(|e| RpcError::new(error_codes::INVALID_PARAMS, e.to_string()))?;
+        let val = self.call("blob.read", params, timeout).await?;
+        serde_json::from_value(val).map_err(|e| {
+            RpcError::new(
+                error_codes::INTERNAL_ERROR,
+                format!("invalid BlobReadResponse: {e}"),
+            )
+        })
+    }
+}
+
 /// Trait implemented by a static Rust mount plugin running under `serve_rpc_stdio`.
 pub trait MountPluginHandler: Send + Sync + 'static {
     fn mount_id(&self) -> &str;
@@ -657,6 +913,10 @@ pub trait MountPluginHandler: Send + Sync + 'static {
     fn tools(&self) -> Vec<NativeToolDescriptor> {
         Vec::new()
     }
+
+    /// Called once by [`serve_rpc_streams`] before processing frames so the plugin can retain
+    /// a duplex [`HostRpcClient`] for outbound `host.http.send`, `host.media.fetch`, and `blob.read`.
+    fn bind_host_client(&self, _client: HostRpcClient) {}
 
     fn on_hello<'a>(&'a self, _params: HelloParams) -> BoxFuture<'a, Result<(), RpcError>> {
         Box::pin(async { Ok(()) })
@@ -787,7 +1047,17 @@ pub async fn serve_rpc_stdio<H: MountPluginHandler>(handler: Arc<H>) -> Result<(
     serve_rpc_streams(handler, stdin, stdout, DEFAULT_MAX_INFLIGHT_REQUESTS).await
 }
 
-/// Generic stream-backed `serve-rpc` loop (reused by both `serve_rpc_stdio` and in-memory tests).
+/// Generic duplex stream-backed `serve-rpc` loop (reused by both `serve_rpc_stdio` and tests).
+///
+/// Architectural guarantees:
+/// - Single reader loop routing BOTH inbound host requests (`h:*`) AND methodless host replies
+///   to outbound plugin requests (`(generation, p:*)`) — never drops methodless replies.
+/// - Dedicated serialized writer task owning `writer` so concurrent inbound replies and outbound
+///   `host.http.send` / `host.media.fetch` / `blob.read` calls never interleave bytes.
+/// - Reserved inbound capacity for `egress.authorize` / `egress.check` (and control methods
+///   `hello` / `health` / `tools.list`) separate from the general work semaphore so saturated
+///   outbound `host.http.send` calls can NEVER deadlock their own guard callback.
+/// - Deterministic EOF / shutdown / writer-error cleanup draining all pending outbound replies.
 pub async fn serve_rpc_streams<H, R, W>(
     handler: Arc<H>,
     mut reader: R,
@@ -799,28 +1069,140 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let writer = Arc::new(Mutex::new(writer));
-    let sem = Arc::new(Semaphore::new(max_inflight.max(1)));
+    let general_cap = max_inflight.max(1);
+    let reserved_guard_cap = general_cap.max(8);
+    let reserved_logical_cap = general_cap.max(4);
+    let general_sem = Arc::new(Semaphore::new(general_cap));
+    let guard_sem = Arc::new(Semaphore::new(reserved_guard_cap));
+    let logical_sem = Arc::new(Semaphore::new(reserved_logical_cap));
     let active_generation = Arc::new(AtomicU64::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
     let inflight_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let pending_host_replies: Arc<Mutex<PendingHostReplyMap>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let (write_tx, mut write_rx) = mpsc::channel::<RpcEnvelope>((general_cap + reserved_guard_cap) * 4);
+    let (writer_stop_tx, mut writer_stop_rx) = oneshot::channel::<()>();
+    let writer_closed = Arc::clone(&closed);
+    let writer_pending = Arc::clone(&pending_host_replies);
+    let writer_task = tokio::spawn(async move {
+        let mut w = writer;
+        loop {
+            let env = tokio::select! {
+                biased;
+                maybe = write_rx.recv() => match maybe {
+                    Some(e) => e,
+                    None => break,
+                },
+                _ = &mut writer_stop_rx => {
+                    // Drain any already-queued frames (e.g. final shutdown reply) before exiting.
+                    while let Ok(e) = write_rx.try_recv() {
+                        if let Ok(encoded) = encode_rpc_frame(&e) {
+                            let _ = w.write_all(&encoded).await;
+                            let _ = w.flush().await;
+                        }
+                    }
+                    break;
+                }
+            };
+            let Ok(encoded) = encode_rpc_frame(&env) else {
+                continue;
+            };
+            if w.write_all(&encoded).await.is_err() || w.flush().await.is_err() {
+                writer_closed.store(true, Ordering::SeqCst);
+                let mut map = writer_pending.lock().await;
+                for (_, tx) in map.drain() {
+                    let _ = tx.send(Err(RpcError::new(
+                        error_codes::INTERNAL_ERROR,
+                        "plugin stdout write failed; closing duplex RPC transport",
+                    )));
+                }
+                break;
+            }
+        }
+    });
+
+    let host_client = HostRpcClient {
+        write_tx: write_tx.clone(),
+        active_generation: Arc::clone(&active_generation),
+        next_seq: Arc::new(AtomicU64::new(1)),
+        pending: Arc::clone(&pending_host_replies),
+        max_pending: general_cap.saturating_mul(2).max(16),
+        closed: Arc::clone(&closed),
+    };
+    handler.bind_host_client(host_client);
+
     let mut read_buf = Vec::new();
+    // Non-blocking drain state: `(shutdown_req_id, drain_deadline)` so the sole stdin reader
+    // continues routing methodless `p:` replies and `rpc.cancel` while in-flight handlers finish!
+    let mut drain_state: Option<(String, tokio::time::Instant)> = None;
 
     loop {
-        let frame = match read_rpc_frame(&mut reader, &mut read_buf).await {
+        if let Some((shutdown_id, deadline)) = drain_state.as_ref() {
+            let empty = inflight_cancels.lock().await.is_empty();
+            if empty || tokio::time::Instant::now() >= *deadline {
+                let remaining: Vec<oneshot::Sender<()>> =
+                    inflight_cancels.lock().await.drain().map(|(_, tx)| tx).collect();
+                for tx in remaining {
+                    let _ = tx.send(());
+                }
+                let generation = active_generation.load(Ordering::SeqCst);
+                let resp = RpcEnvelope::response_ok(
+                    shutdown_id.clone(),
+                    generation,
+                    json!({ "ok": true }),
+                );
+                let _ = write_tx.send(resp).await;
+                break;
+            }
+        }
+
+        let read_outcome = if let Some((_, deadline)) = drain_state {
+            let poll_wait = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(10));
+            tokio::select! {
+                res = read_rpc_frame(&mut reader, &mut read_buf) => Some(res),
+                _ = tokio::time::sleep(poll_wait) => None,
+            }
+        } else {
+            Some(read_rpc_frame(&mut reader, &mut read_buf).await)
+        };
+
+        let Some(frame_res) = read_outcome else {
+            continue;
+        };
+        let frame = match frame_res {
             Ok(Some(env)) => env,
             Ok(None) => break,
-            Err(err_msg) => {
-                // Malformed/oversized frame: log only if needed and close fail-closed.
-                let _ = err_msg;
+            Err(_err_msg) => {
+                // Malformed/oversized frame: close fail-closed.
                 break;
             }
         };
 
-        let method = match frame.method.clone() {
-            Some(m) => m,
-            None => continue,
+        // 1. Methodless JSON-RPC response -> route to bounded `(generation, p:seq)` pending map!
+        if frame.is_response() {
+            if let Some(resp_id) = frame.id.clone()
+                && matches!(RpcId::parse(&resp_id).map(|r| r.origin), Ok(RpcOrigin::Plugin))
+            {
+                let key = (frame.generation, resp_id);
+                if let Some(tx) = pending_host_replies.lock().await.remove(&key) {
+                    let res = if let Some(err) = frame.error {
+                        Err(err)
+                    } else {
+                        Ok(frame.result.unwrap_or(Value::Null))
+                    };
+                    let _ = tx.send(res);
+                }
+            }
+            continue;
+        }
+
+        let Some(method) = frame.method.clone() else {
+            continue;
         };
 
         if method == "rpc.cancel" {
@@ -845,23 +1227,20 @@ where
                 .and_then(|v| serde_json::from_value::<ShutdownParams>(v.clone()).ok())
                 .map(|p| p.drain_ms.min(5_000))
                 .unwrap_or(1_000);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(drain_ms);
-            while !inflight_cancels.lock().await.is_empty()
-                && tokio::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+            if drain_state.is_none() {
+                drain_state = Some((
+                    req_id,
+                    tokio::time::Instant::now() + Duration::from_millis(drain_ms),
+                ));
+            } else {
+                let generation = active_generation.load(Ordering::SeqCst);
+                let _ = write_tx.try_send(RpcEnvelope::response_err(
+                    req_id,
+                    generation,
+                    RpcError::new(error_codes::CANCELLED, "shutdown already in progress"),
+                ));
             }
-            // Cancel any remaining overdue tasks after drain deadline.
-            let remaining: Vec<oneshot::Sender<()>> =
-                inflight_cancels.lock().await.drain().map(|(_, tx)| tx).collect();
-            for tx in remaining {
-                let _ = tx.send(());
-            }
-            let generation = active_generation.load(Ordering::SeqCst);
-            let resp = RpcEnvelope::response_ok(req_id, generation, json!({ "ok": true }));
-            let mut w = writer.lock().await;
-            let _ = write_rpc_frame(&mut *w, &resp).await;
-            break;
+            continue;
         }
 
         if shutting_down.load(Ordering::SeqCst) {
@@ -871,21 +1250,27 @@ where
                 generation,
                 RpcError::new(error_codes::CANCELLED, "plugin is draining/shutting down"),
             );
-            let mut w = writer.lock().await;
-            let _ = write_rpc_frame(&mut *w, &resp).await;
+            let _ = write_tx.try_send(resp);
             continue;
         }
 
-        // Enforce bounded in-flight request queue fail-closed.
-        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+        // Reserve dedicated inbound capacity for `egress.authorize`/`egress.check` (and control
+        // calls) AND for `logical.handle` so outbound `host.http.send` cannot deadlock either its
+        // own egress guard callback or a re-entrant logical destination handler!
+        let chosen_sem = match method.as_str() {
+            "egress.authorize" | "egress.check" | "hello" | "initialize" | "health"
+            | "tools.list" => Arc::clone(&guard_sem),
+            "logical.handle" => Arc::clone(&logical_sem),
+            _ => Arc::clone(&general_sem),
+        };
+        let Ok(permit) = chosen_sem.try_acquire_owned() else {
             let generation = active_generation.load(Ordering::SeqCst);
             let resp = RpcEnvelope::response_err(
                 req_id,
                 generation,
                 RpcError::new(error_codes::QUEUE_FULL, "plugin in-flight queue full"),
             );
-            let mut w = writer.lock().await;
-            let _ = write_rpc_frame(&mut *w, &resp).await;
+            let _ = write_tx.try_send(resp);
             continue;
         };
 
@@ -907,8 +1292,7 @@ where
                     ),
                 ),
             );
-            let mut w = writer.lock().await;
-            let _ = write_rpc_frame(&mut *w, &resp).await;
+            let _ = write_tx.try_send(resp);
             continue;
         }
 
@@ -916,7 +1300,7 @@ where
         inflight_cancels.lock().await.insert(req_id.clone(), cancel_tx);
 
         let handler_c = Arc::clone(&handler);
-        let writer_c = Arc::clone(&writer);
+        let write_tx_c = write_tx.clone();
         let gen_c = Arc::clone(&active_generation);
         let cancels_c = Arc::clone(&inflight_cancels);
         let params = frame.params.unwrap_or_else(|| json!({}));
@@ -959,16 +1343,44 @@ where
                 }
             };
 
-            cancels_c.lock().await.remove(&req_id);
             let resp_gen = gen_c.load(Ordering::SeqCst).max(frame_gen);
             let env = match outcome {
-                Ok(v) => RpcEnvelope::response_ok(req_id, resp_gen, v),
-                Err(e) => RpcEnvelope::response_err(req_id, resp_gen, e),
+                Ok(v) => RpcEnvelope::response_ok(req_id.clone(), resp_gen, v),
+                Err(e) => RpcEnvelope::response_err(req_id.clone(), resp_gen, e),
             };
-            let mut w = writer_c.lock().await;
-            let _ = write_rpc_frame(&mut *w, &env).await;
+            let env = if encode_rpc_frame(&env).is_ok() {
+                env
+            } else {
+                RpcEnvelope::response_err(
+                    req_id.clone(),
+                    resp_gen,
+                    RpcError::new(
+                        error_codes::INTERNAL_ERROR,
+                        "plugin response exceeds 64 KiB RPC frame cap",
+                    ),
+                )
+            };
+            let _ = write_tx_c.send(env).await;
+            // Remove from in-flight ONLY AFTER the completed response is enqueued on `write_tx_c`
+            // so `shutdown` drain can never observe empty in-flight and stop the writer first!
+            cancels_c.lock().await.remove(&req_id);
         });
     }
+
+    // EOF / shutdown cleanup: wake and cancel all pending outbound calls + in-flight tasks.
+    closed.store(true, Ordering::SeqCst);
+    for (_, tx) in pending_host_replies.lock().await.drain() {
+        let _ = tx.send(Err(RpcError::new(
+            error_codes::INTERNAL_ERROR,
+            "host IPC stream closed",
+        )));
+    }
+    for (_, tx) in inflight_cancels.lock().await.drain() {
+        let _ = tx.send(());
+    }
+    drop(write_tx);
+    let _ = writer_stop_tx.send(());
+    let _ = writer_task.await;
 
     Ok(())
 }
@@ -1088,11 +1500,11 @@ async fn dispatch_plugin_method<H: MountPluginHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::RpcId;
+    use crate::frame::{RpcId, write_rpc_frame};
     use crate::manifest::{
         MOUNT_ABI_VERSION, MountGrants, MountSpec, MountsFile, NativeToolAttestFlags,
-        NativeToolAttestPayload, compute_grants_sha256, compute_tool_schema_sha256,
-        sha256_prefixed,
+        NativeToolAttestPayload, SecretBindingSpec, compute_grants_sha256,
+        compute_tool_schema_sha256, sha256_prefixed,
     };
 
     #[test]
@@ -1125,6 +1537,7 @@ mod tests {
             egress_hosts: vec!["api.example.com".into()],
             allow_http_write: true,
             secrets: vec!["API_TOKEN".into()],
+            secret_bindings: vec![],
             logical_destinations: vec![],
             require_egress_guard: true,
             allow_pii_unscrub: false,
@@ -1332,5 +1745,251 @@ mod tests {
         let done = read_rpc_frame(&mut host_r, &mut buf).await.unwrap().unwrap();
         assert_eq!(done.result.unwrap()["ok"], true);
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplex_rpc_routes_methodless_replies_and_reserves_egress_authorize_capacity() {
+        use std::sync::OnceLock;
+
+        struct DuplexPlugin {
+            host_client: OnceLock<HostRpcClient>,
+        }
+        impl MountPluginHandler for DuplexPlugin {
+            fn mount_id(&self) -> &str {
+                "duplex-mount"
+            }
+            fn capabilities(&self) -> Vec<MountCapability> {
+                vec![MountCapability::Tools, MountCapability::EgressGuard]
+            }
+            fn bind_host_client(&self, client: HostRpcClient) {
+                let _ = self.host_client.set(client);
+            }
+            fn tools(&self) -> Vec<NativeToolDescriptor> {
+                vec![NativeToolDescriptor {
+                    name: "fetch_via_host".into(),
+                    handler: "fetch".into(),
+                    description: "Calls host.http.send over duplex stdio".into(),
+                    input_schema: json!({ "type": "object", "additionalProperties": false }),
+                    output_schema: json!({ "type": "object", "properties": { "body": { "type": "string" } }, "required": ["body"], "additionalProperties": false }),
+                    mutating: false,
+                    requires_attestation: false,
+                    timeout_ms: 5_000,
+                    egress_hosts: vec!["api.example.com".into()],
+                    secrets: vec![],
+                    allow_pii_unscrub: false,
+                    prompt_abi: 1,
+                }]
+            }
+            fn invoke_tool<'a>(
+                &'a self,
+                _params: ToolInvokeParams,
+            ) -> BoxFuture<'a, Result<ToolInvokeResult, RpcError>> {
+                Box::pin(async move {
+                    let hc = self.host_client.get().expect("host_client bound");
+                    let resp = hc
+                        .http_send(
+                            HostHttpRequest {
+                                caller_tool: "fetch_via_host".into(),
+                                method: "GET".into(),
+                                url: "https://api.example.com/ping".into(),
+                                headers: BTreeMap::new(),
+                                body: None,
+                                timeout_ms: Some(2_000),
+                            },
+                            Duration::from_secs(2),
+                        )
+                        .await?;
+                    Ok(ToolInvokeResult {
+                        ok: resp.ok,
+                        output: json!({ "body": resp.body_text }),
+                        error_code: None,
+                        error_message: None,
+                        blobs: vec![],
+                    })
+                })
+            }
+            fn authorize_egress<'a>(
+                &'a self,
+                params: EgressAuthorizeParams,
+            ) -> BoxFuture<'a, Result<EgressDecision, RpcError>> {
+                Box::pin(async move {
+                    Ok(EgressDecision {
+                        allow: params.host == "api.example.com",
+                        reason: None,
+                        policy_id: Some("duplex-guard".into()),
+                        canonical_digest: params.canonical_digest,
+                    })
+                })
+            }
+        }
+
+        let (mut host_w, plugin_r) = tokio::io::duplex(64 * 1024);
+        let (plugin_w, host_r) = tokio::io::duplex(64 * 1024);
+        let mut host_r = BufReader::new(host_r);
+        let plugin = Arc::new(DuplexPlugin {
+            host_client: OnceLock::new(),
+        });
+        // Set max_inflight = 1 to PROVE saturated general slot cannot deadlock egress.authorize!
+        let server = tokio::spawn(serve_rpc_streams(
+            Arc::clone(&plugin),
+            BufReader::new(plugin_r),
+            plugin_w,
+            1,
+        ));
+
+        let mut buf = Vec::new();
+        // 1. hello at generation 7
+        write_rpc_frame(
+            &mut host_w,
+            &RpcEnvelope::request(
+                RpcId::host(1),
+                7,
+                None,
+                "hello",
+                serde_json::to_value(HelloParams {
+                    abi: MOUNT_ABI_VERSION.into(),
+                    mount_id: "duplex-mount".into(),
+                    generation: 7,
+                    shadow_mode: false,
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let hello = read_rpc_frame(&mut host_r, &mut buf).await.unwrap().unwrap();
+        assert_eq!(hello.result.unwrap()["generation"], 7);
+
+        // 2. Host invokes `tools.invoke` (fills the single general slot max_inflight=1!).
+        write_rpc_frame(
+            &mut host_w,
+            &RpcEnvelope::request(
+                RpcId::host(2),
+                7,
+                None,
+                "tools.invoke",
+                serde_json::to_value(ToolInvokeParams {
+                    tool: "fetch_via_host".into(),
+                    handler: "fetch".into(),
+                    generation: 7,
+                    turn_id: None,
+                    identity: HostIdentity::default(),
+                    args: json!({}),
+                    idempotency_key: None,
+                    deadline_ms: None,
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        // 3. Plugin emits outbound `host.http.send` (`p:1`, generation 7).
+        let out_req = read_rpc_frame(&mut host_r, &mut buf).await.unwrap().unwrap();
+        assert_eq!(out_req.method.as_deref(), Some("host.http.send"));
+        assert_eq!(out_req.generation, 7);
+        let plugin_req_id = out_req.id.clone().unwrap();
+        assert!(plugin_req_id.starts_with("p:"));
+
+        // 4. While general_sem is 100% saturated, host calls back `egress.authorize`!
+        write_rpc_frame(
+            &mut host_w,
+            &RpcEnvelope::request(
+                RpcId::host(3),
+                7,
+                None,
+                "egress.authorize",
+                serde_json::to_value(EgressAuthorizeParams {
+                    caller_tool: "fetch_via_host".into(),
+                    generation: 7,
+                    method: "GET".into(),
+                    scheme: "https".into(),
+                    host: "api.example.com".into(),
+                    port: 443,
+                    path: "/ping".into(),
+                    query: None,
+                    has_body: false,
+                    body_sha256: None,
+                    canonical_digest: sha256_prefixed(b"canon"),
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let auth_resp = read_rpc_frame(&mut host_r, &mut buf).await.unwrap().unwrap();
+        assert_eq!(auth_resp.id.as_deref(), Some("h:3"));
+        assert_eq!(auth_resp.result.unwrap()["allow"], true);
+
+        // 5. Host sends methodless reply for `(7, p:1)` -> plugin MUST receive it and complete `h:2`!
+        write_rpc_frame(
+            &mut host_w,
+            &RpcEnvelope::response_ok(
+                plugin_req_id,
+                7,
+                serde_json::to_value(HostHttpResponse {
+                    status: 200,
+                    ok: true,
+                    headers: BTreeMap::new(),
+                    body_text: "pong-duplex".into(),
+                })
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let tool_resp = read_rpc_frame(&mut host_r, &mut buf).await.unwrap().unwrap();
+        assert_eq!(tool_resp.id.as_deref(), Some("h:2"));
+        assert_eq!(tool_resp.result.unwrap()["output"]["body"], "pong-duplex");
+
+        // 6. Drop host pipe (EOF) -> pending outbound call MUST fail cleanly without hanging!
+        let hc = plugin.host_client.get().unwrap().clone();
+        let pending_call = tokio::spawn(async move {
+            hc.call("host.http.send", json!({}), Duration::from_secs(10)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(host_w);
+        drop(host_r);
+        server.await.unwrap().unwrap();
+        let eof_err = pending_call.await.unwrap().unwrap_err();
+        assert_eq!(eof_err.code, error_codes::INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn secret_binding_spec_validates_and_binds_grants_sha256() {
+        let mut grants = MountGrants {
+            egress_hosts: vec!["api.example.com".into()],
+            allow_http_write: false,
+            secrets: vec!["API_TOKEN".into()],
+            secret_bindings: vec![SecretBindingSpec {
+                secret: "API_TOKEN".into(),
+                hosts: vec!["api.example.com".into()],
+                headers: vec!["authorization".into()],
+            }],
+            logical_destinations: vec![],
+            require_egress_guard: true,
+            allow_pii_unscrub: false,
+        };
+        assert!(grants.validate("m1").is_ok());
+        let sha_bound = compute_grants_sha256(&grants);
+        grants.secret_bindings.clear();
+        let sha_unbound = compute_grants_sha256(&grants);
+        assert_ne!(sha_bound, sha_unbound);
+
+        // Reject host outside egress_hosts!
+        grants.secret_bindings = vec![SecretBindingSpec {
+            secret: "API_TOKEN".into(),
+            hosts: vec!["evil.example.com".into()],
+            headers: vec!["authorization".into()],
+        }];
+        assert!(grants.validate("m1").is_err());
+
+        // Reject uppercase header name!
+        grants.secret_bindings = vec![SecretBindingSpec {
+            secret: "API_TOKEN".into(),
+            hosts: vec!["api.example.com".into()],
+            headers: vec!["Authorization".into()],
+        }];
+        assert!(grants.validate("m1").is_err());
     }
 }
