@@ -16,6 +16,8 @@ import { ScorecardView } from './components/ScorecardView';
 import { SimWorldView } from './components/SimWorldView';
 import { TopChrome, type Theme } from './components/TopChrome';
 import { InlineOwlBar } from './components/InlineOwlBar';
+import { ConversationRail } from './components/supervision/ConversationRail';
+import { SupervisionThreadView } from './components/supervision/SupervisionThreadView';
 import { VoiceStage, type VoicePhase } from './components/VoiceStage';
 import { PURPOSES, type PurposeId } from './data/purposes';
 import { useAlex } from './flow/useAlex';
@@ -38,6 +40,25 @@ import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
+import {
+  applySupervisionEvent,
+  applySupervisionSnapshot,
+  clearSupervisionOnAuthRevoked,
+  createSupervisionState,
+  fetchAuthMe,
+  fetchChannelsAndWorkflows,
+  fetchConversationMessages,
+  postSupervisionMessage,
+  requestHandback,
+  requestTakeover,
+  startPracticeConversation,
+  submitCurationFeedback,
+  subscribeSupervisionEvents,
+  type AuthMeResponse,
+  type ChannelManifestEntry,
+  type ConversationSummary,
+  type SupervisionState,
+} from './lib/supervisionApi';
 
 const THEME_KEY = 'alex.theme';
 const STREAM_KEY = 'alex.streamOpen';
@@ -193,6 +214,14 @@ export function App() {
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
   const [identityOpen, setIdentityOpen] = useState(false);
   const [jobsOpen, setJobsOpen] = useState(false);
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [supChannels, setSupChannels] = useState<ChannelManifestEntry[]>([]);
+  const [supState, setSupState] = useState<SupervisionState>(() => createSupervisionState());
+  const [railOpen, setRailOpen] = useState(false);
+  const [selectedConvId, setSelectedConvId] = useState<string>('mother');
+  const [trainingXrayOn, setTrainingXrayOn] = useState(false);
+  const [supBusy, setSupBusy] = useState(false);
+  const [supError, setSupError] = useState<string | null>(null);
   const [jobs, setJobs] = useState<AlexJob[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
   const [reconciledOnBoot, setReconciledOnBoot] = useState(0);
@@ -233,6 +262,156 @@ export function App() {
 
   const activeIdentity = previewIdentity ?? identitySnap?.identity ?? null;
   const activeIdentityName = activeIdentity?.name?.trim() || 'Alex';
+  const allowSupervise = Boolean(authMe?.capabilities?.supervise);
+  const allowTrainingXray = Boolean(authMe?.capabilities?.training_xray);
+
+  useEffect(() => {
+    if (authState !== 'ready') {
+      setAuthMe(null);
+      setTrainingXrayOn(false);
+      setSupState(clearSupervisionOnAuthRevoked());
+      setSelectedConvId('mother');
+      return;
+    }
+    let cancelled = false;
+    void fetchAuthMe().then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.data) {
+        setAuthMe(res.data);
+        if (!res.data.capabilities.training_xray) {
+          setTrainingXrayOn(false);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authState]);
+
+  useEffect(() => {
+    if (!allowSupervise) return;
+    let cancelled = false;
+    void fetchChannelsAndWorkflows().then((res) => {
+      if (!cancelled && res.ok && res.data) {
+        setSupChannels(res.data.channels);
+      }
+    });
+    const unsub = subscribeSupervisionEvents({
+      onSnapshot: (snap) => {
+        setSupState((prev) => applySupervisionSnapshot(prev, snap));
+      },
+      onEvent: (ev) => {
+        setSupState((prev) => applySupervisionEvent(prev, ev, allowTrainingXray));
+      },
+      onDisconnect: () => {
+        setSupState((prev) => ({ ...prev, connected: false }));
+      },
+      onAuthRevoked: () => {
+        setAuthMe(null);
+        setTrainingXrayOn(false);
+        setSelectedConvId('mother');
+        setSupState(clearSupervisionOnAuthRevoked());
+      },
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [allowSupervise, allowTrainingXray]);
+
+  useEffect(() => {
+    if (!allowSupervise || selectedConvId === 'mother') return;
+    let cancelled = false;
+    setSupError(null);
+    void fetchConversationMessages(selectedConvId).then((res) => {
+      if (cancelled) return;
+      if (res.ok && res.data) {
+        const { conversation, messages } = res.data;
+        setSupState((prev) => ({
+          ...prev,
+          messagesByConv: {
+            ...prev.messagesByConv,
+            [conversation.id]: messages,
+          },
+        }));
+      } else if (res.status === 401 || res.status === 403) {
+        setSelectedConvId('mother');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [allowSupervise, selectedConvId]);
+
+  const selectedSupervisionConv: ConversationSummary | null = useMemo(() => {
+    if (selectedConvId === 'mother') return null;
+    return (
+      supState.needsHelp.find((c) => c.id === selectedConvId) ??
+      supState.active.find((c) => c.id === selectedConvId) ??
+      supState.practice.find((c) => c.id === selectedConvId) ??
+      null
+    );
+  }, [selectedConvId, supState.needsHelp, supState.active, supState.practice]);
+
+  const handleTakeover = useCallback(async (convId: string) => {
+    setSupBusy(true);
+    setSupError(null);
+    const res = await requestTakeover(convId, csrfToken);
+    setSupBusy(false);
+    if (!res.ok) {
+      setSupError(
+        res.holderDisplayName
+          ? `Being handled by ${res.holderDisplayName}`
+          : (res.error ?? 'Could not take over this conversation.'),
+      );
+    }
+  }, [csrfToken]);
+
+  const handleHandback = useCallback(async (convId: string) => {
+    setSupBusy(true);
+    setSupError(null);
+    const res = await requestHandback(convId, csrfToken);
+    setSupBusy(false);
+    if (!res.ok) {
+      setSupError(res.error ?? 'Could not hand back this conversation.');
+    }
+  }, [csrfToken]);
+
+  const handleSendSupervisionMsg = useCallback(async (convId: string, text: string) => {
+    setSupBusy(true);
+    setSupError(null);
+    const res = await postSupervisionMessage(convId, text, csrfToken);
+    setSupBusy(false);
+    if (!res.ok) {
+      setSupError(res.error ?? 'Could not send message.');
+    }
+  }, [csrfToken]);
+
+  const handleSubmitCuration = useCallback(
+    async (
+      convId: string,
+      payload: { message_id: string; verdict: 'good' | 'rewrite'; suggested_reply?: string },
+    ) => {
+      const res = await submitCurationFeedback(convId, payload, csrfToken);
+      if (!res.ok) {
+        setSupError(res.error ?? 'Could not save feedback.');
+      }
+    },
+    [csrfToken],
+  );
+
+  const handleStartPractice = useCallback(async (channelId: string, scenarioId?: string) => {
+    setSupBusy(true);
+    setSupError(null);
+    const res = await startPracticeConversation(channelId, scenarioId, csrfToken);
+    setSupBusy(false);
+    if (res.ok && res.data?.conversation_id) {
+      setSelectedConvId(res.data.conversation_id);
+    } else {
+      setSupError(res.error ?? 'Could not start practice session.');
+    }
+  }, [csrfToken]);
+
   const activeJobsCount = useMemo(
     () => jobs.filter((j) => j.status === 'queued' || j.status === 'running').length,
     [jobs],
@@ -435,6 +614,43 @@ export function App() {
         />
 
         {inConversation ? (
+          <div className={allowSupervise ? 'sup-shell' : undefined}>
+            {allowSupervise && (
+              <ConversationRail
+                open={railOpen}
+                me={authMe}
+                channels={supChannels}
+                mother={supState.mother}
+                needsHelp={supState.needsHelp}
+                active={supState.active}
+                practice={supState.practice}
+                selectedId={selectedConvId}
+                trainingXrayOn={allowTrainingXray && trainingXrayOn}
+                onSelectConversation={setSelectedConvId}
+                onStartPractice={(ch, sc) => void handleStartPractice(ch, sc)}
+                onToggleTrainingXray={allowTrainingXray ? setTrainingXrayOn : undefined}
+                onToggleOpen={() => setRailOpen((v) => !v)}
+              />
+            )}
+            {selectedSupervisionConv ? (
+              <SupervisionThreadView
+                me={authMe}
+                conversation={selectedSupervisionConv}
+                messages={supState.messagesByConv[selectedSupervisionConv.id] ?? []}
+                trainingXrayOn={allowTrainingXray && trainingXrayOn}
+                busy={supBusy}
+                actionError={supError}
+                onTakeover={(id) => void handleTakeover(id)}
+                onHandback={(id) => void handleHandback(id)}
+                onSendMessage={(id, text) => void handleSendSupervisionMsg(id, text)}
+                onSubmitFeedback={(id, payload) => void handleSubmitCuration(id, payload)}
+                onAskAlexAbout={(conv) => {
+                  setSelectedConvId('mother');
+                  alex.send(`Help me review conversation "${conv.customer_label}" (${conv.id}).`);
+                }}
+                onInspectPill={allowTrainingXray && trainingXrayOn ? () => setJobsOpen(true) : undefined}
+              />
+            ) : (
           <main className="alex" data-phase={alex.presence.phase} data-started={started ? '' : undefined}>
             <section className="arrival" inert={started} aria-label="Conhecer o Alex">
               <div className="arrival-in">
@@ -514,6 +730,8 @@ export function App() {
               onReset={alex.startOver}
             />
           </main>
+            )}
+          </div>
         ) : (
           <main className="studio-main">
             {activeRoom === 'guardiao' && <GuardiaoView />}
