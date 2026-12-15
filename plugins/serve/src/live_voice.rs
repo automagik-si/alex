@@ -1348,79 +1348,10 @@ fn strip_url_from_segment(seg: &str) -> (String, Option<char>, bool) {
         return (String::new(), None, false);
     }
 
-    // 1. Handle bracket-delimited URLs glued to trailing prose (e.g. `(example.com/path)agora`
-    //    or `veja(https://example.com)agora`) BEFORE `url_pos` so `)agora` is not swallowed as
-    //    part of the URL suffix. Skip when text before the opening bracket already begins a URL
-    //    or path (e.g. `https://en.wikipedia.org/wiki/Rust_(programming_language)`).
-    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
-        if let Some(open_idx) = seg.find(open) {
-            let before_raw = &seg[..open_idx];
-            let before_lower = before_raw.to_ascii_lowercase();
-            let before_is_url_prefix = before_lower.contains("http://")
-                || before_lower.contains("https://")
-                || before_raw.contains('/');
-            if !before_is_url_prefix
-                && let Some(close_rel) = seg[open_idx + 1..].find(close)
-            {
-                let close_idx = open_idx + 1 + close_rel;
-                let inner = seg[open_idx + 1..close_idx].trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        '"' | '\'' | '*' | '`' | '~' | '_' | '.' | ',' | ';' | ':' | '!' | '?'
-                    )
-                });
-                let inner_lower = inner.to_ascii_lowercase();
-                let inner_is_url = inner_lower.starts_with("https://")
-                    || inner_lower.starts_with("http://")
-                    || (inner_lower.starts_with("www.")
-                        && inner_lower[4..]
-                            .as_bytes()
-                            .first()
-                            .is_some_and(u8::is_ascii_alphanumeric))
-                    || is_bare_domain_candidate(inner);
-                if inner_is_url {
-                    let before = trim_url_prefix(before_raw);
-                    let after_raw = seg[close_idx + 1..].trim();
-                    let after_is_only_punct = after_raw
-                        .trim_matches(|c: char| {
-                            matches!(
-                                c,
-                                ')' | ']'
-                                    | '}'
-                                    | '>'
-                                    | '"'
-                                    | '\''
-                                    | '*'
-                                    | '`'
-                                    | '~'
-                                    | '_'
-                                    | '.'
-                                    | '!'
-                                    | '?'
-                            )
-                        })
-                        .is_empty();
-                    let mut parts = Vec::with_capacity(2);
-                    if !before.is_empty() {
-                        parts.push(before);
-                    }
-                    if !after_is_only_punct {
-                        parts.push(after_raw.to_string());
-                    }
-                    let punct = if after_is_only_punct {
-                        trailing_sentence_punct(seg)
-                    } else {
-                        None
-                    };
-                    return (parts.join(" "), punct, true);
-                }
-            }
-        }
-    }
-
-    // 2. Otherwise pick the EARLIEST match across scheme (`https://` / `http://`), `www.`, and
-    //    bare-domain candidates so enclosing domains like `example.com/?next=https://example.org`
-    //    strip from the outer host rather than only the embedded query scheme.
+    // 1. Compute the EARLIEST match across scheme (`https://` / `http://`), `www.`, and
+    //    bare-domain candidates FIRST so enclosing URLs (`example.com/?next=https://example.org`,
+    //    `example.com?q=(example.org)`, `https://en.wikipedia.org/wiki/Rust_(programming_language)`)
+    //    always win over any inner bracket or embedded scheme.
     let lower = seg.to_ascii_lowercase();
     let https_pos = lower.find("https://");
     let http_pos = lower.find("http://");
@@ -1443,6 +1374,68 @@ fn strip_url_from_segment(seg: &str) -> (String, Option<char>, bool) {
         .into_iter()
         .flatten()
         .min();
+
+    // 2. Accept a bracket-delimited URL (e.g. `(example.com/path)agora`) ONLY when no enclosing
+    //    URL starts before the opening bracket (`url_pos.is_none_or(|p| p >= open_idx)`).
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+        if let Some(open_idx) = seg.find(open)
+            && url_pos.is_none_or(|p| p >= open_idx)
+            && let Some(close_rel) = seg[open_idx + 1..].find(close)
+        {
+            let close_idx = open_idx + 1 + close_rel;
+            let inner = seg[open_idx + 1..close_idx].trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '*' | '`' | '~' | '_' | '.' | ',' | ';' | ':' | '!' | '?'
+                )
+            });
+            let inner_lower = inner.to_ascii_lowercase();
+            let inner_is_url = inner_lower.starts_with("https://")
+                || inner_lower.starts_with("http://")
+                || (inner_lower.starts_with("www.")
+                    && inner_lower[4..]
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric))
+                || is_bare_domain_candidate(inner);
+            if inner_is_url {
+                let before = trim_url_prefix(&seg[..open_idx]);
+                let after_raw = seg[close_idx + 1..].trim();
+                let after_is_only_punct = after_raw
+                    .trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            ')' | ']'
+                                | '}'
+                                | '>'
+                                | '"'
+                                | '\''
+                                | '*'
+                                | '`'
+                                | '~'
+                                | '_'
+                                | '.'
+                                | '!'
+                                | '?'
+                        )
+                    })
+                    .is_empty();
+                let mut parts = Vec::with_capacity(2);
+                if !before.is_empty() {
+                    parts.push(before);
+                }
+                if !after_is_only_punct {
+                    parts.push(after_raw.to_string());
+                }
+                let punct = if after_is_only_punct {
+                    trailing_sentence_punct(seg)
+                } else {
+                    None
+                };
+                return (parts.join(" "), punct, true);
+            }
+        }
+    }
 
     if let Some(pos) = url_pos {
         let kept = trim_url_prefix(&seg[..pos]);
@@ -4756,6 +4749,14 @@ mod tests {
                 "Artigo https://en.wikipedia.org/wiki/Rust_(programming_language) lido."
             ),
             "Artigo lido."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Consulta example.com?q=(example.org) ok."),
+            "Consulta ok."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Ancora example.com#ref=(example.org) ok."),
+            "Ancora ok."
         );
 
         // Negative cases: decimals, versions, IPv4, source/script filenames, TitleCase typos,
