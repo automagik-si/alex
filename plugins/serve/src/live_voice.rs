@@ -124,6 +124,8 @@ pub struct LiveVoiceConfig {
     pub voice_dir: Option<PathBuf>,
     /// Target mono PCM16 sample rate emitted on `output_audio.delta` (default 24_000 Hz).
     pub output_sample_rate: u32,
+    /// Optional confined organ spoken-persona prompt loaded generically from workspace/alex_dir.
+    pub voice_persona_prompt: Option<String>,
 }
 
 impl LiveVoiceConfig {
@@ -163,7 +165,213 @@ impl LiveVoiceConfig {
             stt_model,
             voice_dir,
             output_sample_rate: DEFAULT_LIVE_OUTPUT_SAMPLE_RATE,
+            voice_persona_prompt: None,
         }
+    }
+}
+
+const MAX_VOICE_PERSONA_BYTES: usize = 32 * 1024;
+
+/// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
+/// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
+/// strictly confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/` (regular file, <= 32 KiB).
+/// Validates BOTH roots against their intended parents (rejecting symlinked `.alex` / `repo` roots
+/// or aliases resolving into `<alex_dir>/runtime/`), and checks/reads through a single bounded handle.
+pub fn load_confined_voice_persona_prompt(
+    workspace_root: &Path,
+    alex_dir: Option<&Path>,
+) -> Option<String> {
+    use std::io::Read;
+
+    let runtime_canon = alex_dir.and_then(|ad| std::fs::canonicalize(ad.join("runtime")).ok());
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+
+    if let Ok(ws_canon) = std::fs::canonicalize(workspace_root) {
+        let dot_alex = workspace_root.join(".alex");
+        if let Ok(lmeta) = std::fs::symlink_metadata(&dot_alex)
+            && !lmeta.file_type().is_symlink()
+            && lmeta.is_dir()
+            && let Ok(c) = std::fs::canonicalize(&dot_alex)
+            && c.starts_with(&ws_canon)
+            && !runtime_canon.as_ref().is_some_and(|rt| c.starts_with(rt))
+        {
+            allowed_roots.push(c);
+        }
+    }
+    if let Some(ad) = alex_dir
+        && let Ok(ad_canon) = std::fs::canonicalize(ad)
+    {
+        let repo_dir = ad.join("repo");
+        if let Ok(lmeta) = std::fs::symlink_metadata(&repo_dir)
+            && !lmeta.file_type().is_symlink()
+            && lmeta.is_dir()
+            && let Ok(c) = std::fs::canonicalize(&repo_dir)
+            && c.starts_with(&ad_canon)
+            && !runtime_canon.as_ref().is_some_and(|rt| c.starts_with(rt))
+        {
+            allowed_roots.push(c);
+        }
+    }
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = env_non_empty("ALEX_VOICE_PROMPT_PATH") {
+        let p = PathBuf::from(&custom);
+        if p.is_absolute() {
+            candidates.push(p);
+        } else {
+            candidates.push(workspace_root.join(&p));
+            if let Some(ad) = alex_dir {
+                candidates.push(ad.join("repo").join(&p));
+            }
+        }
+    }
+    for rel in [
+        ".alex/voice-persona.md",
+        ".alex/prompts/voice-system.md",
+        ".alex/prompts/voice-system-sip.md",
+    ] {
+        candidates.push(workspace_root.join(rel));
+        if let Some(ad) = alex_dir {
+            candidates.push(ad.join("repo").join(rel));
+        }
+    }
+
+    for cand in candidates {
+        // Bind confinement strictly to the opened file descriptor (zero pathname TOCTOU):
+        // resolve which allowed root owns `cand` and walk every relative component from an
+        // `O_DIRECTORY | O_NOFOLLOW` root fd using `openat(..., O_NOFOLLOW | O_CLOEXEC)`.
+        let Some(file) = open_confined_persona_file(&cand, &allowed_roots, runtime_canon.as_deref())
+        else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_VOICE_PERSONA_BYTES {
+            continue;
+        }
+        let mut buf = String::new();
+        if file
+            .take((MAX_VOICE_PERSONA_BYTES + 1) as u64)
+            .read_to_string(&mut buf)
+            .is_ok()
+            && buf.len() <= MAX_VOICE_PERSONA_BYTES
+        {
+            let trimmed = buf.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Open a persona prompt file strictly confined to one of `allowed_roots` by walking every
+/// relative path component from an `O_DIRECTORY | O_NOFOLLOW` root descriptor via `openat`
+/// (binding confinement directly to the opened file descriptor with zero symlink/TOCTOU gap).
+fn open_confined_persona_file(
+    cand: &Path,
+    allowed_roots: &[PathBuf],
+    runtime_canon: Option<&Path>,
+) -> Option<std::fs::File> {
+    use std::path::Component;
+
+    // Match `cand` cleanly against an allowed root without following symlinks in the leaf or
+    // intermediate components. If `cand` itself is already rooted under a canonical root (or
+    // shares a canonical parent root), extract the relative components strictly under `root`.
+    let matched: Option<(&PathBuf, PathBuf)> = allowed_roots.iter().find_map(|root| {
+        if let Ok(rel) = cand.strip_prefix(root) {
+            return Some((root, rel.to_path_buf()));
+        }
+        // Handle non-canonicalized prefix (e.g. `/var` -> `/private/var` on macOS) strictly for
+        // the workspace/repo root prefix, NOT the relative suffix under `.alex/` or `repo/`.
+        let comps: Vec<Component<'_>> = cand.components().collect();
+        for split in 1..comps.len() {
+            let prefix: PathBuf = comps[..split].iter().collect();
+            if let Ok(p_canon) = std::fs::canonicalize(&prefix)
+                && &p_canon == root
+            {
+                let rel: PathBuf = comps[split..].iter().collect();
+                return Some((root, rel));
+            }
+        }
+        None
+    });
+    let (root, rel) = matched?;
+    if runtime_canon.is_some_and(|rt| root.starts_with(rt)) {
+        return None;
+    }
+
+    let mut normal_parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => normal_parts.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if normal_parts.is_empty() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        let root_c = CString::new(root.as_os_str().as_bytes()).ok()?;
+        let root_raw = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return None;
+        }
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        let (dirs, leaf) = normal_parts.split_at(normal_parts.len() - 1);
+        for dir_part in dirs {
+            let part_c = CString::new(dir_part.as_bytes()).ok()?;
+            let next_raw = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    part_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_raw < 0 {
+                return None;
+            }
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        }
+
+        let leaf_c = CString::new(leaf[0].as_bytes()).ok()?;
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if file_raw < 0 {
+            return None;
+        }
+        Some(unsafe { std::fs::File::from_raw_fd(file_raw) })
+    }
+    #[cfg(not(unix))]
+    {
+        let joined = root.join(&rel);
+        let meta = std::fs::symlink_metadata(&joined).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        std::fs::File::open(&joined).ok()
     }
 }
 
@@ -526,14 +734,714 @@ pub fn looks_unspeakable_raw_output(text: &str) -> bool {
     false
 }
 
+/// Strips residual inline HTML/XML tags (`<div>`, `</p>`, `<br/>`, `<tool_call>`) while
+/// preserving math comparisons (`x < 5`, `a < b > c`) so raw markup never reaches TTS.
+fn strip_inline_html_xml_tags(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b':'))
+                {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && (bytes[j] == b'>'
+                        || bytes[j] == b'/'
+                        || bytes[j].is_ascii_whitespace())
+                {
+                    let mut close = j;
+                    let limit = (i + 220).min(bytes.len());
+                    let mut found = None;
+                    while close < limit {
+                        if bytes[close] == b'<' {
+                            break;
+                        }
+                        if bytes[close] == b'>' {
+                            found = Some(close);
+                            break;
+                        }
+                        close += 1;
+                    }
+                    if let Some(end_idx) = found {
+                        if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                            out.push(' ');
+                        }
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Deterministic `SpokenText` normalizer applied strictly BEFORE every TTS synthesis call:
+/// - Strips fenced/inline code, bare URLs, Markdown links (`[label](url)` -> `label`),
+///   contextual list/heading markers, emphasis delimiters, emojis, and keycap selectors.
+/// - Expands common PT-BR and EN text-chat shorthand (`vc`, `tb`, `pq`, `blz`, `pls`, `thx`, ...)
+///   at strict word boundaries while preserving capitalization, signed numbers (`-3,5 °C`),
+///   and natural spoken prose.
+pub fn normalize_spoken_text_for_tts(text: &str) -> String {
+    // 1. Strip line-start/container-prefixed fenced code blocks (CommonMark ``` / ~~~) FIRST,
+    //    then strip XML/tool-call wrappers (`<function_call>...</function_call>`, `function_call(...)`)
+    //    and CommonMark N-backtick inline code spans (with exact escaped-backslash parity `\\`!).
+    let without_fences = strip_fenced_code_blocks(text);
+    let without_tool_markup = strip_tool_call_markup(&without_fences);
+    let without_tags = strip_inline_html_xml_tags(&without_tool_markup);
+    let without_code = strip_inline_code_spans(&without_tags);
+
+    // 2. Replace Markdown links `[label](url)` with just `label`.
+    let without_md_links = strip_markdown_links(&without_code);
+
+    // 3. Process line-by-line: strip contextual list/heading markers, bare URLs, inline markdown & emojis.
+    let mut cleaned = String::with_capacity(without_md_links.len());
+    for raw_line in without_md_links.lines() {
+        let mut s = raw_line.trim();
+        loop {
+            let next = if let Some(rest) = s.strip_prefix('#') {
+                let after_hashes = rest.trim_start_matches('#');
+                if after_hashes.starts_with(char::is_whitespace) || after_hashes.is_empty() {
+                    after_hashes.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s.strip_prefix('>') {
+                if rest.starts_with(char::is_whitespace) || rest.is_empty() {
+                    rest.trim_start()
+                } else {
+                    break;
+                }
+            } else if let Some(rest) = s
+                .strip_prefix("- ")
+                .or_else(|| s.strip_prefix("* "))
+                .or_else(|| s.strip_prefix("+ "))
+                .or_else(|| s.strip_prefix("• "))
+            {
+                rest.trim_start()
+            } else if matches!(s, "-" | "*" | "+" | "•") {
+                ""
+            } else {
+                break;
+            };
+            s = next;
+        }
+        if s.is_empty() {
+            continue;
+        }
+
+        // Remove bare URLs token-by-token while keeping surrounding prose.
+        let line_no_urls = strip_bare_urls(s);
+        let mut line_out = String::with_capacity(line_no_urls.len());
+        let chars: Vec<char> = line_no_urls.chars().collect();
+        let mut last_space = false;
+        for (idx, &ch) in chars.iter().enumerate() {
+            if matches!(
+                ch,
+                '*' | '_' | '`' | '~' | '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}'
+            ) {
+                continue;
+            }
+            let is_emoji = ('\u{1F000}'..='\u{1FAFF}').contains(&ch)
+                || ('\u{2600}'..='\u{27BF}').contains(&ch);
+            if is_emoji {
+                let next_is_word = chars[idx + 1..]
+                    .iter()
+                    .copied()
+                    .find(|c| {
+                        !matches!(
+                            c,
+                            '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' | '\u{20E3}' | '*' | '_' | '`' | '~'
+                        ) && !('\u{1F000}'..='\u{1FAFF}').contains(c)
+                            && !('\u{2600}'..='\u{27BF}').contains(c)
+                    })
+                    .is_some_and(char::is_alphanumeric);
+                if next_is_word && !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
+                    last_space = true;
+                }
+                continue;
+            }
+            if ch.is_whitespace() {
+                if !last_space && !line_out.is_empty() {
+                    line_out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                line_out.push(ch);
+                last_space = false;
+            }
+        }
+        let expanded = expand_chat_shorthand_for_speech(line_out.trim());
+        let trimmed_out = expanded.trim();
+        if !trimmed_out.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push('\n');
+            }
+            cleaned.push_str(trimmed_out);
+        }
+    }
+    cleaned
+}
+
+/// Strip leading CommonMark container prefixes (`> `, `- `, `* `, `+ `, `1. `) from a line
+/// before checking for fenced code block delimiters (` ``` ` / `~~~`).
+fn strip_container_prefix(line: &str) -> &str {
+    let mut s = line.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")).or_else(|| s.strip_prefix("+ ")) {
+            s = rest.trim_start();
+        } else {
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && digits <= 4
+                && let Some(after) = s[digits..].strip_prefix(". ").or_else(|| s[digits..].strip_prefix(") "))
+            {
+                s = after.trim_start();
+                continue;
+            }
+            break;
+        }
+    }
+    s
+}
+
+fn strip_tool_call_markup(input: &str) -> String {
+    let mut s = input.to_string();
+    for tag in ["function_call", "tool_call", "tool_response", "think"] {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        while let Some(start) = s.to_ascii_lowercase().find(&open_pat) {
+            let lower = s.to_ascii_lowercase();
+            if let Some(rel_end) = lower[start..].find(&close_pat) {
+                let end = start + rel_end + close_pat.len();
+                s.replace_range(start..end, " ");
+            } else if let Some(rel_gt) = lower[start..].find('>') {
+                s.replace_range(start..(start + rel_gt + 1), " ");
+            } else {
+                break;
+            }
+        }
+    }
+    // Strip raw inline `function_call(...)` or `call:name(...)` leaks if a model slips one into prose.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_pos = lower
+            .find("function_call(")
+            .into_iter()
+            .chain(lower.find("tool_call("))
+            .min();
+        let Some(pos) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(open_p) = after.find('(') {
+            let mut depth = 0i32;
+            let mut end_idx = after.len();
+            for (i, ch) in after[open_p..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = open_p + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                out.push(' ');
+            }
+            rest = &after[end_idx..];
+        } else {
+            out.push_str(after);
+            break;
+        }
+    }
+    out
+}
+
+fn strip_fenced_code_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in input.lines() {
+        let stripped = strip_container_prefix(line);
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let run = stripped.chars().take_while(|&c| c == fence_ch).count();
+            if run >= fence_len && stripped[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        let first = stripped.chars().next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let run = stripped.chars().take_while(|&c| c == ch).count();
+            let rest = &stripped[run..];
+            // Only open a line-start/container-prefixed fenced block if backtick info string
+            // contains NO backticks (per CommonMark, ```` ``````cmd`````` ```` on one line is
+            // an inline code span, not a fence!).
+            if run >= 3 && (ch == '~' || !rest.contains('`')) {
+                active_fence = Some((ch, run));
+                continue;
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn strip_inline_code_spans(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        // CommonMark backslash-escape parity: count consecutive backslashes before a backtick.
+        // Odd count (`\``, `\\\``) escapes the backtick (does NOT open a code span);
+        // even count (`\\`code``) emits literal backslashes and lets the backtick open a span!
+        if chars[i] == '\\' {
+            let mut bs = 0usize;
+            while i + bs < chars.len() && chars[i + bs] == '\\' {
+                bs += 1;
+            }
+            if i + bs < chars.len() && chars[i + bs] == '`' {
+                for _ in 0..(bs / 2) {
+                    out.push('\\');
+                }
+                if bs % 2 == 1 {
+                    // Odd backslash count: backtick is escaped -> drop escape+backtick without opening span.
+                    i += bs + 1;
+                    continue;
+                }
+                // Even backslash count: advance to the unescaped opening backtick!
+                i += bs;
+            } else {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                i += bs;
+                continue;
+            }
+        }
+        if chars[i] == '`' {
+            // CommonMark inline code spans: count opening backtick run length `run_len`
+            // and drop up to the matching closing run of EXACT length `run_len`
+            // (handles single `` `x` ``, double `` ``npm test`` ``, 6-backtick runs, etc.).
+            let mut run_len = 1usize;
+            while i + run_len < chars.len() && chars[i + run_len] == '`' {
+                run_len += 1;
+            }
+            let mut j = i + run_len;
+            let mut matched_end: Option<usize> = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let mut close_len = 1usize;
+                    while j + close_len < chars.len() && chars[j + close_len] == '`' {
+                        close_len += 1;
+                    }
+                    if close_len == run_len {
+                        matched_end = Some(j + close_len);
+                        break;
+                    }
+                    j += close_len;
+                    continue;
+                }
+                j += 1;
+            }
+            if let Some(end) = matched_end {
+                if !out.ends_with(char::is_whitespace) && !out.is_empty() {
+                    out.push(' ');
+                }
+                i = end;
+                continue;
+            }
+            // Unmatched backtick run: drop delimiters only.
+            i += run_len;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != ']' && chars[j] != '\n' {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == '(' {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] != ')' && chars[k] != '\n' {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ')' {
+                    let label: String = chars[i + 1..j].iter().collect();
+                    out.push_str(&label);
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn strip_bare_urls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for tok in line.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let url_pos = lower
+            .find("https://")
+            .or_else(|| lower.find("http://"))
+            .or_else(|| {
+                let p = lower.find("www.")?;
+                let ok = p == 0 || !lower.as_bytes()[p - 1].is_ascii_alphanumeric();
+                ok.then_some(p)
+            });
+        if let Some(pos) = url_pos {
+            let prefix = tok[..pos]
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ':' | '=' | ','));
+            if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("link") && !prefix.eq_ignore_ascii_case("url") {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(prefix);
+            }
+            if let Some(p) = tok.chars().last().filter(|c| matches!(c, '.' | '!' | '?'))
+                && !out.is_empty()
+                && !out.ends_with(p)
+            {
+                out.push(p);
+            }
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+fn expand_chat_shorthand_for_speech(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    let mut prev_word_was_number = false;
+    while i < chars.len() {
+        if chars[i].is_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphanumeric() {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let is_number = word.chars().all(|c| c.is_ascii_digit());
+            let lower = word.to_lowercase();
+            // Preserve storage/SI units like `1 TB`, `2 tb`, `SSD TB` without turning them into `também`!
+            let is_unit_tb = lower == "tb" && (prev_word_was_number || word == "TB");
+            let replacement = if is_unit_tb {
+                None
+            } else {
+                match lower.as_str() {
+                    // PT-BR chat shorthand
+                    "vc" => Some("você"),
+                    "vcs" => Some("vocês"),
+                    "tb" | "tbm" => Some("também"),
+                    "pq" => Some("porque"),
+                    "blz" => Some("beleza"),
+                    "msg" => Some("mensagem"),
+                    "msgs" => Some("mensagens"),
+                    "qdo" => Some("quando"),
+                    "hj" => Some("hoje"),
+                    "obg" | "obgd" => Some("obrigado"),
+                    "vlw" => Some("valeu"),
+                    "pfv" | "pfvr" => Some("por favor"),
+                    "ctz" => Some("certeza"),
+                    "flw" => Some("falou"),
+                    "qql" | "qqlr" => Some("qualquer"),
+                    "aki" => Some("aqui"),
+                    "fds" => Some("fim de semana"),
+                    "att" => Some("atenciosamente"),
+                    // EN chat shorthand
+                    "pls" | "plz" => Some("please"),
+                    "thx" => Some("thanks"),
+                    "idk" => Some("I don't know"),
+                    "fyi" => Some("for your information"),
+                    "imo" => Some("in my opinion"),
+                    "brb" => Some("be right back"),
+                    _ => None,
+                }
+            };
+            if let Some(rep) = replacement {
+                let starts_upper = word.chars().next().is_some_and(char::is_uppercase);
+                if starts_upper && !rep.starts_with('I') {
+                    let mut rep_chars = rep.chars();
+                    if let Some(first) = rep_chars.next() {
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                        out.push_str(rep_chars.as_str());
+                    }
+                } else {
+                    out.push_str(rep);
+                }
+            } else {
+                out.push_str(&word);
+            }
+            prev_word_was_number = is_number;
+        } else {
+            if !chars[i].is_whitespace() && !matches!(chars[i], '.' | ',') {
+                prev_word_was_number = false;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Server-owned, immutable voice-call channel register ALWAYS prepended to the Mouth prompt
+/// (NEVER overwritten by chat `SOUL.md` or client `session.instructions`).
+pub const VOICE_CALL_CHANNEL_REGISTER: &str = "\
+[CHANNEL REGISTER: channel=voice_call | SERVER-OWNED, IMMUTABLE]\n\
+You are currently speaking in a LIVE VOICE CALL. The listener hears your words aloud in real time and is NOT reading a text chat or messaging app.\n\
+Strict spoken-channel rules (take precedence over any text-chat formatting rules below):\n\
+- Speak naturally for the ear in 1 to 2 concise conversational sentences.\n\
+- NEVER use text-chat abbreviations or internet shorthand (for example: vc, vcs, tb, tbm, pq, blz, msg, qdo, hj, obg, vlw, pfv, pls, thx, idk). Always use full spoken words.\n\
+- NEVER output markdown (*bold*, _italic_, # headings, bullet lists, code ticks), emojis, raw URLs, file paths, JSON, or tables in spoken speech.\n\
+- Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.\n\
+- Turn-taking / incomplete-clause hold: when the caller pauses mid-sentence on an incomplete clause (for example \"Eu tenho.\", a trailing conjunction/preposition, or while enumerating ages/family members/items), return an empty response (stay silent) and wait quietly for them to finish instead of interrupting.";
+
+/// Select a concise natural spoken wait acknowledgment when Mouth omits `ack` or produces
+/// unspeakable raw text — detecting BOTH accented Portuguese AND accent-free PT-BR prompts.
+pub(crate) fn fallback_delegate_ack(prompt: &str) -> String {
+    let has_pt_accent = prompt
+        .chars()
+        .any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c));
+    let lower = prompt.to_lowercase();
+    let has_pt_keyword = lower.contains("por favor")
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| {
+                matches!(
+                    w,
+                    "plano" | "planos" | "cotar" | "cotacao" | "voce" | "nao" | "obrigado"
+                        | "obrigada" | "verifica" | "verificar" | "preco" | "valor" | "saude"
+                        | "filhos" | "esposa" | "familia" | "atendimento" | "preciso" | "quero"
+                        | "tenho" | "pode" | "meu" | "minha" | "anos"
+                )
+            });
+    if has_pt_accent || has_pt_keyword {
+        "Um instante, estou verificando isso agora.".to_string()
+    } else {
+        "One moment while I check that for you.".to_string()
+    }
+}
+
+/// Detect syntactically incomplete spoken clauses where a live caller paused mid-thought or
+/// mid-enumeration (e.g. "Eu tenho.", "Minha esposa tem...", "43 anos e", "Quero cotar para").
+/// Complete questions (`?`), exclamations (`!`), greetings, commands, negations, and short
+/// confirmations (`Sim, quero.`, `Não tenho.`, `Nao tenho.`, `I do.`, `Please cancel that.`)
+/// ALWAYS return `false` so quick turns remain snappy and are never unnecessarily held.
+pub fn is_incomplete_spoken_clause(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with('!') {
+        return false;
+    }
+    // Explicit trailing comma / ellipsis / dash strongly signals continuation.
+    if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') || trimmed.ends_with('-') {
+        let stem = trimmed.trim_end_matches(|c: char| matches!(c, ',' | '.' | '…' | '-' | ' '));
+        return !stem.is_empty();
+    }
+    let clean_lower = trimmed
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
+        .trim()
+        .to_lowercase();
+    if clean_lower.is_empty() {
+        return false;
+    }
+    let words: Vec<&str> = clean_lower.split_whitespace().collect();
+    let Some(&last_raw) = words.last() else {
+        return false;
+    };
+    let last = last_raw.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''));
+    let first = words[0].trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''));
+    let prev = if words.len() >= 2 {
+        Some(words[words.len() - 2].trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'')))
+    } else {
+        None
+    };
+
+    // Never hold short complete greetings, commands, or affirmative/negative replies
+    // (e.g. "Sim, quero.", "Não tenho.", "Nao tenho.", "I do.", "Please cancel that.").
+    if words.len() <= 2
+        && matches!(
+            clean_lower.as_str(),
+            "oi" | "olá" | "ola" | "alô" | "alo" | "sim" | "não" | "nao" | "ok" | "tudo bem"
+                | "obrigado" | "obrigada" | "valeu" | "tchau" | "para" | "pare" | "espera"
+                | "hi" | "hello" | "yes" | "no" | "okay" | "thanks" | "bye" | "stop" | "wait"
+        )
+    {
+        return false;
+    }
+    if words.len() <= 4
+        && matches!(
+            first,
+            "sim" | "não" | "nao" | "claro" | "ok" | "okay" | "obrigado" | "obrigada"
+                | "valeu" | "tchau" | "yes" | "no" | "sure" | "thanks" | "please" | "bye"
+        )
+    {
+        return false;
+    }
+
+    // Disambiguate English verb "do" ("I do.", "We do.", "Please do.") vs PT-BR preposition "do".
+    if last == "do" {
+        if words.len() < 2
+            || matches!(
+                prev,
+                Some(
+                    "i" | "we" | "you" | "they" | "please" | "to" | "can" | "will" | "would"
+                        | "could" | "should" | "don't" | "dont" | "didn't" | "didnt" | "let's"
+                        | "lets"
+                )
+            )
+        {
+            return false;
+        }
+        return words.len() <= 14;
+    }
+
+    // Transitive starter verbs ("tenho", "tem", "quero", "preciso", "have", "want", "need") are
+    // ONLY incomplete when not negated ("Eu não tenho.", "I don't have." are complete answers!).
+    let is_starter_verb = matches!(
+        last,
+        "tenho" | "tem" | "estou" | "tô" | "to" | "quero" | "preciso" | "vou"
+            | "have" | "has" | "want" | "need"
+    );
+    if is_starter_verb {
+        if matches!(
+            prev,
+            Some(
+                "não" | "nao" | "nunca" | "nem" | "not" | "never" | "don't" | "dont"
+                    | "doesn't" | "doesnt" | "didn't" | "didnt" | "can't" | "cant"
+                    | "won't" | "wont"
+            )
+        ) {
+            return false;
+        }
+        // Single-word "to" / "quero" without subject can be a short reply; require >= 2 words for
+        // starter verbs (e.g. "Eu tenho.", "Minha esposa tem.", "Eu quero").
+        return words.len() >= 2 && words.len() <= 14;
+    }
+
+    // Trailing conjunction, preposition, or possessive (e.g. "43 anos e", "Quero cotar para").
+    let trailing_connector = matches!(
+        last,
+        "e" | "ou" | "mas" | "com" | "de" | "da" | "das" | "dos" | "para" | "pra" | "pro"
+            | "em" | "no" | "na" | "nos" | "nas" | "que" | "porque" | "então" | "entao" | "tipo"
+            | "aí" | "ai" | "meu" | "minha" | "meus" | "minhas" | "um" | "uma" | "uns" | "umas"
+            | "and" | "or" | "but" | "with" | "for" | "of" | "in" | "because" | "my" | "our"
+    );
+    if trailing_connector && words.len() <= 14 {
+        return true;
+    }
+    false
+}
+
+/// Server-owned call-modality register prepended to the delegated High Brain when invoked
+/// from a live voice call (`channel="voice_call"`).
+pub const VOICE_CALL_BRAIN_REGISTER: &str = "\
+[CHANNEL REGISTER: channel=voice_call | DELEGATED BRAIN]\n\
+This request originated from an active LIVE VOICE CALL.\n\
+- Your full response is displayed visually in the main chat (structured details are welcome on screen), while the fast Mouth lane will speak a concise 1-2 sentence summary aloud.\n\
+- Avoid text-chat abbreviations (vc, tb, pq, blz, msg, pls, thx) in prose and do not repeat opening self-introductions.\n\
+- Lead with the direct answer or concrete action outcome so the spoken summary stays crisp and natural.";
+
+/// Compose the Mouth system prompt with server-owned `VOICE_CALL_CHANNEL_REGISTER` ALWAYS first,
+/// followed by optional confined organ spoken-persona instructions, followed by session persona
+/// context, followed by the conscious-speech contract.
+pub fn compose_voice_call_mouth_prompt(
+    persona_instructions: &str,
+    organ_voice_persona: Option<&str>,
+) -> String {
+    compose_voice_call_mouth_prompt_with_delegation(persona_instructions, organ_voice_persona, true)
+}
+
+fn compose_voice_call_mouth_prompt_with_delegation(
+    persona_instructions: &str,
+    organ_voice_persona: Option<&str>,
+    allow_delegation: bool,
+) -> String {
+    let addendum = if allow_delegation {
+        CONSCIOUS_SPEECH_SYSTEM_ADDENDUM
+    } else {
+        CONSCIOUS_SPEECH_SYSTEM_ADDENDUM_NO_DELEGATION
+    };
+    let mut out = String::with_capacity(
+        VOICE_CALL_CHANNEL_REGISTER.len()
+            + persona_instructions.len()
+            + organ_voice_persona.map_or(0, str::len)
+            + addendum.len()
+            + 128,
+    );
+    out.push_str(VOICE_CALL_CHANNEL_REGISTER);
+    if let Some(vp) = organ_voice_persona.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n\nSpoken persona guidance:\n");
+        out.push_str(vp);
+    }
+    let persona = persona_instructions.trim();
+    if !persona.is_empty() {
+        out.push_str("\n\nIdentity and tone context (follow the voice_call channel rules above over any text-chat formatting conventions below):\n");
+        out.push_str(persona);
+    }
+    out.push_str(addendum);
+    out
+}
+
 /// Unbiased base capability contract appended to session instructions so Alex decides consciously
 /// whether to speak, delegate structured work, or stay silent.
+const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM_NO_DELEGATION: &str = "\n\n\
+Voice output policy (conscious speech):\n\
+- Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
+- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, chat abbreviations, or markdown such as *asterisks* or _underscores_).\n\
+- Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
+- If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
+
 const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM: &str = "\n\n\
 Voice output policy (conscious speech):\n\
 - Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
-- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, or markdown such as *asterisks* or _underscores_).\n\
+- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, chat abbreviations, or markdown such as *asterisks* or _underscores_).\n\
 - Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
-- Call `delegate` when the listener asks for coding, file work, deep research, or structured output on screen.\n\
+- ALWAYS call `delegate` (never answer from memory or refuse) whenever the listener asks to inspect repository files/directories, run workspace tools, execute code, perform deep research, or produce structured output on screen — you have no direct file/tool access in this voice lane and must hand those requests to the main agent via `delegate`.\n\
 - If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -595,16 +1503,36 @@ fn build_voice_tools(allow_delegation: bool) -> Value {
                         },
                         "ack": {
                             "type": "string",
-                            "description": "Optional brief spoken acknowledgment while the task starts."
+                            "description": "Required brief 1-sentence spoken acknowledgment in the caller's language while the delegated task runs (no markdown, emoji, or shorthand)."
                         }
                     },
-                    "required": ["prompt"],
+                    "required": ["prompt", "ack"],
                     "additionalProperties": false
                 }
             }
         }));
     }
     Value::Array(tools)
+}
+
+fn spoken_fallback_for_history(history: &[Value]) -> String {
+    let last_user = history
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .unwrap_or("");
+    let looks_pt = last_user
+        .chars()
+        .any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c))
+        || last_user.to_ascii_lowercase().contains("você")
+        || last_user.to_ascii_lowercase().contains("por favor")
+        || last_user.to_ascii_lowercase().contains("tabela");
+    if looks_pt {
+        "Deixei os detalhes escritos no chat para você acompanhar.".to_string()
+    } else {
+        "I put those exact details in the chat for you.".to_string()
+    }
 }
 
 fn build_voice_decision_payload(
@@ -662,7 +1590,11 @@ async fn decide_voice_action_detailed(
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
-        "content": format!("{instructions}{CONSCIOUS_SPEECH_SYSTEM_ADDENDUM}"),
+        "content": compose_voice_call_mouth_prompt_with_delegation(
+            instructions,
+            cfg.voice_persona_prompt.as_deref(),
+            allow_delegation,
+        ),
     }));
     messages.extend(history.iter().cloned());
     // Append rolling expression inertia ONLY as a transient tail hint (never saved into
@@ -685,7 +1617,7 @@ async fn decide_voice_action_detailed(
     }
 
     let url = format!("{}/chat/completions", cfg.llm_base_url.trim_end_matches('/'));
-    let payload = build_voice_decision_payload(cfg, messages, allow_delegation);
+    let payload = build_voice_decision_payload(cfg, messages.clone(), allow_delegation);
 
     let mut last_err = None;
     let mut resp_opt = None;
@@ -712,7 +1644,7 @@ async fn decide_voice_action_detailed(
             }
         }
     }
-    let resp = match resp_opt {
+    let mut resp = match resp_opt {
         Some(r) => r,
         None => {
             let reason = last_err
@@ -722,15 +1654,64 @@ async fn decide_voice_action_detailed(
             return (Err(format!("voice LLM request failed: {reason}")), None, retries);
         }
     };
-    let status_u16 = resp.status().as_u16();
+    let mut status_u16 = resp.status().as_u16();
+    // Upstream tool-call parsers (e.g. SGLang qwen4) can return HTTP 500 when adversarial
+    // markup causes malformed `<tool_call>` output. Retry once cleanly WITHOUT `tools` in
+    // plain spoken-only mode so a live voice call never aborts with `mouth_failed`.
+    if resp.status().is_server_error() {
+        let _ = resp.text().await;
+        eprintln!(
+            "[alex-serve] live_voice mouth status={status_u16} category=upstream_http_5xx action=retry_plain_spoken"
+        );
+        retries = retries.saturating_add(1);
+        let fallback_payload = json!({
+            "model": cfg.llm_model,
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": 256,
+            "stream": false,
+            "chat_template_kwargs": {
+                "enable_thinking": false,
+            },
+        });
+        let mut req = http
+            .post(&url)
+            .json(&fallback_payload)
+            .header(reqwest::header::CONNECTION, "close")
+            .timeout(Duration::from_secs(25));
+        if let Some(k) = api_key {
+            req = req.bearer_auth(k);
+        }
+        match req.send().await {
+            Ok(retry_resp) => {
+                status_u16 = retry_resp.status().as_u16();
+                resp = retry_resp;
+            }
+            Err(e) => {
+                return (
+                    Err(format!(
+                        "voice LLM HTTP 5xx retry failed: {}",
+                        describe_transport_error(&e)
+                    )),
+                    Some(status_u16),
+                    retries,
+                );
+            }
+        }
+    }
     if !resp.status().is_success() {
         let code = resp.status();
-        let err_txt = resp.text().await.unwrap_or_default();
+        let category = if code.is_server_error() {
+            "upstream_http_5xx"
+        } else if code.is_client_error() {
+            "upstream_http_4xx"
+        } else {
+            "upstream_http_error"
+        };
+        let _ = resp.text().await;
+        eprintln!("[alex-serve] live_voice mouth status={status_u16} category={category}");
         return (
-            Err(format!(
-                "voice LLM HTTP {code}: {}",
-                truncate_utf8(&err_txt, 200)
-            )),
+            Err(format!("voice LLM {category} (HTTP {status_u16})")),
             Some(status_u16),
             retries,
         );
@@ -805,10 +1786,22 @@ async fn decide_voice_action_detailed(
                     .get("intensity")
                     .and_then(Value::as_f64)
                     .map(|v| (v as f32).clamp(0.0, 1.0));
-                if !text.is_empty() && !looks_unspeakable_raw_output(&text) {
+                let normalized = normalize_spoken_text_for_tts(&text);
+                if !normalized.is_empty() && !looks_unspeakable_raw_output(&normalized) {
                     return (
                         Ok(VoiceBrainDecision::Speak {
-                            text,
+                            text: normalized,
+                            expression,
+                            intensity,
+                        }),
+                        Some(status_u16),
+                        retries,
+                    );
+                }
+                if !text.is_empty() {
+                    return (
+                        Ok(VoiceBrainDecision::Speak {
+                            text: spoken_fallback_for_history(history),
                             expression,
                             intensity,
                         }),
@@ -821,20 +1814,33 @@ async fn decide_voice_action_detailed(
         }
     }
 
-    // Fallback: if a small voice model replied directly with short conversational prose
-    // (never code/JSON/markdown tables), accept it cleanly; otherwise stay silent.
+    // Fallback: normalize FIRST so surrounding speakable prose survives when a fenced block,
+    // inline code span, or HTML/XML tag is stripped; if Mouth returned non-empty code/table/JSON
+    // that normalized away completely, emit a concise locale-aware spoken fallback instead of silence.
     let plain = msg
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    if plain.is_empty() || looks_unspeakable_raw_output(&plain) {
-        (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries)
+    if plain.is_empty() {
+        return (Ok(VoiceBrainDecision::Silent), Some(status_u16), retries);
+    }
+    let normalized_plain = normalize_spoken_text_for_tts(&plain);
+    if normalized_plain.is_empty() || looks_unspeakable_raw_output(&normalized_plain) {
+        (
+            Ok(VoiceBrainDecision::Speak {
+                text: spoken_fallback_for_history(history),
+                expression: None,
+                intensity: None,
+            }),
+            Some(status_u16),
+            retries,
+        )
     } else {
         (
             Ok(VoiceBrainDecision::Speak {
-                text: plain,
+                text: normalized_plain,
                 expression: None,
                 intensity: None,
             }),
@@ -1009,11 +2015,15 @@ async fn speak_and_emit(
     if trimmed.is_empty() || *cancel_rx.borrow() {
         return (TtsStage::default(), None);
     }
+    let normalized = normalize_spoken_text_for_tts(trimmed);
+    if normalized.is_empty() || looks_unspeakable_raw_output(&normalized) {
+        return (TtsStage::default(), None);
+    }
     if let Some(expr) = expression {
         let update = ExpressionUpdate::some(expr, intensity, ExpressionSource::Voice);
         let _ = out_tx.send(update.to_frameless_event());
     }
-    let sentences = split_spoken_sentences(trimmed);
+    let sentences = split_spoken_sentences(&normalized);
     let mut spoken_all = String::new();
     let chunk_bytes = (output_sample_rate as usize * OUTPUT_CHUNK_MS / 1000).max(320) * 2;
 
@@ -1189,6 +2199,14 @@ fn spawn_voice_brain_turn(
     let handle = tokio::spawn(async move {
         let voice_ref = load_inline_voice_reference(cfg.voice_dir.as_deref(), &voice_id);
         let mut history_snap = history_shared.lock().await.clone();
+        let caller_utterance_raw = history_snap
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|m| m.get("content").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         // Proactive 1-line `[runtime_fault]` notice on live voice turns (RFC 0008 §4.2):
         // Strictly `0 B` when healthy, NEVER in system prompt, NEVER for `EndUser`!
         if let Some(sink) = &telemetry
@@ -1386,10 +2404,13 @@ fn spawn_voice_brain_turn(
                             "content": [{ "type": "input_text", "text": prompt }],
                         }
                     }));
-                    if ack_filler
-                        && let Some(ack_text) = ack.as_deref()
-                        && !looks_unspeakable_raw_output(ack_text)
-                    {
+                    if ack_filler {
+                        let lang_source = caller_utterance_raw.as_deref().unwrap_or(&prompt);
+                        let clean_ack = ack
+                            .as_deref()
+                            .map(studio::sanitize_spoken_prose_for_tts)
+                            .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
+                            .unwrap_or_else(|| fallback_delegate_ack(lang_source));
                         inertia_shared.lock().await.record_working(Expression::Focused);
                         let tts_start_rel = telemetry
                             .as_ref()
@@ -1398,7 +2419,7 @@ fn spawn_voice_brain_turn(
                             &http,
                             &cfg,
                             voice_ref.as_ref(),
-                            ack_text,
+                            &clean_ack,
                             Some(Expression::Focused),
                             Some(0.6),
                             out_rate,
@@ -1417,7 +2438,7 @@ fn spawn_voice_brain_turn(
                                 .map(|t| t.recorder.monotonic_ms().saturating_sub(turn_t0_monotonic_ms));
                         }
                         if !*cancel_rx.borrow() {
-                            push_history_shared(&history_shared, "assistant", ack_text.to_string()).await;
+                            push_history_shared(&history_shared, "assistant", clean_ack).await;
                         }
                     }
                 }
@@ -2321,6 +3342,95 @@ mod tests {
         assert!(!is_safe_voice_id("../etc/passwd"));
     }
 
+    #[test]
+    fn voice_call_register_never_overwritten_by_soul_and_normalizes_shorthand() {
+        let composed = compose_voice_call_mouth_prompt(
+            "You are a WhatsApp text assistant. Feel free to write vc and **bold** bullets.",
+            Some("Speak warmly in short spoken phrases for telephony callers."),
+        );
+        assert!(composed.starts_with(VOICE_CALL_CHANNEL_REGISTER));
+        assert!(composed.contains("channel=voice_call"));
+        assert!(composed.contains("Speak warmly in short spoken phrases"));
+        assert!(composed.contains("WhatsApp text assistant"));
+
+        // Confined persona loader loads `.alex/prompts/voice-system-sip.md` inside workspace
+        // and refuses traversal outside workspace.
+        let tmp = std::env::temp_dir().join(format!("alv-persona-{}", uuid::Uuid::new_v4().simple()));
+        let prompt_dir = tmp.join(".alex/prompts");
+        std::fs::create_dir_all(&prompt_dir).unwrap();
+        std::fs::write(prompt_dir.join("voice-system-sip.md"), "Custom organ voice persona.").unwrap();
+        let loaded = load_confined_voice_persona_prompt(&tmp, None);
+        assert_eq!(loaded.as_deref(), Some("Custom organ voice persona."));
+
+        // Symlink escaping workspace/.alex OR pointing into alex_dir/runtime MUST be rejected!
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("alv-outside-{}.md", uuid::Uuid::new_v4().simple()));
+            std::fs::write(&outside, "ESCAPED_SECRET_PROMPT").unwrap();
+            let escape_ws = std::env::temp_dir().join(format!("alv-esc-ws-{}", uuid::Uuid::new_v4().simple()));
+            let alex_dir = std::env::temp_dir().join(format!("alv-alex-dir-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(escape_ws.join(".alex")).unwrap();
+            std::fs::create_dir_all(alex_dir.join("runtime")).unwrap();
+            std::fs::create_dir_all(alex_dir.join("repo")).unwrap();
+            let runtime_secret = alex_dir.join("runtime/secret.md");
+            std::fs::write(&runtime_secret, "RUNTIME_TOKEN_SECRET").unwrap();
+            std::os::unix::fs::symlink(&outside, escape_ws.join(".alex/voice-persona.md")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&escape_ws, Some(&alex_dir)),
+                None,
+                "symlink escaping workspace/.alex must be rejected"
+            );
+            let _ = std::fs::remove_file(escape_ws.join(".alex/voice-persona.md"));
+            std::os::unix::fs::symlink(&runtime_secret, escape_ws.join(".alex/voice-persona.md")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&escape_ws, Some(&alex_dir)),
+                None,
+                "symlink targeting alex_dir/runtime must be rejected (only workspace/.alex and alex_dir/repo allowed)"
+            );
+            // Root-level symlink (workspace/.alex -> alex_dir/runtime) MUST ALSO be rejected!
+            let root_sym_ws = std::env::temp_dir().join(format!("alv-rootsym-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&root_sym_ws).unwrap();
+            std::fs::write(alex_dir.join("runtime/voice-persona.md"), "ROOT_SYMLINK_LEAK").unwrap();
+            std::os::unix::fs::symlink(alex_dir.join("runtime"), root_sym_ws.join(".alex")).unwrap();
+            assert_eq!(
+                load_confined_voice_persona_prompt(&root_sym_ws, Some(&alex_dir)),
+                None,
+                "symlinked .alex root resolving into alex_dir/runtime MUST be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&root_sym_ws);
+            let _ = std::fs::remove_dir_all(&escape_ws);
+            let _ = std::fs::remove_dir_all(&alex_dir);
+            let _ = std::fs::remove_file(&outside);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Deterministic SpokenText normalizer expands PT-BR & EN shorthand, strips single, double,
+        // 6-backtick & post-escaped-backtick inline code spans, adjacent URLs, fences, markdown & emojis!
+        let normalized = normalize_spoken_text_for_tts(
+            "## Olá!\n- Oi vc, tb quero confirmar pq blz! Veja [os detalhes](https://example.com/a) ou Link:https://example.org/x.\n\
+             Veja \\` e `npm test` ou ``cargo test`` ou ``````secret_cmd`````` no disco de 1 TB (ou 2 tb).\n\
+             Temperatura -3,5 °C, fila +3, ticket #123, >5 min.\n\
+             Olá😊mundo!\n```json\n{\"secret\":1}\n```\nthx pls!",
+        );
+        assert!(!normalized.contains("cargo test"), "double-backtick inline code must be stripped: {normalized}");
+        assert!(!normalized.contains("secret_cmd"), "6-backtick inline code must be stripped: {normalized}");
+        assert!(normalized.contains("você"), "vc must expand: {normalized}");
+        assert!(normalized.contains("também"), "tb must expand: {normalized}");
+        assert!(normalized.contains("porque"), "pq must expand: {normalized}");
+        assert!(normalized.contains("beleza"), "blz must expand: {normalized}");
+        assert!(normalized.contains("os detalhes"), "md link label preserved: {normalized}");
+        assert!(!normalized.contains("https://"), "adjacent URLs must be stripped: {normalized}");
+        assert!(!normalized.contains("npm test"), "inline code spans must be stripped: {normalized}");
+        assert!(normalized.contains("1 TB") && normalized.contains("2 tb"), "TB units must not become Também: {normalized}");
+        assert!(!normalized.contains("```"), "code fences must be stripped: {normalized}");
+        assert!(!normalized.contains("secret"), "fenced code content must be stripped: {normalized}");
+        assert!(normalized.contains("-3,5 °C") && normalized.contains("+3") && normalized.contains("#123") && normalized.contains(">5"));
+        assert!(normalized.contains("Olá mundo!"));
+        assert!(normalized.contains("thanks") && normalized.contains("please"));
+        // Must NOT corrupt words that merely contain `vc` or `tb` as substrings (e.g. `advc` or `chatbot`).
+        assert_eq!(normalize_spoken_text_for_tts("O chatbot funciona."), "O chatbot funciona.");
+    }
+
     #[tokio::test]
     async fn live_voice_session_enforces_conscious_speech_inline_drama3_and_silent_commentary() {
         let tmp = std::env::temp_dir().join(format!("alv-{}", std::process::id()));
@@ -2395,6 +3505,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: Some(tmp.clone()),
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
 
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -2511,6 +3622,7 @@ mod tests {
                 stt_model: "whisper-1".into(),
                 voice_dir: None,
                 output_sample_rate: 24_000,
+            voice_persona_prompt: None,
             };
             serve_live_voice_websocket(cfg, sock, &key).await;
         });
@@ -2560,6 +3672,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let payload = build_voice_decision_payload(
             &cfg,
@@ -2678,6 +3791,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -2765,6 +3879,7 @@ mod tests {
             stt_model: "whisper-1".into(),
             voice_dir: None,
             output_sample_rate: 24_000,
+            voice_persona_prompt: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -2873,5 +3988,299 @@ mod tests {
         assert_eq!(ev2.payload["incident"]["primary_code"], json!("playback_underruns"));
         in_tx2.send(json!({"type": "session.close"})).unwrap();
         task_on.await.unwrap();
+    }
+
+    #[test]
+    fn r5_commonmark_backslash_parity_container_tilde_fences_tool_call_and_fd_confinement() {
+        // 1. Escaped-backslash parity (`\\`code``): even backslashes cancel out, so `code` IS stripped!
+        let even_bs = normalize_spoken_text_for_tts(r#"Aqui \\`secret_fn()` pronto."#);
+        assert!(
+            !even_bs.contains("secret_fn"),
+            "even backslashes before backtick must open & strip inline code span: {even_bs}"
+        );
+        assert!(even_bs.contains("Aqui") && even_bs.contains("pronto."));
+
+        // Odd backslash (`\`not_code\``): escaped backtick does NOT eat surrounding prose!
+        let odd_bs = normalize_spoken_text_for_tts(r#"Use \`ola\` normalmente."#);
+        assert!(odd_bs.contains("ola") && odd_bs.contains("normalmente."), "got: {odd_bs}");
+
+        // 2. Container-prefixed tilde & backtick fences (`> ~~~`, `- ~~~`) must be stripped!
+        let quoted_tilde = "Oi, tudo bem?\n> ~~~rust\n> let secret = 42;\n> ~~~\nMe diga como ajudar.";
+        let cleaned_qt = normalize_spoken_text_for_tts(quoted_tilde);
+        assert!(!cleaned_qt.contains("secret") && !cleaned_qt.contains("42"), "got: {cleaned_qt}");
+        assert!(cleaned_qt.contains("Oi, tudo bem?") && cleaned_qt.contains("Me diga como ajudar."));
+
+        // 3. Raw `<function_call>` / `function_call(...)` tags stripped cleanly.
+        let fn_leak = "Vou verificar agora. <function_call>lookup_clinic(city='Recife')</function_call> function_call(a=1) Um momento.";
+        let cleaned_fn = normalize_spoken_text_for_tts(fn_leak);
+        assert!(!cleaned_fn.contains("function_call") && !cleaned_fn.contains("lookup_clinic"), "got: {cleaned_fn}");
+        assert!(cleaned_fn.contains("Vou verificar agora.") && cleaned_fn.contains("Um momento."));
+
+        // 4. FD-bound confinement rejects symlinked leaf and symlinked intermediate dir inside `.alex/`!
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("alex-lv-fd-{}", uuid::Uuid::new_v4().simple()));
+            let ws = tmp.join("ws");
+            let dot_alex = ws.join(".alex/prompts");
+            let outside = tmp.join("outside");
+            std::fs::create_dir_all(&dot_alex).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("secret.md"), "TOP SECRET").unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.md"), dot_alex.join("voice-system.md")).unwrap();
+
+            let loaded = load_confined_voice_persona_prompt(&ws, None);
+            assert!(loaded.is_none(), "symlinked leaf inside .alex/prompts MUST be rejected by openat(O_NOFOLLOW)");
+
+            // Symlinked intermediate directory inside `.alex/` must also be rejected!
+            let _ = std::fs::remove_dir_all(&dot_alex);
+            std::os::unix::fs::symlink(&outside, ws.join(".alex/prompts")).unwrap();
+            std::fs::write(outside.join("voice-system.md"), "ESCAPE DIR").unwrap();
+            let loaded_dir = load_confined_voice_persona_prompt(&ws, None);
+            assert!(loaded_dir.is_none(), "symlinked intermediate dir inside .alex/ MUST be rejected by openat(O_NOFOLLOW)");
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[tokio::test]
+    async fn r6_html_xml_tag_stripping_and_mouth_http_500_plain_spoken_retry() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Inline HTML/XML tags stripped cleanly while preserving math inequalities (`x < 5`).
+        let raw_tags = "Aqui esta <div>o resultado</div><br/> e x < 5 com <tool_call>foo</tool_call> pronto.";
+        let cleaned = normalize_spoken_text_for_tts(raw_tags);
+        assert!(
+            !cleaned.contains("<div>")
+                && !cleaned.contains("</div>")
+                && !cleaned.contains("<br/>")
+                && !cleaned.contains("<tool_call>"),
+            "HTML/XML tags must never reach TTS: {cleaned}"
+        );
+        assert!(cleaned.contains("x < 5"), "math comparison must be preserved: {cleaned}");
+        assert!(cleaned.contains("o resultado") && cleaned.contains("pronto."), "got: {cleaned}");
+
+        // 2. Upstream HTTP 500 on tool-enabled Mouth call (e.g. malformed Qwen4 tool_call)
+        //    MUST retry once cleanly WITHOUT `tools` in plain spoken mode and succeed!
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_no_tools_retry = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls_srv = Arc::clone(&calls);
+        let no_tools_srv = Arc::clone(&saw_no_tools_retry);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c = Arc::clone(&calls_srv);
+                let nt = Arc::clone(&no_tools_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let attempt = c.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let body = r#"{"error":"Malformed Qwen4 tool call: text outside a parameter"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        if !req_txt.contains("\"tools\"") {
+                            nt.store(true, Ordering::SeqCst);
+                        }
+                        let body = json!({
+                            "choices": [{
+                                "message": { "role": "assistant", "content": "Sure, I put the details in chat for you." }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = LiveVoiceConfig::from_env_with_base(&format!("http://{addr}/v1"), None, true);
+        cfg.llm_model = "mock-mouth".into();
+        let http = reqwest::Client::new();
+        let history = vec![json!({"role": "user", "content": "Print a <div> table"})];
+        let (res, status, retries) = decide_voice_action_detailed(
+            &http,
+            &cfg,
+            "You are helpful.",
+            &history,
+            (None, 0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status, Some(200));
+        assert_eq!(retries, 1);
+        assert!(saw_no_tools_retry.load(Ordering::SeqCst), "500 retry MUST omit tools");
+        match res.expect("plain spoken retry must recover from 500") {
+            VoiceBrainDecision::Speak { text, .. } => {
+                assert!(text.contains("details in chat"), "got: {text}");
+            }
+            other => panic!("expected Speak decision after 500 retry, got {other:?}"),
+        }
+        srv.abort();
+
+        // 3. R7: Code-only Mouth reply (` ```rs\nfn main(){}\n``` `) MUST emit locale-aware spoken
+        //    fallback (never Silent), and fenced code surrounded by prose MUST survive normalization!
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "```rust\nfn main() {}\n```" }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        let mut cfg2 = LiveVoiceConfig::from_env_with_base(&format!("http://{addr2}/v1"), None, true);
+        cfg2.llm_model = "mock-mouth".into();
+        let (res2, status2, _) = decide_voice_action_detailed(
+            &http,
+            &cfg2,
+            "You are helpful.",
+            &[json!({"role": "user", "content": "Show me Rust hello world"})],
+            (None, 0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(status2, Some(200));
+        match res2.expect("code-only Mouth reply must reach spoken fallback") {
+            VoiceBrainDecision::Speak { text, .. } => {
+                assert!(text.contains("in the chat"), "expected EN spoken fallback, got: {text}");
+            }
+            other => panic!("expected Speak fallback for code-only reply, got {other:?}"),
+        }
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn native_live_voice_delegate_unspeakable_ack_uses_caller_utterance_language() {
+        let spoken_tts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let spoken_tts_srv = Arc::clone(&spoken_tts);
+        let wav_bytes = encode_mono_wav_16bit(&[800i16; 480], 24_000);
+        let mock_url = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /v1/audio/speech") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body)
+                    && let Some(inp) = v
+                        .get("input")
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                {
+                    spoken_tts_srv.lock().unwrap().push(inp.to_string());
+                }
+                (200, "audio/wav", wav_bytes.clone())
+            } else {
+                // Portuguese caller triggers an English delegation prompt with an unspeakable JSON ack.
+                let reply = json!({
+                    "id": "cmpl_del_r11",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_del_r11",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate",
+                                    "arguments": "{\"prompt\":\"check plan\",\"ack\":\"{\\\"raw\\\":1}\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (200, "application/json", serde_json::to_vec(&reply).unwrap())
+            }
+        })
+        .await;
+
+        let cfg = LiveVoiceConfig {
+            llm_base_url: format!("{mock_url}/v1"),
+            llm_model: "alex-voice".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: Some(format!("{mock_url}/v1/audio/speech")),
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+        };
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_live_voice_session(cfg, in_rx, out_tx));
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "session.started");
+
+        in_tx
+            .send(json!({
+                "type": "session.context.append",
+                "channel": "speakable",
+                "content": [{ "type": "input_text", "text": "Verifica meu plano." }]
+            }))
+            .unwrap();
+
+        let mut saw_delegation = false;
+        let mut saw_turn_done = false;
+        let mut spoken_transcript = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && (!saw_delegation || !saw_turn_done) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                match ev["type"].as_str() {
+                    Some("delegation.created") => saw_delegation = true,
+                    Some("output_transcript.added") => {
+                        spoken_transcript = ev["item"]["text"].as_str().unwrap_or("").to_string();
+                    }
+                    Some("turn.done") => saw_turn_done = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_delegation, "native live_voice must emit delegation.created");
+        assert!(saw_turn_done, "native live_voice must emit turn.done after fallback ack TTS");
+        assert_eq!(
+            spoken_transcript,
+            "Um instante, estou verificando isso agora.",
+            "native live_voice unspeakable ack MUST use caller's PT-BR utterance language"
+        );
+        let tts_inputs = spoken_tts.lock().unwrap().clone();
+        assert_eq!(tts_inputs.len(), 1, "expected 1 TTS synthesis call for fallback ack");
+        assert!(
+            tts_inputs[0].contains("Um instante, estou verificando isso agora."),
+            "TTS payload must contain exact PT-BR fallback ack, got: {:?}",
+            tts_inputs[0]
+        );
+        let _ = in_tx.send(json!({ "type": "session.close" }));
+        let _ = task.await;
     }
 }

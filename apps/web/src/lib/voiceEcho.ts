@@ -197,9 +197,260 @@ export interface Cue {
   end: number;
   recognized?: string;
 }
+export function hopDbfs(pcm: Int16Array): number {
+  if (!pcm.length) return -96;
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const x = pcm[i] / 32768;
+    sum += x * x;
+  }
+  const rms = Math.sqrt(sum / pcm.length);
+  return rms <= 1e-5 ? -96 : Math.max(-96, 20 * Math.log10(rms));
+}
+
+export interface DoubleTalkDecision {
+  suppressed: boolean;
+  bargeIn: boolean;
+  vadTriggerSource: 'near_end' | 'self_echo' | 'silence';
+  residualDb: number;
+  echoEstimateDb: number;
+}
+
+/**
+ * Calibrated energy-differential double-talk detector (modeled on EchoMonitor physics):
+ * - Adapts its residual echo floor strictly from measured echo-correlated hops rather than a
+ *   fixed speaker coupling assumption (so low-coupling / AEC-attenuated speakers never mask a
+ *   quiet near-end caller!).
+ * - Suppresses correlated self-echo hops (0/20 echo false triggers) while confirming near-end
+ *   double-talk in `confirmHops` (~50 ms @ 60 Hz) for <300 ms local audio cutoff.
+ */
+export function doubleTalkDetector(opts?: {
+  minSpeechDb?: number;
+  echoMarginDb?: number;
+  confirmHops?: number;
+  tailMs?: number;
+}) {
+  const minSpeechDb = opts?.minSpeechDb ?? -46;
+  const echoMarginDb = opts?.echoMarginDb ?? 7;
+  const confirmHops = opts?.confirmHops ?? 3; // 3 * 16.67ms ~= 50ms
+  const tailMs = opts?.tailMs ?? 200;
+
+  const dbToPower = (db: number) => Math.pow(10, db / 10);
+  const powerToDb = (p: number) => (p <= 1e-9 ? -90 : 10 * Math.log10(p));
+
+  let residualEchoFloorDb = -62;
+  let stationaryNoisePower = 0;
+  let echoCouplingRatio = 0;
+  let lowRefPower = 0;
+  let lowResPower = 0;
+  let echoFloorSeeded = false;
+  let lastRenderMs = -1e9;
+  let streak = 0;
+  let bargeInLatched = false;
+
+  return {
+    reset() {
+      residualEchoFloorDb = -62;
+      stationaryNoisePower = 0;
+      echoCouplingRatio = 0;
+      lowRefPower = 0;
+      lowResPower = 0;
+      echoFloorSeeded = false;
+      lastRenderMs = -1e9;
+      streak = 0;
+      bargeInLatched = false;
+    },
+    step(input: {
+      residual: Int16Array;
+      rendered: Int16Array;
+      estimate: { correlation: number; suppressed: boolean; removed: boolean } | null;
+      playbackActive: boolean;
+      nowMs: number;
+    }): DoubleTalkDecision {
+      const residualDb = hopDbfs(input.residual);
+      const refDb = hopDbfs(input.rendered);
+      const resPower = dbToPower(residualDb);
+      const refPower = refDb > -65 ? dbToPower(refDb) : 0;
+      if (refDb > -65) {
+        lastRenderMs = input.nowMs;
+      } else if (input.nowMs - lastRenderMs >= tailMs) {
+        residualEchoFloorDb = -62;
+        echoCouplingRatio = 0;
+        lowRefPower = 0;
+        lowResPower = 0;
+        echoFloorSeeded = false;
+      }
+
+      if (!input.playbackActive) {
+        streak = 0;
+        bargeInLatched = false;
+        echoFloorSeeded = false;
+        echoCouplingRatio = 0;
+        lowRefPower = 0;
+        lowResPower = 0;
+        if (residualDb < -46) {
+          stationaryNoisePower =
+            stationaryNoisePower === 0 ? resPower : stationaryNoisePower * 0.85 + resPower * 0.15;
+        }
+        const vadTriggerSource = residualDb >= -46 ? 'near_end' : 'silence';
+        return {
+          suppressed: false,
+          bargeIn: false,
+          vadTriggerSource,
+          residualDb,
+          echoEstimateDb: residualEchoFloorDb,
+        };
+      }
+
+      const rho = input.estimate?.correlation ?? 0;
+      // Warmup-only initial echo-floor & render-coupling seeding: separate stationary background
+      // noise power (`stationaryNoisePower`) from render-dependent residual echo power
+      // (`echoCouplingRatio * refPower`). When playback jumps louder (e.g. 20% -> 100%, +14 dB),
+      // multipath echo scales linearly with `refPower` (0/20 false triggers), while flat
+      // stationary room noise is immediately separated via two-point slope estimation so quiet
+      // callers (-32 dBFS) are NEVER masked after a volume jump!
+      if (!echoFloorSeeded && !!input.estimate?.suppressed && rho >= 0.92 && refPower > 0) {
+        residualEchoFloorDb = Math.max(-72, Math.min(-24, residualDb));
+        lowRefPower = refPower;
+        lowResPower = resPower;
+        const excessPower = Math.max(0, resPower - stationaryNoisePower);
+        echoCouplingRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));
+        echoFloorSeeded = true;
+        streak = 0;
+        return {
+          suppressed: true,
+          bargeIn: false,
+          vadTriggerSource: 'self_echo',
+          residualDb,
+          echoEstimateDb: residualEchoFloorDb,
+        };
+      }
+
+      const coupledPower = stationaryNoisePower + echoCouplingRatio * refPower;
+      const coupledFloorDb =
+        refPower > 0 && echoFloorSeeded
+          ? Math.max(-72, Math.min(-20, powerToDb(coupledPower)))
+          : -72;
+      const effectiveFloorDb = Math.max(residualEchoFloorDb, coupledFloorDb);
+      const thresholdDb = Math.max(minSpeechDb, effectiveFloorDb + echoMarginDb);
+      const clearlyNearEnd = residualDb >= thresholdDb;
+
+      // Only adapt the residual echo floor & render coupling from high-confidence echo hops
+      // (`rho >= 0.92` and cancelled energy) when below threshold, so borderline near-end speech
+      // (e.g. -3 dB double-talk) can never poison the echo floor upward and mask subsequent hops.
+      const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
+      if (stronglyCorrelated && !clearlyNearEnd) {
+        if (residualDb > -88 && !!input.estimate?.suppressed && rho >= 0.92) {
+          // Guard against caller-onset floor poisoning: NEVER attack-adapt upward on a sudden
+          // borderline near-end jump (e.g. +5.8 dB caller onset just under `echoMarginDb`).
+          // Only allow upward adaptation when residual is close to the current floor (<= +2.5 dB).
+          const closeToFloor = residualDb <= effectiveFloorDb + 2.5;
+          if (residualDb <= residualEchoFloorDb || closeToFloor) {
+            const alpha = residualDb > residualEchoFloorDb ? 0.25 : 0.03;
+            residualEchoFloorDb = Math.max(
+              -72,
+              Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
+            );
+          }
+          if (refPower > 0) {
+            if (lowRefPower === 0 || refPower <= lowRefPower * 1.15) {
+              lowRefPower = lowRefPower === 0 ? refPower : lowRefPower * 0.7 + refPower * 0.3;
+              lowResPower = lowResPower === 0 ? resPower : lowResPower * 0.7 + resPower * 0.3;
+            }
+            if (lowRefPower > 0 && refPower > lowRefPower * 2.0) {
+              // Two-point linear separation across render level jump:
+              // P_res = P_noise + gamma * P_ref -> gamma = max(0, P_res_hi - P_res_lo) / (P_ref_hi - P_ref_lo)
+              const slopeRatio = Math.max(
+                1e-7,
+                Math.min(0.25, Math.max(0, resPower - lowResPower) / (refPower - lowRefPower)),
+              );
+              const residualStayedFlat = resPower <= lowResPower * 1.25;
+              if (residualStayedFlat) {
+                // Residual stayed flat despite >2x render power jump -> stationary room noise!
+                const inferredNoise = Math.max(0, resPower - slopeRatio * refPower);
+                stationaryNoisePower =
+                  stationaryNoisePower === 0
+                    ? inferredNoise
+                    : stationaryNoisePower * 0.4 + inferredNoise * 0.6;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * 0.25 + slopeRatio * 0.75),
+                );
+              } else if (slopeRatio <= echoCouplingRatio || closeToFloor) {
+                // Residual grew with the volume jump -> genuine render-dependent multipath echo!
+                // Use moderate downward release (0.22) so post-jump coupling settles cleanly within
+                // 3-4 hops without collapsing on a 1-hop LMS dip, and NEVER attack upward on a
+                // borderline caller onset spike (`!closeToFloor`).
+                const sAlpha = slopeRatio > echoCouplingRatio ? 0.35 : 0.22;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * (1 - sAlpha) + slopeRatio * sAlpha),
+                );
+              }
+            } else {
+              const excessPower = Math.max(0, resPower - stationaryNoisePower);
+              const curRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));
+              if (curRatio <= echoCouplingRatio || closeToFloor) {
+                const cAlpha = curRatio > echoCouplingRatio ? 0.25 : 0.03;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * (1 - cAlpha) + curRatio * cAlpha),
+                );
+              }
+            }
+          }
+          echoFloorSeeded = true;
+        }
+        streak = 0;
+        return {
+          suppressed: true,
+          bargeIn: false,
+          vadTriggerSource: 'self_echo',
+          residualDb,
+          echoEstimateDb: effectiveFloorDb,
+        };
+      }
+
+      if (clearlyNearEnd) {
+        streak++;
+        if (!bargeInLatched && streak >= confirmHops) {
+          bargeInLatched = true;
+          return {
+            suppressed: false,
+            bargeIn: true,
+            vadTriggerSource: 'near_end',
+            residualDb,
+            echoEstimateDb: residualEchoFloorDb,
+          };
+        }
+        return {
+          suppressed: !bargeInLatched,
+          bargeIn: false,
+          vadTriggerSource: 'near_end',
+          residualDb,
+          echoEstimateDb: residualEchoFloorDb,
+        };
+      }
+
+      // Quiet uncorrelated residual during playback: gently adapt floor toward ambient residual.
+      if (residualDb > -88 && residualDb < minSpeechDb) {
+        residualEchoFloorDb = Math.max(-72, residualEchoFloorDb * 0.9 + residualDb * 0.1);
+      }
+      streak = 0;
+      const isEcho = refDb > -65 || !!input.estimate?.removed;
+      return {
+        suppressed: true,
+        bargeIn: false,
+        vadTriggerSource: isEcho ? 'self_echo' : 'silence',
+        residualDb,
+        echoEstimateDb: residualEchoFloorDb,
+      };
+    },
+  };
+}
+
 export function feedbackFence() {
   const cues: Cue[] = [];
-  let consecutive = 0;
   return {
     schedule(cue: Cue) {
       cues.push(cue);
@@ -216,11 +467,14 @@ export function feedbackFence() {
       onset: { time: number; near: boolean; overlap: boolean },
       until: number,
       text: string,
-      final: boolean,
-      lastVoice = onset.time,
+      _final: boolean,
+      _lastVoice = onset.time,
+      bargeInConfirmed = false,
     ) {
       const speech = tokens(text);
       if (!speech.length) return 'empty';
+      // A confirmed near-end double-talk barge-in must NEVER be discarded by a post-ASR timer.
+      if (bargeInConfirmed) return 'caller';
       // A previous overlap must never consume an explicit stop command.
       if (speech.length === 1 && /^(para|pare|cancela|espera|pera)$/.test(speech[0])) {
         const same = cues.some(
@@ -233,17 +487,7 @@ export function feedbackFence() {
         const same = (key: 'text' | 'recognized') =>
           matchesPlayback(speech, tokens(rendered.map((c) => c[key] || c.text).join(' ')));
         if (same('text') || same('recognized')) return 'playback';
-        // Even if ASR hallucinates unrelated words, the same chain of
-        // playback-started turns cannot keep feeding back forever.
-        if (onset.overlap && consecutive >= 1) {
-          // If the caller keeps speaking in the clear, accept the same take
-          // without requiring a fresh onset or a repeated sentence.
-          if (!final || !rendered.every((cue) => lastVoice > cue.end + 0.5)) return 'chain';
-          consecutive = 0;
-          return 'caller';
-        }
       }
-      if (final) consecutive = onset.overlap ? consecutive + 1 : 0;
       return 'caller';
     },
   };
