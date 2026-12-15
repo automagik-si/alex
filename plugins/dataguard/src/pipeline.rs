@@ -1365,6 +1365,10 @@ impl PipelineEngine {
 
                 join_set.spawn(async move {
                     let t0 = Instant::now();
+                    #[cfg(test)]
+                    if blk_cloned.id == "__test_panic_block__" {
+                        panic!("injected test worker panic");
+                    }
                     let alias = blk_cloned
                         .model
                         .clone()
@@ -1420,6 +1424,8 @@ impl PipelineEngine {
             let mut wave_verdict: Option<WaveVerdict> = None;
             let mut write_safe_reply: Option<(usize, String)> = None;
             let mut wave_fail_closed_err: Option<WaveFailClosedErr> = None;
+            let mut wave_had_extract_spans = false;
+            let mut wave_has_non_deferred_verdict = false;
 
             let mut consider_write_safe_reply = |block_idx: usize, reply: Option<String>| {
                 let Some(trimmed) = reply
@@ -1481,16 +1487,9 @@ impl PipelineEngine {
                     Ok(v) => v,
                     Err(e) => {
                         if self.cfg.fail_closed() {
-                            if wave_idx == 0 && hook_ceiling >= EnforcementMode::Block {
-                                // Wave 1 PII not yet scrubbed -> immediate strict fail-closed block + empty scrubbed_text.
-                                return fail_closed_inbound_block(
-                                    "FAIL_CLOSED_PANIC",
-                                    format!("System-1 worker panicked: {e}"),
-                                    metrics,
-                                    reported_mode,
-                                );
-                            }
-                            // Wave >= 2 (or non-blocking rollout mode): drain siblings and retain STRONGEST fail-closed error!
+                            // Always drain all siblings in the wave and retain STRONGEST fail-closed
+                            // error so a confirmed Wave-1 or Wave-2+ `Escalate` still preserves
+                            // life-safety precedence (with empty `scrubbed_text` on Wave-1 error).
                             consider_wave_err(WaveFailClosedErr {
                                 code: "FAIL_CLOSED_PANIC".into(),
                                 reason: format!("System-1 worker panicked: {e}"),
@@ -1522,15 +1521,9 @@ impl PipelineEngine {
                             outcome: format!("error: {err}"),
                         });
                         if fail_closed {
-                            if wave_idx == 0 && blk_ceiling >= EnforcementMode::Block {
-                                return fail_closed_inbound_block(
-                                    "FAIL_CLOSED_DETECTOR_ERROR",
-                                    format!("block `{}` failed (fail_closed=true): {err}", blk.id),
-                                    metrics,
-                                    reported_mode,
-                                );
-                            }
-                            // Wave >= 2: retain STRONGEST fail-closed error while draining siblings so confirmed Escalate wins!
+                            // Always drain all siblings in the wave and retain STRONGEST fail-closed
+                            // error so a confirmed Wave-1 or Wave-2+ `Escalate` still preserves
+                            // life-safety precedence (with empty `scrubbed_text` on Wave-1 error).
                             let fixed_reason = fixed_model_failure_alarm_reason(
                                 hook,
                                 &blk.id,
@@ -1556,6 +1549,9 @@ impl PipelineEngine {
                         safe_reply,
                     }) => {
                         let count = detections.len();
+                        if count > 0 {
+                            wave_had_extract_spans = true;
+                        }
                         let is_tier1 = blk.model.as_deref() == Some("tier1_rust");
                         if is_tier1 {
                             wave_belt_dets.extend(detections);
@@ -1582,6 +1578,9 @@ impl PipelineEngine {
                                 EnforcementMode::Block
                             };
                             let effective = blk_ceiling.min(desired);
+                            if effective >= EnforcementMode::Block && !defer_for_later_waves {
+                                wave_has_non_deferred_verdict = true;
+                            }
                             consider_wave_verdict(WaveVerdict {
                                 block_idx,
                                 desired,
@@ -1641,6 +1640,9 @@ impl PipelineEngine {
                                 EnforcementMode::Block
                             };
                             let effective = blk_ceiling.min(desired);
+                            if effective >= EnforcementMode::Block {
+                                wave_has_non_deferred_verdict = true;
+                            }
                             consider_wave_verdict(WaveVerdict {
                                 block_idx,
                                 desired,
@@ -1677,8 +1679,17 @@ impl PipelineEngine {
                 }
             }
 
+            let has_blocking_wave_err = wave_fail_closed_err
+                .as_ref()
+                .is_some_and(|e| e.effective >= EnforcementMode::Block);
+            let withhold_unscrubbed_wave1 = wave_idx == 0 && has_blocking_wave_err;
+
             // Apply exact Rust byte-offset scrubbing AFTER wave finishes, BEFORE next wave runs!
-            if !wave_model_dets.is_empty() || !wave_belt_dets.is_empty() {
+            // Skip writing partial vault entries when Wave 1 already suffered a blocking error/panic
+            // (we are returning immediately with empty `scrubbed_text`).
+            if !withhold_unscrubbed_wave1
+                && (!wave_model_dets.is_empty() || !wave_belt_dets.is_empty())
+            {
                 let combined = filter_detections_with_packs(
                     &current_text,
                     combine(wave_model_dets, wave_belt_dets),
@@ -1712,14 +1723,16 @@ impl PipelineEngine {
             }
 
             let write_safe_reply = write_safe_reply.map(|(_, reply)| reply);
-
-            let has_blocking_wave_err = wave_fail_closed_err
-                .as_ref()
-                .is_some_and(|e| e.effective >= EnforcementMode::Block);
+            let allow_wave_defer = wave_idx == 0
+                && !wave_had_extract_spans
+                && !wave_has_non_deferred_verdict
+                && !has_blocking_wave_err;
 
             // LIFE-SAFETY PRECEDENCE (Wave >= 2, or Wave 1 when non-deferred / sibling failed closed):
             // 1. Confirmed enforceable `Escalate` (e.g. medical urgency / life-safety / opt-out)
             //    MUST NOT be downgraded to a generic sibling `FAIL_CLOSED_DETECTOR_ERROR` timeout!
+            //    On Wave-1 sibling error/panic, withhold `scrubbed_text` (`""`) to protect any
+            //    potentially unscrubbed PII while preserving `Escalate`.
             // 2. Otherwise, any enforceable fail-closed wave error preserves any earlier deferred
             //    Wave-1 `Escalate` (life-safety) or blocks strictly with `scrubbed_text == ""`.
             // 3. Explicit enforceable `Block` short-circuits with `scrubbed_text == ""` (unless an
@@ -1727,7 +1740,7 @@ impl PipelineEngine {
             // 4. Any non-enforceable (`Flag`/`Alarm`/`Mask`) finding/error is retained for observation!
             if let Some(v) = &wave_verdict
                 && v.effective == EnforcementMode::Escalate
-                && (!v.defer_for_later_waves || has_blocking_wave_err)
+                && !(v.defer_for_later_waves && allow_wave_defer)
             {
                 let v = wave_verdict.unwrap();
                 let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
@@ -1741,15 +1754,27 @@ impl PipelineEngine {
                 );
                 return DataGuardRpcResponse::InboundResult {
                     action: InboundAction::Escalate,
-                    scrubbed_text: current_text,
+                    scrubbed_text: if withhold_unscrubbed_wave1 {
+                        String::new()
+                    } else {
+                        current_text
+                    },
                     safe_reply: v.safe_reply.or(write_safe_reply),
                     violation_code: v.violation_code,
                     reason: v.reason,
                     unlocked_tools,
                     disclosed_cards: self.resolve_cards(&card_ids),
                     smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
-                    tag_count: all_redactions.len(),
-                    redactions: all_redactions,
+                    tag_count: if withhold_unscrubbed_wave1 {
+                        0
+                    } else {
+                        all_redactions.len()
+                    },
+                    redactions: if withhold_unscrubbed_wave1 {
+                        Vec::new()
+                    } else {
+                        all_redactions
+                    },
                     wave_metrics: metrics,
                     enforcement_mode: reported_mode,
                     flagged: true,
@@ -1826,13 +1851,11 @@ impl PipelineEngine {
             }
 
             if let Some(v) = wave_verdict {
+                let can_defer = v.defer_for_later_waves && allow_wave_defer;
                 let deferred_is_escalate = deferred_wave1_verdict
                     .as_ref()
                     .is_some_and(|dv| dv.effective == EnforcementMode::Escalate);
-                if v.effective == EnforcementMode::Block
-                    && !v.defer_for_later_waves
-                    && !deferred_is_escalate
-                {
+                if v.effective == EnforcementMode::Block && !can_defer && !deferred_is_escalate {
                     let would = v.desired.as_str().to_string();
                     let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
                         hook,
@@ -1863,7 +1886,7 @@ impl PipelineEngine {
                     };
                 }
                 if matches!(v.effective, EnforcementMode::Block | EnforcementMode::Escalate)
-                    && v.defer_for_later_waves
+                    && can_defer
                 {
                     deferred_wave1_verdict = Some(DeferredWave1Verdict {
                         desired: v.desired,
@@ -3057,6 +3080,7 @@ fn mask_raw_secrets_inline(input: &str) -> (String, usize) {
 
 /// Fail-closed inbound block response that ALWAYS withholds raw/unprocessed text (`scrubbed_text == ""`),
 /// never leaks raw PII into callers or telemetry sinks on timeout, error, or panic!
+#[cfg(test)]
 fn fail_closed_inbound_block(
     violation_code: &str,
     reason: String,
@@ -5873,6 +5897,228 @@ deterministic_precheck = "contains:exfil.example"
                 assert_eq!(wave_metrics.len(), 1);
             }
             other => panic!("expected immediate Wave-1 Escalate for non-zero spans, got {other:?}"),
+        }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn wave1_multi_sibling_errors_panics_and_mixed_extractors_preserve_life_safety_and_withhold() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mode = Arc::new(std::sync::Mutex::new(String::from("err_first")));
+        let wave2_hits = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let hits_srv = Arc::clone(&wave2_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let m_arc = Arc::clone(&mode_srv);
+                let h_arc = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let cur = m_arc.lock().unwrap().clone();
+
+                    if req.contains("w2-model") {
+                        h_arc.fetch_add(1, Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": r#"{"action":"allow"}"#}}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                        return;
+                    }
+
+                    // Sibling B error paths (both completion orders)
+                    if req.contains("w1-sib-b") && (cur == "err_first" || cur == "esc_first") {
+                        if cur == "esc_first" {
+                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        }
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                        return;
+                    }
+
+                    let content = if req.contains("w1-sib-a") {
+                        if cur == "err_first" || cur == "mixed_spans_first" {
+                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        }
+                        r#"{"verdict":"escalate","violation_code":"W1_SIB_A_ESCALATE","reason":"urgent medical","spans":[]}"#
+                    } else {
+                        // Mixed extractor sibling B with non-zero PII span + Block
+                        if cur == "mixed_esc_first" {
+                            tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                        }
+                        r#"{"verdict":"block","violation_code":"W1_SIB_B_PII_BLOCK","reason":"pii block","spans":[{"type":"person_name","start":5,"end":10,"text":"Maria"}]}"#
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": content}}]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mk_eng = |wave1_blocks: Vec<BlockConfig>| {
+            let mut models = BTreeMap::new();
+            for (alias, mname) in [
+                ("m_a", "w1-sib-a"),
+                ("m_b", "w1-sib-b"),
+                ("m_w2", "w2-model"),
+            ] {
+                let mut sp = mk_http_model(format!("http://{addr}/v1"), 4_000);
+                sp.model = Some(mname.into());
+                sp.locality = crate::config::ModelLocality::Local;
+                models.insert(alias.to_string(), sp);
+            }
+            let cfg = ResolvedConfig {
+                project_root: PathBuf::from("."),
+                dataguard: DataGuardConfig {
+                    enabled: true,
+                    fail_closed: true,
+                    enforcement: Some(EnforcementMode::Escalate),
+                    ..DataGuardConfig::default()
+                },
+                models: ModelsConfig { models },
+                pipeline: PipelineConfig {
+                    enabled: true,
+                    fail_closed: true,
+                    inbound: DirectionWaves {
+                        wave: vec![
+                            WaveConfig {
+                                name: "wave1".into(),
+                                blocks: wave1_blocks,
+                            },
+                            WaveConfig {
+                                name: "wave2".into(),
+                                blocks: vec![mk_block(
+                                    "w2-guard",
+                                    BlockKind::Decide,
+                                    Some("m_w2"),
+                                    None,
+                                )],
+                            },
+                        ],
+                    },
+                    outbound: DirectionWaves::default(),
+                    tool: DirectionWaves::default(),
+                },
+                block_prompts: BTreeMap::new(),
+                rule_cards: BTreeMap::new(),
+                guard_packs: Vec::new(),
+            };
+            PipelineEngine::new(cfg).unwrap()
+        };
+
+        let eng_err = mk_eng(vec![
+            mk_block("sib-a", BlockKind::Extract, Some("m_a"), None),
+            mk_block("sib-b", BlockKind::Extract, Some("m_b"), None),
+        ]);
+
+        // 1. Wave-1 sibling HTTP 500 error vs Wave-1 Escalate in BOTH completion orders:
+        //    Escalate wins, scrubbed_text is withheld (""), and Wave 2 NEVER runs!
+        for m in ["err_first", "esc_first"] {
+            wave2_hits.store(0, Ordering::SeqCst);
+            *mode.lock().unwrap() = m.into();
+            let res = eng_err
+                .eval_inbound(m, "Nome Maria com dor no peito.", None, &[])
+                .await;
+            match res {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    scrubbed_text,
+                    tag_count,
+                    redactions,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Escalate, "mode={m}");
+                    assert_eq!(violation_code.as_deref(), Some("W1_SIB_A_ESCALATE"));
+                    assert_eq!(
+                        scrubbed_text, "",
+                        "Wave-1 sibling error must withhold potentially unscrubbed text (mode={m})"
+                    );
+                    assert_eq!(tag_count, 0);
+                    assert!(redactions.is_empty());
+                    assert_eq!(wave2_hits.load(Ordering::SeqCst), 0, "Wave 2 must not run (mode={m})");
+                }
+                other => panic!("expected withheld Escalate for mode={m}, got {other:?}"),
+            }
+        }
+
+        // 2. Wave-1 sibling worker panic vs Wave-1 Escalate: Escalate still wins with empty scrubbed_text!
+        let eng_panic = mk_eng(vec![
+            mk_block("__test_panic_block__", BlockKind::Extract, Some("m_b"), None),
+            mk_block("sib-a", BlockKind::Extract, Some("m_a"), None),
+        ]);
+        wave2_hits.store(0, Ordering::SeqCst);
+        *mode.lock().unwrap() = "panic_case".into();
+        let res_panic = eng_panic
+            .eval_inbound("panic-1", "Nome Maria passando mal.", None, &[])
+            .await;
+        match res_panic {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                scrubbed_text,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("W1_SIB_A_ESCALATE"));
+                assert_eq!(scrubbed_text, "", "Wave-1 panic must withhold scrubbed_text");
+                assert_eq!(wave2_hits.load(Ordering::SeqCst), 0, "Wave 2 must not run after Wave-1 panic");
+            }
+            other => panic!("expected withheld Escalate on Wave-1 panic, got {other:?}"),
+        }
+
+        // 3. Mixed Wave-1 extractors (zero-span Escalate + non-zero-span Block) in BOTH completion orders:
+        //    Aggregate wave_had_extract_spans / wave_has_non_deferred_verdict prevents Wave-2 deferral!
+        for m in ["mixed_spans_first", "mixed_esc_first"] {
+            wave2_hits.store(0, Ordering::SeqCst);
+            *mode.lock().unwrap() = m.into();
+            let res_mixed = eng_err
+                .eval_inbound(m, "Nome Maria passando mal agora.", None, &[])
+                .await;
+            match res_mixed {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    scrubbed_text,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Escalate, "mode={m}");
+                    assert_eq!(violation_code.as_deref(), Some("W1_SIB_A_ESCALATE"));
+                    assert!(
+                        !scrubbed_text.contains("Maria"),
+                        "extracted PII span must be scrubbed (mode={m}): {scrubbed_text}"
+                    );
+                    assert_eq!(
+                        wave2_hits.load(Ordering::SeqCst),
+                        0,
+                        "mixed Wave-1 non-zero-span extractor must short-circuit before Wave 2 (mode={m})"
+                    );
+                }
+                other => panic!("expected immediate Wave-1 Escalate for mode={m}, got {other:?}"),
+            }
         }
         srv.abort();
     }
