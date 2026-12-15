@@ -157,28 +157,21 @@ impl Profile {
         let local = stt.loopback() && tts.loopback();
         let tts_model =
             nonempty("ALEX_LIVE_TTS_MODEL").or_else(|| vp.and_then(|p| p.tts_model.clone()));
-        let env_stream = nonempty("ALEX_LIVE_TTS_STREAM").and_then(|v| {
-            if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
-                Some(true)
-            } else if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("no")
-                || v.eq_ignore_ascii_case("off")
-            {
-                Some(false)
-            } else {
-                None
-            }
-        });
         let stream_tts = tts_model.is_some()
-            && env_stream
-                .or_else(|| vp.and_then(|p| p.stream_tts))
-                .unwrap_or(false);
-        let stream_pcm_rate = nonempty("ALEX_LIVE_TTS_PCM_RATE")
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|r| (8_000..=96_000).contains(r))
-            .or_else(|| vp.and_then(|p| p.stream_pcm_rate))
-            .unwrap_or(RATE);
+            && match nonempty("ALEX_LIVE_TTS_STREAM") {
+                Some(v) => {
+                    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                }
+                None => vp.and_then(|p| p.stream_tts).unwrap_or(false),
+            };
+        let stream_pcm_rate = match nonempty("ALEX_LIVE_TTS_PCM_RATE") {
+            Some(v) => v
+                .parse::<u32>()
+                .ok()
+                .filter(|r| (8_000..=96_000).contains(r))
+                .unwrap_or(RATE),
+            None => vp.and_then(|p| p.stream_pcm_rate).unwrap_or(RATE),
+        };
         Some(Self {
             stt,
             tts,
@@ -2531,6 +2524,23 @@ mod gateway_tests {
         assert_eq!(p_env.language, "en");
         assert!(!p_env.stream_tts, "ALEX_LIVE_TTS_STREAM=false must override profile stream_tts=true");
         assert_eq!(p_env.stream_pcm_rate, 24_000);
+
+        // Nonempty invalid operator ALEX_LIVE_TTS_STREAM / ALEX_LIVE_TTS_PCM_RATE must default
+        // safely (false / RATE) instead of falling back to repo .alex/voice.json!
+        let p_invalid_env = Profile::configured(&cfg, Some("gw-secret"), |k| match k {
+            "ALEX_LIVE_TTS_STREAM" => Some("bogus".into()),
+            "ALEX_LIVE_TTS_PCM_RATE" => Some("999999".into()),
+            _ => None,
+        })
+        .expect("invalid stream/rate env must fall back to safe defaults");
+        assert!(
+            !p_invalid_env.stream_tts,
+            "nonempty invalid ALEX_LIVE_TTS_STREAM must default safely to false, not repo profile"
+        );
+        assert_eq!(
+            p_invalid_env.stream_pcm_rate, RATE,
+            "nonempty invalid ALEX_LIVE_TTS_PCM_RATE must default safely to RATE, not repo profile"
+        );
     }
 
     fn profile(cfg: &LiveVoiceConfig, env: &[(&str, &str)]) -> Option<Profile> {

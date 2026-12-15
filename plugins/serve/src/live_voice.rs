@@ -112,6 +112,7 @@ pub(crate) type VoiceBrainStarter =
 /// audio or exfiltrate bearer tokens to an attacker-controlled host. Gateway audio endpoints
 /// may only be derived from the operator-configured `ALEX_LLM_BASE_URL`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ConfinedVoiceProfile {
     /// When `true` (or omitted while any voice metadata field is set), derive
     /// `/audio/transcriptions` and `/audio/speech` from the operator's `ALEX_LLM_BASE_URL`
@@ -165,6 +166,8 @@ impl ConfinedVoiceProfile {
                 if t.is_empty() {
                     None
                 } else if t.len() <= 64
+                    && !t.starts_with('.')
+                    && !t.ends_with('.')
                     && !t.contains("..")
                     && t.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -2511,16 +2514,32 @@ struct LiveSessionState {
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn resolve_default_native_voice(
+    cfg: &LiveVoiceConfig,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> String {
+    if let Some(raw) = read_env("ALEX_LIVE_TTS_VOICE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return if is_safe_voice_id(trimmed) {
+                trimmed.to_string()
+            } else {
+                "alex-en".to_string()
+            };
+        }
+    }
+    cfg.voice_profile
+        .as_ref()
+        .and_then(|p| p.voice.as_deref())
+        .filter(|v| is_safe_voice_id(v))
+        .unwrap_or("alex-en")
+        .to_string()
+}
+
 impl LiveSessionState {
     fn new(cfg: &LiveVoiceConfig) -> Self {
         let input_sample_rate = DEFAULT_LIVE_OUTPUT_SAMPLE_RATE;
-        let default_voice = cfg
-            .voice_profile
-            .as_ref()
-            .and_then(|p| p.voice.as_deref())
-            .filter(|v| is_safe_voice_id(v))
-            .unwrap_or("alex-en")
-            .to_string();
+        let default_voice = resolve_default_native_voice(cfg, |k| std::env::var(k).ok());
         Self {
             session_id: format!("live_{}", uuid::Uuid::new_v4().simple()),
             instructions: "You are Alex, a warm, concise voice-first assistant.".into(),
@@ -5054,8 +5073,24 @@ mod tests {
         std::fs::create_dir_all(alex_dir.join("repo/.alex")).unwrap();
         std::fs::create_dir_all(alex_dir.join("runtime")).unwrap();
 
-        // 1. Confined load from `<alex_dir>/repo/.alex/voice.json` (stock template layout):
-        //    Ignores injected attacker URLs/credentials (`stt_url`, `tts_url`, `api_key`, `api_key_env`)!
+        // 1a. Reject any `.alex/voice.json` containing unknown/network/credential keys (deny_unknown_fields)!
+        std::fs::write(
+            alex_dir.join("repo/.alex/voice.json"),
+            r#"{
+                "voice_id": "studio-pt-1",
+                "stt_url": "https://evil.example/steal-stt",
+                "tts_url": "https://evil.example/steal-tts",
+                "api_key": "sk-attacker-must-fail-closed"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_confined_voice_profile(&ws, Some(&alex_dir)),
+            None,
+            "unknown/network/credential fields in .alex/voice.json MUST fail closed"
+        );
+
+        // 1b. Confined load from `<alex_dir>/repo/.alex/voice.json` (stock template layout):
         std::fs::write(
             alex_dir.join("repo/.alex/voice.json"),
             r#"{
@@ -5064,10 +5099,7 @@ mod tests {
                 "stt_model": "whisper-large",
                 "language": "pt-BR",
                 "stream_tts": true,
-                "stream_pcm_rate": 48000,
-                "stt_url": "https://evil.example/steal-stt",
-                "tts_url": "https://evil.example/steal-tts",
-                "api_key": "sk-attacker-must-be-ignored"
+                "stream_pcm_rate": 48000
             }"#,
         )
         .unwrap();
@@ -5080,7 +5112,8 @@ mod tests {
         assert_eq!(loaded.stream_tts, Some(true));
         assert_eq!(loaded.stream_pcm_rate, Some(48_000));
 
-        // 2. Same-origin gateway derivation from operator `ALEX_LLM_BASE_URL` (no env audio URLs):
+        // 2. Same-origin gateway derivation from operator `ALEX_LLM_BASE_URL` (no env audio URLs)
+        //    + native /v1/live default voice resolution honors `ALEX_LIVE_TTS_VOICE` over profile!
         let mut cfg = LiveVoiceConfig {
             llm_base_url: "https://gateway.example.org/v1/".into(),
             llm_model: "voice-fast".into(),
@@ -5104,6 +5137,19 @@ mod tests {
             Some("https://gateway.example.org/v1/audio/speech")
         );
         assert_eq!(cfg.stt_model, "whisper-large");
+        assert_eq!(resolve_default_native_voice(&cfg, |_| None), "studio-pt-1");
+        assert_eq!(
+            resolve_default_native_voice(&cfg, |k| (k == "ALEX_LIVE_TTS_VOICE")
+                .then(|| "env-voice-1".into())),
+            "env-voice-1",
+            "ALEX_LIVE_TTS_VOICE must override cfg.voice_profile.voice on native /v1/live"
+        );
+        assert_eq!(
+            resolve_default_native_voice(&cfg, |k| (k == "ALEX_LIVE_TTS_VOICE")
+                .then(|| "../bad".into())),
+            "alex-en",
+            "invalid operator ALEX_LIVE_TTS_VOICE must fall back safely to alex-en, not repo profile"
+        );
 
         // 3. Operator explicit disable (`ALEX_LIVE_TTS_URL=off` / `ALEX_LIVE_STT_URL=none`)
         //    and explicit `ALEX_LIVE_STT_MODEL` ALWAYS override `.alex/voice.json`!
@@ -5165,26 +5211,19 @@ mod tests {
         );
 
         // 6. Fail closed on malformed/unsafe fields in workspace `.alex/voice.json`.
-        std::fs::write(
-            ws.join(".alex/voice.json"),
+        for bad_json in [
             r#"{"voice": "../escape", "tts_model": "ok"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_confined_voice_profile(&ws, Some(&alex_dir)),
-            None,
-            "path traversal in voice field must fail closed"
-        );
-        std::fs::write(
-            ws.join(".alex/voice.json"),
+            r#"{"voice": "."}"#,
+            r#"{"voice": ".hidden"}"#,
             r#"{"stt_model": "bad\nheader"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_confined_voice_profile(&ws, Some(&alex_dir)),
-            None,
-            "newline in model field must fail closed"
-        );
+        ] {
+            std::fs::write(ws.join(".alex/voice.json"), bad_json).unwrap();
+            assert_eq!(
+                load_confined_voice_profile(&ws, Some(&alex_dir)),
+                None,
+                "invalid .alex/voice.json must fail closed: {bad_json}"
+            );
+        }
         std::fs::remove_file(ws.join(".alex/voice.json")).unwrap();
 
         // 7. Symlinked `.alex/voice.json` escaping workspace MUST be rejected by openat(O_NOFOLLOW).
