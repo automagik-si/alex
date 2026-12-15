@@ -38,7 +38,7 @@ pub const MAX_DATAGUARD_SAMPLES: usize = 200;
 pub const PROBE_COOLDOWN_MS: u64 = 30_000;
 pub const TOOL_ERROR_BURST_WINDOW_MS: u64 = 60_000;
 
-/// Strict capability matrix roles per RFC 0008 §2.4.
+/// Strict capability matrix roles per RFC 0008 §2.4 & RFC 0009 §4.1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallerRole {
@@ -47,6 +47,11 @@ pub enum CallerRole {
         #[serde(default)]
         allowed_sessions: Vec<String>,
     },
+    Trainer {
+        #[serde(default)]
+        allowed_sessions: Vec<String>,
+    },
+    Curator,
     EndUser,
 }
 
@@ -79,6 +84,26 @@ impl SessionScope {
         }
     }
 
+    pub fn trainer(
+        principal_id: impl Into<String>,
+        session_id: impl Into<String>,
+        allowed_sessions: Vec<String>,
+    ) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            session_id: session_id.into(),
+            role: CallerRole::Trainer { allowed_sessions },
+        }
+    }
+
+    pub fn curator(principal_id: impl Into<String>, session_id: impl Into<String>) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            session_id: session_id.into(),
+            role: CallerRole::Curator,
+        }
+    }
+
     pub fn end_user(principal_id: impl Into<String>, session_id: impl Into<String>) -> Self {
         Self {
             principal_id: principal_id.into(),
@@ -87,9 +112,51 @@ impl SessionScope {
         }
     }
 
-    /// Whether this caller is authorized to read telemetry / receive `[runtime_fault]` / invoke `self_diagnose`.
+    /// Whether this caller is authorized for technical telemetry, `Training X-Ray`, `self_diagnose`,
+    /// `FlightRecorder`, `DoctorBundle`, and raw sandbox terminals.
+    /// `Curator` and `EndUser` strictly return `false` (RFC 0009 §4.1).
     pub fn is_privileged(&self) -> bool {
+        matches!(
+            self.role,
+            CallerRole::Owner | CallerRole::Operator { .. } | CallerRole::Trainer { .. }
+        )
+    }
+
+    /// Whether this caller may access human supervision cockpit endpoints (`Curator+`).
+    pub fn can_supervise(&self) -> bool {
         !matches!(self.role, CallerRole::EndUser)
+    }
+
+    pub fn can_training_xray(&self) -> bool {
+        self.is_privileged()
+    }
+
+    pub fn can_override_lease(&self) -> bool {
+        matches!(self.role, CallerRole::Owner | CallerRole::Operator { .. })
+    }
+
+    pub fn can_approve_issues(&self) -> bool {
+        matches!(self.role, CallerRole::Owner)
+    }
+
+    pub fn role_str(&self) -> &'static str {
+        match self.role {
+            CallerRole::Owner => "owner",
+            CallerRole::Operator { .. } => "operator",
+            CallerRole::Trainer { .. } => "trainer",
+            CallerRole::Curator => "curator",
+            CallerRole::EndUser => "end_user",
+        }
+    }
+
+    pub fn capabilities(&self) -> crate::supervision::CallerCapabilities {
+        crate::supervision::CallerCapabilities {
+            supervise: self.can_supervise(),
+            practice: self.can_supervise(),
+            training_xray: self.can_training_xray(),
+            diagnose: self.is_privileged(),
+            approve_issues: self.can_approve_issues(),
+        }
     }
 
     /// Strict resource-isolation check for a record owned by `(record_principal, record_session)`.
@@ -98,10 +165,11 @@ impl SessionScope {
             CallerRole::Owner => {
                 self.principal_id == record_principal && self.session_id == record_session
             }
-            CallerRole::Operator { allowed_sessions } => {
+            CallerRole::Operator { allowed_sessions }
+            | CallerRole::Trainer { allowed_sessions } => {
                 allowed_sessions.iter().any(|s| s == "*" || s == record_session)
             }
-            CallerRole::EndUser => false,
+            CallerRole::Curator | CallerRole::EndUser => false,
         }
     }
 

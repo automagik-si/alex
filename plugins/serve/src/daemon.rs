@@ -71,9 +71,10 @@ use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
 use crate::flight_recorder::{
-    FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope, SpanProvenance,
-    WorkflowTriggerExecutor, self_diagnose_tool_def,
+    CallerRole, FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope,
+    SpanProvenance, WorkflowTriggerExecutor, self_diagnose_tool_def,
 };
+use crate::supervision::{AuthMeResponse, SupervisionStore};
 use crate::live_voice::{
     LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
     serve_live_voice_websocket_with_brain_and_recorder,
@@ -151,6 +152,11 @@ pub struct DaemonConfig {
     /// When `Some`, require WebSocket connections (`codex --remote`) to present this exact Bearer token.
     /// When `None`, local loopback/UDS WebSocket connections are accepted directly without extra token plumbing.
     pub ws_auth_token: Option<String>,
+    /// Optional outbound channel webhook URL (`ALEX_SUPERVISION_DELIVERY_URL`) for delivering
+    /// leased human supervisor replies via `HttpSupervisionDeliveryBridge` (RFC 0009).
+    pub supervision_delivery_url: Option<String>,
+    /// Optional Bearer token (`ALEX_SUPERVISION_DELIVERY_TOKEN`) for outbound supervision delivery.
+    pub supervision_delivery_token: Option<String>,
     /// Optional hot-mountable Rust plugin registry (`alex.mount.v1`, enabled via `--features mounts`).
     #[cfg(feature = "mounts")]
     pub mount_registry: Option<Arc<crate::mount::MountRegistry>>,
@@ -185,6 +191,14 @@ impl DaemonConfig {
         let web_dir = std::env::var_os("ALEX_WEB_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let supervision_delivery_url = std::env::var("ALEX_SUPERVISION_DELIVERY_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let supervision_delivery_token = std::env::var("ALEX_SUPERVISION_DELIVERY_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             mode: ServerMode::AppServer,
             socket_path: runtime_dir.join("control.sock"),
@@ -210,6 +224,8 @@ impl DaemonConfig {
             evolution_dir,
             fractal_cx: None,
             ws_auth_token: None,
+            supervision_delivery_url,
+            supervision_delivery_token,
             #[cfg(feature = "mounts")]
             mount_registry: None,
         }
@@ -312,6 +328,11 @@ struct Daemon {
     sessions: Arc<OwnerSessionStore>,
     flight_recorder: Arc<FlightRecorder>,
     diagnose: Arc<DiagnoseManager>,
+    supervision: Arc<SupervisionStore>,
+    #[cfg(test)]
+    pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    #[cfg(test)]
+    pre_stream_header_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
 }
 
 impl Daemon {
@@ -360,36 +381,85 @@ impl Daemon {
         }
     }
 
-    fn resolve_caller_scope(
+    fn resolve_caller_scope_and_name(
         &self,
         verified_cookie: Option<&crate::web_auth::SessionInfo>,
         req: &ParsedHttpRequest,
-    ) -> SessionScope {
+    ) -> (SessionScope, String) {
         // Bind session identity strictly from server-verified authentication credentials
         // (NEVER trust caller-supplied `X-Alex-Session-Id` or `X-Alex-Caller-Role` for
         // privilege escalation or cross-session redirection).
-        let (bound_principal, bound_sid) = match verified_cookie {
+        let (base_role, display_name, bound_principal, bound_sid) = match verified_cookie {
             Some(info) => (
+                info.role.clone(),
+                info.display_name.clone(),
                 format!(
                     "cookie:{}",
                     &info.session_digest[..16.min(info.session_digest.len())]
                 ),
                 info.session_digest.clone(),
             ),
-            None => ("owner".to_string(), self.session_id.clone()),
+            None => (
+                CallerRole::Owner,
+                "Owner".to_string(),
+                "owner".to_string(),
+                self.session_id.clone(),
+            ),
+        };
+        let role_rank = |r: &CallerRole| -> u8 {
+            match r {
+                CallerRole::Owner => 4,
+                CallerRole::Operator { .. } => 3,
+                CallerRole::Trainer { .. } => 2,
+                CallerRole::Curator => 1,
+                CallerRole::EndUser => 0,
+            }
         };
         let requested_role = req
             .x_alex_caller_role
             .as_deref()
             .map(str::trim)
             .unwrap_or("");
-        if requested_role.is_empty() || requested_role.eq_ignore_ascii_case("owner") {
-            SessionScope::owner(bound_principal, bound_sid)
+        let effective_role = if requested_role.is_empty() {
+            base_role
+        } else if requested_role.eq_ignore_ascii_case("owner") {
+            // Only preserve Owner when the server-verified credential is already Owner;
+            // any escalation attempt fails closed to EndUser.
+            if matches!(base_role, CallerRole::Owner) {
+                CallerRole::Owner
+            } else {
+                CallerRole::EndUser
+            }
+        } else if requested_role.eq_ignore_ascii_case("curator") {
+            // Header narrowing to `curator` is allowed only when base role >= Curator.
+            if role_rank(&CallerRole::Curator) <= role_rank(&base_role) {
+                CallerRole::Curator
+            } else {
+                CallerRole::EndUser
+            }
         } else {
-            // Only narrowing to `end_user` is permitted; unknown/untrusted role values
-            // fail closed to `EndUser` rather than falling through to `Owner`.
-            SessionScope::end_user("end_user", bound_sid)
-        }
+            // Never allow header-minted wildcard `operator`/`trainer` or unknown roles;
+            // those MUST come strictly from server-verified session credentials.
+            CallerRole::EndUser
+        };
+        let scope = SessionScope {
+            principal_id: if matches!(effective_role, CallerRole::EndUser) {
+                "end_user".to_string()
+            } else {
+                bound_principal
+            },
+            session_id: bound_sid,
+            role: effective_role,
+        };
+        (scope, display_name)
+    }
+
+    fn resolve_caller_scope(
+        &self,
+        verified_cookie: Option<&crate::web_auth::SessionInfo>,
+        req: &ParsedHttpRequest,
+    ) -> SessionScope {
+        self.resolve_caller_scope_and_name(verified_cookie, req).0
     }
 
     fn resolved_tool_definitions_for_scope(
@@ -901,6 +971,7 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn start_openai_turn(
         self: &Arc<Self>,
         model_override: Option<&str>,
@@ -909,6 +980,7 @@ impl Daemon {
         messages_override: Vec<ChatMessage>,
         persist_to_session: bool,
         scope: SessionScope,
+        external_cancel: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
     ) -> std::result::Result<(String, String, mpsc::UnboundedReceiver<LiveTurnEvent>, watch::Sender<bool>), (u16, &'static str)> {
         let (api_key, _) = self.resolve_auth();
         if api_key.is_none() && !self.cfg.allow_unauthenticated && !is_loopback_url(&self.cfg.base_url) {
@@ -987,7 +1059,7 @@ impl Daemon {
             }
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = external_cancel.unwrap_or_else(|| watch::channel(false));
         if persist_to_session {
             *self.cancel_tx.lock().await = Some(cancel_tx.clone());
         }
@@ -1524,6 +1596,11 @@ impl Daemon {
                 .await;
         }
 
+        if *cancel_rx.borrow() {
+            final_status = ResponseStatus::Cancelled;
+            final_content.clear();
+            final_reasoning.clear();
+        }
         if let Some(tx) = &live_tx {
             let _ = tx.send(LiveTurnEvent::Finished {
                 status: final_status,
@@ -1679,6 +1756,16 @@ pub struct DaemonHandle {
     pub session_id: String,
     pub boot_id: String,
     pub token: String,
+    #[cfg(test)]
+    pub sessions: Arc<OwnerSessionStore>,
+    #[cfg(test)]
+    pub supervision: Arc<SupervisionStore>,
+    #[cfg(test)]
+    pub pre_nonstream_finish_barrier:
+        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    #[cfg(test)]
+    pub pre_stream_header_barrier:
+        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -1898,7 +1985,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let binary_sha256 = compute_self_binary_sha256();
     let evolution_dir = resolve_evolution_dir(&cfg);
     let identity_repo = Arc::new(
-        IdentityRepo::open_or_init(alex_layout)
+        IdentityRepo::open_or_init(alex_layout.clone())
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
     );
     let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
@@ -1941,6 +2028,22 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     )
     .context("initializing /alex/runtime/diagnose_policy.json & incidents ledger")?;
     let _diagnose_cleanup_task = diagnose.spawn_periodic_cleanup(shutdown_rx.clone());
+    let sessions = Arc::new(OwnerSessionStore::new());
+    let supervision = Arc::new(
+        SupervisionStore::open(
+            alex_layout.runtime_dir.clone(),
+            vec![cfg.cwd.join(".alex"), alex_layout.repo_dir.clone()],
+        )
+        .context("initializing RFC 0009 supervision store")?,
+    );
+    if let Some(ref url) = cfg.supervision_delivery_url {
+        let bridge = crate::supervision::HttpSupervisionDeliveryBridge::new(
+            url.clone(),
+            cfg.supervision_delivery_token.clone(),
+        )
+        .context("initializing RFC 0009 supervision HTTP delivery bridge")?;
+        supervision.set_delivery_bridge(Some(Arc::new(bridge))).await;
+    }
     let daemon = Arc::new(Daemon {
         cfg: cfg.clone(),
         token: token.clone(),
@@ -1987,9 +2090,14 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         identity_repo,
         jobs,
         coding_agents,
-        sessions: Arc::new(OwnerSessionStore::new()),
+        sessions: Arc::clone(&sessions),
         flight_recorder,
         diagnose,
+        supervision: Arc::clone(&supervision),
+        #[cfg(test)]
+        pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
+        #[cfg(test)]
+        pre_stream_header_barrier: Arc::new(Mutex::new(None)),
     });
 
     daemon.stamp_and_publish(
@@ -2119,7 +2227,22 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         let _ = std::fs::remove_file(&observer_cleanup);
     });
 
-    Ok(DaemonHandle { observer_addr, listen_addr, session_id, boot_id, token, task })
+    Ok(DaemonHandle {
+        observer_addr,
+        listen_addr,
+        session_id,
+        boot_id,
+        token,
+        #[cfg(test)]
+        sessions,
+        #[cfg(test)]
+        supervision,
+        #[cfg(test)]
+        pre_nonstream_finish_barrier: Arc::clone(&daemon.pre_nonstream_finish_barrier),
+        #[cfg(test)]
+        pre_stream_header_barrier: Arc::clone(&daemon.pre_stream_header_barrier),
+        task,
+    })
 }
 
 async fn serve_observer(daemon: Arc<Daemon>, stream: TcpStream) {
@@ -2339,8 +2462,23 @@ where
             .await;
             return;
         }
-        // RFC 0007 §3.5: Route `WSS /_alex/jobs/terminal/:id` BEFORE generic Codex WebSocket handler.
+        // RFC 0007 §3.5 + RFC 0009 §4.1: Route `WSS /_alex/jobs/terminal/:id` BEFORE generic Codex
+        // WebSocket handler, and enforce privileged scope (Curator & EndUser refused fail-closed).
         if let Some(target_id) = path.strip_prefix("/_alex/jobs/terminal/") {
+            let ws_cookie = match cookie_token {
+                Some(raw) => daemon.sessions.verify(raw).await,
+                None => None,
+            };
+            let ws_scope = daemon.resolve_caller_scope(ws_cookie.as_ref(), &req);
+            if !ws_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: raw sandbox terminal requires Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             if target_id.is_empty() || target_id.contains('/') {
                 let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid terminal id" })).await;
                 return;
@@ -2438,7 +2576,7 @@ where
                     }
                     msgs.push(ChatMessage::user_text(prompt));
                     let (turn_id, _resp_id, mut live_rx, cancel_tx) = daemon_c
-                        .start_openai_turn(None, Some("high"), None, msgs, false, scope_c)
+                        .start_openai_turn(None, Some("high"), None, msgs, false, scope_c, None)
                         .await
                         .map_err(|(_, msg)| msg.to_string())?;
                     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -2815,7 +2953,37 @@ where
         }
         verified_cookie = Some(info);
     }
-    let caller_scope = daemon.resolve_caller_scope(verified_cookie.as_ref(), &req);
+    let (caller_scope, caller_display_name) =
+        daemon.resolve_caller_scope_and_name(verified_cookie.as_ref(), &req);
+
+    // RFC 0009 runtime supervision ingress: runs BEFORE both FractalCx microVM dispatch and
+    // local inference handlers on customer chat/responses/messages routes!
+    // - When an active human takeover lease pauses AI, suspends immediately (HTTP 202 +
+    //   `X-Alex-Ai-Paused: true`, ZERO FractalCx or upstream LLM calls).
+    // - When supervision ingestion fails (e.g. store full or disk I/O error), fails closed with
+    //   retryable HTTP `503 Service Unavailable` (NEVER `202 Accepted`) so customer messages are
+    //   never silently lost.
+    let mut supervised_conv_id: Option<String> = None;
+    let mut supervised_want_stream = false;
+    if req.method == "POST"
+        && matches!(path, "/v1/chat/completions" | "/v1/responses" | "/v1/messages")
+    {
+        match evaluate_supervision_ingress(&daemon, &req).await {
+            SupervisionIngressOutcome::None => {}
+            SupervisionIngressOutcome::Proceed { conv_id, want_stream } => {
+                supervised_conv_id = Some(conv_id);
+                supervised_want_stream = want_stream;
+            }
+            SupervisionIngressOutcome::Paused { conv_id, want_stream } => {
+                write_supervision_paused_response(&mut stream, &conv_id, want_stream).await;
+                return;
+            }
+            SupervisionIngressOutcome::Unavailable => {
+                write_supervision_unavailable_response(&mut stream).await;
+                return;
+            }
+        }
+    }
 
     // Live per-person FractalCx dispatch when `X-Alex-Person-Key` header is supplied on inference/status routes.
     if let (Some(disp), Some(person_key)) = (&daemon.fractal_cx, req.person_key.as_deref())
@@ -2836,8 +3004,84 @@ where
         } else {
             Some(req.body.as_slice())
         };
-        match disp.route_http(person_key, &req.method, path, body_opt).await {
+        let mut fcx_active_reg = if let Some(ref conv_id) = supervised_conv_id {
+            let (tx, rx) = watch::channel(false);
+            let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx).await else {
+                write_supervision_paused_response(&mut stream, conv_id, supervised_want_stream).await;
+                return;
+            };
+            Some((conv_id.clone(), reg_id, rx))
+        } else {
+            None
+        };
+        let route_outcome = match fcx_active_reg.as_mut() {
+            Some((_conv_id, _reg_id, cancel_rx)) => {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel_rx) => None,
+                    r = disp.route_http(person_key, &req.method, path, body_opt) => Some(r),
+                }
+            }
+            None => Some(disp.route_http(person_key, &req.method, path, body_opt).await),
+        };
+        let cancelled_before_emit = fcx_active_reg
+            .as_ref()
+            .map(|(_, _, rx)| *rx.borrow())
+            .unwrap_or(false)
+            || route_outcome.is_none();
+        if cancelled_before_emit {
+            if let Some((ref conv_id, _, _)) = fcx_active_reg {
+                write_supervision_paused_response(&mut stream, conv_id, supervised_want_stream).await;
+            }
+            if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+                daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
+            }
+            return;
+        }
+        match route_outcome.unwrap() {
             Ok(proxied) => {
+                if let Some(ref conv_id) = supervised_conv_id {
+                    let mut reply_blocked_by_takeover = fcx_active_reg
+                        .as_ref()
+                        .map(|(_, _, rx)| *rx.borrow())
+                        .unwrap_or(false);
+                    if !reply_blocked_by_takeover {
+                        if proxied.status == 200
+                            && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
+                            && let Some(reply_text) = val
+                                .pointer("/choices/0/message/content")
+                                .and_then(Value::as_str)
+                            && !reply_text.trim().is_empty()
+                        {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                                .supervision
+                                .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
+                                .await
+                            {
+                                reply_blocked_by_takeover = true;
+                            }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
+                            reply_blocked_by_takeover = true;
+                        }
+                    }
+                    if reply_blocked_by_takeover
+                        || fcx_active_reg
+                            .as_ref()
+                            .map(|(_, _, rx)| *rx.borrow())
+                            .unwrap_or(false)
+                    {
+                        write_supervision_paused_response(
+                            &mut stream,
+                            conv_id,
+                            supervised_want_stream,
+                        )
+                        .await;
+                        if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+                            daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
+                        }
+                        return;
+                    }
+                }
                 let reason = http_reason_phrase(proxied.status);
                 let header = format!(
                     "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nCache-Control: no-store\r\nX-Alex-Vm-Id: {}\r\nX-Alex-Gen-Id: {}\r\nX-Alex-Person-Hmac: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2848,24 +3092,60 @@ where
                     proxied.person_key_hmac,
                     proxied.body.len()
                 );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&proxied.body).await;
+                // Keep active-turn cancellation registered all the way through outbound response
+                // emission so a backpressured write aborts immediately on takeover!
+                let mut fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
+                let header_sent = write_all_cancellable(
+                    &mut stream,
+                    header.as_bytes(),
+                    fcx_cancel_rx.as_deref_mut(),
+                )
+                .await
+                .unwrap_or(false);
+                if header_sent {
+                    let _ = write_all_cancellable(
+                        &mut stream,
+                        &proxied.body,
+                        fcx_cancel_rx.as_deref_mut(),
+                    )
+                    .await;
+                }
                 let _ = stream.shutdown().await;
             }
             Err(e) => {
-                let msg = format!("{e:#}");
-                let (status, err_type) = if msg.contains("session_lost:") {
-                    (503u16, "session_lost")
+                let cancelled_on_err = fcx_active_reg
+                    .as_ref()
+                    .map(|(_, _, rx)| *rx.borrow())
+                    .unwrap_or(false);
+                if cancelled_on_err {
+                    if let Some((ref conv_id, _, _)) = fcx_active_reg {
+                        write_supervision_paused_response(
+                            &mut stream,
+                            conv_id,
+                            supervised_want_stream,
+                        )
+                        .await;
+                    }
                 } else {
-                    (502u16, "fractal_cx_error")
-                };
-                let _ = write_http_json(
-                    &mut stream,
-                    status,
-                    &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
-                )
-                .await;
+                    let msg = format!("{e:#}");
+                    let (status, err_type) = if msg.contains("session_lost:") {
+                        (503u16, "session_lost")
+                    } else {
+                        (502u16, "fractal_cx_error")
+                    };
+                    let mut fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
+                    let _ = write_http_json_cancellable(
+                        &mut stream,
+                        status,
+                        &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
+                        fcx_cancel_rx.as_deref_mut(),
+                    )
+                    .await;
+                }
             }
+        }
+        if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+            daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
         }
         return;
     }
@@ -2931,10 +3211,28 @@ where
             }
         }
         ("GET", "/_alex/agents") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: coding agents require Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             let agents = daemon.coding_agents.list_agents().await;
             let _ = write_http_json(&mut stream, 200, &json!({ "agents": agents })).await;
         }
         ("POST", p) if p.starts_with("/_alex/agents/") => {
+            if !caller_scope.is_privileged() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: coding agents require Trainer, Operator, or Owner scope" }),
+                )
+                .await;
+                return;
+            }
             let rest = p.strip_prefix("/_alex/agents/").unwrap_or("");
             let parts: Vec<&str> = rest.split('/').collect();
             let Some(agent_id) = parts.first().and_then(|s| CodingAgentId::parse(s)) else {
@@ -3075,6 +3373,15 @@ where
             }
         }
         ("PUT", "/_alex/identity") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: identity mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
             match serde_json::from_slice::<IdentityUpdateRequest>(&req.body) {
                 Ok(update_req) => match daemon.identity_repo.update(update_req).await {
                     Ok(snap) => {
@@ -3090,6 +3397,15 @@ where
             }
         }
         ("POST", "/_alex/identity/revert") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: identity revert requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
             match daemon.identity_repo.revert_last().await {
                 Ok(snap) => {
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
@@ -3104,7 +3420,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: job creation requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3150,7 +3466,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: listing jobs requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3198,7 +3514,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: jobs SSE requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs SSE requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3323,7 +3639,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: cancelling jobs requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3498,7 +3814,7 @@ where
                 let _ = write_http_json(
                     &mut stream,
                     403,
-                    &json!({ "error": "forbidden: reading job details requires Owner or Operator scope" }),
+                    &json!({ "error": "forbidden: jobs API requires Trainer, Operator, or Owner scope" }),
                 )
                 .await;
                 return;
@@ -3671,6 +3987,451 @@ where
             }
             let _ = stream.shutdown().await;
         }
+        // RFC 0009 §4.2: Authoritative role + capability matrix for UI progressive disclosure.
+        ("GET", "/_alex/auth/me") => {
+            let resp = AuthMeResponse {
+                role: caller_scope.role_str().to_string(),
+                display_name: caller_display_name,
+                principal_id: caller_scope.principal_id.clone(),
+                capabilities: caller_scope.capabilities(),
+            };
+            let _ = write_http_json(&mut stream, 200, &json!(resp)).await;
+        }
+        ("GET", "/_alex/channels") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: channels catalog requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let catalog = daemon.supervision.channels_and_workflows();
+            let _ = write_http_json(&mut stream, 200, &json!(catalog)).await;
+        }
+        ("GET", p) if p.starts_with("/_alex/assets/icons/") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: icon assets require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let kind = p.strip_prefix("/_alex/assets/icons/").unwrap_or("");
+            match daemon.supervision.load_custom_icon_svg(kind) {
+                Ok(bytes) => {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                    let _ = stream.shutdown().await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("GET", "/_alex/conversations") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversations require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let mut channel_filter: Option<String> = None;
+            let mut cursor: Option<usize> = None;
+            let mut limit: usize = 50;
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let Ok(k) = decode_query_component(raw_k) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed query key" })).await;
+                    return;
+                };
+                let Ok(v) = decode_query_component(raw_v) else {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": "malformed query value" })).await;
+                    return;
+                };
+                if k == "channel" && !v.is_empty() {
+                    channel_filter = Some(v);
+                } else if k == "cursor" && !v.is_empty() {
+                    cursor = v.parse::<usize>().ok();
+                } else if k == "limit" && !v.is_empty() {
+                    if let Ok(n) = v.parse::<usize>() {
+                        limit = n;
+                    }
+                }
+            }
+            let list = daemon
+                .supervision
+                .list_conversations(channel_filter.as_deref(), cursor, limit)
+                .await;
+            let _ = write_http_json(&mut stream, 200, &json!(list)).await;
+        }
+        ("GET", "/_alex/conversations/events") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversations SSE requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            // Subscribe BEFORE snapshotting and re-verify cookie activity so neither events nor
+            // logout revocations can slip through the subscribe window.
+            let mut sub = daemon.supervision.subscribe_events();
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let snap = daemon.supervision.list_conversations(None, None, 50).await;
+            let mut last_seq = snap.seq;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if let Ok(data) = serde_json::to_string(&snap) {
+                let frame = format!("event: snapshot\ndata: {data}\n\n");
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+            }
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            let allow_xray = caller_scope.can_training_xray();
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => {
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    ev = sub.recv() => {
+                        match ev {
+                            Ok(mut sup_ev) => {
+                                if sup_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                if !allow_xray
+                                    && let Some(msg_obj) = sup_ev.payload.get_mut("message").and_then(Value::as_object_mut)
+                                {
+                                    msg_obj.remove("xray");
+                                }
+                                last_seq = sup_ev.seq;
+                                if let Ok(data) = serde_json::to_string(&sup_ev) {
+                                    let frame = format!("event: {}\ndata: {data}\n\n", sup_ev.event);
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                let resync = daemon.supervision.list_conversations(None, None, 50).await;
+                                last_seq = resync.seq;
+                                if let Ok(data) = serde_json::to_string(&resync) {
+                                    let frame = format!("event: snapshot\ndata: {data}\n\n");
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+            let _ = stream.shutdown().await;
+        }
+        ("GET", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/messages") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: conversation messages require Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let raw_conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/messages"))
+                .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
+            match daemon
+                .supervision
+                .get_messages(&conv_id, caller_scope.can_training_xray())
+                .await
+            {
+                Ok((conversation, messages)) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        200,
+                        &json!({ "conversation": conversation, "messages": messages }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/takeover") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: takeover requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let raw_conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/takeover"))
+                .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
+            let ttl_ms = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("ttl_ms").and_then(Value::as_u64));
+            match daemon
+                .supervision
+                .takeover(&conv_id, &caller_scope.principal_id, &caller_display_name, ttl_ms)
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "conversation": conversation })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/handback") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: handback requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let raw_conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/handback"))
+                .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
+            match daemon
+                .supervision
+                .handback(
+                    &conv_id,
+                    &caller_scope.principal_id,
+                    caller_scope.can_override_lease(),
+                )
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(&mut stream, 200, &json!({ "conversation": conversation })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/messages") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: sending messages requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let raw_conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/messages"))
+                .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+            match daemon
+                .supervision
+                .post_message(&conv_id, &caller_scope.principal_id, &caller_display_name, text)
+                .await
+            {
+                Ok(message) => {
+                    let _ = write_http_json(&mut stream, 201, &json!({ "message": message })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/_alex/conversations/") && p.ends_with("/feedback") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: feedback requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let raw_conv_id = p
+                .strip_prefix("/_alex/conversations/")
+                .and_then(|rest| rest.strip_suffix("/feedback"))
+                .unwrap_or("");
+            let Some(conv_id) = decode_path_segment(raw_conv_id) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid conversation id" })).await;
+                return;
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let verdict = body.get("verdict").and_then(Value::as_str).unwrap_or("");
+            let message_id = body
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let suggested_reply = body.get("suggested_reply").and_then(Value::as_str);
+            match daemon
+                .supervision
+                .submit_feedback(
+                    &conv_id,
+                    &caller_scope.principal_id,
+                    &caller_display_name,
+                    message_id,
+                    verdict,
+                    suggested_reply,
+                )
+                .await
+            {
+                Ok(example) => {
+                    let _ = write_http_json(&mut stream, 201, &json!({ "example": example })).await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("POST", "/_alex/practice/start") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: practice mode requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_json(&mut stream, 400, &json!({ "error": "invalid JSON body" })).await;
+                return;
+            };
+            let channel_id = body.get("channel_id").and_then(Value::as_str).unwrap_or("whatsapp");
+            let scenario_id = body.get("scenario_id").and_then(Value::as_str);
+            match daemon
+                .supervision
+                .start_practice(channel_id, scenario_id)
+                .await
+            {
+                Ok(conversation) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        201,
+                        &json!({ "conversation_id": conversation.id, "conversation": conversation }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let _ = write_http_json(&mut stream, err.status_code(), &err.to_json()).await;
+                }
+            }
+        }
+        ("GET", "/_alex/curation/impact") => {
+            if !caller_scope.can_supervise() {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: curation impact requires Curator+ scope" }),
+                )
+                .await;
+                return;
+            }
+            let impact = daemon
+                .supervision
+                .curation_impact(&caller_scope.principal_id)
+                .await;
+            let _ = write_http_json(&mut stream, 200, &json!(impact)).await;
+        }
         ("GET", "/health") => {
             let _ = write_http_json(
                 &mut stream,
@@ -3692,10 +4453,12 @@ where
             let _ = write_http_json(&mut stream, 200, &body).await;
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(daemon, &req.body, caller_scope, &mut stream).await;
+            handle_chat_completions(daemon, &req.body, caller_scope, supervised_conv_id, &mut stream)
+                .await;
         }
         ("POST", "/v1/responses") => {
-            handle_responses(daemon, &req.body, caller_scope, &mut stream).await;
+            handle_responses(daemon, &req.body, caller_scope, supervised_conv_id, &mut stream)
+                .await;
         }
         ("POST", "/v1/messages") => {
             let (model, thinking) = {
@@ -3710,7 +4473,30 @@ where
                 max_tokens: daemon.cfg.max_tokens,
                 context_window: daemon.cfg.context_window,
             };
-            handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream).await;
+            if let Some(ref conv_id) = supervised_conv_id {
+                let (tx, mut cancel_rx) = watch::channel(false);
+                let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx).await
+                else {
+                    write_supervision_paused_response(
+                        &mut stream,
+                        conv_id,
+                        supervised_want_stream,
+                    )
+                    .await;
+                    return;
+                };
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => true,
+                    _ = handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream) => false,
+                };
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                if cancelled {
+                    let _ = stream.shutdown().await;
+                }
+            } else {
+                handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream).await;
+            }
         }
         ("POST", "/v1/messages/count_tokens") => {
             let thinking = daemon.session.lock().await.thinking;
@@ -3955,10 +4741,176 @@ fn responses_usage_json(u: &TokenUsage) -> Value {
     })
 }
 
+/// Strictly percent-decode a single HTTP path segment (`%XX` only, never `+` -> space),
+/// rejecting path separators (`/` / `\`), NUL bytes, or malformed escape sequences.
+fn decode_path_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let b = ((hi << 4) | lo) as u8;
+            if b == 0 || b == b'/' || b == b'\\' {
+                return None;
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            if bytes[i] == 0 || bytes[i] == b'/' || bytes[i] == b'\\' {
+                return None;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+enum SupervisionIngressOutcome {
+    None,
+    Proceed { conv_id: String, want_stream: bool },
+    Paused { conv_id: String, want_stream: bool },
+    Unavailable,
+}
+
+async fn evaluate_supervision_ingress(
+    daemon: &Arc<Daemon>,
+    req: &ParsedHttpRequest,
+) -> SupervisionIngressOutcome {
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        return SupervisionIngressOutcome::None;
+    };
+    let supervised_conv_id: Option<String> = req
+        .x_alex_conversation_id
+        .clone()
+        .or_else(|| {
+            body.get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            body.pointer("/metadata/conversation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "mother" && crate::supervision::is_valid_conversation_id(s));
+
+    let Some(conv_id) = supervised_conv_id else {
+        return SupervisionIngressOutcome::None;
+    };
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let last_user_text = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .rev()
+                .find(|item| {
+                    item.get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        == "user"
+                })
+                .and_then(|item| item.get("content"))
+                .map(extract_openai_text)
+        })
+        .or_else(|| match body.get("input") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        == "user"
+                })
+                .and_then(|item| item.get("content"))
+                .map(extract_openai_text),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let ch = req
+        .x_alex_channel_id
+        .as_deref()
+        .or_else(|| body.pointer("/metadata/channel_id").and_then(Value::as_str))
+        .unwrap_or("web");
+    let label = req
+        .x_alex_customer_label
+        .as_deref()
+        .or_else(|| body.pointer("/metadata/customer_label").and_then(Value::as_str))
+        .unwrap_or(conv_id.as_str());
+
+    match daemon
+        .supervision
+        .record_customer_message(&conv_id, ch, label, &last_user_text)
+        .await
+    {
+        Ok((_summary, true)) => SupervisionIngressOutcome::Paused { conv_id, want_stream },
+        Ok((_summary, false)) => SupervisionIngressOutcome::Proceed { conv_id, want_stream },
+        Err(_) => SupervisionIngressOutcome::Unavailable,
+    }
+}
+
+async fn write_supervision_paused_response<S>(stream: &mut S, conv_id: &str, want_stream: bool)
+where
+    S: AsyncWrite + Unpin,
+{
+    let created = utc_ms() / 1000;
+    let paused_id = format!("chatcmpl-paused-{}", uuid::Uuid::new_v4().simple());
+    if want_stream {
+        let headers = "HTTP/1.1 202 Accepted\r\nContent-Type: text/event-stream\r\nX-Alex-Ai-Paused: true\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers.as_bytes()).await;
+        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    } else {
+        let out = json!({
+            "id": paused_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": "paused",
+            "ai_paused": true,
+            "conversation_id": conv_id,
+            "choices": [],
+        });
+        let _ = write_http_json_with_headers(stream, 202, &[("X-Alex-Ai-Paused", "true")], &out).await;
+    }
+}
+
+async fn write_supervision_unavailable_response<S>(stream: &mut S)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_http_json_with_headers(
+        stream,
+        503,
+        &[("Retry-After", "1")],
+        &json!({
+            "error": {
+                "message": "Supervision message ingestion is temporarily unavailable; please retry.",
+                "type": "service_unavailable",
+                "code": "supervision_ingestion_unavailable",
+            }
+        }),
+    )
+    .await;
+}
+
 async fn handle_chat_completions<S>(
     daemon: Arc<Daemon>,
     raw_body: &[u8],
     caller_scope: SessionScope,
+    supervised_conv_id: Option<String>,
     stream: &mut S,
 )
 where
@@ -3995,7 +4947,21 @@ where
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
-    let (response_id, model, mut live_rx, cancel_tx) = match daemon
+    // Atomically register our cancellation handle BEFORE spawning `run_turn_loop` so any
+    // concurrent or mid-generation human takeover immediately cancels this turn!
+    let (active_turn_reg, external_cancel) = if let Some(ref conv_id) = supervised_conv_id {
+        let (tx, rx) = watch::channel(false);
+        let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx.clone()).await
+        else {
+            write_supervision_paused_response(stream, conv_id, want_stream).await;
+            return;
+        };
+        (Some((conv_id.clone(), reg_id)), Some((tx, rx)))
+    } else {
+        (None, None)
+    };
+
+    let turn_start = daemon
         .start_openai_turn(
             model_override,
             effort_override,
@@ -4003,11 +4969,16 @@ where
             messages,
             persist,
             caller_scope,
+            external_cancel,
         )
-        .await
-    {
+        .await;
+
+    let (response_id, model, mut live_rx, cancel_tx) = match turn_start {
         Ok(x) => x,
         Err((code, reason)) => {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             let _ = write_http_json(
                 stream,
                 code,
@@ -4020,17 +4991,118 @@ where
 
     let cmpl_id = format!("chatcmpl-{response_id}");
     let created = utc_ms() / 1000;
+    let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(headers.as_bytes()).await.is_err() {
-            let _ = cancel_tx.send(true);
+        let emit_ordinary_cancelled_chat_sse = |cmpl_id: &str, created: u64, model: &str| {
+            json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
+            })
+        };
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            let final_chunk = emit_ordinary_cancelled_chat_sse(&cmpl_id, created, &model);
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_data(stream, &final_chunk).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
+        // Barrier placed AFTER pre-check, immediately before `write_all_cancellable_status(headers)`
+        // so tests deterministically exercise `CancelledBeforeBytes` with zero race window!
+        #[cfg(test)]
+        {
+            let barrier = daemon.pre_stream_header_barrier.lock().await.take();
+            if let Some((entered_tx, mut release_rx)) = barrier {
+                let _ = entered_tx.send(true);
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        match write_all_cancellable_status(
+            stream,
+            headers.as_bytes(),
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        {
+            Ok(CancellableWrite::Complete) => {}
+            Ok(CancellableWrite::CancelledBeforeBytes) => {
+                if let Some((ref conv_id, _)) = active_turn_reg
+                    && daemon.supervision.is_ai_paused(conv_id).await
+                {
+                    write_supervision_paused_response(stream, conv_id, true).await;
+                } else {
+                    let final_chunk = emit_ordinary_cancelled_chat_sse(&cmpl_id, created, &model);
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = write_sse_data(stream, &final_chunk).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
+            Ok(CancellableWrite::CancelledMidWrite) | Err(_) => {
+                let _ = cancel_tx.send(true);
+                let _ = stream.shutdown().await;
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
+        }
         let mut sent_role = false;
-        while let Some(ev) = live_rx.recv().await {
+        loop {
+            let next_ev = if supervised_conv_id.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_watch) => {
+                        let final_chunk = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
+                        });
+                        let _ = write_sse_data(stream, &final_chunk).await;
+                        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    ev = live_rx.recv() => ev,
+                }
+            } else {
+                live_rx.recv().await
+            };
+            let Some(ev) = next_ev else { break };
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
                     let delta = if !sent_role {
                         sent_role = true;
                         json!({ "role": "assistant", "reasoning_content": rc })
@@ -4044,12 +5116,24 @@ where
                         "model": model,
                         "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
                     });
-                    if write_sse_data(stream, &chunk).await.is_err() {
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
-                        return;
+                        let _ = stream.shutdown().await;
+                        break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
                     let delta = if !sent_role {
                         sent_role = true;
                         json!({ "role": "assistant", "content": text })
@@ -4063,17 +5147,46 @@ where
                         "model": model,
                         "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
                     });
-                    if write_sse_data(stream, &chunk).await.is_err() {
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
-                        return;
+                        let _ = stream.shutdown().await;
+                        break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
-                LiveTurnEvent::Finished { status, usage, .. } => {
-                    let finish_reason = match status {
-                        ResponseStatus::Completed => "stop",
-                        ResponseStatus::Cancelled => "cancelled",
-                        ResponseStatus::Failed => "error",
+                LiveTurnEvent::Finished { status, content, usage, .. } => {
+                    let mut cancelled_by_takeover = *cancel_watch.borrow();
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        if !cancelled_by_takeover {
+                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                    daemon
+                                        .supervision
+                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                        .await
+                                {
+                                    cancelled_by_takeover = true;
+                                }
+                            } else if daemon.supervision.is_ai_paused(conv_id).await {
+                                cancelled_by_takeover = true;
+                            }
+                        }
+                    }
+                    let finish_reason = if cancelled_by_takeover {
+                        "cancelled"
+                    } else {
+                        match status {
+                            ResponseStatus::Completed => "stop",
+                            ResponseStatus::Cancelled => "cancelled",
+                            ResponseStatus::Failed => "error",
+                        }
                     };
                     let final_chunk = json!({
                         "id": cmpl_id,
@@ -4083,32 +5196,108 @@ where
                         "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
                         "usage": openai_usage_json(&usage),
                     });
-                    let _ = write_sse_data(stream, &final_chunk).await;
-                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
-                    let _ = stream.flush().await;
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &final_chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if wrote {
+                        let _ = write_all_cancellable(
+                            stream,
+                            b"data: [DONE]\n\n",
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await;
+                    }
                     let _ = stream.shutdown().await;
-                    return;
+                    break;
                 }
             }
+        }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg {
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
         }
         return;
     }
 
     // Non-streaming JSON response.
-    while let Some(ev) = live_rx.recv().await {
+    loop {
+        let next_ev = if supervised_conv_id.is_some() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_watch) => {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && daemon.supervision.is_ai_paused(conv_id).await
+                    {
+                        write_supervision_paused_response(stream, conv_id, false).await;
+                    } else {
+                        // Ordinary cancellation (/cancel or supersession, NOT takeover):
+                        // preserve the standard cancelled chat.completion contract.
+                        let out = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "" },
+                                "finish_reason": "cancelled",
+                            }],
+                            "usage": openai_usage_json(&TokenUsage::default()),
+                        });
+                        let _ = write_http_json(stream, 200, &out).await;
+                    }
+                    break;
+                }
+                ev = live_rx.recv() => ev,
+            }
+        } else {
+            live_rx.recv().await
+        };
+        let Some(ev) = next_ev else { break };
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            if status == ResponseStatus::Failed {
-                let _ = write_http_json(
+            let mut paused_by_takeover = false;
+            if let Some(ref conv_id) = supervised_conv_id {
+                if daemon.supervision.is_ai_paused(conv_id).await {
+                    paused_by_takeover = true;
+                } else if !*cancel_watch.borrow()
+                    && status == ResponseStatus::Completed
+                    && !content.trim().is_empty()
+                {
+                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                        .supervision
+                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                        .await
+                    {
+                        paused_by_takeover = true;
+                    }
+                }
+                if paused_by_takeover {
+                    // Takeover committed right before/during completion (even on Failed turns):
+                    // NEVER leak late AI output — return paused `202` with empty choices!
+                    write_supervision_paused_response(stream, conv_id, false).await;
+                    break;
+                }
+            }
+            let cancelled = *cancel_watch.borrow() || status == ResponseStatus::Cancelled;
+            if !cancelled && status == ResponseStatus::Failed {
+                let _ = write_http_json_cancellable(
                     stream,
                     502,
                     &json!({ "error": { "message": error.unwrap_or_else(|| "turn failed".into()), "type": "api_error", "code": "turn_failed" } }),
+                    supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
                 )
                 .await;
-                return;
+                break;
             }
-            let finish_reason = if status == ResponseStatus::Cancelled { "cancelled" } else { "stop" };
-            let mut msg = json!({ "role": "assistant", "content": content });
-            if !reasoning.is_empty() {
+            let finish_reason = if cancelled { "cancelled" } else { "stop" };
+            let mut msg = json!({
+                "role": "assistant",
+                "content": if cancelled { String::new() } else { content },
+            });
+            if !reasoning.is_empty() && !cancelled {
                 msg["reasoning_content"] = json!(reasoning);
             }
             let out = json!({
@@ -4119,9 +5308,18 @@ where
                 "choices": [{ "index": 0, "message": msg, "finish_reason": finish_reason }],
                 "usage": openai_usage_json(&usage),
             });
-            let _ = write_http_json(stream, 200, &out).await;
-            return;
+            let _ = write_http_json_cancellable(
+                stream,
+                200,
+                &out,
+                supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+            )
+            .await;
+            break;
         }
+    }
+    if let Some((ref conv_id, reg_id)) = active_turn_reg {
+        daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
     }
 }
 
@@ -4129,6 +5327,7 @@ async fn handle_responses<S>(
     daemon: Arc<Daemon>,
     raw_body: &[u8],
     caller_scope: SessionScope,
+    supervised_conv_id: Option<String>,
     stream: &mut S,
 )
 where
@@ -4183,6 +5382,18 @@ where
     let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let persist = body.get("session").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
 
+    let (active_turn_reg, external_cancel) = if let Some(ref conv_id) = supervised_conv_id {
+        let (tx, rx) = watch::channel(false);
+        let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx.clone()).await
+        else {
+            write_supervision_paused_response(stream, conv_id, want_stream).await;
+            return;
+        };
+        (Some((conv_id.clone(), reg_id)), Some((tx, rx)))
+    } else {
+        (None, None)
+    };
+
     let (response_id, model, mut live_rx, cancel_tx) = match daemon
         .start_openai_turn(
             model_override,
@@ -4191,11 +5402,15 @@ where
             messages,
             persist,
             caller_scope,
+            external_cancel,
         )
         .await
     {
         Ok(x) => x,
         Err((code, reason)) => {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             let _ = write_http_json(
                 stream,
                 code,
@@ -4209,70 +5424,331 @@ where
     let resp_id = format!("resp_{response_id}");
     let item_id = format!("msg_{response_id}");
     let created = utc_ms() / 1000;
+    let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(headers.as_bytes()).await.is_err() {
-            let _ = cancel_tx.send(true);
+        let emit_ordinary_cancelled_resp_sse = |resp_id: &str, item_id: &str, created: u64, model: &str| {
+            let resp_obj = build_response_object(
+                resp_id,
+                item_id,
+                created,
+                model,
+                "cancelled",
+                "",
+                "",
+                &TokenUsage::default(),
+                None,
+            );
+            json!({ "type": "response.completed", "response": resp_obj })
+        };
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            let done_ev = emit_ordinary_cancelled_resp_sse(&resp_id, &item_id, created, &model);
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
+        }
+        // Barrier placed AFTER pre-check, immediately before `write_all_cancellable_status(headers)`
+        // so tests deterministically exercise `CancelledBeforeBytes` with zero race window!
+        #[cfg(test)]
+        {
+            let barrier = daemon.pre_stream_header_barrier.lock().await.take();
+            if let Some((entered_tx, mut release_rx)) = barrier {
+                let _ = entered_tx.send(true);
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        match write_all_cancellable_status(
+            stream,
+            headers.as_bytes(),
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        {
+            Ok(CancellableWrite::Complete) => {}
+            Ok(CancellableWrite::CancelledBeforeBytes) => {
+                if let Some((ref conv_id, _)) = active_turn_reg
+                    && daemon.supervision.is_ai_paused(conv_id).await
+                {
+                    write_supervision_paused_response(stream, conv_id, true).await;
+                } else {
+                    let done_ev =
+                        emit_ordinary_cancelled_resp_sse(&resp_id, &item_id, created, &model);
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
+            Ok(CancellableWrite::CancelledMidWrite) | Err(_) => {
+                let _ = cancel_tx.send(true);
+                let _ = stream.shutdown().await;
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
         }
         let created_ev = json!({
             "type": "response.created",
             "response": { "id": resp_id, "object": "response", "created_at": created, "status": "in_progress", "model": model, "output": [] },
         });
-        if write_sse_event(stream, "response.created", &created_ev).await.is_err() {
+        let created_ok = write_sse_event_cancellable(
+            stream,
+            "response.created",
+            &created_ev,
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        .unwrap_or(false);
+        if !created_ok {
             let _ = cancel_tx.send(true);
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
-        while let Some(ev) = live_rx.recv().await {
+        loop {
+            let next_ev = if supervised_conv_id.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_watch) => {
+                        let resp_obj = build_response_object(&resp_id, &item_id, created, &model, "cancelled", "", "", &TokenUsage::default(), None);
+                        let done_ev = json!({ "type": "response.completed", "response": resp_obj });
+                        let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+                        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    ev = live_rx.recv() => ev,
+                }
+            } else {
+                live_rx.recv().await
+            };
+            let Some(ev) = next_ev else { break };
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
                     let ev_json = json!({ "type": "response.reasoning_summary_text.delta", "item_id": item_id, "delta": rc });
-                    if write_sse_event(stream, "response.reasoning_summary_text.delta", &ev_json).await.is_err() {
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "response.reasoning_summary_text.delta",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
-                        return;
+                        let _ = stream.shutdown().await;
+                        break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
                     let ev_json = json!({ "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": text });
-                    if write_sse_event(stream, "response.output_text.delta", &ev_json).await.is_err() {
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "response.output_text.delta",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
-                        return;
+                        let _ = stream.shutdown().await;
+                        break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
-                    let status_str = match status {
-                        ResponseStatus::Completed => "completed",
-                        ResponseStatus::Cancelled => "cancelled",
-                        ResponseStatus::Failed => "failed",
+                    let mut cancelled_by_takeover = *cancel_watch.borrow();
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        if !cancelled_by_takeover {
+                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                    daemon
+                                        .supervision
+                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                        .await
+                                {
+                                    cancelled_by_takeover = true;
+                                }
+                            } else if daemon.supervision.is_ai_paused(conv_id).await {
+                                cancelled_by_takeover = true;
+                            }
+                        }
+                    }
+                    let suppressed = cancelled_by_takeover || status == ResponseStatus::Cancelled;
+                    let status_str = if suppressed {
+                        "cancelled"
+                    } else {
+                        match status {
+                            ResponseStatus::Completed => "completed",
+                            ResponseStatus::Cancelled => "cancelled",
+                            ResponseStatus::Failed => "failed",
+                        }
                     };
-                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
-                    let done_type = if status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
+                    let out_content = if suppressed { "" } else { &content };
+                    let out_reasoning = if suppressed { "" } else { &reasoning };
+                    let out_error = if suppressed { None } else { error.as_deref() };
+                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, out_error);
+                    let done_type = if !suppressed && status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
                     let done_ev = json!({ "type": done_type, "response": resp_obj });
-                    let _ = write_sse_event(stream, done_type, &done_ev).await;
-                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
-                    let _ = stream.flush().await;
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        done_type,
+                        &done_ev,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if wrote {
+                        let _ = write_all_cancellable(
+                            stream,
+                            b"data: [DONE]\n\n",
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await;
+                    }
                     let _ = stream.shutdown().await;
-                    return;
+                    break;
                 }
             }
+        }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg {
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
         }
         return;
     }
 
-    while let Some(ev) = live_rx.recv().await {
+    loop {
+        let next_ev = if supervised_conv_id.is_some() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_watch) => {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && daemon.supervision.is_ai_paused(conv_id).await
+                    {
+                        write_supervision_paused_response(stream, conv_id, false).await;
+                    } else {
+                        // Ordinary cancellation (/cancel or supersession, NOT takeover):
+                        // preserve the standard cancelled Responses API contract.
+                        let resp_obj = build_response_object(
+                            &resp_id,
+                            &item_id,
+                            created,
+                            &model,
+                            "cancelled",
+                            "",
+                            "",
+                            &TokenUsage::default(),
+                            None,
+                        );
+                        let _ = write_http_json(stream, 200, &resp_obj).await;
+                    }
+                    break;
+                }
+                ev = live_rx.recv() => ev,
+            }
+        } else {
+            live_rx.recv().await
+        };
+        let Some(ev) = next_ev else { break };
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            let status_str = match status {
-                ResponseStatus::Completed => "completed",
-                ResponseStatus::Cancelled => "cancelled",
-                ResponseStatus::Failed => "failed",
+            #[cfg(test)]
+            if status == ResponseStatus::Failed {
+                let barrier = daemon.pre_nonstream_finish_barrier.lock().await.take();
+                if let Some((entered_tx, mut release_rx)) = barrier {
+                    let _ = entered_tx.send(true);
+                    while !*release_rx.borrow_and_update() {
+                        if release_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut paused_by_takeover = false;
+            if let Some(ref conv_id) = supervised_conv_id {
+                if daemon.supervision.is_ai_paused(conv_id).await {
+                    paused_by_takeover = true;
+                } else if !*cancel_watch.borrow()
+                    && status == ResponseStatus::Completed
+                    && !content.trim().is_empty()
+                {
+                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                        .supervision
+                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                        .await
+                    {
+                        paused_by_takeover = true;
+                    }
+                }
+                if paused_by_takeover {
+                    // Suppress accumulated content/reasoning for EVERY takeover-paused turn,
+                    // regardless of terminal status (Completed, Cancelled, or Failed)!
+                    write_supervision_paused_response(stream, conv_id, false).await;
+                    break;
+                }
+            }
+            let suppressed = *cancel_watch.borrow() || status == ResponseStatus::Cancelled;
+            let status_str = if suppressed {
+                "cancelled"
+            } else {
+                match status {
+                    ResponseStatus::Completed => "completed",
+                    ResponseStatus::Cancelled => "cancelled",
+                    ResponseStatus::Failed => "failed",
+                }
             };
-            let code = if status == ResponseStatus::Failed { 502 } else { 200 };
-            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
-            let _ = write_http_json(stream, code, &resp_obj).await;
-            return;
+            let code = if !suppressed && status == ResponseStatus::Failed { 502 } else { 200 };
+            let out_content = if suppressed { "" } else { &content };
+            let out_reasoning = if suppressed { "" } else { &reasoning };
+            let out_error = if suppressed { None } else { error.as_deref() };
+            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, out_error);
+            let _ = write_http_json_cancellable(
+                stream,
+                code,
+                &resp_obj,
+                supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+            )
+            .await;
+            break;
         }
+    }
+    if let Some((ref conv_id, reg_id)) = active_turn_reg {
+        daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
     }
 }
 
@@ -4316,6 +5792,83 @@ fn build_response_object(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancellableWrite {
+    Complete,
+    CancelledBeforeBytes,
+    CancelledMidWrite,
+}
+
+async fn write_all_cancellable_status<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<CancellableWrite> {
+    match cancel_watch {
+        Some(rx) => {
+            let mut written = 0usize;
+            while written < bytes.len() {
+                if *rx.borrow() {
+                    return Ok(if written == 0 {
+                        CancellableWrite::CancelledBeforeBytes
+                    } else {
+                        CancellableWrite::CancelledMidWrite
+                    });
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(rx) => {
+                        return Ok(if written == 0 {
+                            CancellableWrite::CancelledBeforeBytes
+                        } else {
+                            CancellableWrite::CancelledMidWrite
+                        });
+                    }
+                    res = stream.write(&bytes[written..]) => {
+                        let n = res?;
+                        if n == 0 {
+                            return Err(anyhow::anyhow!("unexpected EOF while writing response"));
+                        }
+                        written += n;
+                    }
+                }
+            }
+            if *rx.borrow() {
+                return Ok(if written == 0 {
+                    CancellableWrite::CancelledBeforeBytes
+                } else {
+                    CancellableWrite::CancelledMidWrite
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(rx) => Ok(if written == 0 {
+                    CancellableWrite::CancelledBeforeBytes
+                } else {
+                    CancellableWrite::CancelledMidWrite
+                }),
+                res = stream.flush() => {
+                    res?;
+                    Ok(CancellableWrite::Complete)
+                }
+            }
+        }
+        None => {
+            stream.write_all(bytes).await?;
+            stream.flush().await?;
+            Ok(CancellableWrite::Complete)
+        }
+    }
+}
+
+async fn write_all_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    Ok(write_all_cancellable_status(stream, bytes, cancel_watch).await? == CancellableWrite::Complete)
+}
+
 async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) -> Result<()> {
     let line = format!("data: {}\n\n", serde_json::to_string(payload)?);
     stream.write_all(line.as_bytes()).await?;
@@ -4323,11 +5876,50 @@ async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) 
     Ok(())
 }
 
+async fn write_sse_data_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    payload: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let line = format!("data: {}\n\n", serde_json::to_string(payload)?);
+    write_all_cancellable(stream, line.as_bytes(), cancel_watch).await
+}
+
 async fn write_sse_event<S: AsyncWrite + Unpin>(stream: &mut S, event: &str, payload: &Value) -> Result<()> {
     let frame = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(payload)?);
     stream.write_all(frame.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+async fn write_sse_event_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    event: &str,
+    payload: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let frame = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(payload)?);
+    write_all_cancellable(stream, frame.as_bytes(), cancel_watch).await
+}
+
+async fn write_http_json_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    body: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let reason = http_reason_phrase(code);
+    let payload = serde_json::to_vec(body)?;
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut buf = Vec::with_capacity(header.len() + payload.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(&payload);
+    let wrote = write_all_cancellable(stream, &buf, cancel_watch).await?;
+    let _ = stream.shutdown().await;
+    Ok(wrote)
 }
 
 struct ParsedHttpRequest {
@@ -4343,6 +5935,9 @@ struct ParsedHttpRequest {
     sec_fetch_site: Option<String>,
     x_alex_csrf: Option<String>,
     x_alex_caller_role: Option<String>,
+    x_alex_conversation_id: Option<String>,
+    x_alex_channel_id: Option<String>,
+    x_alex_customer_label: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
     #[cfg(feature = "mounts")]
@@ -4389,6 +5984,9 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut sec_fetch_site: Option<String> = None;
     let mut x_alex_csrf: Option<String> = None;
     let mut x_alex_caller_role: Option<String> = None;
+    let mut x_alex_conversation_id: Option<String> = None;
+    let mut x_alex_channel_id: Option<String> = None;
+    let mut x_alex_customer_label: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
     #[cfg(feature = "mounts")]
@@ -4473,6 +6071,24 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                     }
                     x_alex_caller_role = Some(val.to_string());
                 }
+                "x-alex-conversation-id" => {
+                    if x_alex_conversation_id.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_conversation_id = Some(val.to_string());
+                }
+                "x-alex-channel-id" => {
+                    if x_alex_channel_id.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_channel_id = Some(val.to_string());
+                }
+                "x-alex-customer-label" => {
+                    if x_alex_customer_label.is_some() {
+                        return Err((400, "duplicate_header"));
+                    }
+                    x_alex_customer_label = Some(val.to_string());
+                }
                 "upgrade" => {
                     if upgrade.is_some() {
                         return Err((400, "duplicate_header"));
@@ -4525,6 +6141,9 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         sec_fetch_site,
         x_alex_csrf,
         x_alex_caller_role,
+        x_alex_conversation_id,
+        x_alex_channel_id,
+        x_alex_customer_label,
         upgrade,
         sec_websocket_key,
         #[cfg(feature = "mounts")]
@@ -6739,6 +8358,1312 @@ mod tests {
         let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
         assert!(eof_res.is_ok(), "jobs SSE stream must terminate immediately on logout");
 
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rfc0009_supervision_curator_isolation_dual_takeover_409_csp_icon_and_sse_revocation_e2e() {
+        use crate::supervision::{ConversationBucket, ConversationMessage};
+
+        let tmp = short_test_tmp("rfc9-e2e");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(ws.join(".alex/workflows/custom_clean")).unwrap();
+        std::fs::create_dir_all(ws.join(".alex/workflows/custom_xss")).unwrap();
+        std::fs::create_dir_all(alex_dir.join("repo")).unwrap();
+        let soul_path = alex_dir.join("repo/SOUL.md");
+        std::fs::write(&soul_path, "Immutable repo SOUL.md").unwrap();
+
+        // Clean monochrome SVG manifest + malicious XSS SVG manifest.
+        std::fs::write(
+            ws.join(".alex/workflows/custom_clean/workflow.json"),
+            r#"{"kind":"custom.clean","ui":{"icon":"activity","icon_file":"icon.svg","label":"Clean Flow","inspect":"job"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_clean/icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 12h16"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_xss/workflow.json"),
+            r#"{"kind":"custom.xss","ui":{"icon":"activity","icon_file":"icon.svg","label":"Bad Flow","inspect":"job"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".alex/workflows/custom_xss/icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .unwrap();
+
+        let secret = "rfc9-e2e-owner-secret-token";
+        // Spin up a tiny mock OpenAI SSE backend so we prove REAL live AI inference ->
+        // human takeover AI suspension (0 upstream LLM calls!) -> human delivery -> handback AI resume!
+        let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_calls_srv = Arc::clone(&llm_calls);
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&llm_calls_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let body = format!(
+                        "data: {{\"id\":\"cmpl-{n}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"AI reply #{n}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"cmpl-{n}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}}}\n\ndata: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(rt, ws);
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.alex_dir = alex_dir.clone();
+        cfg.evolution_dir = Some(tmp.join("evolution"));
+        cfg.enable_journal = false;
+        cfg.ws_auth_token = Some(secret.into());
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.expect("listen addr");
+
+        // Snapshot complete `/alex/repo/` tree (every file + SHA-256) to prove ZERO bytes mutated!
+        fn snapshot_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+            use sha2::{Digest, Sha256};
+            fn walk(base: &std::path::Path, cur: &std::path::Path, out: &mut std::collections::BTreeMap<String, String>) {
+                if let Ok(rd) = std::fs::read_dir(cur) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            walk(base, &p, out);
+                        } else if p.is_file() {
+                            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+                            let bytes = std::fs::read(&p).unwrap_or_default();
+                            out.insert(rel, format!("{:x}", Sha256::digest(&bytes)));
+                        }
+                    }
+                }
+            }
+            let mut m = std::collections::BTreeMap::new();
+            walk(root, root, &mut m);
+            m
+        }
+        let repo_snapshot_before = snapshot_tree(&alex_dir.join("repo"));
+
+        // Mint distinct server-verified sessions: Curator Alice, Curator Bob, Trainer Dana.
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+        let (bob_tok, bob_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Bob")
+            .await;
+        let (dana_tok, _dana_info) = h
+            .sessions
+            .create_with_role(
+                CallerRole::Trainer {
+                    allowed_sessions: vec!["*".into()],
+                },
+                "Dana",
+            )
+            .await;
+
+        // Wire an in-memory delivery bridge so live customer replies verify outbound delivery cleanly.
+        struct AcceptAllE2eBridge;
+        impl crate::supervision::SupervisionDeliveryBridge for AcceptAllE2eBridge {
+            fn deliver_supervisor_message<'a>(
+                &'a self,
+                _receipt: crate::supervision::OutboundDeliveryReceipt,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        h.supervision
+            .set_delivery_bridge(Some(Arc::new(AcceptAllE2eBridge)))
+            .await;
+
+        // Seed a live escalated conversation with an X-Ray telemetry payload on an AI message.
+        h.supervision
+            .upsert_conversation(
+                "conv-live-1",
+                ConversationBucket::NeedsHelp,
+                "whatsapp",
+                "Customer #91",
+                Some("Asked for a human".into()),
+                Some(ConversationMessage {
+                    id: "msg-ai-1".into(),
+                    conversation_id: "conv-live-1".into(),
+                    ts_ms: utc_ms(),
+                    sender_role: "assistant".into(),
+                    sender_name: "Alex".into(),
+                    text: "Let me connect you with someone who can help.".into(),
+                    activity_pills: vec![],
+                    xray: Some(json!({ "ttft_ms": 310, "model": "alex-talk" })),
+                }),
+            )
+            .await
+            .unwrap();
+
+        async fn cookie_req(
+            addr: SocketAddr,
+            method: &str,
+            path: &str,
+            tok: &str,
+            csrf: Option<&str>,
+            extra_hdr: Option<(&str, &str)>,
+            body: Option<&str>,
+        ) -> (u16, String, String) {
+            let mut hdrs = vec![
+                ("Host", "127.0.0.1".to_string()),
+                ("Origin", "http://127.0.0.1".to_string()),
+                ("Cookie", format!("{SESSION_COOKIE_NAME}={tok}")),
+            ];
+            if let Some(c) = csrf {
+                hdrs.push(("X-Alex-Csrf", c.to_string()));
+            }
+            if let Some((k, v)) = extra_hdr {
+                hdrs.push((k, v.to_string()));
+            }
+            let b = body.unwrap_or("");
+            let mut raw = format!("{method} {path} HTTP/1.1\r\n");
+            for (k, v) in &hdrs {
+                raw.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if !b.is_empty() {
+                raw.push_str(&format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    b.len()
+                ));
+            } else if method == "POST" {
+                raw.push_str("Content-Length: 0\r\n");
+            }
+            raw.push_str("Connection: close\r\n\r\n");
+            raw.push_str(b);
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+            (status, head.to_string(), body_out.to_string())
+        }
+
+        // 1. GET /_alex/auth/me returns exact role & capability matrix; escalation attempt fails closed!
+        let (st, _, body) = cookie_req(addr, "GET", "/_alex/auth/me", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        let me_alice: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_alice["role"], json!("curator"));
+        assert_eq!(me_alice["display_name"], json!("Alice"));
+        assert_eq!(me_alice["capabilities"]["supervise"], json!(true));
+        assert_eq!(me_alice["capabilities"]["training_xray"], json!(false));
+        assert_eq!(me_alice["capabilities"]["diagnose"], json!(false));
+        assert_eq!(me_alice["capabilities"]["approve_issues"], json!(false));
+
+        // Curator attempting header escalation to Owner MUST fail closed to end_user!
+        let (st, _, body) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/auth/me",
+            &alice_tok,
+            None,
+            Some(("X-Alex-Caller-Role", "owner")),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let me_spoof: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_spoof["role"], json!("end_user"));
+        assert_eq!(me_spoof["capabilities"]["supervise"], json!(false));
+
+        // Trainer Dana has training_xray=true, approve_issues=false.
+        let (st, _, body) = cookie_req(addr, "GET", "/_alex/auth/me", &dana_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        let me_dana: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(me_dana["role"], json!("trainer"));
+        assert_eq!(me_dana["capabilities"]["training_xray"], json!(true));
+        assert_eq!(me_dana["capabilities"]["approve_issues"], json!(false));
+
+        // 2. Curator Alice MUST get 403 fail-closed on FlightRecorder, DoctorBundle, Jobs, Jobs SSE,
+        //    Coding Agents, AND Owner-only Identity mutations!
+        for forbidden_path in [
+            "/_alex/flight-recorder",
+            "/_alex/flight-recorder/events",
+            "/_alex/doctor/bundle",
+            "/_alex/jobs",
+            "/_alex/jobs/events",
+            "/_alex/agents",
+        ] {
+            let (st, _, _) = cookie_req(addr, "GET", forbidden_path, &alice_tok, None, None, None).await;
+            assert_eq!(st, 403, "Curator must be refused on GET {forbidden_path}");
+        }
+        let (st_id_put, _, _) = cookie_req(
+            addr,
+            "PUT",
+            "/_alex/identity",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"name":"Hijacked","soul":"Modified by curator"}"#),
+        )
+        .await;
+        assert_eq!(st_id_put, 403, "Curator MUST be refused on PUT /_alex/identity");
+        let (st_id_rev, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/identity/revert",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_id_rev, 403, "Curator MUST be refused on POST /_alex/identity/revert");
+        let (st_ag_post, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/agents/codex/discover",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_ag_post, 403, "Curator MUST be refused on POST /_alex/agents/*");
+
+        // EndUser MUST get 403 fail-closed on supervision endpoints!
+        for sup_path in [
+            "/_alex/channels",
+            "/_alex/conversations",
+            "/_alex/assets/icons/custom.clean",
+            "/_alex/curation/impact",
+        ] {
+            let (st, _, _) = cookie_req(
+                addr,
+                "GET",
+                sup_path,
+                &alice_tok,
+                None,
+                Some(("X-Alex-Caller-Role", "end_user")),
+                None,
+            )
+            .await;
+            assert_eq!(st, 403, "EndUser must be refused on {sup_path}");
+        }
+
+        // 3. Manifest icon registry: clean SVG serves with strict CSP sandbox; XSS SVG fails closed (400)!
+        let (st, _, ch_body) = cookie_req(addr, "GET", "/_alex/channels", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        assert!(ch_body.contains("custom.clean"));
+
+        let (st, icon_head, icon_body) =
+            cookie_req(addr, "GET", "/_alex/assets/icons/custom.clean", &alice_tok, None, None, None).await;
+        assert_eq!(st, 200);
+        assert!(icon_head.contains("Content-Type: image/svg+xml"));
+        assert!(icon_head.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+        assert!(icon_head.contains("X-Content-Type-Options: nosniff"));
+        assert!(icon_body.contains("<svg"));
+
+        let (st_xss, _, _) =
+            cookie_req(addr, "GET", "/_alex/assets/icons/custom.xss", &alice_tok, None, None, None).await;
+        assert_eq!(st_xss, 400, "XSS icon.svg must fail closed");
+
+        // 4. Messages strip xray for Curator Alice and preserve xray for Trainer Dana!
+        let (st, _, msg_a) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let msg_a_val: Value = serde_json::from_str(&msg_a).unwrap();
+        assert!(msg_a_val["messages"][0].get("xray").is_none());
+
+        let (st, _, msg_d) = cookie_req(
+            addr,
+            "GET",
+            "/_alex/conversations/conv-live-1/messages",
+            &dana_tok,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let msg_d_val: Value = serde_json::from_str(&msg_d).unwrap();
+        assert_eq!(msg_d_val["messages"][0]["xray"]["ttft_ms"], json!(310));
+
+        // 5. Read-only before takeover (409) -> Alice takeover (200) -> Bob takeover CONFLICT (409)
+        //    -> Bob reply CONFLICT (409) -> Bob handback FORBIDDEN (403) -> Alice reply (201) -> Alice handback (200)!
+        let (st_pre, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"text":"premature"}"#),
+        )
+        .await;
+        assert_eq!(st_pre, 409);
+
+        let (st_tk, _, tk_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/takeover",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_tk, 200);
+        assert_eq!(serde_json::from_str::<Value>(&tk_body).unwrap()["conversation"]["ai_paused"], json!(true));
+
+        let (st_bob_409, _, bob_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/takeover",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_bob_409, 409);
+        assert_eq!(serde_json::from_str::<Value>(&bob_body).unwrap()["holder_display_name"], json!("Alice"));
+
+        let (st_bob_hb, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/handback",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_bob_hb, 403);
+
+        let (st_send, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/messages",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"text":"Hi! Alice stepping in now."}"#),
+        )
+        .await;
+        assert_eq!(st_send, 201);
+
+        let (st_hb, _, hb_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/handback",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_hb, 200);
+        assert_eq!(serde_json::from_str::<Value>(&hb_body).unwrap()["conversation"]["ai_paused"], json!(false));
+
+        // 6. Feedback writes immutable CurationExampleV1 under runtime/curation/ (0 B repo diff!) + Practice start + Impact.
+        let (st_fb, _, fb_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/conv-live-1/feedback",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"message_id":"msg-ai-1","verdict":"rewrite","suggested_reply":"Reach us without sharing 12345678901."}"#),
+        )
+        .await;
+        assert_eq!(st_fb, 201);
+        let fb_val: Value = serde_json::from_str(&fb_body).unwrap();
+        assert_eq!(fb_val["example"]["pii_scrubbed"], json!(true));
+        assert_eq!(std::fs::read_to_string(&soul_path).unwrap(), "Immutable repo SOUL.md");
+
+        let (st_pr, _, pr_body) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/practice/start",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            Some(r#"{"channel_id":"whatsapp","scenario_id":"billing-question"}"#),
+        )
+        .await;
+        assert_eq!(st_pr, 201);
+        assert!(serde_json::from_str::<Value>(&pr_body).unwrap()["conversation_id"].as_str().unwrap().starts_with("prac-"));
+
+        let (st_imp, _, imp_body) =
+            cookie_req(addr, "GET", "/_alex/curation/impact", &alice_tok, None, None, None).await;
+        assert_eq!(st_imp, 200);
+        assert_eq!(serde_json::from_str::<Value>(&imp_body).unwrap()["submitted_count"], json!(1));
+
+        // 7. Live /_alex/conversations/events SSE receives initial snapshot and terminates immediately on logout!
+        let sse_raw = format!(
+            "GET /_alex/conversations/events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={alice_tok}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut sse = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sse.write_all(sse_raw.as_bytes()).await.unwrap();
+        let mut snap_buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut snap_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let snap_text = String::from_utf8_lossy(&snap_buf[..n]);
+        assert!(snap_text.contains("event: snapshot"), "expected SSE snapshot, got: {snap_text}");
+        assert!(snap_text.contains("conv-live-1"));
+
+        let (st_out, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/auth/logout",
+            &alice_tok,
+            Some(&alice_info.csrf_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st_out, 200);
+
+        let mut tail = Vec::new();
+        let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
+        assert!(eof_res.is_ok(), "conversations SSE must terminate immediately on logout");
+
+        // 8. Live runtime AI-pause bridge E2E with percent-encoded `wa%3Acust-7`:
+        //    (a) Unpaused live customer `/v1/chat/completions` invokes AI (llm_calls: 0 -> 1) and populates SupervisionStore.
+        let bearer_tok = h.token.clone();
+        let send_customer_chat = |conv_id: &str, text: &str| {
+            let conv_id = conv_id.to_string();
+            let bearer_tok = bearer_tok.clone();
+            let body = json!({
+                "model": "test-model",
+                "messages": [{ "role": "user", "content": text }]
+            })
+            .to_string();
+            async move {
+                let raw = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: {conv_id}\r\nX-Alex-Channel-Id: whatsapp\r\nX-Alex-Customer-Label: Customer 7\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                s.read_to_end(&mut resp).await.unwrap();
+                let resp_str = String::from_utf8_lossy(&resp).to_string();
+                let status = resp_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|n| n.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let (head, b) = resp_str.split_once("\r\n\r\n").unwrap_or((resp_str.as_str(), ""));
+                (status, head.to_string(), b.to_string())
+            }
+        };
+
+        let (st_c1, _, b_c1) = send_customer_chat("wa:cust-7", "Hello AI!").await;
+        assert_eq!(st_c1, 200, "initial unpaused chat must run AI: {b_c1}");
+        assert_eq!(llm_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        //    (b) Curator Bob takes over via percent-encoded `wa%3Acust-7` -> AI is now PAUSED!
+        let (st_b_tk, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/takeover",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_b_tk, 200, "percent-encoded wa%3Acust-7 takeover must succeed");
+
+        //    (c) Next live customer message while leased MUST suspend AI (HTTP 202 + X-Alex-Ai-Paused: true, ZERO LLM call)!
+        let (st_c2, h_c2, b_c2) = send_customer_chat("wa:cust-7", "Are you still there?").await;
+        assert_eq!(st_c2, 202, "paused conversation must suspend AI with 202: {b_c2}");
+        assert!(h_c2.contains("X-Alex-Ai-Paused: true"), "missing X-Alex-Ai-Paused header: {h_c2}");
+        assert_eq!(
+            llm_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "ZERO upstream LLM calls allowed while human holds takeover lease"
+        );
+
+        //    (d) Bob sends human reply -> outbound delivery bridge records receipt on whatsapp!
+        let (st_b_msg, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/messages",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some(r#"{"text":"Bob here, handling your request directly!"}"#),
+        )
+        .await;
+        assert_eq!(st_b_msg, 201);
+        let deliveries = h.supervision.outbound_deliveries().await;
+        assert!(
+            deliveries.iter().any(|d| d.conversation_id == "wa:cust-7"
+                && d.channel_id == "whatsapp"
+                && d.text.contains("Bob here")),
+            "outbound delivery receipt must record leased human reply: {deliveries:?}"
+        );
+
+        //    (e) Bob hands back -> next customer message RESUMES AI inference (llm_calls: 1 -> 2)!
+        let (st_b_hb, _, _) = cookie_req(
+            addr,
+            "POST",
+            "/_alex/conversations/wa%3Acust-7/handback",
+            &bob_tok,
+            Some(&bob_info.csrf_token),
+            None,
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st_b_hb, 200);
+        let (st_c3, _, b_c3) = send_customer_chat("wa:cust-7", "Thanks, one more question!").await;
+        assert_eq!(st_c3, 200, "resumed conversation must invoke AI again: {b_c3}");
+        assert_eq!(llm_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 9. SSE cookie-expiry termination test (no logout needed — deterministic expiry close!).
+        let (short_tok, _) = h
+            .sessions
+            .create_with_role_and_ttl(CallerRole::Curator, "Ephemeral", 150)
+            .await;
+        let sse_exp_raw = format!(
+            "GET /_alex/conversations/events HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={short_tok}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut sse_exp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sse_exp.write_all(sse_exp_raw.as_bytes()).await.unwrap();
+        let mut exp_snap = vec![0u8; 4096];
+        let n_exp = tokio::time::timeout(Duration::from_secs(2), sse_exp.read(&mut exp_snap))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&exp_snap[..n_exp]).contains("event: snapshot"));
+        let mut exp_tail = Vec::new();
+        let exp_eof = tokio::time::timeout(Duration::from_secs(2), sse_exp.read_to_end(&mut exp_tail)).await;
+        assert!(exp_eof.is_ok(), "conversations SSE MUST terminate deterministically on cookie expiry");
+
+        // 10. Complete `/alex/repo/` tree snapshot MUST remain byte-identical across all Curator actions!
+        let repo_snapshot_after = snapshot_tree(&alex_dir.join("repo"));
+        assert_eq!(
+            repo_snapshot_before, repo_snapshot_after,
+            "Curator operations MUST NOT modify a single byte anywhere inside /alex/repo/"
+        );
+
+        llm_task.abort();
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_rfc0009_r3_mid_generation_cancel_pre_fractal_cx_503_and_http_delivery_bridge() {
+        use tokio::sync::Notify;
+
+        // Use a short `/tmp/as9-*` root so UDS `control.sock` stays well under macOS 104-byte SUN_LEN.
+        let tmp = PathBuf::from(format!(
+            "/tmp/as9-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let cwd = tmp.join("workspace");
+        let alex_dir = tmp.join("alex");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // 1. Barrier-held mock OpenAI upstream server so we can deterministically fire takeover
+        //    WHILE an AI generation turn is mid-flight!
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_entered = Arc::new(Notify::new());
+        let llm_release = Arc::new(Notify::new());
+        let llm_entered_srv = Arc::clone(&llm_entered);
+        let llm_release_srv = Arc::clone(&llm_release);
+        let llm_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = llm_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                llm_entered_srv.notify_one();
+                // Hold the upstream LLM response open until released (or timeout) so takeover
+                // must actively cancel the in-flight turn rather than racing completion!
+                let _ = tokio::time::timeout(Duration::from_secs(5), llm_release_srv.notified())
+                    .await;
+                let sse = "data: {\"id\":\"cmpl-late\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Late reply that must never land.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        // 2. Mock external outbound delivery webhook (starts in 500 failure mode, then flips to 200 OK).
+        let webhook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let webhook_addr = webhook_listener.local_addr().unwrap();
+        let webhook_status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let webhook_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_srv = Arc::clone(&webhook_status);
+        let wr_srv = Arc::clone(&webhook_requests);
+        let webhook_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = webhook_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                wr_srv
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let code = ws_srv.load(std::sync::atomic::Ordering::SeqCst);
+                let reason = if code == 200 { "OK" } else { "Internal Server Error" };
+                let resp = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), cwd);
+        cfg.alex_dir = alex_dir.clone();
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = false;
+        cfg.enable_journal = false;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.supervision_delivery_url = Some(format!("http://{webhook_addr}/deliver"));
+        cfg.supervision_delivery_token = Some("test-delivery-auth".into());
+        // Wire an unreachable FractalCx endpoint so any request that reaches FractalCx would fail
+        // with 502 `fractal_cx_error` — proving supervision pause runs BEFORE FractalCx dispatch!
+        cfg.fractal_cx = Some(FractalCxConfig {
+            arca_endpoint: format!("unix://{}", tmp.join("nonexistent-arca.sock").display()),
+            arca_token: "test-arca-auth".into(),
+            tenant_id: "tenant-test".into(),
+            pool: None,
+            rootfs_ref: "ghcr.io/example/alex@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            evolution_dir: tmp.join("evo"),
+            fallback_gen_id: "gen-0000".into(),
+            fallback_gen_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            hmac_pepper: b"test-pepper-bytes".to_vec(),
+            resources: alex_protocol::fractal_cx::MicroVmResources::default(),
+            network_policy: alex_protocol::fractal_cx::MicroVmNetworkPolicy::default(),
+            secret_names: Vec::new(),
+            request_timeout: Duration::from_secs(2),
+        });
+
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+        let bearer_tok = h.token.clone();
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+
+        async fn cookie_post(
+            addr: SocketAddr,
+            path: &str,
+            cookie: &str,
+            csrf: &str,
+            body: &str,
+        ) -> (u16, String) {
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={cookie}\r\nOrigin: http://127.0.0.1\r\nX-Alex-Csrf: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|n| n.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (_, b) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+            (status, b.to_string())
+        }
+
+        // A. Mid-generation takeover cancellation E2E!
+        let inflight_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Help me with my invoice" }]
+        })
+        .to_string();
+        let inflight_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:inflight-1\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{inflight_body}",
+            inflight_body.len()
+        );
+        let inflight_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(inflight_raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).to_string()
+        });
+
+        // Wait until the upstream LLM call is genuinely in-flight, then take over!
+        tokio::time::timeout(Duration::from_secs(3), llm_entered.notified())
+            .await
+            .expect("upstream LLM must be entered before takeover");
+        let (st_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Ainflight-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_tk, 200);
+
+        // In-flight HTTP turn MUST finish promptly (well under the 5s server hold) as paused/cancelled!
+        let inflight_resp = tokio::time::timeout(Duration::from_secs(2), inflight_task)
+            .await
+            .expect("takeover MUST promptly cancel in-flight chat completion")
+            .unwrap();
+        assert!(
+            inflight_resp.starts_with("HTTP/1.1 202 Accepted")
+                && inflight_resp.contains("X-Alex-Ai-Paused: true"),
+            "cancelled in-flight turn must return 202 paused immediately: {inflight_resp}"
+        );
+        let (_, inflight_json_str) = inflight_resp.split_once("\r\n\r\n").unwrap();
+        let inflight_json: Value = serde_json::from_str(inflight_json_str).unwrap();
+        assert_eq!(
+            inflight_json["ai_paused"],
+            json!(true),
+            "cancelled turn must report ai_paused=true: {inflight_json}"
+        );
+        assert_eq!(
+            inflight_json["choices"],
+            json!([]),
+            "cancelled turn must emit zero AI choices: {inflight_json}"
+        );
+        // Zero assistant message may land in wa:inflight-1!
+        let (_, inflight_msgs) = h.supervision.get_messages("wa:inflight-1", false).await.unwrap();
+        assert_eq!(inflight_msgs.len(), 1);
+        assert_eq!(inflight_msgs[0].sender_role, "customer");
+        llm_release.notify_waiters();
+
+        // B. Pre-FractalCx takeover pause E2E!
+        //    Seed & lease `wa:fcx-1`, then send `/v1/chat/completions` with BOTH `X-Alex-Person-Key`
+        //    and `X-Alex-Conversation-Id: wa:fcx-1`. If FractalCx ran first, it would return 502!
+        h.supervision
+            .upsert_conversation(
+                "wa:fcx-1",
+                crate::supervision::ConversationBucket::NeedsHelp,
+                "whatsapp",
+                "Fractal Customer",
+                Some("Needs human".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let (st_fcx_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_fcx_tk, 200);
+
+        let fcx_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Hello via FractalCx" }]
+        })
+        .to_string();
+        let fcx_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Person-Key: person-fcx-1\r\nX-Alex-Conversation-Id: wa:fcx-1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{fcx_body}",
+            fcx_body.len()
+        );
+        let mut s_fcx = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s_fcx.write_all(fcx_raw.as_bytes()).await.unwrap();
+        let mut fcx_resp = Vec::new();
+        s_fcx.read_to_end(&mut fcx_resp).await.unwrap();
+        let fcx_text = String::from_utf8_lossy(&fcx_resp);
+        assert!(
+            fcx_text.starts_with("HTTP/1.1 202 Accepted"),
+            "leased FractalCx request MUST pause with 202 BEFORE FractalCx dispatch, got: {fcx_text}"
+        );
+        assert!(fcx_text.contains("X-Alex-Ai-Paused: true"));
+
+        // C. Ingestion failure while paused MUST return retryable 503 Service Unavailable (NEVER 202)!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sup_dir = alex_dir.join("runtime/supervision");
+            std::fs::set_permissions(&sup_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let mut s_503 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s_503.write_all(fcx_raw.as_bytes()).await.unwrap();
+            let mut resp_503 = Vec::new();
+            s_503.read_to_end(&mut resp_503).await.unwrap();
+            // Always restore permissions immediately before asserting!
+            std::fs::set_permissions(&sup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let text_503 = String::from_utf8_lossy(&resp_503);
+            assert!(
+                text_503.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "supervision ingestion failure while paused MUST return retryable 503 (never 202), got: {text_503}"
+            );
+            assert!(text_503.contains("Retry-After: 1"));
+            assert!(text_503.contains("supervision_ingestion_unavailable"));
+        }
+
+        // D. Daemon-wired `HttpSupervisionDeliveryBridge` (`supervision_delivery_url`):
+        //    500 webhook -> 502 Bad Gateway, ZERO persisted message, ZERO false delivery receipt!
+        let (st_fail, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/messages",
+            &alice_tok,
+            &alice_info.csrf_token,
+            r#"{"text":"Attempt while webhook down"}"#,
+        )
+        .await;
+        assert_eq!(st_fail, 502, "failed outbound HTTP delivery MUST return 502 Bad Gateway");
+        assert!(
+            h.supervision.outbound_deliveries().await.is_empty(),
+            "failed outbound HTTP delivery MUST NOT record a false OutboundDeliveryReceipt"
+        );
+        let (_, fcx_msgs_after_fail) = h.supervision.get_messages("wa:fcx-1", false).await.unwrap();
+        assert!(
+            !fcx_msgs_after_fail
+                .iter()
+                .any(|m| m.text.contains("Attempt while webhook down")),
+            "failed delivery MUST NOT persist phantom supervisor message"
+        );
+
+        //    Flip webhook to 200 OK -> 201 Created, Bearer auth received, persisted + receipt recorded!
+        webhook_status.store(200, std::sync::atomic::Ordering::SeqCst);
+        let (st_ok, ok_body) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Afcx-1/messages",
+            &alice_tok,
+            &alice_info.csrf_token,
+            r#"{"text":"Delivered via real HTTP bridge!"}"#,
+        )
+        .await;
+        assert_eq!(st_ok, 201, "healthy HTTP delivery bridge must return 201: {ok_body}");
+        let receipts = h.supervision.outbound_deliveries().await;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].conversation_id, "wa:fcx-1");
+        assert!(receipts[0].text.contains("Delivered via real HTTP bridge!"));
+        let reqs = webhook_requests.lock().await;
+        assert!(reqs.len() >= 2);
+        assert!(
+            reqs.last()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-delivery-auth")
+        );
+        drop(reqs);
+
+        // E. Late-completion takeover race: LLM finishes with full 200 OK reply right as takeover
+        //    commits BEFORE HTTP response write -> MUST return HTTP 202 + X-Alex-Ai-Paused: true,
+        //    ZERO late AI text on the wire, and ZERO assistant message persisted!
+        let (late_entered_tx, mut late_entered_rx) = watch::channel(false);
+        let (late_release_tx, late_release_rx) = watch::channel(false);
+        h.supervision
+            .set_pre_reply_commit_barrier(Some((late_entered_tx, late_release_rx)))
+            .await;
+        let late_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Late race turn" }]
+        })
+        .to_string();
+        let late_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:late-1\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{late_body}",
+            late_body.len()
+        );
+        let late_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(late_raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).to_string()
+        });
+        // Release the mock LLM immediately so it produces a full completion and hits our barrier!
+        tokio::time::timeout(Duration::from_secs(3), llm_entered.notified())
+            .await
+            .expect("late-race LLM must be entered");
+        llm_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*late_entered_rx.borrow_and_update() {
+                late_entered_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("late-race must reach record_assistant_reply barrier");
+        // Acquire takeover lease while the AI reply is paused right before commit!
+        let (st_late_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Alate-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_late_tk, 200);
+        let _ = late_release_tx.send(true);
+        let late_resp = tokio::time::timeout(Duration::from_secs(3), late_task)
+            .await
+            .expect("late-race response must finish cleanly")
+            .unwrap();
+        assert!(
+            late_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "late AI completion after takeover MUST return 202 paused, got: {late_resp}"
+        );
+        assert!(late_resp.contains("X-Alex-Ai-Paused: true"));
+        assert!(
+            !late_resp.contains("Late reply that must never land"),
+            "late AI reply text MUST NOT escape on the wire after takeover: {late_resp}"
+        );
+        let (_, late_msgs) = h.supervision.get_messages("wa:late-1", false).await.unwrap();
+        assert_eq!(late_msgs.len(), 1);
+        assert_eq!(late_msgs[0].sender_role, "customer");
+
+        llm_task.abort();
+        webhook_task.abort();
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn supervision_blocked_outbound_writes_and_failed_multistep_responses_cancel_cleanly() {
+        // 1. Deterministic backpressured outbound write cancellation:
+        //    A tiny 16-byte duplex buffer stalls `write_all_cancellable` and `write_http_json_cancellable`
+        //    mid-write; triggering takeover cancellation MUST abort immediately without resuming writes!
+        let (mut client_read, mut server_write) = tokio::io::duplex(16);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let large_payload = vec![b'X'; 4096];
+        let write_task = tokio::spawn(async move {
+            let wrote = write_all_cancellable(
+                &mut server_write,
+                &large_payload,
+                Some(&mut cancel_rx),
+            )
+            .await
+            .unwrap();
+            let _ = server_write.shutdown().await;
+            wrote
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!write_task.is_finished(), "backpressured write must be blocked before takeover");
+        let _ = cancel_tx.send(true);
+        let wrote = tokio::time::timeout(Duration::from_secs(2), write_task)
+            .await
+            .expect("cancelled backpressured write must abort promptly")
+            .unwrap();
+        assert!(!wrote, "cancelled backpressured write MUST return Ok(false) and stop writing");
+        let mut drained = Vec::new();
+        client_read.read_to_end(&mut drained).await.unwrap();
+        assert!(
+            drained.len() < 128,
+            "aborted backpressured write must NOT resume flushing remaining 4 KiB payload, got {} bytes",
+            drained.len()
+        );
+
+        // 2. Deterministic non-streaming `/v1/responses` multi-step turn where step 1 accumulates
+        //    assistant content + reasoning + tool call and step 2 IMMEDIATELY fails with HTTP 500
+        //    BEFORE takeover so `LiveTurnEvent::Finished { status: Failed, content, reasoning }`
+        //    genuinely reaches `handle_responses`, pauses at `pre_nonstream_finish_barrier`,
+        //    and then takeover commits -> ZERO accumulated content/reasoning escapes!
+        //    PLUS (3) ordinary non-takeover cancellation (`POST /cancel`) on a supervised
+        //    conversation MUST preserve HTTP 200 + `finish_reason: "cancelled"` (NOT `202 ai_paused`)!
+        let tmp = std::path::PathBuf::from(format!(
+            "/tmp/as9m-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_turn_entered = Arc::new(tokio::sync::Notify::new());
+        let cancel_turn_release = Arc::new(tokio::sync::Notify::new());
+        let step_counter_c = Arc::clone(&step_counter);
+        let cancel_entered_c = Arc::clone(&cancel_turn_entered);
+        let cancel_release_c = Arc::clone(&cancel_turn_release);
+
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&step_counter_c);
+                let c_entered = Arc::clone(&cancel_entered_c);
+                let c_release = Arc::clone(&cancel_release_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let step = sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if step == 0 {
+                        // Step 1: accumulate partial reasoning + content + invoke a fast workspace tool
+                        let sse = concat!(
+                            "data: {\"id\":\"cmpl-step1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Secret step1 reasoning that MUST NOT escape\",\"content\":\"Partial step1 answer that MUST NOT escape\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-step1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":5,\"total_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if step == 1 {
+                        // Step 2: IMMEDIATELY return non-retryable HTTP 400 so `run_turn` genuinely
+                        // delivers `LiveTurnEvent::Finished { status: Failed, content, reasoning }`!
+                        let body = r#"{"error":{"message":"upstream step2 failure"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Step 3 (ordinary `/cancel` test): hold open until released
+                        c_entered.notify_waiters();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), c_release.notified()).await;
+                        let sse = "data: {\"id\":\"cmpl-late\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"too late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws.clone());
+        cfg.alex_dir = tmp.join("alex");
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.model = "test-model".into();
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = true;
+        cfg.enable_journal = false;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+        let bearer_tok = h.token.clone();
+
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+
+        // Arm the pre-emit `Finished { status: Failed }` barrier BEFORE starting the request!
+        let (fin_entered_tx, mut fin_entered_rx) = watch::channel(false);
+        let (fin_release_tx, fin_release_rx) = watch::channel(false);
+        *h.pre_nonstream_finish_barrier.lock().await = Some((fin_entered_tx, fin_release_rx));
+
+        let req_body = json!({
+            "model": "test-model",
+            "input": "Check files and reply",
+            "stream": false
+        })
+        .to_string();
+        let raw_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:fail-step2\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        let resp_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        });
+
+        // Wait until `handle_responses` has GENUINELY received `LiveTurnEvent::Finished { status: Failed }`!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*fin_entered_rx.borrow_and_update() {
+                fin_entered_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("handle_responses MUST reach Finished { status: Failed } barrier before takeover");
+
+        // Now commit takeover while `Finished { status: Failed, content, reasoning }` is held at emission!
+        let tk_raw = format!(
+            "POST /_alex/conversations/wa%3Afail-step2/takeover HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={alice_tok}\r\nOrigin: http://127.0.0.1\r\nX-Alex-Csrf: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            alice_info.csrf_token
+        );
+        let mut tk_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tk_sock.write_all(tk_raw.as_bytes()).await.unwrap();
+        let mut tk_resp = Vec::new();
+        tk_sock.read_to_end(&mut tk_resp).await.unwrap();
+        let tk_str = String::from_utf8_lossy(&tk_resp);
+        assert!(tk_str.starts_with("HTTP/1.1 200 OK"), "takeover must succeed: {tk_str}");
+        let _ = fin_release_tx.send(true);
+
+        let resp_text = tokio::time::timeout(Duration::from_secs(5), resp_task)
+            .await
+            .expect("cancelled multi-step /v1/responses must finish promptly")
+            .unwrap();
+        assert!(
+            resp_text.starts_with("HTTP/1.1 202 Accepted"),
+            "takeover-paused failed multi-step /v1/responses MUST return 202 paused, got: {resp_text}"
+        );
+        assert!(
+            !resp_text.contains("Partial step1 answer")
+                && !resp_text.contains("Secret step1 reasoning"),
+            "accumulated content & reasoning MUST be suppressed on cancelled failed turn: {resp_text}"
+        );
+
+        // 3. Ordinary non-takeover cancellation (`POST /cancel`) on a supervised conversation
+        //    MUST preserve HTTP 200 + `finish_reason: "cancelled"` (NOT `202 ai_paused=true`)!
+        let ord_body = json!({
+            "model": "test-model",
+            "session": "s-ord-cancel",
+            "messages": [{ "role": "user", "content": "Ordinary cancel turn" }],
+            "stream": false
+        })
+        .to_string();
+        let ord_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:ordinary-cancel\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ord_body}",
+            ord_body.len()
+        );
+        let ord_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(ord_raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        });
+        tokio::time::timeout(Duration::from_secs(5), cancel_turn_entered.notified())
+            .await
+            .expect("ordinary cancel turn must enter upstream LLM");
+        let cancel_raw = format!(
+            "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let mut c_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c_sock.write_all(cancel_raw.as_bytes()).await.unwrap();
+        let mut c_resp = Vec::new();
+        c_sock.read_to_end(&mut c_resp).await.unwrap();
+        let ord_resp = tokio::time::timeout(Duration::from_secs(5), ord_task)
+            .await
+            .expect("ordinary /cancel must finish promptly")
+            .unwrap();
+        cancel_turn_release.notify_waiters();
+        assert!(
+            ord_resp.starts_with("HTTP/1.1 200 OK"),
+            "ordinary non-takeover /cancel MUST preserve HTTP 200 cancelled contract (not 202 paused): {ord_resp}"
+        );
+        assert!(
+            !ord_resp.contains("X-Alex-Ai-Paused: true"),
+            "ordinary /cancel MUST NOT claim X-Alex-Ai-Paused: {ord_resp}"
+        );
+        let (_, ord_json_str) = ord_resp.split_once("\r\n\r\n").unwrap();
+        let ord_json: Value = serde_json::from_str(ord_json_str).unwrap();
+        assert_eq!(ord_json["choices"][0]["finish_reason"], json!("cancelled"));
+
+        // 4. Pre-header ordinary streaming cancellation (`POST /cancel` BEFORE SSE headers are
+        //    written on BOTH `/v1/chat/completions` and `/v1/responses`) MUST emit HTTP 200 SSE
+        //    headers + cancelled terminal event + `data: [DONE]` (NEVER 0-byte drop or 202 paused)!
+        for (path, payload, expected_marker) in [
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "test-model",
+                    "session": "s-prehdr-chat",
+                    "messages": [{ "role": "user", "content": "Stream pre-header cancel" }],
+                    "stream": true
+                })
+                .to_string(),
+                "\"finish_reason\":\"cancelled\"",
+            ),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "test-model",
+                    "session": "s-prehdr-resp",
+                    "input": "Stream pre-header cancel",
+                    "stream": true
+                })
+                .to_string(),
+                "\"status\":\"cancelled\"",
+            ),
+        ] {
+            let (hdr_entered_tx, mut hdr_entered_rx) = watch::channel(false);
+            let (hdr_release_tx, hdr_release_rx) = watch::channel(false);
+            *h.pre_stream_header_barrier.lock().await = Some((hdr_entered_tx, hdr_release_rx));
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:prehdr-{}\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                if path.contains("chat") { "chat" } else { "resp" },
+                payload.len()
+            );
+            let st_task = tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                String::from_utf8_lossy(&out).to_string()
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !*hdr_entered_rx.borrow_and_update() {
+                    hdr_entered_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("streaming handler must pause before SSE headers");
+            // Cancel via ordinary POST /cancel BEFORE releasing the pre-header barrier!
+            let mut cs = tokio::net::TcpStream::connect(addr).await.unwrap();
+            cs.write_all(cancel_raw.as_bytes()).await.unwrap();
+            let mut cr = Vec::new();
+            cs.read_to_end(&mut cr).await.unwrap();
+            let _ = hdr_release_tx.send(true);
+            let sse_resp = tokio::time::timeout(Duration::from_secs(5), st_task)
+                .await
+                .expect("pre-header ordinary streaming cancel must finish promptly")
+                .unwrap();
+            cancel_turn_release.notify_waiters();
+            assert!(
+                sse_resp.starts_with("HTTP/1.1 200 OK")
+                    && sse_resp.contains("Content-Type: text/event-stream"),
+                "pre-header ordinary streaming cancel on {path} MUST emit HTTP 200 SSE headers, got: {sse_resp}"
+            );
+            assert!(
+                sse_resp.contains(expected_marker) && sse_resp.contains("data: [DONE]"),
+                "pre-header ordinary streaming cancel on {path} MUST emit {expected_marker} + [DONE], got: {sse_resp}"
+            );
+            assert!(
+                !sse_resp.contains("X-Alex-Ai-Paused: true"),
+                "pre-header ordinary streaming cancel on {path} MUST NOT claim X-Alex-Ai-Paused: {sse_resp}"
+            );
+        }
+
+        llm_task.abort();
         let _ = stx.send(true);
         h.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);

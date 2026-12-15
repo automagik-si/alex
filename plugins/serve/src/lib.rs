@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod live_voice;
 #[cfg(feature = "mounts")]
 pub mod mount;
+pub mod supervision;
 pub mod tls_doctor;
 pub mod web_auth;
 
