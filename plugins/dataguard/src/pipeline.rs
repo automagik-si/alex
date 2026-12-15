@@ -1416,8 +1416,23 @@ impl PipelineEngine {
                 effective: EnforcementMode,
             }
             let mut wave_verdict: Option<WaveVerdict> = None;
-            let mut write_safe_reply: Option<String> = None;
+            let mut write_safe_reply: Option<(usize, String)> = None;
             let mut wave_fail_closed_err: Option<WaveFailClosedErr> = None;
+
+            let mut consider_write_safe_reply = |block_idx: usize, reply: Option<String>| {
+                let Some(trimmed) = reply
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                if write_safe_reply
+                    .as_ref()
+                    .is_none_or(|(cur_idx, _)| block_idx < *cur_idx)
+                {
+                    write_safe_reply = Some((block_idx, trimmed));
+                }
+            };
 
             // Strict, completion-order-independent total order over parallel wave verdicts:
             // 1. Higher `effective` ceiling wins (zero cross-verdict `safe_reply` inheritance).
@@ -1573,8 +1588,6 @@ impl PipelineEngine {
                                 safe_reply,
                                 defer_for_later_waves,
                             });
-                        } else if let Some(sr) = safe_reply {
-                            write_safe_reply = Some(sr);
                         }
                         metrics.push(WaveMetric {
                             wave: wave_name,
@@ -1634,8 +1647,6 @@ impl PipelineEngine {
                                 safe_reply,
                                 defer_for_later_waves: false,
                             });
-                        } else if let Some(sr) = safe_reply {
-                            write_safe_reply = Some(sr);
                         }
                     }
                     Ok(BlockOutcome::Write { triggered, reply }) => {
@@ -1646,8 +1657,8 @@ impl PipelineEngine {
                             elapsed_ms,
                             outcome: if triggered { "reply" } else { "skip" }.into(),
                         });
-                        if triggered && let Some(r) = reply {
-                            write_safe_reply = Some(r);
+                        if triggered {
+                            consider_write_safe_reply(block_idx, reply);
                         }
                     }
                     Ok(BlockOutcome::Rewrite { .. }) => {
@@ -1695,6 +1706,8 @@ impl PipelineEngine {
                     }
                 }
             }
+
+            let write_safe_reply = write_safe_reply.map(|(_, reply)| reply);
 
             // LIFE-SAFETY PRECEDENCE (Wave >= 2):
             // 1. Confirmed enforceable `Escalate` (e.g. medical urgency / SAMU 192 / LGPD opt-out)
@@ -5343,7 +5356,7 @@ deterministic_precheck = "contains:exfil.example"
                             }
                             r#"{"action":"block","violation_code":"IN_BLOCK_SECOND","reason":"second configured guard","safe_reply":"Second configured reply."}"#
                         }
-                    } else {
+                    } else if cur_mode.starts_with("mixed") {
                         // Mixed Escalate (safe_reply: None) vs Block (safe_reply: Some)
                         let delay_esc = cur_mode == "mixed_delay_escalate";
                         if req.contains("guard-first-model") {
@@ -5356,6 +5369,34 @@ deterministic_precheck = "contains:exfil.example"
                                 tokio::time::sleep(std::time::Duration::from_millis(45)).await;
                             }
                             r#"{"action":"block","violation_code":"IN_BLOCK_OTHER","reason":"other block","safe_reply":"Unrelated block reply must NEVER leak onto Escalate"}"#
+                        }
+                    } else if cur_mode.starts_with("allow_vs_block") {
+                        // Allow sibling with populated safe_reply vs Block sibling with safe_reply: None
+                        let delay_allow = cur_mode == "allow_vs_block_delay_allow";
+                        if req.contains("guard-first-model") {
+                            if delay_allow {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"allow","safe_reply":"Allow sibling reply must NEVER leak onto Block"}"#
+                        } else {
+                            if !delay_allow {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"block","violation_code":"IN_BLOCK_NO_REPLY","reason":"strict block","safe_reply":null}"#
+                        }
+                    } else {
+                        // Allow sibling with populated safe_reply vs Escalate sibling with safe_reply: None
+                        let delay_allow = cur_mode == "allow_vs_escalate_delay_allow";
+                        if req.contains("guard-first-model") {
+                            if delay_allow {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"allow","safe_reply":"Allow sibling reply must NEVER leak onto Escalate"}"#
+                        } else {
+                            if !delay_allow {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"escalate","violation_code":"IN_ESCALATE_NO_REPLY","reason":"urgent escalation","safe_reply":null}"#
                         }
                     };
                     let body = serde_json::json!({
@@ -5473,6 +5514,48 @@ deterministic_precheck = "contains:exfil.example"
                     assert_eq!(
                         safe_reply, None,
                         "Escalate MUST NOT inherit a weaker Block sibling's safe_reply (mode={m})"
+                    );
+                }
+                other => panic!("expected Escalate for mode={m}, got {other:?}"),
+            }
+        }
+
+        // (3): Allow sibling carrying safe_reply MUST NEVER leak onto parallel Block or Escalate verdict!
+        for m in ["allow_vs_block_delay_allow", "allow_vs_block_delay_block"] {
+            *mode2.lock().unwrap() = m.to_string();
+            let res = eng2.eval_inbound(m, "Allow vs block input.", None, &[]).await;
+            match res {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    safe_reply,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Block);
+                    assert_eq!(violation_code.as_deref(), Some("IN_BLOCK_NO_REPLY"));
+                    assert_eq!(
+                        safe_reply, None,
+                        "Block MUST NOT inherit an Allow sibling's safe_reply (mode={m})"
+                    );
+                }
+                other => panic!("expected Block for mode={m}, got {other:?}"),
+            }
+        }
+        for m in ["allow_vs_escalate_delay_allow", "allow_vs_escalate_delay_escalate"] {
+            *mode2.lock().unwrap() = m.to_string();
+            let res = eng2.eval_inbound(m, "Allow vs escalate input.", None, &[]).await;
+            match res {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    safe_reply,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Escalate);
+                    assert_eq!(violation_code.as_deref(), Some("IN_ESCALATE_NO_REPLY"));
+                    assert_eq!(
+                        safe_reply, None,
+                        "Escalate MUST NOT inherit an Allow sibling's safe_reply (mode={m})"
                     );
                 }
                 other => panic!("expected Escalate for mode={m}, got {other:?}"),
