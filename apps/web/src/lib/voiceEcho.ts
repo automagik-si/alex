@@ -235,8 +235,14 @@ export function doubleTalkDetector(opts?: {
   const confirmHops = opts?.confirmHops ?? 3; // 3 * 16.67ms ~= 50ms
   const tailMs = opts?.tailMs ?? 200;
 
+  const dbToPower = (db: number) => Math.pow(10, db / 10);
+  const powerToDb = (p: number) => (p <= 1e-9 ? -90 : 10 * Math.log10(p));
+
   let residualEchoFloorDb = -62;
-  let echoCouplingDb = -62;
+  let stationaryNoisePower = 0;
+  let echoCouplingRatio = 0;
+  let lowRefPower = 0;
+  let lowResPower = 0;
   let echoFloorSeeded = false;
   let lastRenderMs = -1e9;
   let streak = 0;
@@ -245,7 +251,10 @@ export function doubleTalkDetector(opts?: {
   return {
     reset() {
       residualEchoFloorDb = -62;
-      echoCouplingDb = -62;
+      stationaryNoisePower = 0;
+      echoCouplingRatio = 0;
+      lowRefPower = 0;
+      lowResPower = 0;
       echoFloorSeeded = false;
       lastRenderMs = -1e9;
       streak = 0;
@@ -260,11 +269,15 @@ export function doubleTalkDetector(opts?: {
     }): DoubleTalkDecision {
       const residualDb = hopDbfs(input.residual);
       const refDb = hopDbfs(input.rendered);
+      const resPower = dbToPower(residualDb);
+      const refPower = refDb > -65 ? dbToPower(refDb) : 0;
       if (refDb > -65) {
         lastRenderMs = input.nowMs;
       } else if (input.nowMs - lastRenderMs >= tailMs) {
         residualEchoFloorDb = -62;
-        echoCouplingDb = -62;
+        echoCouplingRatio = 0;
+        lowRefPower = 0;
+        lowResPower = 0;
         echoFloorSeeded = false;
       }
 
@@ -272,7 +285,13 @@ export function doubleTalkDetector(opts?: {
         streak = 0;
         bargeInLatched = false;
         echoFloorSeeded = false;
-        echoCouplingDb = -62;
+        echoCouplingRatio = 0;
+        lowRefPower = 0;
+        lowResPower = 0;
+        if (residualDb < -46) {
+          stationaryNoisePower =
+            stationaryNoisePower === 0 ? resPower : stationaryNoisePower * 0.85 + resPower * 0.15;
+        }
         const vadTriggerSource = residualDb >= -46 ? 'near_end' : 'silence';
         return {
           suppressed: false,
@@ -284,15 +303,18 @@ export function doubleTalkDetector(opts?: {
       }
 
       const rho = input.estimate?.correlation ?? 0;
-      // Warmup-only initial echo-floor & ERLE coupling seeding: on the first high-correlation
-      // echo hop of a playback segment (`!echoFloorSeeded`), seed BOTH absolute floor AND
-      // residual-to-render coupling ratio (`echoCouplingDb = residualDb - refDb`). Once seeded,
-      // `refDb + echoCouplingDb` tracks sudden render volume jumps (e.g. 20% -> 100%, +14 dB)
-      // instantaneously on the exact same hop without ever suppressing quiet near-end callers
-      // (e.g. -32 dBFS against 32,000 render peak)!
-      if (!echoFloorSeeded && !!input.estimate?.suppressed && rho >= 0.92 && refDb > -65) {
+      // Warmup-only initial echo-floor & render-coupling seeding: separate stationary background
+      // noise power (`stationaryNoisePower`) from render-dependent residual echo power
+      // (`echoCouplingRatio * refPower`). When playback jumps louder (e.g. 20% -> 100%, +14 dB),
+      // multipath echo scales linearly with `refPower` (0/20 false triggers), while flat
+      // stationary room noise is immediately separated via two-point slope estimation so quiet
+      // callers (-32 dBFS) are NEVER masked after a volume jump!
+      if (!echoFloorSeeded && !!input.estimate?.suppressed && rho >= 0.92 && refPower > 0) {
         residualEchoFloorDb = Math.max(-72, Math.min(-24, residualDb));
-        echoCouplingDb = Math.max(-68, Math.min(-6, residualDb - refDb));
+        lowRefPower = refPower;
+        lowResPower = resPower;
+        const excessPower = Math.max(0, resPower - stationaryNoisePower);
+        echoCouplingRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));
         echoFloorSeeded = true;
         streak = 0;
         return {
@@ -304,15 +326,16 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
+      const coupledPower = stationaryNoisePower + echoCouplingRatio * refPower;
       const coupledFloorDb =
-        refDb > -65 && echoFloorSeeded
-          ? Math.max(-72, Math.min(-20, refDb + echoCouplingDb))
+        refPower > 0 && echoFloorSeeded
+          ? Math.max(-72, Math.min(-20, powerToDb(coupledPower)))
           : -72;
       const effectiveFloorDb = Math.max(residualEchoFloorDb, coupledFloorDb);
       const thresholdDb = Math.max(minSpeechDb, effectiveFloorDb + echoMarginDb);
       const clearlyNearEnd = residualDb >= thresholdDb;
 
-      // Only adapt the residual echo floor & ERLE coupling from high-confidence echo hops
+      // Only adapt the residual echo floor & render coupling from high-confidence echo hops
       // (`rho >= 0.92` and cancelled energy) when below threshold, so borderline near-end speech
       // (e.g. -3 dB double-talk) can never poison the echo floor upward and mask subsequent hops.
       const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
@@ -325,13 +348,36 @@ export function doubleTalkDetector(opts?: {
             -72,
             Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
           );
-          if (refDb > -65) {
-            const curCoupling = Math.max(-68, Math.min(-6, residualDb - refDb));
-            const cAlpha = curCoupling > echoCouplingDb ? 0.25 : 0.03;
-            echoCouplingDb = Math.max(
-              -68,
-              Math.min(-6, echoCouplingDb * (1 - cAlpha) + curCoupling * cAlpha),
-            );
+          if (refPower > 0) {
+            if (lowRefPower === 0 || refPower <= lowRefPower * 1.15) {
+              lowRefPower = lowRefPower === 0 ? refPower : lowRefPower * 0.7 + refPower * 0.3;
+              lowResPower = lowResPower === 0 ? resPower : lowResPower * 0.7 + resPower * 0.3;
+            }
+            if (lowRefPower > 0 && refPower > lowRefPower * 2.0) {
+              // Two-point linear separation across render level jump:
+              // P_res = P_noise + gamma * P_ref -> gamma = max(0, P_res_hi - P_res_lo) / (P_ref_hi - P_ref_lo)
+              const slopeRatio = Math.max(
+                1e-7,
+                Math.min(0.25, Math.max(0, resPower - lowResPower) / (refPower - lowRefPower)),
+              );
+              const inferredNoise = Math.max(0, resPower - slopeRatio * refPower);
+              stationaryNoisePower =
+                stationaryNoisePower === 0
+                  ? inferredNoise
+                  : stationaryNoisePower * 0.4 + inferredNoise * 0.6;
+              echoCouplingRatio = Math.max(
+                1e-7,
+                Math.min(0.25, echoCouplingRatio * 0.25 + slopeRatio * 0.75),
+              );
+            } else {
+              const excessPower = Math.max(0, resPower - stationaryNoisePower);
+              const curRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));
+              const cAlpha = curRatio > echoCouplingRatio ? 0.25 : 0.03;
+              echoCouplingRatio = Math.max(
+                1e-7,
+                Math.min(0.25, echoCouplingRatio * (1 - cAlpha) + curRatio * cAlpha),
+              );
+            }
           }
           echoFloorSeeded = true;
         }

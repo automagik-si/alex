@@ -1842,11 +1842,19 @@ async fn serve_v2_with_clause_hold_flush(
                         //    If the Mouth LLM omitted `ack` (or emitted unspeakable text), always
                         //    synthesize a concise natural wait ack so callers never sit in silence!
                         if let Some(job_id) = admitted_job_id {
+                            let caller_utterance = history
+                                .iter()
+                                .rev()
+                                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                                .and_then(|m| m.get("content").and_then(Value::as_str))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&prompt);
                             let clean_ack = ack
                                 .as_deref()
                                 .map(sanitize_spoken_prose_for_tts)
                                 .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
-                                .unwrap_or_else(|| super::fallback_delegate_ack(&prompt));
+                                .unwrap_or_else(|| super::fallback_delegate_ack(caller_utterance));
                             inertia.record_working(Expression::Focused);
                             push_v2_history(&mut history, "assistant", clean_ack.clone());
                             let _ = out.send(json!({
@@ -3949,9 +3957,10 @@ mod gateway_tests {
                 }
                 if ev["type"] == "voice.mouth.ack" {
                     let ack_txt = ev["text"].as_str().unwrap_or("");
-                    assert!(
-                        !ack_txt.contains("{\"raw\""),
-                        "unspeakable JSON delegate ack must fall back to clean speech, got: {ack_txt}"
+                    assert_eq!(
+                        ack_txt,
+                        "Um instante, estou verificando isso agora.",
+                        "PT-BR caller with English delegation prompt & unspeakable JSON ack MUST emit exact PT-BR fallback"
                     );
                     saw_brain_ack = true;
                 }

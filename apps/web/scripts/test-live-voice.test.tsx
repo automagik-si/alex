@@ -1169,4 +1169,102 @@ test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20
   }
   expect(jumpEchoFalse).toBe(0);
   expect(jumpCallerHits).toBe(20);
+
+  // R11: Volume jump (6 hops @ 20% playback -> 100% playback) on 45% single-path coupling with
+  // constant -49.2 dBFS stationary background noise and calibrated -32 dBFS caller starting at
+  // hop 10 MUST yield 0/20 echo false triggers AND 20/20 quiet caller detections!
+  let noiseJumpEchoFalse = 0;
+  let noiseJumpCallerHits = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const delay = 200 + (trial % 5) * 20;
+    const makeNoise = (seedInit: number) => {
+      let s = (seedInit * 2654435761 + 1013904223) >>> 0;
+      return () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        // Uniform [-1, 1] scaled so RMS ~= -49.2 dBFS (rms ~= 114 / 32768 ~= 0.00348)
+        return ((s / 0xffffffff) * 2 - 1) * 198;
+      };
+    };
+
+    // Echo-only control with stationary -49.2 dBFS noise + 20% -> 100% jump
+    const guardEcho = speakerGuard();
+    const dtEcho = doubleTalkDetector();
+    const ringEcho = new Float32Array(delay + 400);
+    const nextNoiseEcho = makeNoise(trial + 1);
+    for (let h = 0; h < 24; h++) {
+      const renderPeak = h < 6 ? 6400 : 32000;
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = h * 400 + i;
+        ref[i] = Math.round(
+          (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+        );
+      }
+      ringEcho.copyWithin(0, 400);
+      for (let i = 0; i < 400; i++) ringEcho[delay + i] = ref[i];
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const v = ringEcho[i] * 0.45 + nextNoiseEcho();
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(v)));
+      }
+      const est = guardEcho(mic, ref);
+      const d = dtEcho.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        noiseJumpEchoFalse++;
+        break;
+      }
+    }
+
+    // Quiet -32 dBFS caller starting at hop 10 (4 hops after 20% -> 100% playback jump)
+    const guardCaller = speakerGuard();
+    const dtCaller = doubleTalkDetector();
+    const ringCaller = new Float32Array(delay + 400);
+    const nextNoiseCaller = makeNoise(trial + 101);
+    for (let h = 0; h < 24; h++) {
+      const renderPeak = h < 6 ? 6400 : 32000;
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = h * 400 + i;
+        ref[i] = Math.round(
+          (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+        );
+      }
+      ringCaller.copyWithin(0, 400);
+      for (let i = 0; i < 400; i++) ringCaller[delay + i] = ref[i];
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const echo = ringCaller[i] * 0.45;
+        const near =
+          h >= 10
+            ? Math.round(
+                (Math.sin((h * 400 + i) * 0.077 + trial) * 0.7 +
+                  Math.cos((h * 400 + i) * 0.191) * 0.3) *
+                  1150,
+              )
+            : 0;
+        const v = echo + near + nextNoiseCaller();
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(v)));
+      }
+      const est = guardCaller(mic, ref);
+      const d = dtCaller.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        if (h >= 10) noiseJumpCallerHits++;
+        break;
+      }
+    }
+  }
+  expect(noiseJumpEchoFalse).toBe(0);
+  expect(noiseJumpCallerHits).toBe(20);
 }, 20000);

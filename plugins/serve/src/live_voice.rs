@@ -1421,7 +1421,7 @@ Voice output policy (conscious speech):\n\
 - Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
 - Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, chat abbreviations, or markdown such as *asterisks* or _underscores_).\n\
 - Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
-- Call `delegate` when the listener asks for coding, file work, deep research, or structured output on screen.\n\
+- ALWAYS call `delegate` (never answer from memory or refuse) whenever the listener asks to inspect repository files/directories, run workspace tools, execute code, perform deep research, or produce structured output on screen — you have no direct file/tool access in this voice lane and must hand those requests to the main agent via `delegate`.\n\
 - If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2175,6 +2175,14 @@ fn spawn_voice_brain_turn(
     let handle = tokio::spawn(async move {
         let voice_ref = load_inline_voice_reference(cfg.voice_dir.as_deref(), &voice_id);
         let mut history_snap = history_shared.lock().await.clone();
+        let caller_utterance_raw = history_snap
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .and_then(|m| m.get("content").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         // Proactive 1-line `[runtime_fault]` notice on live voice turns (RFC 0008 §4.2):
         // Strictly `0 B` when healthy, NEVER in system prompt, NEVER for `EndUser`!
         if let Some(sink) = &telemetry
@@ -2373,11 +2381,12 @@ fn spawn_voice_brain_turn(
                         }
                     }));
                     if ack_filler {
+                        let lang_source = caller_utterance_raw.as_deref().unwrap_or(&prompt);
                         let clean_ack = ack
                             .as_deref()
                             .map(studio::sanitize_spoken_prose_for_tts)
                             .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
-                            .unwrap_or_else(|| fallback_delegate_ack(&prompt));
+                            .unwrap_or_else(|| fallback_delegate_ack(lang_source));
                         inertia_shared.lock().await.record_working(Expression::Focused);
                         let tts_start_rel = telemetry
                             .as_ref()
@@ -4147,5 +4156,107 @@ mod tests {
             other => panic!("expected Speak fallback for code-only reply, got {other:?}"),
         }
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn native_live_voice_delegate_unspeakable_ack_uses_caller_utterance_language() {
+        let spoken_tts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let spoken_tts_srv = Arc::clone(&spoken_tts);
+        let wav_bytes = encode_mono_wav_16bit(&[800i16; 480], 24_000);
+        let mock_url = spawn_mock_http_server(move |head, body| {
+            if head.starts_with("POST /v1/audio/speech") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body)
+                    && let Some(inp) = v
+                        .get("input")
+                        .or_else(|| v.get("text"))
+                        .and_then(Value::as_str)
+                {
+                    spoken_tts_srv.lock().unwrap().push(inp.to_string());
+                }
+                (200, "audio/wav", wav_bytes.clone())
+            } else {
+                // Portuguese caller triggers an English delegation prompt with an unspeakable JSON ack.
+                let reply = json!({
+                    "id": "cmpl_del_r11",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_del_r11",
+                                "type": "function",
+                                "function": {
+                                    "name": "delegate",
+                                    "arguments": "{\"prompt\":\"check plan\",\"ack\":\"{\\\"raw\\\":1}\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                (200, "application/json", serde_json::to_vec(&reply).unwrap())
+            }
+        })
+        .await;
+
+        let cfg = LiveVoiceConfig {
+            llm_base_url: format!("{mock_url}/v1"),
+            llm_model: "alex-voice".into(),
+            api_key_env: None,
+            allow_unauthenticated: true,
+            tts_url: Some(format!("{mock_url}/v1/audio/speech")),
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+        };
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_live_voice_session(cfg, in_rx, out_tx));
+        assert_eq!(out_rx.recv().await.unwrap()["type"], "session.started");
+
+        in_tx
+            .send(json!({
+                "type": "session.context.append",
+                "channel": "speakable",
+                "content": [{ "type": "input_text", "text": "Verifica meu plano." }]
+            }))
+            .unwrap();
+
+        let mut saw_delegation = false;
+        let mut saw_turn_done = false;
+        let mut spoken_transcript = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && (!saw_delegation || !saw_turn_done) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                match ev["type"].as_str() {
+                    Some("delegation.created") => saw_delegation = true,
+                    Some("output_transcript.added") => {
+                        spoken_transcript = ev["item"]["text"].as_str().unwrap_or("").to_string();
+                    }
+                    Some("turn.done") => saw_turn_done = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_delegation, "native live_voice must emit delegation.created");
+        assert!(saw_turn_done, "native live_voice must emit turn.done after fallback ack TTS");
+        assert_eq!(
+            spoken_transcript,
+            "Um instante, estou verificando isso agora.",
+            "native live_voice unspeakable ack MUST use caller's PT-BR utterance language"
+        );
+        let tts_inputs = spoken_tts.lock().unwrap().clone();
+        assert_eq!(tts_inputs.len(), 1, "expected 1 TTS synthesis call for fallback ack");
+        assert!(
+            tts_inputs[0].contains("Um instante, estou verificando isso agora."),
+            "TTS payload must contain exact PT-BR fallback ack, got: {:?}",
+            tts_inputs[0]
+        );
+        let _ = in_tx.send(json!({ "type": "session.close" }));
+        let _ = task.await;
     }
 }
