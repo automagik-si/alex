@@ -331,6 +331,8 @@ struct Daemon {
     supervision: Arc<SupervisionStore>,
     #[cfg(test)]
     pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    #[cfg(test)]
+    pre_stream_header_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
 }
 
 impl Daemon {
@@ -1761,6 +1763,9 @@ pub struct DaemonHandle {
     #[cfg(test)]
     pub pre_nonstream_finish_barrier:
         Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
+    #[cfg(test)]
+    pub pre_stream_header_barrier:
+        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -2091,6 +2096,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         supervision: Arc::clone(&supervision),
         #[cfg(test)]
         pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
+        #[cfg(test)]
+        pre_stream_header_barrier: Arc::new(Mutex::new(None)),
     });
 
     daemon.stamp_and_publish(
@@ -2232,6 +2239,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         supervision,
         #[cfg(test)]
         pre_nonstream_finish_barrier: Arc::clone(&daemon.pre_nonstream_finish_barrier),
+        #[cfg(test)]
+        pre_stream_header_barrier: Arc::clone(&daemon.pre_stream_header_barrier),
         task,
     })
 }
@@ -4985,12 +4994,44 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
-        if let Some((ref conv_id, reg_id)) = active_turn_reg
-            && *cancel_watch.borrow()
-            && daemon.supervision.is_ai_paused(conv_id).await
+        #[cfg(test)]
         {
-            write_supervision_paused_response(stream, conv_id, true).await;
-            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            let barrier = daemon.pre_stream_header_barrier.lock().await.take();
+            if let Some((entered_tx, mut release_rx)) = barrier {
+                let _ = entered_tx.send(true);
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            // Ordinary pre-header cancellation (/cancel or session supersession, NOT takeover):
+            // emit standard HTTP 200 SSE headers + cancelled terminal chunk + [DONE].
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let final_chunk = json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
+            });
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_data(stream, &final_chunk).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -5364,12 +5405,49 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
-        if let Some((ref conv_id, reg_id)) = active_turn_reg
-            && *cancel_watch.borrow()
-            && daemon.supervision.is_ai_paused(conv_id).await
+        #[cfg(test)]
         {
-            write_supervision_paused_response(stream, conv_id, true).await;
-            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            let barrier = daemon.pre_stream_header_barrier.lock().await.take();
+            if let Some((entered_tx, mut release_rx)) = barrier {
+                let _ = entered_tx.send(true);
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            // Ordinary pre-header cancellation (/cancel or session supersession, NOT takeover):
+            // emit standard HTTP 200 SSE headers + response.completed(cancelled) + [DONE].
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let resp_obj = build_response_object(
+                &resp_id,
+                &item_id,
+                created,
+                &model,
+                "cancelled",
+                "",
+                "",
+                &TokenUsage::default(),
+                None,
+            );
+            let done_ev = json!({ "type": "response.completed", "response": resp_obj });
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -9417,6 +9495,81 @@ mod tests {
         let (_, ord_json_str) = ord_resp.split_once("\r\n\r\n").unwrap();
         let ord_json: Value = serde_json::from_str(ord_json_str).unwrap();
         assert_eq!(ord_json["choices"][0]["finish_reason"], json!("cancelled"));
+
+        // 4. Pre-header ordinary streaming cancellation (`POST /cancel` BEFORE SSE headers are
+        //    written on BOTH `/v1/chat/completions` and `/v1/responses`) MUST emit HTTP 200 SSE
+        //    headers + cancelled terminal event + `data: [DONE]` (NEVER 0-byte drop or 202 paused)!
+        for (path, payload, expected_marker) in [
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "test-model",
+                    "session": "s-prehdr-chat",
+                    "messages": [{ "role": "user", "content": "Stream pre-header cancel" }],
+                    "stream": true
+                })
+                .to_string(),
+                "\"finish_reason\":\"cancelled\"",
+            ),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "test-model",
+                    "session": "s-prehdr-resp",
+                    "input": "Stream pre-header cancel",
+                    "stream": true
+                })
+                .to_string(),
+                "\"status\":\"cancelled\"",
+            ),
+        ] {
+            let (hdr_entered_tx, mut hdr_entered_rx) = watch::channel(false);
+            let (hdr_release_tx, hdr_release_rx) = watch::channel(false);
+            *h.pre_stream_header_barrier.lock().await = Some((hdr_entered_tx, hdr_release_rx));
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:prehdr-{}\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                if path.contains("chat") { "chat" } else { "resp" },
+                payload.len()
+            );
+            let st_task = tokio::spawn(async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                let mut out = Vec::new();
+                s.read_to_end(&mut out).await.unwrap();
+                String::from_utf8_lossy(&out).to_string()
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !*hdr_entered_rx.borrow_and_update() {
+                    hdr_entered_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("streaming handler must pause before SSE headers");
+            // Cancel via ordinary POST /cancel BEFORE releasing the pre-header barrier!
+            let mut cs = tokio::net::TcpStream::connect(addr).await.unwrap();
+            cs.write_all(cancel_raw.as_bytes()).await.unwrap();
+            let mut cr = Vec::new();
+            cs.read_to_end(&mut cr).await.unwrap();
+            let _ = hdr_release_tx.send(true);
+            let sse_resp = tokio::time::timeout(Duration::from_secs(5), st_task)
+                .await
+                .expect("pre-header ordinary streaming cancel must finish promptly")
+                .unwrap();
+            cancel_turn_release.notify_waiters();
+            assert!(
+                sse_resp.starts_with("HTTP/1.1 200 OK")
+                    && sse_resp.contains("Content-Type: text/event-stream"),
+                "pre-header ordinary streaming cancel on {path} MUST emit HTTP 200 SSE headers, got: {sse_resp}"
+            );
+            assert!(
+                sse_resp.contains(expected_marker) && sse_resp.contains("data: [DONE]"),
+                "pre-header ordinary streaming cancel on {path} MUST emit {expected_marker} + [DONE], got: {sse_resp}"
+            );
+            assert!(
+                !sse_resp.contains("X-Alex-Ai-Paused: true"),
+                "pre-header ordinary streaming cancel on {path} MUST NOT claim X-Alex-Ai-Paused: {sse_resp}"
+            );
+        }
 
         llm_task.abort();
         let _ = stx.send(true);
