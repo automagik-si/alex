@@ -1115,39 +1115,407 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
+fn is_bare_domain_candidate(cand: &str) -> bool {
+    if cand.is_empty() {
+        return false;
+    }
+    let (authority, suffix) = match cand.find(['/', '?', '#']) {
+        Some(idx) => (&cand[..idx], &cand[idx..]),
+        None => (cand, ""),
+    };
+    // Guard `@` strictly on `authority` (never on path/query suffix!) so emails like
+    // `suporte@example.com` stay intact while `example.com/@user` and
+    // `example.com/search?q=user@example.org` are still stripped cleanly.
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let has_path_or_query = !suffix.is_empty();
+    let (host, has_port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty()
+                || port_str.len() > 5
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return false;
+            }
+            (h, true)
+        }
+        None => (authority, false),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !label.as_bytes()[0].is_ascii_alphanumeric()
+            || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+        {
+            return false;
+        }
+    }
+    let raw_tld = labels[labels.len() - 1];
+    let host_has_alpha = host.bytes().any(|b| b.is_ascii_alphabetic());
+    let host_all_upper = host_has_alpha
+        && host
+            .bytes()
+            .filter(u8::is_ascii_alphabetic)
+            .all(|b| b.is_ascii_uppercase());
+    let tld_all_lower = raw_tld.bytes().all(|b| b.is_ascii_lowercase());
+    // Reject TitleCase missing-space sentence typos like `Sim.Com`, `Yes.It`, `Ok.Me`.
+    if !tld_all_lower && !host_all_upper {
+        return false;
+    }
+    let tld = raw_tld.to_ascii_lowercase();
+    let prev_raw = labels[labels.len() - 2];
+    let prev = prev_raw.to_ascii_lowercase();
+
+    const COMPOUND_SLDS: &[&str] = &[
+        "com", "org", "net", "gov", "edu", "co", "ac", "mil", "med", "adv", "eng", "jus", "leg",
+        "tur",
+    ];
+    const CCTLDS: &[&str] = &[
+        "ar", "au", "be", "br", "ca", "ch", "cl", "co", "de", "es", "eu", "fi", "fr", "il", "in",
+        "it", "jp", "kr", "mx", "nl", "no", "nz", "pe", "pt", "py", "se", "sg", "si", "uk", "us",
+        "uy", "za",
+    ];
+    if labels.len() >= 3
+        && COMPOUND_SLDS.contains(&prev.as_str())
+        && CCTLDS.contains(&tld.as_str())
+        && (prev_raw.bytes().all(|b| b.is_ascii_lowercase()) || host_all_upper)
+    {
+        return true;
+    }
+
+    const STANDALONE_TLDS: &[&str] = &[
+        "com", "org", "net", "gov", "edu", "io", "dev", "app", "ai", "xyz", "info", "biz", "site",
+        "online", "store", "cloud", "tech", "gg", "tv", "fm", "ly", "co", "br", "si", "uk", "au",
+        "ca", "jp", "nl", "ch", "fi", "nz", "sg", "kr", "za", "mx", "cl", "uy", "health", "care",
+        "clinic", "digital", "services", "solutions", "systems", "network", "agency", "studio",
+        "support", "docs", "live", "page", "link",
+    ];
+    if STANDALONE_TLDS.contains(&tld.as_str()) {
+        return true;
+    }
+
+    const CONTEXT_TLDS: &[&str] = &[
+        "ar", "be", "de", "es", "eu", "fr", "il", "in", "it", "me", "no", "pe", "pt", "se", "to",
+        "us",
+    ];
+    CONTEXT_TLDS.contains(&tld.as_str()) && (labels.len() >= 3 || has_path_or_query || has_port)
+}
+
+/// Strictly O(|seg|) bare-domain locator (zero recursion, at most 2 candidate checks per segment):
+/// 1. Full segment after leading wrapper chars (`start0`).
+/// 2. Bounded single prefix-delimiter split (last non-port `:` or `=`/`(`/`[`/`{`/`<`/`"`/`'`
+///    before any `/`/`?`/`#`).
+fn find_bare_domain_in_segment(seg: &str) -> Option<usize> {
+    if !seg.contains('.') {
+        return None;
+    }
+    let is_lead = |c: char| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '`' | '~' | '_'
+        )
+    };
+    let is_trail = |c: char| {
+        matches!(
+            c,
+            ')' | ']'
+                | '}'
+                | '>'
+                | '"'
+                | '\''
+                | '*'
+                | '`'
+                | '~'
+                | '_'
+                | '.'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+        )
+    };
+    let start0 = seg
+        .char_indices()
+        .find(|&(_, c)| !is_lead(c))
+        .map(|(idx, _)| idx)?;
+    let cand0 = seg[start0..].trim_end_matches(is_trail);
+    if is_bare_domain_candidate(cand0) {
+        return Some(start0);
+    }
+
+    let authority_end = seg[start0..]
+        .find(['/', '?', '#'])
+        .map(|off| start0 + off)
+        .unwrap_or(seg.len());
+    let prefix_region = &seg[start0..authority_end];
+    let mut delim_next: Option<usize> = None;
+    for (rel_idx, ch) in prefix_region.char_indices().rev() {
+        if matches!(ch, '=' | '(' | '[' | '{' | '<' | '"' | '\'') {
+            delim_next = Some(start0 + rel_idx + ch.len_utf8());
+            break;
+        }
+        if ch == ':' {
+            let after_colon = prefix_region[rel_idx + 1..].trim_end_matches(is_trail);
+            let is_port_sep = !after_colon.is_empty()
+                && after_colon.len() <= 5
+                && after_colon.bytes().all(|b| b.is_ascii_digit());
+            if !is_port_sep {
+                delim_next = Some(start0 + rel_idx + 1);
+                break;
+            }
+        }
+    }
+    if let Some(next) = delim_next
+        && next < seg.len()
+    {
+        let start1 = seg[next..]
+            .char_indices()
+            .find(|&(_, c)| !is_lead(c))
+            .map(|(off, _)| next + off)
+            .unwrap_or(seg.len());
+        if start1 < seg.len() {
+            let cand1 = seg[start1..].trim_end_matches(is_trail);
+            if is_bare_domain_candidate(cand1) {
+                return Some(start1);
+            }
+        }
+    }
+    None
+}
+
+fn trim_url_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '(' | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '*'
+                | '`'
+                | '~'
+                | '_'
+                | ':'
+                | '='
+                | ','
+                | ';'
+        )
+    });
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("link")
+        || trimmed.eq_ignore_ascii_case("url")
+    {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn trailing_sentence_punct(seg: &str) -> Option<char> {
+    seg.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            ')' | ']' | '}' | '>' | '"' | '\'' | '*' | '`' | '~' | '_'
+        )
+    })
+    .chars()
+    .last()
+    .filter(|c| matches!(c, '.' | '!' | '?'))
+}
+
+/// Strip a single `,`/`;`-free segment in O(|seg|) without recursion.
+/// Returns `(kept_prose, trailing_punct, had_url)`.
+fn strip_url_from_segment(seg: &str) -> (String, Option<char>, bool) {
+    if seg.is_empty() {
+        return (String::new(), None, false);
+    }
+
+    // 1. Compute the EARLIEST match across scheme (`https://` / `http://`), `www.`, and
+    //    bare-domain candidates FIRST so enclosing URLs (`example.com/?next=https://example.org`,
+    //    `example.com?q=(example.org)`, `https://en.wikipedia.org/wiki/Rust_(programming_language)`)
+    //    always win over any inner bracket or embedded scheme.
+    let lower = seg.to_ascii_lowercase();
+    let https_pos = lower.find("https://");
+    let http_pos = lower.find("http://");
+    let www_pos = lower.find("www.").and_then(|p| {
+        let prev_ok = p == 0
+            || (!lower.as_bytes()[p - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[p - 1] != b'@');
+        let before_host = lower[..p]
+            .rsplit(['(', '[', '{', '<', '"', '\'', ':', '='])
+            .next()
+            .unwrap_or("");
+        let has_host_char = lower[p + 4..]
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
+        (prev_ok && !before_host.contains('@') && has_host_char).then_some(p)
+    });
+    let bare_pos = find_bare_domain_in_segment(seg);
+    let url_pos = [https_pos, http_pos, www_pos, bare_pos]
+        .into_iter()
+        .flatten()
+        .min();
+
+    // 2. Accept a bracket-delimited URL (e.g. `(example.com/path)agora`) ONLY when no enclosing
+    //    URL starts before the opening bracket (`url_pos.is_none_or(|p| p >= open_idx)`).
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+        if let Some(open_idx) = seg.find(open)
+            && url_pos.is_none_or(|p| p >= open_idx)
+            && let Some(close_rel) = seg[open_idx + 1..].find(close)
+        {
+            let close_idx = open_idx + 1 + close_rel;
+            let inner = seg[open_idx + 1..close_idx].trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '"' | '\'' | '*' | '`' | '~' | '_' | '.' | ',' | ';' | ':' | '!' | '?'
+                )
+            });
+            let inner_lower = inner.to_ascii_lowercase();
+            let inner_is_url = inner_lower.starts_with("https://")
+                || inner_lower.starts_with("http://")
+                || (inner_lower.starts_with("www.")
+                    && inner_lower[4..]
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric))
+                || is_bare_domain_candidate(inner);
+            if inner_is_url {
+                let before = trim_url_prefix(&seg[..open_idx]);
+                let after_raw = seg[close_idx + 1..].trim();
+                let after_is_only_punct = after_raw
+                    .trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            ')' | ']'
+                                | '}'
+                                | '>'
+                                | '"'
+                                | '\''
+                                | '*'
+                                | '`'
+                                | '~'
+                                | '_'
+                                | '.'
+                                | '!'
+                                | '?'
+                        )
+                    })
+                    .is_empty();
+                let mut parts = Vec::with_capacity(2);
+                if !before.is_empty() {
+                    parts.push(before);
+                }
+                if !after_is_only_punct {
+                    parts.push(after_raw.to_string());
+                }
+                let punct = if after_is_only_punct {
+                    trailing_sentence_punct(seg)
+                } else {
+                    None
+                };
+                return (parts.join(" "), punct, true);
+            }
+        }
+    }
+
+    if let Some(pos) = url_pos {
+        let kept = trim_url_prefix(&seg[..pos]);
+        return (kept, trailing_sentence_punct(seg), true);
+    }
+
+    (seg.to_string(), None, false)
+}
+
 fn strip_bare_urls(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for tok in line.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        let url_pos = lower
-            .find("https://")
-            .or_else(|| lower.find("http://"))
-            .or_else(|| {
-                let p = lower.find("www.")?;
-                let ok = p == 0 || !lower.as_bytes()[p - 1].is_ascii_alphanumeric();
-                ok.then_some(p)
-            });
-        if let Some(pos) = url_pos {
-            let prefix = tok[..pos]
-                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ':' | '=' | ','));
-            if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("link") && !prefix.eq_ignore_ascii_case("url") {
-                if !out.is_empty() {
-                    out.push(' ');
+        let mut had_url = false;
+        let mut kept_parts: Vec<String> = Vec::new();
+        let mut last_punct: Option<char> = None;
+        let mut prev_was_retained_non_url = false;
+
+        let mut seg_start = 0usize;
+        let mut delim_before: Option<char> = None;
+        let mut handle_seg = |seg: &str, delim: Option<char>| {
+            if seg.is_empty() {
+                prev_was_retained_non_url = false;
+                return;
+            }
+            let (kept, punct, seg_had_url) = strip_url_from_segment(seg);
+            if seg_had_url {
+                had_url = true;
+                last_punct = punct;
+                if !kept.is_empty() {
+                    kept_parts.push(kept);
                 }
-                out.push_str(prefix);
+                prev_was_retained_non_url = false;
+            } else {
+                last_punct = None;
+                if !kept.is_empty() {
+                    if prev_was_retained_non_url
+                        && let Some(d) = delim
+                        && let Some(last) = kept_parts.last_mut()
+                    {
+                        last.push(d);
+                        last.push_str(&kept);
+                    } else {
+                        kept_parts.push(kept);
+                    }
+                    prev_was_retained_non_url = true;
+                } else {
+                    prev_was_retained_non_url = false;
+                }
             }
-            if let Some(p) = tok.chars().last().filter(|c| matches!(c, '.' | '!' | '?'))
-                && !out.is_empty()
-                && !out.ends_with(p)
-            {
-                out.push(p);
+        };
+
+        for (idx, ch) in tok.char_indices() {
+            if ch == ',' || ch == ';' {
+                handle_seg(&tok[seg_start..idx], delim_before);
+                delim_before = Some(ch);
+                seg_start = idx + 1;
             }
+        }
+        handle_seg(&tok[seg_start..], delim_before);
+
+        if !had_url {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tok);
             continue;
         }
-        if !out.is_empty() {
-            out.push(' ');
+
+        for part in kept_parts {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&part);
         }
-        out.push_str(tok);
+        if let Some(p) = last_punct
+            && !out.is_empty()
+            && !out.ends_with(p)
+        {
+            out.push(p);
+        }
     }
     out
 }
@@ -4282,5 +4650,143 @@ mod tests {
         );
         let _ = in_tx.send(json!({ "type": "session.close" }));
         let _ = task.await;
+    }
+
+    #[test]
+    fn strip_bare_urls_removes_bare_domains_without_false_positives() {
+        // Positive cases: bare domains, compound ccTLDs, paths/queries/ports, markdown wrappers,
+        // prefix-delimited, and comma-joined bare domains are all stripped cleanly.
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Acesse portal.example.com.br para detalhes."),
+            "Acesse para detalhes."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Confira example.com."),
+            "Confira."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja em app.example.io/docs?tab=1#top!"),
+            "Veja em!"
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Status em api.example.si:8443/health agora."),
+            "Status em agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Abra **portal.example.com.br** ou _service.example.org_."
+            ),
+            "Abra ou."
+        );
+        assert_eq!(
+            strip_bare_urls("Abra `service.example.org`."),
+            "Abra."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Link em [portal.example.com.br](https://portal.example.com.br) agora."
+            ),
+            "Link em agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja link:example.com e site:foo.net/a."),
+            "Veja e site."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Portais example.com,example.org prontos."),
+            "Portais prontos."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Site (sub.example.de/planos) atualizado."),
+            "Site atualizado."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Consulte EXAMPLE.COM.BR hoje."),
+            "Consulte hoje."
+        );
+        // Path/query containing `@` must still be stripped (guard `@` on authority only).
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Perfil example.com/@user ativo."),
+            "Perfil ativo."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Busca example.com/search?q=user@example.org pronta."
+            ),
+            "Busca pronta."
+        );
+        // Adjacent prose across `,`, `;`, and bracket boundaries is preserved while URLs are stripped.
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja example.com,agora."),
+            "Veja agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja example.com,example.org,outro."),
+            "Veja outro."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja example.com/path,agora."),
+            "Veja agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja (example.com)agora."),
+            "Veja agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja (example.com/path)agora."),
+            "Veja agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Redireciona example.com/?next=https://example.org agora."),
+            "Redireciona agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Valores example.com,3,5 prontos."),
+            "Valores 3,5 prontos."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Artigo https://en.wikipedia.org/wiki/Rust_(programming_language) lido."
+            ),
+            "Artigo lido."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Consulta example.com?q=(example.org) ok."),
+            "Consulta ok."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Ancora example.com#ref=(example.org) ok."),
+            "Ancora ok."
+        );
+
+        // Negative cases: decimals, versions, IPv4, source/script filenames, TitleCase typos,
+        // ambiguous 2-letter prose tokens, and email addresses (including `@www.`) stay intact.
+        for safe in [
+            "O valor ficou em 3.5 pontos e 3,5 reais.",
+            "Versão v1.2.3 instalada em 127.0.0.1.",
+            "Confira README.md, main.rs, deploy.sh e script.py.",
+            "Sim.Com certeza, Ok.Me avisa, Yes.It works.",
+            "Escreva para suporte@example.com ou suporte@www.example.com quando puder.",
+        ] {
+            assert_eq!(
+                studio::sanitize_spoken_prose_for_tts(safe),
+                safe,
+                "non-URL prose must stay untouched: {safe}"
+            );
+        }
+
+        // Pathological linear-time stress cases: zero stack overflow and bounded O(N) runtime.
+        let many_domains = format!("Inicio {}a.com fim.", "a.com,".repeat(10_000));
+        let t0 = std::time::Instant::now();
+        assert_eq!(strip_bare_urls(&many_domains), "Inicio fim.");
+        let many_commas = ",".repeat(10_000);
+        assert_eq!(strip_bare_urls(&many_commas), many_commas);
+        let many_colons = format!("{}a.com", ":".repeat(10_000));
+        assert_eq!(strip_bare_urls(&many_colons), "");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "pathological bare-domain stripping must remain O(N), took {:?}",
+            t0.elapsed()
+        );
     }
 }
