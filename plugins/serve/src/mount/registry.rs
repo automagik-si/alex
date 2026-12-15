@@ -281,6 +281,13 @@ pub trait JsToolExecutor: Send + Sync {
     fn is_js_mutating(&self, _tool_name: &str) -> bool {
         false
     }
+    /// Whether the JS tool's own parameter schema explicitly declares `idempotency_key` as a
+    /// business argument. Defaults to `false`, so host-consumed `idempotency_key` is stripped
+    /// before invoking QuickJS `run(args, ctx)` (preventing `additionalProperties: false`
+    /// rejections on `httpWrite: true` tools).
+    fn js_accepts_idempotency_key_arg(&self, _tool_name: &str) -> bool {
+        false
+    }
     fn execute_js<'a>(
         &'a self,
         tool_name: &'a str,
@@ -2328,8 +2335,8 @@ impl DualToolDispatcher {
             return fail_outcome(format!("DATAGUARD_BLOCKED: {err:#}"));
         }
 
-        let write_guard = if js.is_js_mutating(tool_name) {
-            let parsed_args: Value = match serde_json::from_str(args_json) {
+        let (write_guard, forwarded_args_json) = if js.is_js_mutating(tool_name) {
+            let mut parsed_args: Value = match serde_json::from_str(args_json) {
                 Ok(v) => v,
                 Err(e) => return fail_outcome(format!("INVALID_ARGS_JSON: {e}")),
             };
@@ -2338,13 +2345,28 @@ impl DualToolDispatcher {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
             else {
                 return fail_outcome(format!(
                     "IDEMPOTENCY_KEY_REQUIRED: mutating JS tool `{tool_name}` requires a non-empty `idempotency_key` argument (fail-closed)"
                 ));
             };
-            let k = WriteIntentLedger::op_key(tool_name, explicit_key);
-            match self.registry.write_intents.acquire_or_replay(&k) {
+            // Strip host-consumed `idempotency_key` BEFORE acquiring the write claim unless the
+            // JS tool's own schema explicitly declares `idempotency_key`, so strict
+            // `additionalProperties: false` validators never reject host-required keys.
+            let forwarded = if !js.js_accepts_idempotency_key_arg(tool_name) {
+                if let Some(obj) = parsed_args.as_object_mut() {
+                    obj.remove("idempotency_key");
+                }
+                match serde_json::to_string(&parsed_args) {
+                    Ok(s) => std::borrow::Cow::Owned(s),
+                    Err(e) => return fail_outcome(format!("INVALID_ARGS_JSON: {e}")),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(args_json)
+            };
+            let k = WriteIntentLedger::op_key(tool_name, &explicit_key);
+            let guard = match self.registry.write_intents.acquire_or_replay(&k) {
                 Ok(Some(prev_receipt)) => {
                     let mut text = serde_json::to_string(&prev_receipt).unwrap_or_default();
                     if let Some(hook) = &guard_hook {
@@ -2362,12 +2384,15 @@ impl DualToolDispatcher {
                     k,
                 )),
                 Err(err) => return fail_outcome(format!("{err:#}")),
-            }
+            };
+            (guard, forwarded)
         } else {
-            None
+            (None, std::borrow::Cow::Borrowed(args_json))
         };
 
-        let mut outcome = js.execute_js(tool_name, args_json, identity).await;
+        let mut outcome = js
+            .execute_js(tool_name, forwarded_args_json.as_ref(), identity)
+            .await;
 
         if let Some(wg) = write_guard {
             if outcome.ok {

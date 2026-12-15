@@ -284,6 +284,45 @@ impl ToolsJsExecutor {
     }
 }
 
+fn tool_declares_idempotency_key(parameters: &Value) -> bool {
+    parameters
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key("idempotency_key"))
+}
+
+fn advertise_mutating_js_parameters(parameters: &Value) -> Value {
+    let mut out = parameters.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let props = obj
+            .entry("properties")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(props_map) = props.as_object_mut()
+            && !props_map.contains_key("idempotency_key")
+        {
+            props_map.insert(
+                "idempotency_key".into(),
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Unique idempotency key for this mutating call (consumed by the host write-intent guard before invoking the tool)."
+                }),
+            );
+        }
+        // Always ensure `idempotency_key` is in `required` for mutating JS tools — even when the
+        // tool's own schema declared it as optional in `properties` — matching DualToolDispatcher.
+        let req = obj
+            .entry("required")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(req_arr) = req.as_array_mut()
+            && !req_arr.iter().any(|v| v.as_str() == Some("idempotency_key"))
+        {
+            req_arr.push(Value::String("idempotency_key".into()));
+        }
+    }
+    out
+}
+
 impl JsToolExecutor for ToolsJsExecutor {
     fn list_js_tools(&self) -> Vec<ToolDef> {
         let reg = self.registry.read().expect("tools-js read");
@@ -292,7 +331,11 @@ impl JsToolExecutor for ToolsJsExecutor {
             .map(|t| ToolDef {
                 name: t.meta.name.clone(),
                 description: t.meta.description.clone(),
-                parameters: t.meta.parameters.clone(),
+                parameters: if t.meta.http_write {
+                    advertise_mutating_js_parameters(&t.meta.parameters)
+                } else {
+                    t.meta.parameters.clone()
+                },
             })
             .collect()
     }
@@ -313,6 +356,14 @@ impl JsToolExecutor for ToolsJsExecutor {
             .is_some_and(|t| t.meta.http_write)
     }
 
+    fn js_accepts_idempotency_key_arg(&self, tool_name: &str) -> bool {
+        self.registry
+            .read()
+            .expect("tools-js read")
+            .get(tool_name)
+            .is_some_and(|t| tool_declares_idempotency_key(&t.meta.parameters))
+    }
+
     fn execute_js<'a>(
         &'a self,
         tool_name: &'a str,
@@ -330,10 +381,15 @@ impl JsToolExecutor for ToolsJsExecutor {
                 Some(t) => t,
                 None => return ToolOutcome::err(format!("JS tool `{tool_name}` not found")),
             };
-            let args: Value = match serde_json::from_str(args_json) {
+            let mut args: Value = match serde_json::from_str(args_json) {
                 Ok(v) => v,
                 Err(e) => return ToolOutcome::err(format!("INVALID_ARGS_JSON: {e}")),
             };
+            if parsed_tool.meta.http_write && !tool_declares_idempotency_key(&parsed_tool.meta.parameters)
+                && let Some(obj) = args.as_object_mut()
+            {
+                obj.remove("idempotency_key");
+            }
             let host_ctx = HostSessionContext {
                 session_id: identity.session_id.clone(),
                 principal: identity.subject.clone(),
