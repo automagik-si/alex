@@ -470,6 +470,43 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       setPurpose(s.purpose);
     };
 
+    const reconcile = (server: Awaited<ReturnType<typeof fetchServerSession>>) => {
+      if (server.ok) {
+        if (server.session) {
+          const sameSession = server.session.sessionId === sessionMeta.current.sessionId;
+          const serverAhead = !sameSession || server.session.rev > sessionMeta.current.rev || live.current.turns.length === 0;
+          if (serverAhead) {
+            hydrateFromServer(server.session);
+          }
+        } else if (live.current.turns.length > 0) {
+          // Server was explicitly reset via Start over: clear stale browser cache.
+          counters.current.reset++;
+          clearCachedSession();
+          channels.current.clear();
+          live.current.turns = [];
+          live.current.purpose = null;
+          live.current.purposeOffered = false;
+          live.current.voiceBrainTurns.clear();
+          live.current.origin = null;
+          live.current.originChosen = false;
+          live.current.stepTwo = 'none';
+          live.current.invites.clear();
+          live.current.wizards = [];
+          live.current.activeCards = [];
+          live.current.sshPluginShown = false;
+          live.current.extractTurns.clear();
+          counters.current.turn = 0;
+          counters.current.wire = 0;
+          sessionMeta.current.sessionId = newClientSessionId();
+          sessionMeta.current.rev = 0;
+          sessionMeta.current.lastSavedKey = '';
+          setTurns([]);
+          setWire([]);
+          setPurpose(null);
+        }
+      }
+    };
+
     // Switching back from another client should recover its settled turns.
     // Never replace an active run or a local edit made during this read.
     const refreshOwner = async () => {
@@ -478,12 +515,10 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       const { sessionId, rev } = meta;
       const reset = counters.current.reset;
       const server = await fetchServerSession();
-      if (cancelled || !server.ok || !server.session || counters.current.busy ||
+      if (cancelled || !server.ok || counters.current.busy ||
           meta.saveTimer !== null || meta.sessionId !== sessionId || meta.rev !== rev ||
           counters.current.reset !== reset) return;
-      if (server.session.sessionId !== sessionId || server.session.rev > rev) {
-        hydrateFromServer(server.session);
-      }
+      reconcile(server);
     };
     window.addEventListener('focus', refreshOwner);
 
@@ -546,40 +581,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       const server = await fetchServerSession();
       if (cancelled) return;
 
-      if (server.ok) {
-        if (server.session) {
-          const sameSession = server.session.sessionId === sessionMeta.current.sessionId;
-          const serverAhead = !sameSession || server.session.rev > sessionMeta.current.rev || live.current.turns.length === 0;
-          if (serverAhead) {
-            hydrateFromServer(server.session);
-          }
-        } else if (live.current.turns.length > 0) {
-          // Server was explicitly reset via Start over: clear stale browser cache.
-          clearCachedSession();
-          channels.current.clear();
-          live.current.turns = [];
-          live.current.purpose = null;
-    live.current.purposeOffered = false;
-    live.current.voiceBrainTurns.clear();
-          live.current.origin = null;
-          live.current.originChosen = false;
-          live.current.stepTwo = 'none';
-          live.current.invites.clear();
-          live.current.wizards = [];
-          live.current.activeCards = [];
-          live.current.sshPluginShown = false;
-          live.current.extractTurns.clear();
-          counters.current.turn = 0;
-          counters.current.wire = 0;
-          sessionMeta.current.sessionId = newClientSessionId();
-          sessionMeta.current.rev = 0;
-          sessionMeta.current.lastSavedKey = '';
-          setTurns([]);
-          setWire([]);
-          setPurpose(null);
-        }
-      }
-
+      reconcile(server);
       sessionMeta.current.hydrated = true;
 
       unsubExtract = subscribeExtractEvents({

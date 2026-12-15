@@ -5,6 +5,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::path::Path;
 
+const MAX_TURNS: usize = 200;
 const FILE: &str = "ui-session.json";
 
 fn sanitize(value: &mut Value) {
@@ -75,7 +76,10 @@ pub(crate) fn request(dir: &Path, method: &str, body: &[u8]) -> Result<(u16, Val
             }
             if !current.is_null()
                 && (current["sessionId"] != s["sessionId"]
-                    || s["rev"].as_u64() <= current["rev"].as_u64())
+                    || s["rev"].as_u64() <= current["rev"].as_u64()
+                    // Revisions advance locally even when saves fail.
+                    || s["turns"].as_array().map_or(0, Vec::len).min(MAX_TURNS)
+                        < current["turns"].as_array().map_or(0, Vec::len))
             {
                 return Ok((409, json!({"ok":false,"conflict":true,"session":current})));
             }
@@ -84,7 +88,7 @@ pub(crate) fn request(dir: &Path, method: &str, body: &[u8]) -> Result<(u16, Val
         _ => return Ok((405, json!({"ok":false}))),
     };
     sanitize(&mut next);
-    for (key, limit) in [("turns", 200), ("wire", 260)] {
+    for (key, limit) in [("turns", MAX_TURNS), ("wire", 260)] {
         if let Some(rows) = next.get_mut(key).and_then(Value::as_array_mut) {
             rows.drain(..rows.len().saturating_sub(limit));
         }

@@ -7628,6 +7628,13 @@ mod tests {
         assert!(!saved.contains("must not persist"));
         assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["session"]["turns"][0]["text"], "hello");
         assert_eq!(tcp_http_custom(addr, "PUT", path, &b, put).await.0, 409);
+        let mut shorter: Value = serde_json::from_str(&snapshot).unwrap();
+        shorter["rev"] = json!(12);
+        shorter["turns"] = json!([]);
+        let shorter = serde_json::to_vec(&shorter).unwrap();
+        assert_eq!(tcp_http_custom(addr, "PUT", path, &b, Some(&shorter)).await.0, 409);
+        let (_, _, retained) = tcp_http_custom(addr, "GET", path, &a, None).await;
+        assert_eq!(saved, retained);
         assert_eq!(tcp_http_custom(addr, "DELETE", path, &b, None).await.0, 200);
         let (_, _, cleared) = tcp_http_custom(addr, "GET", path, &a, None).await;
         assert!(serde_json::from_str::<Value>(&cleared).unwrap()["session"].is_null());
