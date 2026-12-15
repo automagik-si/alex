@@ -1424,6 +1424,10 @@ fn parse_leading_json<T: serde::de::DeserializeOwned>(trimmed: &str) -> Result<T
     }
 }
 
+fn normalize_safe_reply(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
 /// Parse structured System-1 text or JSON output cleanly for `extract`, `decide`, `write`, `rewrite`.
 ///
 /// When `has_images == true` and an `Extract` model flags allowed PII categories that do NOT appear
@@ -1478,7 +1482,7 @@ pub fn parse_block_text_output(
                     action,
                     violation_code,
                     reason,
-                    safe_reply: env.safe_reply,
+                    safe_reply: normalize_safe_reply(env.safe_reply),
                 });
             }
 
@@ -1614,7 +1618,7 @@ pub fn parse_block_text_output(
                     action,
                     violation_code: d.violation_code,
                     reason: d.reason,
-                    safe_reply: d.safe_reply,
+                    safe_reply: normalize_safe_reply(d.safe_reply),
                     unlocked_tools: d.unlocked_tools,
                     card_ids: d.cards,
                     smart_hint: d.smart_hint,
@@ -1871,7 +1875,9 @@ async fn run_d3_system1(
         violation_code,
         reason: (action != InboundAction::Allow)
             .then(|| format!("d3_system1 verdict={verdict} domain={domain} prob={v_prob:.3}")),
-        safe_reply: val.get("safe_reply").and_then(Value::as_str).map(String::from),
+        safe_reply: normalize_safe_reply(
+            val.get("safe_reply").and_then(Value::as_str).map(String::from),
+        ),
         unlocked_tools,
         card_ids,
         smart_hint,
