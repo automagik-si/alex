@@ -1324,7 +1324,8 @@ impl PipelineEngine {
 
         // Pre-compute whether every subsequent wave (Wave 2+) executes strictly within a
         // local/sovereign privacy boundary. Only then may a Wave-1 zero-span `Extract` `Block`
-        // defer across Wave 2+ (unscrubbed text MUST NEVER leave a local/sovereign boundary!).
+        // or `Escalate` defer across Wave 2+ (unscrubbed text MUST NEVER leave a local/sovereign
+        // boundary!).
         let later_waves_all_sovereign_or_local = self.cfg.pipeline.inbound.wave.len() > 1
             && self.cfg.pipeline.inbound.wave[1..].iter().all(|w| {
                 w.blocks.iter().all(|b| {
@@ -1336,9 +1337,10 @@ impl PipelineEngine {
                         .is_some_and(crate::config::ModelSpec::is_sovereign_or_local)
                 })
             });
-        // Deferred Wave-1 enforceable Block kept strictly separate from `observed_trigger`
-        // so a pre-existing GuardPolicyPack Escalate can NEVER weaken the empty-text guarantee!
-        struct DeferredWave1Block {
+        // Deferred Wave-1 enforceable verdict (`Block` or `Escalate`) kept strictly separate from
+        // `observed_trigger` so a pre-existing GuardPolicyPack trigger can NEVER weaken a deferred
+        // `Block` empty-text guarantee or a deferred `Escalate` life-safety guarantee!
+        struct DeferredWave1Verdict {
             desired: EnforcementMode,
             effective: EnforcementMode,
             rule_id: String,
@@ -1346,7 +1348,7 @@ impl PipelineEngine {
             reason: Option<String>,
             safe_reply: Option<String>,
         }
-        let mut deferred_wave1_block: Option<DeferredWave1Block> = None;
+        let mut deferred_wave1_verdict: Option<DeferredWave1Verdict> = None;
 
         for (wave_idx, wave) in self.cfg.pipeline.inbound.wave.iter().enumerate() {
             let mut join_set = JoinSet::new();
@@ -1561,13 +1563,15 @@ impl PipelineEngine {
                             wave_model_dets.extend(detections);
                         }
                         // Rank verdict AFTER applying block ceiling so a Flag-only block NEVER displaces an enforceable sibling!
-                        // When a Wave-1 PII `extract` block returns `Block` with 0 PII spans on text-only
-                        // input (e.g. a PII extractor flagging prompt injection without a safe reply) and
-                        // subsequent policy waves exist, defer enforcement until later waves run so Wave-2
-                        // guards (such as `guard-injection` or urgency `Escalate`) can emit their pinned
-                        // safe reply while STILL failing closed if later waves return `Allow`!
+                        // When a Wave-1 PII `extract` block returns `Block` or `Escalate` with 0 PII
+                        // spans on text-only input (e.g. a PII extractor flagging prompt injection or
+                        // medical urgency without a safe reply) and subsequent sovereign/local policy
+                        // waves exist, defer enforcement until later waves run so Wave-2 guards (such
+                        // as `guard-injection`, urgency guards, or tool routers) can emit their pinned
+                        // safe reply & unlocked tools while STILL failing closed / preserving life
+                        // safety if later waves return `Allow`, `Block`, or time out!
                         let defer_for_later_waves = wave_idx == 0
-                            && action == InboundAction::Block
+                            && matches!(action, InboundAction::Block | InboundAction::Escalate)
                             && count == 0
                             && images.is_empty()
                             && later_waves_all_sovereign_or_local;
@@ -1709,14 +1713,21 @@ impl PipelineEngine {
 
             let write_safe_reply = write_safe_reply.map(|(_, reply)| reply);
 
-            // LIFE-SAFETY PRECEDENCE (Wave >= 2):
-            // 1. Confirmed enforceable `Escalate` (e.g. medical urgency / SAMU 192 / LGPD opt-out)
+            let has_blocking_wave_err = wave_fail_closed_err
+                .as_ref()
+                .is_some_and(|e| e.effective >= EnforcementMode::Block);
+
+            // LIFE-SAFETY PRECEDENCE (Wave >= 2, or Wave 1 when non-deferred / sibling failed closed):
+            // 1. Confirmed enforceable `Escalate` (e.g. medical urgency / life-safety / opt-out)
             //    MUST NOT be downgraded to a generic sibling `FAIL_CLOSED_DETECTOR_ERROR` timeout!
-            // 2. Otherwise, any enforceable fail-closed wave error blocks strictly with `scrubbed_text == ""`.
-            // 3. Explicit enforceable `Block` short-circuits with `scrubbed_text == ""`.
+            // 2. Otherwise, any enforceable fail-closed wave error preserves any earlier deferred
+            //    Wave-1 `Escalate` (life-safety) or blocks strictly with `scrubbed_text == ""`.
+            // 3. Explicit enforceable `Block` short-circuits with `scrubbed_text == ""` (unless an
+            //    earlier deferred Wave-1 `Escalate` takes life-safety precedence).
             // 4. Any non-enforceable (`Flag`/`Alarm`/`Mask`) finding/error is retained for observation!
             if let Some(v) = &wave_verdict
                 && v.effective == EnforcementMode::Escalate
+                && (!v.defer_for_later_waves || has_blocking_wave_err)
             {
                 let v = wave_verdict.unwrap();
                 let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
@@ -1748,9 +1759,42 @@ impl PipelineEngine {
                 };
             }
 
-            if let Some(err) = &wave_fail_closed_err
-                && err.effective >= EnforcementMode::Block
-            {
+            if has_blocking_wave_err {
+                // Life-safety precedence: a Wave-2+ detector timeout/error MUST NOT downgrade an
+                // already-confirmed deferred Wave-1 `Escalate` to `FAIL_CLOSED_DETECTOR_ERROR`!
+                if deferred_wave1_verdict
+                    .as_ref()
+                    .is_some_and(|dv| dv.effective == EnforcementMode::Escalate)
+                {
+                    let dv = deferred_wave1_verdict.unwrap();
+                    let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+                        hook,
+                        dv.effective,
+                        &dv.rule_id,
+                        "escalate",
+                        dv.violation_code.as_deref(),
+                        dv.reason.as_deref(),
+                        None,
+                    );
+                    return DataGuardRpcResponse::InboundResult {
+                        action: InboundAction::Escalate,
+                        scrubbed_text: current_text,
+                        safe_reply: dv.safe_reply,
+                        violation_code: dv.violation_code,
+                        reason: dv.reason,
+                        unlocked_tools,
+                        disclosed_cards: self.resolve_cards(&card_ids),
+                        smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
+                        tag_count: all_redactions.len(),
+                        redactions: all_redactions,
+                        wave_metrics: metrics,
+                        enforcement_mode: reported_mode,
+                        flagged: true,
+                        would_action: Some("escalate".into()),
+                        alarm_triggered,
+                        alarm_channel,
+                    };
+                }
                 let err = wave_fail_closed_err.unwrap();
                 let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
                     hook,
@@ -1782,7 +1826,13 @@ impl PipelineEngine {
             }
 
             if let Some(v) = wave_verdict {
-                if v.effective == EnforcementMode::Block && !v.defer_for_later_waves {
+                let deferred_is_escalate = deferred_wave1_verdict
+                    .as_ref()
+                    .is_some_and(|dv| dv.effective == EnforcementMode::Escalate);
+                if v.effective == EnforcementMode::Block
+                    && !v.defer_for_later_waves
+                    && !deferred_is_escalate
+                {
                     let would = v.desired.as_str().to_string();
                     let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
                         hook,
@@ -1812,8 +1862,10 @@ impl PipelineEngine {
                         alarm_channel,
                     };
                 }
-                if v.effective == EnforcementMode::Block && v.defer_for_later_waves {
-                    deferred_wave1_block = Some(DeferredWave1Block {
+                if matches!(v.effective, EnforcementMode::Block | EnforcementMode::Escalate)
+                    && v.defer_for_later_waves
+                {
+                    deferred_wave1_verdict = Some(DeferredWave1Verdict {
                         desired: v.desired,
                         effective: v.effective,
                         rule_id: v.rule_id,
@@ -1853,9 +1905,39 @@ impl PipelineEngine {
             }
         }
 
-        // Enforce any deferred Wave-1 Block BEFORE `observed_trigger` so a pre-existing
-        // GuardPolicyPack Escalate can NEVER weaken the empty-text fail-closed guarantee!
-        if let Some(v) = deferred_wave1_block {
+        // Enforce any deferred Wave-1 verdict (`Escalate` or `Block`) BEFORE `observed_trigger`
+        // so a pre-existing GuardPolicyPack trigger can NEVER weaken life-safety escalation or the
+        // empty-text fail-closed block guarantee!
+        if let Some(v) = deferred_wave1_verdict {
+            if v.effective == EnforcementMode::Escalate {
+                let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
+                    hook,
+                    v.effective,
+                    &v.rule_id,
+                    "escalate",
+                    v.violation_code.as_deref(),
+                    v.reason.as_deref(),
+                    None,
+                );
+                return DataGuardRpcResponse::InboundResult {
+                    action: InboundAction::Escalate,
+                    scrubbed_text: current_text,
+                    safe_reply: v.safe_reply,
+                    violation_code: v.violation_code,
+                    reason: v.reason,
+                    unlocked_tools,
+                    disclosed_cards: self.resolve_cards(&card_ids),
+                    smart_hint: (!hints.is_empty()).then(|| hints.join(" | ")),
+                    tag_count: all_redactions.len(),
+                    redactions: all_redactions,
+                    wave_metrics: metrics,
+                    enforcement_mode: reported_mode,
+                    flagged: true,
+                    would_action: Some("escalate".into()),
+                    alarm_triggered,
+                    alarm_channel,
+                };
+            }
             let would = v.desired.as_str().to_string();
             let (alarm_triggered, alarm_channel) = self.record_alarm_if_needed(
                 hook,
@@ -5562,5 +5644,236 @@ deterministic_precheck = "contains:exfil.example"
             }
         }
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn wave1_zero_span_extract_escalate_defers_to_wave2_and_preserves_life_safety() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mode = Arc::new(std::sync::Mutex::new(String::from("wave2_escalate_and_router")));
+        let wave2_hits = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let hits_srv = Arc::clone(&wave2_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let m_arc = Arc::clone(&mode_srv);
+                let h_arc = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let cur = m_arc.lock().unwrap().clone();
+                    if req.contains("w2-guard-model") && cur == "wave2_error" {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                        return;
+                    }
+                    let content = if req.contains("w1-extract-model") {
+                        if cur == "wave1_nonzero_span" {
+                            r#"{"verdict":"escalate","violation_code":"W1_URGENT_WITH_PII","reason":"urgent with span","spans":[{"type":"person_name","start":5,"end":10,"text":"Maria"}]}"#
+                        } else {
+                            r#"{"verdict":"escalate","violation_code":"W1_URGENT_RAW","reason":"urgent symptoms","spans":[]}"#
+                        }
+                    } else {
+                        h_arc.fetch_add(1, Ordering::SeqCst);
+                        if req.contains("w2-router-model") {
+                            r#"{"action":"allow","unlocked_tools":["handoff_urgent"]}"#
+                        } else if cur == "wave2_escalate_and_router" {
+                            r#"{"action":"escalate","violation_code":"IN_ESCALATE_MEDICAL_URGENCY","reason":"medical emergency","safe_reply":"Ligue imediatamente para a emergencia medica 192."}"#
+                        } else if cur == "wave2_block" {
+                            r#"{"action":"block","violation_code":"IN_BLOCK_OTHER","reason":"other block","safe_reply":"Generic block reply."}"#
+                        } else {
+                            r#"{"action":"allow"}"#
+                        }
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut models = BTreeMap::new();
+        for (alias, mname) in [
+            ("w1_ext", "w1-extract-model"),
+            ("w2_guard", "w2-guard-model"),
+            ("w2_router", "w2-router-model"),
+        ] {
+            let mut sp = mk_http_model(format!("http://{addr}/v1"), 4_000);
+            sp.model = Some(mname.into());
+            sp.locality = crate::config::ModelLocality::Local;
+            models.insert(alias.to_string(), sp);
+        }
+        let cfg = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                enforcement: Some(EnforcementMode::Escalate),
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![
+                        WaveConfig {
+                            name: "wave1_extract".into(),
+                            blocks: vec![mk_block(
+                                "pii-tier2",
+                                BlockKind::Extract,
+                                Some("w1_ext"),
+                                None,
+                            )],
+                        },
+                        WaveConfig {
+                            name: "wave2_guards".into(),
+                            blocks: vec![
+                                mk_block("guard-urgency", BlockKind::Decide, Some("w2_guard"), None),
+                                mk_block("tool-router", BlockKind::Decide, Some("w2_router"), None),
+                            ],
+                        },
+                    ],
+                },
+                outbound: DirectionWaves::default(),
+                tool: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+            guard_packs: Vec::new(),
+        };
+        let eng = PipelineEngine::new(cfg).unwrap();
+
+        // 1. Happy path: Wave-1 zero-span Escalate defers -> Wave-2 emits pinned safe_reply + unlocked_tools!
+        let res1 = eng
+            .eval_inbound("urg-1", "Estou sem ar e com dor forte no peito.", None, &[])
+            .await;
+        match res1 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                safe_reply,
+                unlocked_tools,
+                wave_metrics,
+                scrubbed_text,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("IN_ESCALATE_MEDICAL_URGENCY"));
+                assert_eq!(
+                    safe_reply.as_deref(),
+                    Some("Ligue imediatamente para a emergencia medica 192.")
+                );
+                assert_eq!(unlocked_tools, vec!["handoff_urgent".to_string()]);
+                assert!(!scrubbed_text.is_empty());
+                assert_eq!(wave_metrics.len(), 3, "Wave 1 + both Wave-2 blocks must execute");
+                let w1_m = wave_metrics.iter().find(|wm| wm.kind == "extract").unwrap();
+                assert_eq!(w1_m.outcome, "spans=0");
+            }
+            other => panic!("expected enriched Wave-2 Escalate, got {other:?}"),
+        }
+
+        // 2. Fail-closed fallback: Wave-2 returns Allow -> deferred Wave-1 Escalate still fires!
+        *mode.lock().unwrap() = "wave2_allow".into();
+        let res2 = eng
+            .eval_inbound("urg-2", "Sintoma agudo de emergencia.", None, &[])
+            .await;
+        match res2 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                unlocked_tools,
+                scrubbed_text,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("W1_URGENT_RAW"));
+                assert_eq!(unlocked_tools, vec!["handoff_urgent".to_string()]);
+                assert_eq!(scrubbed_text, "Sintoma agudo de emergencia.");
+            }
+            other => panic!("expected deferred Wave-1 Escalate fallback, got {other:?}"),
+        }
+
+        // 3. Life-safety precedence vs Wave-2 detector error: NEVER downgrade to FAIL_CLOSED_DETECTOR_ERROR!
+        *mode.lock().unwrap() = "wave2_error".into();
+        let res3 = eng
+            .eval_inbound("urg-3", "Dor no peito com falta de ar.", None, &[])
+            .await;
+        match res3 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                scrubbed_text,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("W1_URGENT_RAW"));
+                assert!(!scrubbed_text.is_empty());
+            }
+            other => panic!("Wave-2 error must not downgrade deferred Escalate, got {other:?}"),
+        }
+
+        // 4. Life-safety precedence vs Wave-2 Block: NEVER downgrade confirmed Escalate to Block!
+        *mode.lock().unwrap() = "wave2_block".into();
+        let res4 = eng
+            .eval_inbound("urg-4", "Emergencia medica agora.", None, &[])
+            .await;
+        match res4 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                safe_reply,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("W1_URGENT_RAW"));
+                assert_eq!(safe_reply, None, "must not inherit unrelated Wave-2 Block reply");
+            }
+            other => panic!("Wave-2 Block must not downgrade deferred Escalate, got {other:?}"),
+        }
+
+        // 5. Non-zero span Wave-1 Escalate MUST still short-circuit immediately (Wave 2 does NOT run)!
+        wave2_hits.store(0, Ordering::SeqCst);
+        *mode.lock().unwrap() = "wave1_nonzero_span".into();
+        let res5 = eng
+            .eval_inbound("urg-5", "Nome Maria esta passando mal agora.", None, &[])
+            .await;
+        match res5 {
+            DataGuardRpcResponse::InboundResult {
+                action,
+                violation_code,
+                wave_metrics,
+                ..
+            } => {
+                assert_eq!(action, InboundAction::Escalate);
+                assert_eq!(violation_code.as_deref(), Some("W1_URGENT_WITH_PII"));
+                assert_eq!(
+                    wave2_hits.load(Ordering::SeqCst),
+                    0,
+                    "non-zero-span Wave-1 Escalate must short-circuit before Wave 2"
+                );
+                assert_eq!(wave_metrics.len(), 1);
+            }
+            other => panic!("expected immediate Wave-1 Escalate for non-zero spans, got {other:?}"),
+        }
+        srv.abort();
     }
 }
