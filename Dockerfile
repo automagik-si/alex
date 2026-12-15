@@ -36,16 +36,18 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
     --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
     set -eux; \
-    BUILD_ARGS="-p alex-harness --bin alex -p alex-serve --bin alex-serve -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-bridges --bin alex-bridges -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd"; \
+    BUILD_ARGS="-p alex-harness --bin alex -p alex-mcp --bin alex-mcp -p alex-sandbox --bin alex-sandbox -p alex-bridges --bin alex-bridges -p alex-simworld --bin alex-simworld -p alex-agentd --bin alex-agentd"; \
     if [ -d plugins/workflow ]; then BUILD_ARGS="$BUILD_ARGS -p alex-workflow --bin alex-workflow"; fi; \
     if [ -d plugins/dataguard ]; then BUILD_ARGS="$BUILD_ARGS -p alex-dataguard --bin alex-dataguard"; fi; \
     if [ -d plugins/vault ]; then BUILD_ARGS="$BUILD_ARGS -p alex-vault --bin alex-vault"; fi; \
     if [ -d plugins/tools-js ]; then BUILD_ARGS="$BUILD_ARGS -p alex-tools-js --bin alex-tools-js"; fi; \
     if [ -d plugins/router ]; then BUILD_ARGS="$BUILD_ARGS -p alex-router --bin alex-router"; fi; \
     if [ -d plugins/organ ]; then BUILD_ARGS="$BUILD_ARGS -p alex-organ --bin alex-organ"; fi; \
+    if [ -d plugins/ontology ]; then BUILD_ARGS="$BUILD_ARGS -p alex-ontology --bin alex-ontology"; fi; \
     cargo build --release $BUILD_ARGS; \
+    cargo build --release -p alex-serve --features mounts --bin alex-serve; \
     mkdir -p /out; \
-    for bin in alex alex-serve alex-mcp alex-sandbox alex-bridges alex-simworld alex-workflow alex-dataguard alex-vault alex-tools-js alex-router alex-organ alex-agentd; do \
+    for bin in alex alex-serve alex-mcp alex-sandbox alex-bridges alex-simworld alex-workflow alex-dataguard alex-vault alex-tools-js alex-router alex-organ alex-ontology alex-agentd; do \
       if [ -f "target/release/$bin" ]; then \
         cp "target/release/$bin" "/out/$bin"; \
       fi; \
