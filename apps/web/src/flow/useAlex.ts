@@ -191,9 +191,9 @@ function spottedNote(found: SshFound | null, connected: SourceId[]): string {
 
 function guidance(err: unknown, purpose: PurposeId | null, originChosen: boolean, stepTwo: StepTwo): string {
   const kind = err instanceof RuntimeError ? err.kind : 'unreachable';
+  if (kind === 'refused') return 'O servidor recusou a mensagem. Confira a conexão com o Alex antes de tentar novamente.';
   const why =
     kind === 'unreachable' ? 'Não estou conseguindo alcançar meu motor daqui agora, então estou respondendo da memória local.'
-    : kind === 'refused' ? 'Meu motor está no ar, mas ainda não há um modelo configurado para pensar, então estou respondendo da memória local.'
     : 'Meu motor respondeu vazio, então estou respondendo da memória local.';
   const next =
     stepTwo === 'done' ? 'A Etapa II já foi concluída; Observação e Guardião é o próximo passo quando você quiser.'
@@ -470,6 +470,23 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       setPurpose(s.purpose);
     };
 
+    // Switching back from another client should recover its settled turns.
+    // Never replace an active run or a local edit made during this read.
+    const refreshOwner = async () => {
+      const meta = sessionMeta.current;
+      if (!meta.hydrated || counters.current.busy || meta.saveTimer !== null) return;
+      const { sessionId, rev } = meta;
+      const reset = counters.current.reset;
+      const server = await fetchServerSession();
+      if (cancelled || !server.ok || !server.session || counters.current.busy ||
+          meta.saveTimer !== null || meta.sessionId !== sessionId || meta.rev !== rev ||
+          counters.current.reset !== reset) return;
+      if (server.session.sessionId !== sessionId || server.session.rev > rev) {
+        hydrateFromServer(server.session);
+      }
+    };
+    window.addEventListener('focus', refreshOwner);
+
     const upsertJob = (
       progress: ExtractProgressEvent,
       label: string | null,
@@ -588,6 +605,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
 
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', refreshOwner);
       unsubExtract?.();
     };
   }, [amend, ensureChannel, log, patch, push]);
@@ -619,7 +637,9 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       sessionMeta.current.lastSavedKey = key;
       const snap = buildSnapshot();
       writeCachedSession(snap);
+      const reset = counters.current.reset;
       void saveServerSession(snap, { keepalive }).then((res) => {
+        if (reset !== counters.current.reset || sessionMeta.current.rev !== snap.rev) return;
         if (res.ok && res.session) {
           sessionMeta.current.sessionId = res.session.sessionId;
           sessionMeta.current.rev = Math.max(sessionMeta.current.rev, res.session.rev);

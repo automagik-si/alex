@@ -24,6 +24,7 @@ pub mod live_voice;
 pub mod mount;
 pub mod supervision;
 pub mod tls_doctor;
+mod ui_session;
 pub mod web_auth;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.
