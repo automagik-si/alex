@@ -329,6 +329,8 @@ struct Daemon {
     flight_recorder: Arc<FlightRecorder>,
     diagnose: Arc<DiagnoseManager>,
     supervision: Arc<SupervisionStore>,
+    #[cfg(test)]
+    pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
 }
 
 impl Daemon {
@@ -1756,6 +1758,9 @@ pub struct DaemonHandle {
     pub sessions: Arc<OwnerSessionStore>,
     #[cfg(test)]
     pub supervision: Arc<SupervisionStore>,
+    #[cfg(test)]
+    pub pre_nonstream_finish_barrier:
+        Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -2084,6 +2089,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         flight_recorder,
         diagnose,
         supervision: Arc::clone(&supervision),
+        #[cfg(test)]
+        pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
     });
 
     daemon.stamp_and_publish(
@@ -2223,6 +2230,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         sessions,
         #[cfg(test)]
         supervision,
+        #[cfg(test)]
+        pre_nonstream_finish_barrier: Arc::clone(&daemon.pre_nonstream_finish_barrier),
         task,
     })
 }
@@ -4976,11 +4985,12 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
-        if supervised_conv_id.is_some() && *cancel_watch.borrow() {
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                write_supervision_paused_response(stream, conv_id, true).await;
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-            }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg
+            && *cancel_watch.borrow()
+            && daemon.supervision.is_ai_paused(conv_id).await
+        {
+            write_supervision_paused_response(stream, conv_id, true).await;
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -5155,8 +5165,26 @@ where
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel_watch) => {
-                    if let Some(ref conv_id) = supervised_conv_id {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && daemon.supervision.is_ai_paused(conv_id).await
+                    {
                         write_supervision_paused_response(stream, conv_id, false).await;
+                    } else {
+                        // Ordinary cancellation (/cancel or supersession, NOT takeover):
+                        // preserve the standard cancelled chat.completion contract.
+                        let out = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "" },
+                                "finish_reason": "cancelled",
+                            }],
+                            "usage": openai_usage_json(&TokenUsage::default()),
+                        });
+                        let _ = write_http_json(stream, 200, &out).await;
                     }
                     break;
                 }
@@ -5167,29 +5195,31 @@ where
         };
         let Some(ev) = next_ev else { break };
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            let mut blocked_by_takeover = *cancel_watch.borrow();
+            let mut paused_by_takeover = false;
             if let Some(ref conv_id) = supervised_conv_id {
-                if !blocked_by_takeover {
-                    if status == ResponseStatus::Completed && !content.trim().is_empty() {
-                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
-                            .supervision
-                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                            .await
-                        {
-                            blocked_by_takeover = true;
-                        }
-                    } else if daemon.supervision.is_ai_paused(conv_id).await {
-                        blocked_by_takeover = true;
+                if daemon.supervision.is_ai_paused(conv_id).await {
+                    paused_by_takeover = true;
+                } else if !*cancel_watch.borrow()
+                    && status == ResponseStatus::Completed
+                    && !content.trim().is_empty()
+                {
+                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                        .supervision
+                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                        .await
+                    {
+                        paused_by_takeover = true;
                     }
                 }
-                if blocked_by_takeover || *cancel_watch.borrow() {
+                if paused_by_takeover {
                     // Takeover committed right before/during completion (even on Failed turns):
                     // NEVER leak late AI output — return paused `202` with empty choices!
                     write_supervision_paused_response(stream, conv_id, false).await;
                     break;
                 }
             }
-            if status == ResponseStatus::Failed {
+            let cancelled = *cancel_watch.borrow() || status == ResponseStatus::Cancelled;
+            if !cancelled && status == ResponseStatus::Failed {
                 let _ = write_http_json_cancellable(
                     stream,
                     502,
@@ -5199,7 +5229,6 @@ where
                 .await;
                 break;
             }
-            let cancelled = blocked_by_takeover || status == ResponseStatus::Cancelled;
             let finish_reason = if cancelled { "cancelled" } else { "stop" };
             let mut msg = json!({
                 "role": "assistant",
@@ -5335,11 +5364,12 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
-        if supervised_conv_id.is_some() && *cancel_watch.borrow() {
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                write_supervision_paused_response(stream, conv_id, true).await;
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-            }
+        if let Some((ref conv_id, reg_id)) = active_turn_reg
+            && *cancel_watch.borrow()
+            && daemon.supervision.is_ai_paused(conv_id).await
+        {
+            write_supervision_paused_response(stream, conv_id, true).await;
+            daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -5505,8 +5535,25 @@ where
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel_watch) => {
-                    if let Some(ref conv_id) = supervised_conv_id {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && daemon.supervision.is_ai_paused(conv_id).await
+                    {
                         write_supervision_paused_response(stream, conv_id, false).await;
+                    } else {
+                        // Ordinary cancellation (/cancel or supersession, NOT takeover):
+                        // preserve the standard cancelled Responses API contract.
+                        let resp_obj = build_response_object(
+                            &resp_id,
+                            &item_id,
+                            created,
+                            &model,
+                            "cancelled",
+                            "",
+                            "",
+                            &TokenUsage::default(),
+                            None,
+                        );
+                        let _ = write_http_json(stream, 200, &resp_obj).await;
                     }
                     break;
                 }
@@ -5517,29 +5564,42 @@ where
         };
         let Some(ev) = next_ev else { break };
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            let mut blocked_by_takeover = *cancel_watch.borrow();
-            if let Some(ref conv_id) = supervised_conv_id {
-                if !blocked_by_takeover {
-                    if status == ResponseStatus::Completed && !content.trim().is_empty() {
-                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
-                            .supervision
-                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                            .await
-                        {
-                            blocked_by_takeover = true;
+            #[cfg(test)]
+            if status == ResponseStatus::Failed {
+                let barrier = daemon.pre_nonstream_finish_barrier.lock().await.take();
+                if let Some((entered_tx, mut release_rx)) = barrier {
+                    let _ = entered_tx.send(true);
+                    while !*release_rx.borrow_and_update() {
+                        if release_rx.changed().await.is_err() {
+                            break;
                         }
-                    } else if daemon.supervision.is_ai_paused(conv_id).await {
-                        blocked_by_takeover = true;
                     }
                 }
-                if blocked_by_takeover || *cancel_watch.borrow() {
-                    // Suppress accumulated content/reasoning for EVERY cancelled/paused turn,
+            }
+            let mut paused_by_takeover = false;
+            if let Some(ref conv_id) = supervised_conv_id {
+                if daemon.supervision.is_ai_paused(conv_id).await {
+                    paused_by_takeover = true;
+                } else if !*cancel_watch.borrow()
+                    && status == ResponseStatus::Completed
+                    && !content.trim().is_empty()
+                {
+                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                        .supervision
+                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                        .await
+                    {
+                        paused_by_takeover = true;
+                    }
+                }
+                if paused_by_takeover {
+                    // Suppress accumulated content/reasoning for EVERY takeover-paused turn,
                     // regardless of terminal status (Completed, Cancelled, or Failed)!
                     write_supervision_paused_response(stream, conv_id, false).await;
                     break;
                 }
             }
-            let suppressed = blocked_by_takeover || status == ResponseStatus::Cancelled;
+            let suppressed = *cancel_watch.borrow() || status == ResponseStatus::Cancelled;
             let status_str = if suppressed {
                 "cancelled"
             } else {
@@ -9164,8 +9224,12 @@ mod tests {
         );
 
         // 2. Deterministic non-streaming `/v1/responses` multi-step turn where step 1 accumulates
-        //    assistant content + reasoning + tool call and step 2 stalls & fails with HTTP 500
-        //    right as takeover cancels the active turn -> ZERO accumulated content/reasoning escapes!
+        //    assistant content + reasoning + tool call and step 2 IMMEDIATELY fails with HTTP 500
+        //    BEFORE takeover so `LiveTurnEvent::Finished { status: Failed, content, reasoning }`
+        //    genuinely reaches `handle_responses`, pauses at `pre_nonstream_finish_barrier`,
+        //    and then takeover commits -> ZERO accumulated content/reasoning escapes!
+        //    PLUS (3) ordinary non-takeover cancellation (`POST /cancel`) on a supervised
+        //    conversation MUST preserve HTTP 200 + `finish_reason: "cancelled"` (NOT `202 ai_paused`)!
         let tmp = std::path::PathBuf::from(format!(
             "/tmp/as9m-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -9174,11 +9238,11 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
 
         let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let step2_entered = Arc::new(tokio::sync::Notify::new());
-        let step2_release = Arc::new(tokio::sync::Notify::new());
+        let cancel_turn_entered = Arc::new(tokio::sync::Notify::new());
+        let cancel_turn_release = Arc::new(tokio::sync::Notify::new());
         let step_counter_c = Arc::clone(&step_counter);
-        let step2_entered_c = Arc::clone(&step2_entered);
-        let step2_release_c = Arc::clone(&step2_release);
+        let cancel_entered_c = Arc::clone(&cancel_turn_entered);
+        let cancel_release_c = Arc::clone(&cancel_turn_release);
 
         let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let llm_addr = llm_listener.local_addr().unwrap();
@@ -9188,8 +9252,8 @@ mod tests {
                     break;
                 };
                 let sc = Arc::clone(&step_counter_c);
-                let entered = Arc::clone(&step2_entered_c);
-                let release = Arc::clone(&step2_release_c);
+                let c_entered = Arc::clone(&cancel_entered_c);
+                let c_release = Arc::clone(&cancel_release_c);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let _ = s.read(&mut buf).await;
@@ -9206,14 +9270,23 @@ mod tests {
                             sse.len()
                         );
                         let _ = s.write_all(resp.as_bytes()).await;
-                    } else {
-                        // Step 2: wait until takeover fires, then return HTTP 500 (Failed terminal status)
-                        entered.notify_waiters();
-                        release.notified().await;
+                    } else if step == 1 {
+                        // Step 2: IMMEDIATELY return non-retryable HTTP 400 so `run_turn` genuinely
+                        // delivers `LiveTurnEvent::Finished { status: Failed, content, reasoning }`!
                         let body = r#"{"error":{"message":"upstream step2 failure"}}"#;
                         let resp = format!(
-                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Step 3 (ordinary `/cancel` test): hold open until released
+                        c_entered.notify_waiters();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), c_release.notified()).await;
+                        let sse = "data: {\"id\":\"cmpl-late\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"too late\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
                         );
                         let _ = s.write_all(resp.as_bytes()).await;
                     }
@@ -9239,6 +9312,11 @@ mod tests {
             .create_with_role(CallerRole::Curator, "Alice")
             .await;
 
+        // Arm the pre-emit `Finished { status: Failed }` barrier BEFORE starting the request!
+        let (fin_entered_tx, mut fin_entered_rx) = watch::channel(false);
+        let (fin_release_tx, fin_release_rx) = watch::channel(false);
+        *h.pre_nonstream_finish_barrier.lock().await = Some((fin_entered_tx, fin_release_rx));
+
         let req_body = json!({
             "model": "test-model",
             "input": "Check files and reply",
@@ -9257,9 +9335,16 @@ mod tests {
             String::from_utf8_lossy(&out).to_string()
         });
 
-        tokio::time::timeout(Duration::from_secs(5), step2_entered.notified())
-            .await
-            .expect("multi-step /v1/responses turn must reach step 2");
+        // Wait until `handle_responses` has GENUINELY received `LiveTurnEvent::Finished { status: Failed }`!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*fin_entered_rx.borrow_and_update() {
+                fin_entered_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("handle_responses MUST reach Finished { status: Failed } barrier before takeover");
+
+        // Now commit takeover while `Finished { status: Failed, content, reasoning }` is held at emission!
         let tk_raw = format!(
             "POST /_alex/conversations/wa%3Afail-step2/takeover HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={alice_tok}\r\nOrigin: http://127.0.0.1\r\nX-Alex-Csrf: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
             alice_info.csrf_token
@@ -9270,7 +9355,7 @@ mod tests {
         tk_sock.read_to_end(&mut tk_resp).await.unwrap();
         let tk_str = String::from_utf8_lossy(&tk_resp);
         assert!(tk_str.starts_with("HTTP/1.1 200 OK"), "takeover must succeed: {tk_str}");
-        step2_release.notify_waiters();
+        let _ = fin_release_tx.send(true);
 
         let resp_text = tokio::time::timeout(Duration::from_secs(5), resp_task)
             .await
@@ -9278,13 +9363,60 @@ mod tests {
             .unwrap();
         assert!(
             resp_text.starts_with("HTTP/1.1 202 Accepted"),
-            "cancelled failed multi-step /v1/responses MUST return 202 paused, got: {resp_text}"
+            "takeover-paused failed multi-step /v1/responses MUST return 202 paused, got: {resp_text}"
         );
         assert!(
             !resp_text.contains("Partial step1 answer")
                 && !resp_text.contains("Secret step1 reasoning"),
             "accumulated content & reasoning MUST be suppressed on cancelled failed turn: {resp_text}"
         );
+
+        // 3. Ordinary non-takeover cancellation (`POST /cancel`) on a supervised conversation
+        //    MUST preserve HTTP 200 + `finish_reason: "cancelled"` (NOT `202 ai_paused=true`)!
+        let ord_body = json!({
+            "model": "test-model",
+            "session": "s-ord-cancel",
+            "messages": [{ "role": "user", "content": "Ordinary cancel turn" }],
+            "stream": false
+        })
+        .to_string();
+        let ord_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:ordinary-cancel\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ord_body}",
+            ord_body.len()
+        );
+        let ord_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(ord_raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        });
+        tokio::time::timeout(Duration::from_secs(5), cancel_turn_entered.notified())
+            .await
+            .expect("ordinary cancel turn must enter upstream LLM");
+        let cancel_raw = format!(
+            "POST /cancel HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let mut c_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c_sock.write_all(cancel_raw.as_bytes()).await.unwrap();
+        let mut c_resp = Vec::new();
+        c_sock.read_to_end(&mut c_resp).await.unwrap();
+        let ord_resp = tokio::time::timeout(Duration::from_secs(5), ord_task)
+            .await
+            .expect("ordinary /cancel must finish promptly")
+            .unwrap();
+        cancel_turn_release.notify_waiters();
+        assert!(
+            ord_resp.starts_with("HTTP/1.1 200 OK"),
+            "ordinary non-takeover /cancel MUST preserve HTTP 200 cancelled contract (not 202 paused): {ord_resp}"
+        );
+        assert!(
+            !ord_resp.contains("X-Alex-Ai-Paused: true"),
+            "ordinary /cancel MUST NOT claim X-Alex-Ai-Paused: {ord_resp}"
+        );
+        let (_, ord_json_str) = ord_resp.split_once("\r\n\r\n").unwrap();
+        let ord_json: Value = serde_json::from_str(ord_json_str).unwrap();
+        assert_eq!(ord_json["choices"][0]["finish_reason"], json!("cancelled"));
 
         llm_task.abort();
         let _ = stx.send(true);
