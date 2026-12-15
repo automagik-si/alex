@@ -35,6 +35,7 @@ use alex_voice::{le_from_samples, samples_from_le, wav};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -103,6 +104,117 @@ pub(crate) type VoiceBrainStartFuture = Pin<
 pub(crate) type VoiceBrainStarter =
     Arc<dyn Fn(String, Vec<(String, String)>, Option<String>) -> VoiceBrainStartFuture + Send + Sync>;
 
+/// Safe, non-network voice profile optionally loaded from a confined repo file
+/// (`<workspace>/.alex/voice.json` or `<alex_dir>/repo/.alex/voice.json`).
+///
+/// SECURITY: Never deserializes endpoints (`stt_url`, `tts_url`, `llm_base_url`), headers,
+/// or credentials (`api_key`, `api_key_env`) so workspace/repo config can never redirect
+/// audio or exfiltrate bearer tokens to an attacker-controlled host. Gateway audio endpoints
+/// may only be derived from the operator-configured `ALEX_LLM_BASE_URL`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfinedVoiceProfile {
+    /// When `true` (or omitted while any voice metadata field is set), derive
+    /// `/audio/transcriptions` and `/audio/speech` from the operator's `ALEX_LLM_BASE_URL`
+    /// whenever `ALEX_LIVE_STT_URL` / `ALEX_LIVE_TTS_URL` are unset and not explicitly disabled.
+    #[serde(default)]
+    pub use_gateway_audio: Option<bool>,
+    /// Optional STT model name (e.g. `"whisper-1"`).
+    #[serde(default)]
+    pub stt_model: Option<String>,
+    /// Optional TTS model name (e.g. `"tts-1"`).
+    #[serde(default)]
+    pub tts_model: Option<String>,
+    /// Optional TTS voice identifier (`voice` or alias `voice_id`).
+    #[serde(default, alias = "voice_id")]
+    pub voice: Option<String>,
+    /// Optional language tag (ASCII alphanumeric + `'-'`, e.g. `"pt"` or `"pt-BR"`).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Optional incremental PCM streaming opt-in (requires `tts_model`).
+    #[serde(default)]
+    pub stream_tts: Option<bool>,
+    /// Optional streaming PCM sample rate (`8_000..=96_000`, default `24_000`).
+    #[serde(default)]
+    pub stream_pcm_rate: Option<u32>,
+}
+
+impl ConfinedVoiceProfile {
+    /// Validate and normalize every field; fails closed (`None`) on any malformed value.
+    fn validated(self) -> Option<Self> {
+        let clean_model = |opt: Option<String>| -> Option<Option<String>> {
+            match opt {
+                None => Some(None),
+                Some(raw) => {
+                    let t = raw.trim();
+                    if t.is_empty() {
+                        return Some(None);
+                    }
+                    if t.len() > 128 || t.chars().any(char::is_control) {
+                        return None;
+                    }
+                    Some(Some(t.to_string()))
+                }
+            }
+        };
+        let stt_model = clean_model(self.stt_model)?;
+        let tts_model = clean_model(self.tts_model)?;
+        let voice = match self.voice {
+            None => None,
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else if t.len() <= 64
+                    && !t.starts_with('.')
+                    && !t.ends_with('.')
+                    && !t.contains("..")
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                {
+                    Some(t.to_string())
+                } else {
+                    return None;
+                }
+            }
+        };
+        let language = match self.language {
+            None => None,
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else if t.len() <= 16
+                    && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    Some(t.to_string())
+                } else {
+                    return None;
+                }
+            }
+        };
+        let stream_pcm_rate = match self.stream_pcm_rate {
+            None => None,
+            Some(rate) if (8_000..=96_000).contains(&rate) => Some(rate),
+            Some(_) => return None,
+        };
+        Some(Self {
+            use_gateway_audio: self.use_gateway_audio,
+            stt_model,
+            tts_model,
+            voice,
+            language,
+            stream_tts: self.stream_tts,
+            stream_pcm_rate,
+        })
+    }
+
+    pub(crate) fn should_derive_gateway_audio(&self) -> bool {
+        self.use_gateway_audio
+            .unwrap_or(self.stt_model.is_some() || self.tts_model.is_some() || self.voice.is_some())
+    }
+}
+
 /// Configuration for the native FramelessBidi `/v1/live` realtime engine.
 #[derive(Debug, Clone)]
 pub struct LiveVoiceConfig {
@@ -126,6 +238,40 @@ pub struct LiveVoiceConfig {
     pub output_sample_rate: u32,
     /// Optional confined organ spoken-persona prompt loaded generically from workspace/alex_dir.
     pub voice_persona_prompt: Option<String>,
+    /// Optional confined repo voice profile loaded generically from `.alex/voice.json`.
+    pub voice_profile: Option<ConfinedVoiceProfile>,
+}
+
+fn env_url_disabled(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let t = v.trim();
+        t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
+    })
+}
+
+/// Derive a same-origin audio endpoint (`audio/transcriptions` or `audio/speech`) from an
+/// operator-configured HTTP(S) `llm_base_url`. Rejects credentials, query strings, fragments,
+/// and non-HTTP(S) schemes.
+pub(crate) fn derive_gateway_audio_url(base: &str, suffix: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(base.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let base_path = url.path().trim_end_matches('/');
+    let suffix_clean = suffix.trim_start_matches('/');
+    let joined = if base_path.is_empty() {
+        format!("/{suffix_clean}")
+    } else {
+        format!("{base_path}/{suffix_clean}")
+    };
+    url.set_path(&joined);
+    Some(url.to_string())
 }
 
 impl LiveVoiceConfig {
@@ -149,7 +295,17 @@ impl LiveVoiceConfig {
             }
             Err(_) => None,
         };
-        let stt_url = env_non_empty("ALEX_LIVE_STT_URL");
+        let stt_url = match std::env::var("ALEX_LIVE_STT_URL") {
+            Ok(v) => {
+                let t = v.trim().to_string();
+                if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
+            Err(_) => None,
+        };
         let stt_model = env_non_empty("ALEX_LIVE_STT_MODEL").unwrap_or_else(|| "whisper-1".into());
         let voice_dir = env_non_empty("ALEX_LIVE_VOICE_DIR")
             .map(PathBuf::from)
@@ -166,23 +322,53 @@ impl LiveVoiceConfig {
             voice_dir,
             output_sample_rate: DEFAULT_LIVE_OUTPUT_SAMPLE_RATE,
             voice_persona_prompt: None,
+            voice_profile: None,
         }
+    }
+
+    /// Apply a confined repo voice profile (`ConfinedVoiceProfile`) with strict operator-env
+    /// precedence: explicit env vars (including `ALEX_LIVE_{STT,TTS}_URL=off|none`) always win.
+    pub fn apply_confined_voice_profile(&mut self, profile: ConfinedVoiceProfile) {
+        self.apply_confined_voice_profile_with_env(profile, |name| std::env::var(name).ok());
+    }
+
+    pub(crate) fn apply_confined_voice_profile_with_env(
+        &mut self,
+        profile: ConfinedVoiceProfile,
+        read_env: impl Fn(&str) -> Option<String>,
+    ) {
+        let env_nonempty = |name: &str| {
+            read_env(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let stt_disabled = env_url_disabled(read_env("ALEX_LIVE_STT_URL").as_deref());
+        let tts_disabled = env_url_disabled(read_env("ALEX_LIVE_TTS_URL").as_deref());
+
+        if profile.should_derive_gateway_audio() {
+            if self.stt_url.is_none() && !stt_disabled {
+                self.stt_url = derive_gateway_audio_url(&self.llm_base_url, "audio/transcriptions");
+            }
+            if self.tts_url.is_none() && !tts_disabled {
+                self.tts_url = derive_gateway_audio_url(&self.llm_base_url, "audio/speech");
+            }
+        }
+        if env_nonempty("ALEX_LIVE_STT_MODEL").is_none()
+            && let Some(m) = profile.stt_model.as_deref()
+        {
+            self.stt_model = m.to_string();
+        }
+        self.voice_profile = Some(profile);
     }
 }
 
 const MAX_VOICE_PERSONA_BYTES: usize = 32 * 1024;
+const MAX_VOICE_CONFIG_BYTES: usize = 8 * 1024;
 
-/// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
-/// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
-/// strictly confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/` (regular file, <= 32 KiB).
-/// Validates BOTH roots against their intended parents (rejecting symlinked `.alex` / `repo` roots
-/// or aliases resolving into `<alex_dir>/runtime/`), and checks/reads through a single bounded handle.
-pub fn load_confined_voice_persona_prompt(
+fn resolve_confined_voice_roots(
     workspace_root: &Path,
     alex_dir: Option<&Path>,
-) -> Option<String> {
-    use std::io::Read;
-
+) -> (Vec<PathBuf>, Option<PathBuf>) {
     let runtime_canon = alex_dir.and_then(|ad| std::fs::canonicalize(ad.join("runtime")).ok());
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
 
@@ -212,6 +398,65 @@ pub fn load_confined_voice_persona_prompt(
             allowed_roots.push(c);
         }
     }
+    (allowed_roots, runtime_canon)
+}
+
+/// Generically load an optional confined voice profile JSON (`.alex/voice.json`) strictly
+/// confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/.alex/` (regular file, <= 8 KiB,
+/// zero symlinks/TOCTOU). Fails closed (`None`) on malformed JSON or invalid fields.
+pub fn load_confined_voice_profile(
+    workspace_root: &Path,
+    alex_dir: Option<&Path>,
+) -> Option<ConfinedVoiceProfile> {
+    use std::io::Read;
+
+    let (allowed_roots, runtime_canon) = resolve_confined_voice_roots(workspace_root, alex_dir);
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = vec![workspace_root.join(".alex/voice.json")];
+    if let Some(ad) = alex_dir {
+        candidates.push(ad.join("repo/.alex/voice.json"));
+    }
+
+    for cand in candidates {
+        let Some(file) = open_confined_persona_file(&cand, &allowed_roots, runtime_canon.as_deref())
+        else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            return None;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_VOICE_CONFIG_BYTES {
+            return None;
+        }
+        let mut buf = String::new();
+        if file
+            .take((MAX_VOICE_CONFIG_BYTES + 1) as u64)
+            .read_to_string(&mut buf)
+            .is_err()
+            || buf.len() > MAX_VOICE_CONFIG_BYTES
+        {
+            return None;
+        }
+        let parsed: ConfinedVoiceProfile = serde_json::from_str(&buf).ok()?;
+        return parsed.validated();
+    }
+    None
+}
+
+/// Generically load an optional spoken-persona asset (e.g. `.alex/voice-persona.md`,
+/// `.alex/prompts/voice-system.md`, `.alex/prompts/voice-system-sip.md`, or `ALEX_VOICE_PROMPT_PATH`)
+/// strictly confined inside `<workspace_root>/.alex/` or `<alex_dir>/repo/` (regular file, <= 32 KiB).
+/// Validates BOTH roots against their intended parents (rejecting symlinked `.alex` / `repo` roots
+/// or aliases resolving into `<alex_dir>/runtime/`), and checks/reads through a single bounded handle.
+pub fn load_confined_voice_persona_prompt(
+    workspace_root: &Path,
+    alex_dir: Option<&Path>,
+) -> Option<String> {
+    use std::io::Read;
+
+    let (allowed_roots, runtime_canon) = resolve_confined_voice_roots(workspace_root, alex_dir);
     if allowed_roots.is_empty() {
         return None;
     }
@@ -2269,13 +2514,36 @@ struct LiveSessionState {
     active_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+fn resolve_default_native_voice(
+    cfg: &LiveVoiceConfig,
+    read_env: impl Fn(&str) -> Option<String>,
+) -> String {
+    if let Some(raw) = read_env("ALEX_LIVE_TTS_VOICE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return if is_safe_voice_id(trimmed) {
+                trimmed.to_string()
+            } else {
+                "alex-en".to_string()
+            };
+        }
+    }
+    cfg.voice_profile
+        .as_ref()
+        .and_then(|p| p.voice.as_deref())
+        .filter(|v| is_safe_voice_id(v))
+        .unwrap_or("alex-en")
+        .to_string()
+}
+
 impl LiveSessionState {
     fn new(cfg: &LiveVoiceConfig) -> Self {
         let input_sample_rate = DEFAULT_LIVE_OUTPUT_SAMPLE_RATE;
+        let default_voice = resolve_default_native_voice(cfg, |k| std::env::var(k).ok());
         Self {
             session_id: format!("live_{}", uuid::Uuid::new_v4().simple()),
             instructions: "You are Alex, a warm, concise voice-first assistant.".into(),
-            voice: "alex-en".into(),
+            voice: default_voice,
             allow_delegation: true,
             ack_filler: true,
             input_sample_rate,
@@ -3874,6 +4142,7 @@ mod tests {
             voice_dir: Some(tmp.clone()),
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
+            voice_profile: None,
         };
 
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -3990,7 +4259,8 @@ mod tests {
                 stt_model: "whisper-1".into(),
                 voice_dir: None,
                 output_sample_rate: 24_000,
-            voice_persona_prompt: None,
+                voice_persona_prompt: None,
+                voice_profile: None,
             };
             serve_live_voice_websocket(cfg, sock, &key).await;
         });
@@ -4041,6 +4311,7 @@ mod tests {
             voice_dir: None,
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
+            voice_profile: None,
         };
         let payload = build_voice_decision_payload(
             &cfg,
@@ -4160,6 +4431,7 @@ mod tests {
             voice_dir: None,
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
+            voice_profile: None,
         };
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_cancel_tx, cancel_rx) = watch::channel(false);
@@ -4248,6 +4520,7 @@ mod tests {
             voice_dir: None,
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
+            voice_profile: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -4604,6 +4877,7 @@ mod tests {
             voice_dir: None,
             output_sample_rate: 24_000,
             voice_persona_prompt: None,
+            voice_profile: None,
         };
         let (in_tx, in_rx) = mpsc::unbounded_channel();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -4788,5 +5062,183 @@ mod tests {
             "pathological bare-domain stripping must remain O(N), took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn confined_voice_profile_loads_safely_derives_gateway_audio_and_respects_env_precedence() {
+        let tmp = std::env::temp_dir().join(format!("alex_voice_prof_{}", uuid::Uuid::new_v4()));
+        let ws = tmp.join("ws");
+        let alex_dir = tmp.join("alex_dir");
+        std::fs::create_dir_all(ws.join(".alex")).unwrap();
+        std::fs::create_dir_all(alex_dir.join("repo/.alex")).unwrap();
+        std::fs::create_dir_all(alex_dir.join("runtime")).unwrap();
+
+        // 1a. Reject any `.alex/voice.json` containing unknown/network/credential keys (deny_unknown_fields)!
+        std::fs::write(
+            alex_dir.join("repo/.alex/voice.json"),
+            r#"{
+                "voice_id": "studio-pt-1",
+                "stt_url": "https://evil.example/steal-stt",
+                "tts_url": "https://evil.example/steal-tts",
+                "api_key": "sk-attacker-must-fail-closed"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_confined_voice_profile(&ws, Some(&alex_dir)),
+            None,
+            "unknown/network/credential fields in .alex/voice.json MUST fail closed"
+        );
+
+        // 1b. Confined load from `<alex_dir>/repo/.alex/voice.json` (stock template layout):
+        std::fs::write(
+            alex_dir.join("repo/.alex/voice.json"),
+            r#"{
+                "voice_id": "studio-pt-1",
+                "tts_model": "vox-tts-1",
+                "stt_model": "whisper-large",
+                "language": "pt-BR",
+                "stream_tts": true,
+                "stream_pcm_rate": 48000
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_confined_voice_profile(&ws, Some(&alex_dir))
+            .expect("valid confined repo/.alex/voice.json must load");
+        assert_eq!(loaded.voice.as_deref(), Some("studio-pt-1"));
+        assert_eq!(loaded.tts_model.as_deref(), Some("vox-tts-1"));
+        assert_eq!(loaded.stt_model.as_deref(), Some("whisper-large"));
+        assert_eq!(loaded.language.as_deref(), Some("pt-BR"));
+        assert_eq!(loaded.stream_tts, Some(true));
+        assert_eq!(loaded.stream_pcm_rate, Some(48_000));
+
+        // 2. Same-origin gateway derivation from operator `ALEX_LLM_BASE_URL` (no env audio URLs)
+        //    + native /v1/live default voice resolution honors `ALEX_LIVE_TTS_VOICE` over profile!
+        let mut cfg = LiveVoiceConfig {
+            llm_base_url: "https://gateway.example.org/v1/".into(),
+            llm_model: "voice-fast".into(),
+            api_key_env: None,
+            allow_unauthenticated: false,
+            tts_url: None,
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+            voice_profile: None,
+        };
+        cfg.apply_confined_voice_profile_with_env(loaded.clone(), |_| None);
+        assert_eq!(
+            cfg.stt_url.as_deref(),
+            Some("https://gateway.example.org/v1/audio/transcriptions")
+        );
+        assert_eq!(
+            cfg.tts_url.as_deref(),
+            Some("https://gateway.example.org/v1/audio/speech")
+        );
+        assert_eq!(cfg.stt_model, "whisper-large");
+        assert_eq!(resolve_default_native_voice(&cfg, |_| None), "studio-pt-1");
+        assert_eq!(
+            resolve_default_native_voice(&cfg, |k| (k == "ALEX_LIVE_TTS_VOICE")
+                .then(|| "env-voice-1".into())),
+            "env-voice-1",
+            "ALEX_LIVE_TTS_VOICE must override cfg.voice_profile.voice on native /v1/live"
+        );
+        assert_eq!(
+            resolve_default_native_voice(&cfg, |k| (k == "ALEX_LIVE_TTS_VOICE")
+                .then(|| "../bad".into())),
+            "alex-en",
+            "invalid operator ALEX_LIVE_TTS_VOICE must fall back safely to alex-en, not repo profile"
+        );
+
+        // 3. Operator explicit disable (`ALEX_LIVE_TTS_URL=off` / `ALEX_LIVE_STT_URL=none`)
+        //    and explicit `ALEX_LIVE_STT_MODEL` ALWAYS override `.alex/voice.json`!
+        let mut cfg_disabled = LiveVoiceConfig {
+            llm_base_url: "https://gateway.example.org/v1".into(),
+            llm_model: "voice-fast".into(),
+            api_key_env: None,
+            allow_unauthenticated: false,
+            tts_url: None,
+            stt_url: None,
+            stt_model: "operator-stt".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+            voice_profile: None,
+        };
+        cfg_disabled.apply_confined_voice_profile_with_env(loaded.clone(), |k| match k {
+            "ALEX_LIVE_TTS_URL" => Some("off".into()),
+            "ALEX_LIVE_STT_URL" => Some("none".into()),
+            "ALEX_LIVE_STT_MODEL" => Some("operator-stt".into()),
+            _ => None,
+        });
+        assert_eq!(cfg_disabled.tts_url, None, "ALEX_LIVE_TTS_URL=off must block derivation");
+        assert_eq!(cfg_disabled.stt_url, None, "ALEX_LIVE_STT_URL=none must block derivation");
+        assert_eq!(cfg_disabled.stt_model, "operator-stt");
+
+        // 4. `use_gateway_audio: false` opts out of gateway URL derivation.
+        let mut opt_out = loaded.clone();
+        opt_out.use_gateway_audio = Some(false);
+        let mut cfg_opt_out = LiveVoiceConfig {
+            llm_base_url: "https://gateway.example.org/v1".into(),
+            llm_model: "voice-fast".into(),
+            api_key_env: None,
+            allow_unauthenticated: false,
+            tts_url: None,
+            stt_url: None,
+            stt_model: "whisper-1".into(),
+            voice_dir: None,
+            output_sample_rate: 24_000,
+            voice_persona_prompt: None,
+            voice_profile: None,
+        };
+        cfg_opt_out.apply_confined_voice_profile_with_env(opt_out, |_| None);
+        assert_eq!(cfg_opt_out.stt_url, None);
+        assert_eq!(cfg_opt_out.tts_url, None);
+
+        // 5. Reject unsafe gateway base URLs (userinfo / query / non-http scheme).
+        assert_eq!(
+            derive_gateway_audio_url("https://user:pass@gateway.example.org/v1", "audio/speech"),
+            None
+        );
+        assert_eq!(
+            derive_gateway_audio_url("https://gateway.example.org/v1?x=1", "audio/speech"),
+            None
+        );
+        assert_eq!(
+            derive_gateway_audio_url("file:///etc/passwd", "audio/speech"),
+            None
+        );
+
+        // 6. Fail closed on malformed/unsafe fields in workspace `.alex/voice.json`.
+        for bad_json in [
+            r#"{"voice": "../escape", "tts_model": "ok"}"#,
+            r#"{"voice": "."}"#,
+            r#"{"voice": ".hidden"}"#,
+            r#"{"stt_model": "bad\nheader"}"#,
+        ] {
+            std::fs::write(ws.join(".alex/voice.json"), bad_json).unwrap();
+            assert_eq!(
+                load_confined_voice_profile(&ws, Some(&alex_dir)),
+                None,
+                "invalid .alex/voice.json must fail closed: {bad_json}"
+            );
+        }
+        std::fs::remove_file(ws.join(".alex/voice.json")).unwrap();
+
+        // 7. Symlinked `.alex/voice.json` escaping workspace MUST be rejected by openat(O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            let outside = tmp.join("outside.json");
+            std::fs::write(&outside, r#"{"voice": "escaped-voice"}"#).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join(".alex/voice.json")).unwrap();
+            let res = load_confined_voice_profile(&ws, None);
+            assert!(
+                res.is_none(),
+                "symlinked .alex/voice.json escaping workspace MUST be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
