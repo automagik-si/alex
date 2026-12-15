@@ -3132,9 +3132,8 @@ fn normalize_to_json_pointer(path: &str) -> String {
     }
 }
 
-fn is_sensitive_field_name(k: &str) -> bool {
-    let leaf = k.rsplit('/').next().unwrap_or(k);
-    let lower = leaf.to_ascii_lowercase();
+fn is_sensitive_atom(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
     lower.contains("token")
         || lower.contains("password")
         || lower.contains("passwd")
@@ -3152,30 +3151,50 @@ fn is_sensitive_field_name(k: &str) -> bool {
 }
 
 fn is_sensitive_path(path: &str) -> bool {
-    path.split(|c| c == '/' || c == '.')
-        .filter(|seg| !seg.is_empty())
-        .any(is_sensitive_field_name)
+    is_sensitive_atom(path)
+        || path
+            .split(|c| c == '/' || c == '.')
+            .filter(|seg| !seg.is_empty())
+            .any(is_sensitive_atom)
 }
 
 /// Sanitize every entry inside `fact_fields` AND enforce an aggregate `<= 16 KiB` serialized cap
-/// + `<= 64 B` key truncation across the ENTIRE `pinned_facts` map (not per-entry!).
+/// across the ENTIRE `pinned_facts` map without mutating/truncating JSON Pointer destinations
+/// (oversized pointer keys `> 128 B` are omitted cleanly instead of corrupted).
 fn sanitize_fact_fields(facts: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
-    let mut map = Map::with_capacity(facts.len());
-    for (ptr, val) in facts {
-        if is_sensitive_path(ptr) {
-            map.insert(ptr.clone(), Value::String("[REDACTED]".into()));
-        } else {
-            map.insert(ptr.clone(), val.clone());
-        }
-    }
-    let sanitized_obj = sanitize_request_for_slm_prompt(&Value::Object(map));
+    const MAX_FACT_POINTER_BYTES: usize = 128;
+    const MAX_FACT_MAP_BYTES: usize = 16 * 1024;
     let mut out = BTreeMap::new();
-    if let Value::Object(clean_map) = sanitized_obj {
-        for (k, v) in clean_map {
-            if k == "_truncated" || k == "reason" {
-                continue;
-            }
-            out.insert(k, v);
+    let mut used_bytes = 2usize; // `{}`
+    for (ptr, val) in facts {
+        if ptr.is_empty() || ptr.len() > MAX_FACT_POINTER_BYTES {
+            continue;
+        }
+        let clean_val = if is_sensitive_path(ptr) {
+            Value::String("[REDACTED]".into())
+        } else {
+            sanitize_request_for_slm_prompt(val)
+        };
+        let key_bytes = serde_json::to_string(ptr)
+            .map(|s| s.len())
+            .unwrap_or(ptr.len() + 2);
+        let val_bytes = serde_json::to_vec(&clean_val)
+            .map(|b| b.len())
+            .unwrap_or(MAX_FACT_MAP_BYTES);
+        let entry_bytes = key_bytes.saturating_add(val_bytes).saturating_add(2); // `:` + `,`
+        if used_bytes.saturating_add(entry_bytes) > MAX_FACT_MAP_BYTES {
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(entry_bytes);
+        out.insert(ptr.clone(), clean_val);
+    }
+    while serde_json::to_vec(&out)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+        > MAX_FACT_MAP_BYTES
+    {
+        if out.pop_last().is_none() {
+            break;
         }
     }
     out
@@ -3195,7 +3214,7 @@ fn sanitize_request_for_slm_prompt(val: &Value) -> Value {
     const MAX_ARRAY_ITEMS: usize = 64;
     const MAX_TOTAL_BUDGET_BYTES: usize = 16 * 1024;
     fn is_sensitive_key(k: &str) -> bool {
-        is_sensitive_field_name(k)
+        is_sensitive_path(k)
     }
     fn sanitize_str(s: &str) -> String {
         // Mask email-like tokens and >=9-digit numeric spans across separators.
@@ -4230,14 +4249,27 @@ mod tests {
         assert_eq!(clean_facts["/customer/email"], json!("[REDACTED]"));
         assert!(!clean_facts["/note"].as_str().unwrap().contains("123.456"));
 
-        // R5: Aggregate <= 16 KiB cap + <= 64 B key truncation across the ENTIRE `pinned_facts` map!
+        // R5/R6: Literal slash-bearing sensitive request key (`api_token/value`) MUST be redacted,
+        // aggregate <= 16 KiB cap MUST hold across 100 DISTINCT <=64B pointer keys without
+        // corrupting/truncating valid pointer destinations, and oversized pointer keys (>128B) are omitted!
+        let slash_req = sanitize_request_for_slm_prompt(&json!({
+            "api_token/value": "raw-val-must-redact",
+            "customer": { "branch": "216" }
+        }));
+        assert_eq!(slash_req["api_token/value"], json!("[REDACTED]"));
+
         let mut huge_facts = BTreeMap::new();
         for i in 0..100 {
             huge_facts.insert(
-                format!("/{}_{i}", "p".repeat(120)),
+                format!("/field_{i:03}_payload"),
                 Value::String("y".repeat(250)),
             );
         }
+        let exact_64b_prop = format!("/{}", "a".repeat(64)); // 65B pointer to valid 64B property
+        huge_facts.insert(exact_64b_prop.clone(), json!("ok"));
+        let oversized_ptr = format!("/{}", "z".repeat(200));
+        huge_facts.insert(oversized_ptr.clone(), json!("drop-me"));
+
         let clean_huge_facts = sanitize_fact_fields(&huge_facts);
         let huge_facts_len = serde_json::to_vec(&clean_huge_facts).unwrap().len();
         assert!(
@@ -4245,10 +4277,20 @@ mod tests {
             "aggregate pinned_facts map MUST stay <= 16 KiB, got {huge_facts_len}B"
         );
         assert!(
-            clean_huge_facts.keys().all(|k| k.len() <= 64),
-            "pinned_facts keys must be truncated <= 64B"
+            clean_huge_facts.len() > 40 && clean_huge_facts.len() < 100,
+            "aggregate cap must keep distinct valid entries up to 16 KiB (not collapse keys), got {}",
+            clean_huge_facts.len()
         );
-        assert!(is_sensitive_path("api_token"));
+        assert_eq!(
+            clean_huge_facts.get(&exact_64b_prop),
+            Some(&json!("ok")),
+            "valid 65B pointer to 64B property MUST NOT be truncated/corrupted"
+        );
+        assert!(
+            !clean_huge_facts.contains_key(&oversized_ptr),
+            "oversized >128B pointer key must be omitted cleanly without truncation"
+        );
+        assert!(is_sensitive_path("api_token/value"));
         assert!(is_sensitive_path("auth.api_token"));
         assert!(!is_sensitive_path("customer.branch"));
 
