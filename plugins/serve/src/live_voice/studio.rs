@@ -2332,10 +2332,17 @@ mod tests {
         for _ in 0..12 {
             assert!(capture.append(&[3500; HOP], false, false).is_none());
         }
-        // Final silence (>= 1,100 ms) closes the combined utterance cleanly.
-        let (start, end, overlap, pcm) = (0..80)
-            .find_map(|_| capture.append(&[0; HOP], false, false))
-            .expect("combined utterance must flush after full 1,100 ms hang");
+        // Final silence: assert exact 55-frame (1,100 ms) boundary — first 66 silent hops
+        // remain open, and the 67th silent hop flushes the combined utterance.
+        for hop in 0..66 {
+            assert!(
+                capture.append(&[0; HOP], false, false).is_none(),
+                "final silence hop {hop} must not flush before exact 55-frame (1,100 ms) hang boundary"
+            );
+        }
+        let (start, end, overlap, pcm) = capture
+            .append(&[0; HOP], false, false)
+            .expect("67th final silence hop must flush at exact 55-frame (1,100 ms) hang boundary");
         assert!(!overlap && end > start);
         // `Capture::append` resamples 24 kHz -> 16 kHz (2/3 ratio), so each 12-hop segment
         // contributes ~8*HOP voiced samples; >= 12*HOP proves BOTH segments stayed combined.
