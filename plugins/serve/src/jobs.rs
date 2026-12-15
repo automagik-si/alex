@@ -4,7 +4,7 @@
 //! - Live cursor-coupled SSE broadcast stream (`snapshot` replay on connect + strictly ordered real-time updates)
 //! - Cancellation hook registry for running tasks
 //!
-//! Kinds: `agent.install`, `pet.studio`, `voice.train`, `code.delegate`, `simworld.eval`
+//! Kinds: `agent.install`, `pet.studio`, `voice.train`, `code.delegate`, `simworld.eval`, `diagnose.incident`
 //! States: `queued` -> `running` -> `succeeded | failed | cancelled`
 
 use std::collections::HashMap;
@@ -82,6 +82,8 @@ pub enum JobKind {
     CodeDelegate,
     #[serde(rename = "simworld.eval")]
     SimworldEval,
+    #[serde(rename = "diagnose.incident")]
+    DiagnoseIncident,
 }
 
 impl JobKind {
@@ -92,6 +94,7 @@ impl JobKind {
             Self::VoiceTrain => "voice.train",
             Self::CodeDelegate => "code.delegate",
             Self::SimworldEval => "simworld.eval",
+            Self::DiagnoseIncident => "diagnose.incident",
         }
     }
 
@@ -102,6 +105,7 @@ impl JobKind {
             "voice.train" => Some(Self::VoiceTrain),
             "code.delegate" => Some(Self::CodeDelegate),
             "simworld.eval" => Some(Self::SimworldEval),
+            "diagnose.incident" => Some(Self::DiagnoseIncident),
             _ => None,
         }
     }
@@ -226,6 +230,10 @@ struct JobStoreInner {
     jobs: HashMap<String, AlexJob>,
     order: Vec<String>,
     cancel_hooks: HashMap<String, watch::Sender<bool>>,
+    /// Jobs currently inside a non-cancellable external publication commit phase.
+    committing_jobs: std::collections::HashSet<String>,
+    #[cfg(test)]
+    fail_next_succeeded_update: bool,
     event_seq: u64,
 }
 
@@ -391,6 +399,9 @@ impl JobStore {
                 jobs,
                 order,
                 cancel_hooks: HashMap::new(),
+                committing_jobs: std::collections::HashSet::new(),
+                #[cfg(test)]
+                fail_next_succeeded_update: false,
                 event_seq: 0,
             }),
             events,
@@ -400,6 +411,19 @@ impl JobStore {
 
     pub fn reconciled_on_boot(&self) -> u64 {
         self.reconciled_on_boot
+    }
+
+    /// Best-effort synchronous snapshot of currently non-terminal job IDs (used during
+    /// startup reconciliation in `DiagnoseManager::open`).
+    pub fn try_live_job_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let g = self.inner.try_lock().ok()?;
+        Some(
+            g.jobs
+                .iter()
+                .filter(|(_, job)| !job.status.is_terminal())
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
@@ -522,6 +546,12 @@ impl JobStore {
 
     /// Apply a state or progress transition durably. Enforces the state machine centrally and
     /// signals the cancellation hook if transitioning to `cancelled`.
+    #[cfg(test)]
+    pub async fn inject_next_succeeded_update_failure(&self) {
+        let mut g = self.inner.lock().await;
+        g.fail_next_succeeded_update = true;
+    }
+
     pub async fn update(&self, id: &str, patch: JobUpdate) -> Result<AlexJob, JobError> {
         let mut g = self.inner.lock().await;
         let existing = g
@@ -539,6 +569,11 @@ impl JobStore {
         let mut next = existing.clone();
         let now = utc_ms();
         if let Some(st) = patch.status {
+            if st == JobStatus::Cancelled && g.committing_jobs.contains(id) {
+                return Err(JobError::Conflict(format!(
+                    "job `{id}` is already committing an external publication and cannot be cancelled"
+                )));
+            }
             if !existing.status.can_transition_to(st) {
                 return Err(JobError::Conflict(format!(
                     "invalid job transition `{}` -> `{}` for `{id}`",
@@ -599,6 +634,11 @@ impl JobStore {
             JobStatus::Queued | JobStatus::Running => "job.updated",
         };
         let inner = &mut *g;
+        #[cfg(test)]
+        if next.status == JobStatus::Succeeded && inner.fail_next_succeeded_update {
+            inner.fail_next_succeeded_update = false;
+            return Err(JobError::Internal("injected transient jsonl persist failure".into()));
+        }
         append_jsonl_record(
             #[cfg(unix)]
             inner.jsonl_dir_fd.as_raw_fd(),
@@ -622,10 +662,12 @@ impl JobStore {
         };
 
         if next.status == JobStatus::Cancelled {
+            g.committing_jobs.remove(id);
             if let Some(tx) = g.cancel_hooks.remove(id) {
                 let _ = tx.send(true);
             }
         } else if next.status.is_terminal() {
+            g.committing_jobs.remove(id);
             g.cancel_hooks.remove(id);
         }
         g.jobs.insert(id.to_string(), next.clone());
@@ -643,6 +685,27 @@ impl JobStore {
             },
         )
         .await
+    }
+
+    /// Atomically claim the non-cancellable external-publication commit phase for `id` under the
+    /// `JobStore` mutex. Returns `Ok(false)` if the job is already cancelled, terminal, or missing;
+    /// otherwise inserts `id` into `committing_jobs` so any concurrent `cancel(id)` returns
+    /// `409 Conflict` until `end_publish_commit(id)` or a terminal job update runs.
+    pub async fn begin_publish_commit(&self, id: &str) -> Result<bool, JobError> {
+        let mut g = self.inner.lock().await;
+        let Some(job) = g.jobs.get(id) else {
+            return Ok(false);
+        };
+        if job.status.is_terminal() {
+            return Ok(false);
+        }
+        g.committing_jobs.insert(id.to_string());
+        Ok(true)
+    }
+
+    /// Release the external-publication commit lock for `id` after an external write settles.
+    pub async fn end_publish_commit(&self, id: &str) {
+        self.inner.lock().await.committing_jobs.remove(id);
     }
 }
 
