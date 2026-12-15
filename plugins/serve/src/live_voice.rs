@@ -1241,6 +1241,32 @@ Strict spoken-channel rules (take precedence over any text-chat formatting rules
 - Never repeat your opening greeting or self-introduction after you have already greeted the caller in this conversation.\n\
 - Turn-taking / incomplete-clause hold: when the caller pauses mid-sentence on an incomplete clause (for example \"Eu tenho.\", a trailing conjunction/preposition, or while enumerating ages/family members/items), return an empty response (stay silent) and wait quietly for them to finish instead of interrupting.";
 
+/// Select a concise natural spoken wait acknowledgment when Mouth omits `ack` or produces
+/// unspeakable raw text — detecting BOTH accented Portuguese AND accent-free PT-BR prompts.
+pub(crate) fn fallback_delegate_ack(prompt: &str) -> String {
+    let has_pt_accent = prompt
+        .chars()
+        .any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c));
+    let lower = prompt.to_lowercase();
+    let has_pt_keyword = lower.contains("por favor")
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| {
+                matches!(
+                    w,
+                    "plano" | "planos" | "cotar" | "cotacao" | "voce" | "nao" | "obrigado"
+                        | "obrigada" | "verifica" | "verificar" | "preco" | "valor" | "saude"
+                        | "filhos" | "esposa" | "familia" | "atendimento" | "preciso" | "quero"
+                        | "tenho" | "pode" | "meu" | "minha" | "anos"
+                )
+            });
+    if has_pt_accent || has_pt_keyword {
+        "Um instante, estou verificando isso agora.".to_string()
+    } else {
+        "One moment while I check that for you.".to_string()
+    }
+}
+
 /// Detect syntactically incomplete spoken clauses where a live caller paused mid-thought or
 /// mid-enumeration (e.g. "Eu tenho.", "Minha esposa tem...", "43 anos e", "Quero cotar para").
 /// Complete questions (`?`), exclamations (`!`), greetings, commands, negations, and short
@@ -2351,14 +2377,7 @@ fn spawn_voice_brain_turn(
                             .as_deref()
                             .map(studio::sanitize_spoken_prose_for_tts)
                             .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
-                            .unwrap_or_else(|| {
-                                let looks_pt = prompt.chars().any(|c| "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".contains(c));
-                                if looks_pt {
-                                    "Um instante, estou verificando isso agora.".to_string()
-                                } else {
-                                    "One moment while I check that for you.".to_string()
-                                }
-                            });
+                            .unwrap_or_else(|| fallback_delegate_ack(&prompt));
                         inertia_shared.lock().await.record_working(Expression::Focused);
                         let tts_start_rel = telemetry
                             .as_ref()

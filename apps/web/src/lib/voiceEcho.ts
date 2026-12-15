@@ -236,6 +236,7 @@ export function doubleTalkDetector(opts?: {
   const tailMs = opts?.tailMs ?? 200;
 
   let residualEchoFloorDb = -62;
+  let echoCouplingDb = -62;
   let echoFloorSeeded = false;
   let lastRenderMs = -1e9;
   let streak = 0;
@@ -244,6 +245,7 @@ export function doubleTalkDetector(opts?: {
   return {
     reset() {
       residualEchoFloorDb = -62;
+      echoCouplingDb = -62;
       echoFloorSeeded = false;
       lastRenderMs = -1e9;
       streak = 0;
@@ -262,6 +264,7 @@ export function doubleTalkDetector(opts?: {
         lastRenderMs = input.nowMs;
       } else if (input.nowMs - lastRenderMs >= tailMs) {
         residualEchoFloorDb = -62;
+        echoCouplingDb = -62;
         echoFloorSeeded = false;
       }
 
@@ -269,6 +272,7 @@ export function doubleTalkDetector(opts?: {
         streak = 0;
         bargeInLatched = false;
         echoFloorSeeded = false;
+        echoCouplingDb = -62;
         const vadTriggerSource = residualDb >= -46 ? 'near_end' : 'silence';
         return {
           suppressed: false,
@@ -280,14 +284,15 @@ export function doubleTalkDetector(opts?: {
       }
 
       const rho = input.estimate?.correlation ?? 0;
-      // Warmup-only initial echo-floor seeding: on the first high-correlation echo hop of a
-      // playback segment (`!echoFloorSeeded`), immediately seed `residualEchoFloorDb` to the
-      // observed residual (handling both clean single-path echo at -72 dB AND multipath room
-      // reflections at ~-32 dB). Once seeded, NEVER unconditionally suppress `clearlyNearEnd`
-      // so quiet near-end callers (e.g. -32 dBFS against a 32,000 render peak) still break
-      // through cleanly!
+      // Warmup-only initial echo-floor & ERLE coupling seeding: on the first high-correlation
+      // echo hop of a playback segment (`!echoFloorSeeded`), seed BOTH absolute floor AND
+      // residual-to-render coupling ratio (`echoCouplingDb = residualDb - refDb`). Once seeded,
+      // `refDb + echoCouplingDb` tracks sudden render volume jumps (e.g. 20% -> 100%, +14 dB)
+      // instantaneously on the exact same hop without ever suppressing quiet near-end callers
+      // (e.g. -32 dBFS against 32,000 render peak)!
       if (!echoFloorSeeded && !!input.estimate?.suppressed && rho >= 0.92 && refDb > -65) {
         residualEchoFloorDb = Math.max(-72, Math.min(-24, residualDb));
+        echoCouplingDb = Math.max(-68, Math.min(-6, residualDb - refDb));
         echoFloorSeeded = true;
         streak = 0;
         return {
@@ -299,12 +304,17 @@ export function doubleTalkDetector(opts?: {
         };
       }
 
-      const thresholdDb = Math.max(minSpeechDb, residualEchoFloorDb + echoMarginDb);
+      const coupledFloorDb =
+        refDb > -65 && echoFloorSeeded
+          ? Math.max(-72, Math.min(-20, refDb + echoCouplingDb))
+          : -72;
+      const effectiveFloorDb = Math.max(residualEchoFloorDb, coupledFloorDb);
+      const thresholdDb = Math.max(minSpeechDb, effectiveFloorDb + echoMarginDb);
       const clearlyNearEnd = residualDb >= thresholdDb;
 
-      // Only adapt the residual echo floor from high-confidence echo hops (`rho >= 0.92` and
-      // cancelled energy) when below threshold, so borderline near-end speech (e.g. -3 dB
-      // double-talk) can never poison the echo floor upward and mask subsequent speech hops.
+      // Only adapt the residual echo floor & ERLE coupling from high-confidence echo hops
+      // (`rho >= 0.92` and cancelled energy) when below threshold, so borderline near-end speech
+      // (e.g. -3 dB double-talk) can never poison the echo floor upward and mask subsequent hops.
       const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
       if (stronglyCorrelated && !clearlyNearEnd) {
         if (residualDb > -88 && !!input.estimate?.suppressed && rho >= 0.92) {
@@ -315,6 +325,14 @@ export function doubleTalkDetector(opts?: {
             -72,
             Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
           );
+          if (refDb > -65) {
+            const curCoupling = Math.max(-68, Math.min(-6, residualDb - refDb));
+            const cAlpha = curCoupling > echoCouplingDb ? 0.25 : 0.03;
+            echoCouplingDb = Math.max(
+              -68,
+              Math.min(-6, echoCouplingDb * (1 - cAlpha) + curCoupling * cAlpha),
+            );
+          }
           echoFloorSeeded = true;
         }
         streak = 0;
@@ -323,7 +341,7 @@ export function doubleTalkDetector(opts?: {
           bargeIn: false,
           vadTriggerSource: 'self_echo',
           residualDb,
-          echoEstimateDb: residualEchoFloorDb,
+          echoEstimateDb: effectiveFloorDb,
         };
       }
 

@@ -1312,6 +1312,7 @@ async fn serve_v2_with_clause_hold_flush(
                     }
                     "studio.stop" if enabled => {
                         enabled = false;
+                        turn_seq += 1;
                         capture_gen += 1;
                         capture = Capture::new(0);
                         asr = JoinSet::new();
@@ -1845,7 +1846,7 @@ async fn serve_v2_with_clause_hold_flush(
                                 .as_deref()
                                 .map(sanitize_spoken_prose_for_tts)
                                 .filter(|s| !s.is_empty() && !looks_unspeakable_raw_output(s))
-                                .unwrap_or_else(|| "Um instante, estou verificando isso agora.".to_string());
+                                .unwrap_or_else(|| super::fallback_delegate_ack(&prompt));
                             inertia.record_working(Expression::Focused);
                             push_v2_history(&mut history, "assistant", clean_ack.clone());
                             let _ = out.send(json!({
@@ -1998,9 +1999,9 @@ async fn serve_v2_with_clause_hold_flush(
                         if cancelled {
                             continue;
                         }
-                        // If a newer user/Mouth turn superseded this Brain job, keep the result
-                        // visible in chat without aborting or interrupting the newer Mouth turn!
-                        if finished_brain.origin_turn_seq != turn_seq {
+                        // If studio was stopped OR a newer user/Mouth turn superseded this Brain
+                        // job, keep `brain.done` visible in chat without launching summary TTS!
+                        if !enabled || finished_brain.origin_turn_seq != turn_seq {
                             continue;
                         }
                         let raw_summary = if !content.trim().is_empty() {
@@ -2116,7 +2117,8 @@ async fn serve_v2_with_clause_hold_flush(
                 }
             }, if tts_task.is_some() => {
                 tts_task = None;
-                if let Some((jctx, raw_summary)) = pending_summary.take()
+                if enabled
+                    && let Some((jctx, raw_summary)) = pending_summary.take()
                     && jctx.origin_turn_seq == turn_seq
                     && !mouth_llm_task.as_ref().is_some_and(|h| !h.is_finished())
                 {
@@ -4018,21 +4020,36 @@ mod gateway_tests {
         in_tx
             .send(json!({"type": "voice.utterance", "utterance_id": "t-stale-1", "epoch": cur_epoch, "text": "Eu tenho."}))
             .unwrap();
-        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-            if let Some(ep) = ev["epoch"].as_u64() {
-                cur_epoch = ep;
-            }
-            if ev["type"] == "voice.mouth.silence" {
-                break;
+        let mut saw_hold1 = false;
+        let dl_h1 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl_h1 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                    saw_hold1 = true;
+                    break;
+                }
             }
         }
+        assert!(saw_hold1, "t-stale-1 must confirm incomplete_clause_hold before resync");
         in_tx.send(json!({"type": "input_audio.resync"})).unwrap();
         in_tx
             .send(json!({"type": "voice.utterance", "utterance_id": "t-fresh-1", "epoch": cur_epoch, "text": "Sim, quero."}))
             .unwrap();
         let dl4 = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl4 && seen_user_prompts.lock().unwrap().is_empty() {
-            let _ = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await;
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await
+                && let Some(ep) = ev["epoch"].as_u64()
+            {
+                cur_epoch = ep;
+            }
+        }
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), out_rx.recv()).await {
+            if let Some(ep) = ev["epoch"].as_u64() {
+                cur_epoch = ep;
+            }
         }
         assert_eq!(
             seen_user_prompts.lock().unwrap().as_slice(),
@@ -4045,14 +4062,20 @@ mod gateway_tests {
         in_tx
             .send(json!({"type": "voice.utterance", "utterance_id": "t-stale-2", "epoch": cur_epoch, "text": "43 anos e"}))
             .unwrap();
-        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
-            if let Some(ep) = ev["epoch"].as_u64() {
-                cur_epoch = ep;
-            }
-            if ev["type"] == "voice.mouth.silence" {
-                break;
+        let mut saw_hold2 = false;
+        let dl_h2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl_h2 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+                if let Some(ep) = ev["epoch"].as_u64() {
+                    cur_epoch = ep;
+                }
+                if ev["type"] == "voice.mouth.silence" && ev["reason"] == "incomplete_clause_hold" {
+                    saw_hold2 = true;
+                    break;
+                }
             }
         }
+        assert!(saw_hold2, "t-stale-2 must confirm incomplete_clause_hold before offset jump");
         let silent_hop = B64.encode(vec![0u8; HOP * 2]);
         in_tx
             .send(json!({"type": "input_audio.append", "offset": 99999u64, "audio": silent_hop}))
@@ -4068,6 +4091,84 @@ mod gateway_tests {
             seen_user_prompts.lock().unwrap().as_slice(),
             &["Nao tenho."],
             "offset jump must wipe pending_clause_buffer and Nao tenho. must dispatch immediately"
+        );
+
+        // (d) R10: Accent-free PT-BR vs English fallback_delegate_ack + `studio.stop` during active
+        //     delegation STILL emits `brain.done` to chat WITHOUT launching summary TTS!
+        assert_eq!(
+            super::super::fallback_delegate_ack("Quero cotar plano de saude por favor"),
+            "Um instante, estou verificando isso agora."
+        );
+        assert_eq!(
+            super::super::fallback_delegate_ack("check my billing status"),
+            "One moment while I check that for you."
+        );
+
+        // Drain any remaining events from t-fresh-2 before starting delegation.
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), out_rx.recv()).await {
+            if let Some(ep) = ev["epoch"].as_u64() {
+                cur_epoch = ep;
+            }
+        }
+        seen_user_prompts.lock().unwrap().clear();
+        *mouth_mode.lock().unwrap() = "delegate_unspeakable".into();
+        in_tx
+            .send(json!({"type": "voice.utterance", "utterance_id": "t-stop-del", "epoch": cur_epoch, "text": "Verifica o plano por favor."}))
+            .unwrap();
+        let mut ack_stop_seen = false;
+        let dl6 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl6 && !ack_stop_seen {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+                if ev["type"] == "voice.mouth.ack" {
+                    ack_stop_seen = true;
+                }
+            }
+        }
+        assert!(ack_stop_seen);
+        // Stop studio while Brain is active, then finish Brain -> brain.done MUST arrive, ZERO
+        // summary Mouth LLM prompt or TTS may launch while disabled!
+        in_tx.send(json!({"type": "studio.stop"})).unwrap();
+        let mut saw_stopped = false;
+        let dl7 = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < dl7 && !saw_stopped {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), out_rx.recv()).await {
+                if ev["type"] == "studio.stopped" {
+                    saw_stopped = true;
+                }
+            }
+        }
+        assert!(saw_stopped, "studio.stop must emit studio.stopped");
+        seen_user_prompts.lock().unwrap().clear();
+        if let Some(btx) = brain_ev_holder.lock().unwrap().take() {
+            let _ = btx.send(VoiceBrainEvent::Finished {
+                ok: true,
+                cancelled: false,
+                content: "Post-stop brain result that must NOT launch summary TTS.".into(),
+                error: None,
+            });
+        }
+        let mut saw_post_stop_brain_done = false;
+        let mut saw_post_stop_audio = false;
+        let dl8 = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < dl8 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(50), out_rx.recv()).await {
+                if ev["type"] == "brain.done" {
+                    saw_post_stop_brain_done = true;
+                }
+                if ev["type"] == "output_audio.delta" || ev["type"] == "voice.mouth.reply" {
+                    saw_post_stop_audio = true;
+                }
+            }
+        }
+        assert!(saw_post_stop_brain_done, "brain.done must still emit to chat after studio.stop");
+        assert!(!saw_post_stop_audio, "studio.stop MUST NOT launch summary TTS when Brain finishes");
+        assert!(
+            !seen_user_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Post-stop brain result")),
+            "studio.stop MUST NOT invoke Mouth summary LLM when disabled"
         );
 
         in_tx.send(json!({"type": "session.close"})).unwrap();
