@@ -1508,7 +1508,7 @@ async fn serve_v2_with_clause_hold_flush(
                         }
                         accepted_utterances.push_back(uid.to_string());
 
-                        // Semantic turn-taking / incomplete-clause hold (Felipe 20:02 BRT catch):
+                        // Semantic turn-taking / incomplete-clause hold (multi-pause enumeration guard):
                         // If a previous incomplete fragment was held within 8s, combine it with this
                         // continuation turn; if the combined utterance still ends on an incomplete
                         // clause ("Eu tenho.", "43 anos e", trailing connector), hold silently (0 TTS!)
@@ -3580,7 +3580,7 @@ mod gateway_tests {
     async fn r8_incomplete_clause_hold_delegate_fallback_ack_and_studio_speak_normalize_first() {
         use std::sync::Mutex as StdMutex;
 
-        // 1. Direct unit check on `is_incomplete_spoken_clause` (Felipe 20:02 BRT 4-person family pauses).
+        // 1. Direct unit check on `is_incomplete_spoken_clause` (multi-pause family enumeration).
         assert!(crate::live_voice::is_incomplete_spoken_clause("Eu tenho."));
         assert!(crate::live_voice::is_incomplete_spoken_clause("Minha esposa tem."));
         assert!(crate::live_voice::is_incomplete_spoken_clause("43 anos e"));
