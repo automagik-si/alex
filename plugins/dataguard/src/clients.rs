@@ -1478,7 +1478,10 @@ pub fn parse_block_text_output(
                     action,
                     violation_code,
                     reason,
-                    safe_reply: env.safe_reply,
+                    safe_reply: env
+                        .safe_reply
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                 });
             }
 
@@ -1614,7 +1617,10 @@ pub fn parse_block_text_output(
                     action,
                     violation_code: d.violation_code,
                     reason: d.reason,
-                    safe_reply: d.safe_reply,
+                    safe_reply: d
+                        .safe_reply
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
                     unlocked_tools: d.unlocked_tools,
                     card_ids: d.cards,
                     smart_hint: d.smart_hint,
