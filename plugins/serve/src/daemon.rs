@@ -1592,6 +1592,11 @@ impl Daemon {
                 .await;
         }
 
+        if *cancel_rx.borrow() {
+            final_status = ResponseStatus::Cancelled;
+            final_content.clear();
+            final_reasoning.clear();
+        }
         if let Some(tx) = &live_tx {
             let _ = tx.send(LiveTurnEvent::Finished {
                 status: final_status,
@@ -2981,7 +2986,7 @@ where
         } else {
             Some(req.body.as_slice())
         };
-        let fcx_active_reg = if let Some(ref conv_id) = supervised_conv_id {
+        let mut fcx_active_reg = if let Some(ref conv_id) = supervised_conv_id {
             let (tx, rx) = watch::channel(false);
             let Some(reg_id) = daemon.supervision.register_active_turn(conv_id, tx).await else {
                 write_supervision_paused_response(&mut stream, conv_id, supervised_want_stream).await;
@@ -2991,55 +2996,71 @@ where
         } else {
             None
         };
-        let route_outcome = match fcx_active_reg {
-            Some((conv_id, reg_id, mut cancel_rx)) => {
-                let res = tokio::select! {
+        let route_outcome = match fcx_active_reg.as_mut() {
+            Some((_conv_id, _reg_id, cancel_rx)) => {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel_rx) => None,
                     r = disp.route_http(person_key, &req.method, path, body_opt) => Some(r),
-                    _ = wait_cancelled(&mut cancel_rx) => None,
-                };
-                let was_cancelled = *cancel_rx.borrow();
-                daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
-                if was_cancelled || res.is_none() {
-                    write_supervision_paused_response(
-                        &mut stream,
-                        &conv_id,
-                        supervised_want_stream,
-                    )
-                    .await;
-                    return;
                 }
-                res.unwrap()
             }
-            None => disp.route_http(person_key, &req.method, path, body_opt).await,
+            None => Some(disp.route_http(person_key, &req.method, path, body_opt).await),
         };
-        match route_outcome {
+        let cancelled_before_emit = fcx_active_reg
+            .as_ref()
+            .map(|(_, _, rx)| *rx.borrow())
+            .unwrap_or(false)
+            || route_outcome.is_none();
+        if cancelled_before_emit {
+            if let Some((ref conv_id, _, _)) = fcx_active_reg {
+                write_supervision_paused_response(&mut stream, conv_id, supervised_want_stream).await;
+            }
+            if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+                daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
+            }
+            return;
+        }
+        match route_outcome.unwrap() {
             Ok(proxied) => {
                 if let Some(ref conv_id) = supervised_conv_id {
-                    let mut reply_blocked_by_takeover = false;
-                    if proxied.status == 200
-                        && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
-                        && let Some(reply_text) = val
-                            .pointer("/choices/0/message/content")
-                            .and_then(Value::as_str)
-                        && !reply_text.trim().is_empty()
-                    {
-                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
-                            .supervision
-                            .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
-                            .await
+                    let mut reply_blocked_by_takeover = fcx_active_reg
+                        .as_ref()
+                        .map(|(_, _, rx)| *rx.borrow())
+                        .unwrap_or(false);
+                    if !reply_blocked_by_takeover {
+                        if proxied.status == 200
+                            && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
+                            && let Some(reply_text) = val
+                                .pointer("/choices/0/message/content")
+                                .and_then(Value::as_str)
+                            && !reply_text.trim().is_empty()
                         {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                                .supervision
+                                .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
+                                .await
+                            {
+                                reply_blocked_by_takeover = true;
+                            }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
                             reply_blocked_by_takeover = true;
                         }
-                    } else if daemon.supervision.is_ai_paused(conv_id).await {
-                        reply_blocked_by_takeover = true;
                     }
-                    if reply_blocked_by_takeover {
+                    if reply_blocked_by_takeover
+                        || fcx_active_reg
+                            .as_ref()
+                            .map(|(_, _, rx)| *rx.borrow())
+                            .unwrap_or(false)
+                    {
                         write_supervision_paused_response(
                             &mut stream,
                             conv_id,
                             supervised_want_stream,
                         )
                         .await;
+                        if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+                            daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
+                        }
                         return;
                     }
                 }
@@ -3053,24 +3074,60 @@ where
                     proxied.person_key_hmac,
                     proxied.body.len()
                 );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&proxied.body).await;
+                // Keep active-turn cancellation registered all the way through outbound response
+                // emission so a backpressured write aborts immediately on takeover!
+                let mut fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
+                let header_sent = write_all_cancellable(
+                    &mut stream,
+                    header.as_bytes(),
+                    fcx_cancel_rx.as_deref_mut(),
+                )
+                .await
+                .unwrap_or(false);
+                if header_sent {
+                    let _ = write_all_cancellable(
+                        &mut stream,
+                        &proxied.body,
+                        fcx_cancel_rx.as_deref_mut(),
+                    )
+                    .await;
+                }
                 let _ = stream.shutdown().await;
             }
             Err(e) => {
-                let msg = format!("{e:#}");
-                let (status, err_type) = if msg.contains("session_lost:") {
-                    (503u16, "session_lost")
+                let cancelled_on_err = fcx_active_reg
+                    .as_ref()
+                    .map(|(_, _, rx)| *rx.borrow())
+                    .unwrap_or(false);
+                if cancelled_on_err {
+                    if let Some((ref conv_id, _, _)) = fcx_active_reg {
+                        write_supervision_paused_response(
+                            &mut stream,
+                            conv_id,
+                            supervised_want_stream,
+                        )
+                        .await;
+                    }
                 } else {
-                    (502u16, "fractal_cx_error")
-                };
-                let _ = write_http_json(
-                    &mut stream,
-                    status,
-                    &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
-                )
-                .await;
+                    let msg = format!("{e:#}");
+                    let (status, err_type) = if msg.contains("session_lost:") {
+                        (503u16, "session_lost")
+                    } else {
+                        (502u16, "fractal_cx_error")
+                    };
+                    let mut fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
+                    let _ = write_http_json_cancellable(
+                        &mut stream,
+                        status,
+                        &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
+                        fcx_cancel_rx.as_deref_mut(),
+                    )
+                    .await;
+                }
             }
+        }
+        if let Some((conv_id, reg_id, _)) = fcx_active_reg {
+            daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
         }
         return;
     }
@@ -4411,8 +4468,9 @@ where
                     return;
                 };
                 let cancelled = tokio::select! {
-                    _ = handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream) => false,
+                    biased;
                     _ = wait_cancelled(&mut cancel_rx) => true,
+                    _ = handle_anthropic_messages(&bridge_cfg, &req.body, &mut stream) => false,
                 };
                 daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
                 if cancelled {
@@ -4920,14 +4978,22 @@ where
     if want_stream {
         if supervised_conv_id.is_some() && *cancel_watch.borrow() {
             if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
                 write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             }
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(headers.as_bytes()).await.is_err() {
+        let header_ok = write_all_cancellable(
+            stream,
+            headers.as_bytes(),
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        .unwrap_or(false);
+        if !header_ok {
             let _ = cancel_tx.send(true);
+            let _ = stream.shutdown().await;
             if let Some((ref conv_id, reg_id)) = active_turn_reg {
                 daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             }
@@ -4937,7 +5003,7 @@ where
         loop {
             let next_ev = if supervised_conv_id.is_some() {
                 tokio::select! {
-                    ev = live_rx.recv() => ev,
+                    biased;
                     _ = wait_cancelled(&mut cancel_watch) => {
                         let final_chunk = json!({
                             "id": cmpl_id,
@@ -4952,6 +5018,7 @@ where
                         let _ = stream.shutdown().await;
                         break;
                     }
+                    ev = live_rx.recv() => ev,
                 }
             } else {
                 live_rx.recv().await
@@ -4960,6 +5027,7 @@ where
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
                         break;
                     }
                     let delta = if !sent_role {
@@ -4975,13 +5043,22 @@ where
                         "model": model,
                         "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
                     });
-                    if write_sse_data(stream, &chunk).await.is_err() {
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
                         break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
                         break;
                     }
                     let delta = if !sent_role {
@@ -4997,28 +5074,36 @@ where
                         "model": model,
                         "choices": [{ "index": 0, "delta": delta, "finish_reason": Value::Null }],
                     });
-                    if write_sse_data(stream, &chunk).await.is_err() {
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
                         break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, usage, .. } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
-                    if status == ResponseStatus::Completed
-                        && let Some(ref conv_id) = supervised_conv_id
-                    {
-                        if !content.trim().is_empty() {
-                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
-                                daemon
-                                    .supervision
-                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                                    .await
-                            {
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        if !cancelled_by_takeover {
+                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                    daemon
+                                        .supervision
+                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                        .await
+                                {
+                                    cancelled_by_takeover = true;
+                                }
+                            } else if daemon.supervision.is_ai_paused(conv_id).await {
                                 cancelled_by_takeover = true;
                             }
-                        } else if daemon.supervision.is_ai_paused(conv_id).await {
-                            cancelled_by_takeover = true;
                         }
                     }
                     let finish_reason = if cancelled_by_takeover {
@@ -5038,9 +5123,21 @@ where
                         "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
                         "usage": openai_usage_json(&usage),
                     });
-                    let _ = write_sse_data(stream, &final_chunk).await;
-                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
-                    let _ = stream.flush().await;
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &final_chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if wrote {
+                        let _ = write_all_cancellable(
+                            stream,
+                            b"data: [DONE]\n\n",
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await;
+                    }
                     let _ = stream.shutdown().await;
                     break;
                 }
@@ -5053,23 +5150,27 @@ where
     }
 
     // Non-streaming JSON response.
-    while let Some(ev) = live_rx.recv().await {
-        if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            if status == ResponseStatus::Failed {
-                let _ = write_http_json(
-                    stream,
-                    502,
-                    &json!({ "error": { "message": error.unwrap_or_else(|| "turn failed".into()), "type": "api_error", "code": "turn_failed" } }),
-                )
-                .await;
-                break;
+    loop {
+        let next_ev = if supervised_conv_id.is_some() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_watch) => {
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        write_supervision_paused_response(stream, conv_id, false).await;
+                    }
+                    break;
+                }
+                ev = live_rx.recv() => ev,
             }
-            if status == ResponseStatus::Completed
-                && let Some(ref conv_id) = supervised_conv_id
-            {
-                let mut blocked_by_takeover = *cancel_watch.borrow();
+        } else {
+            live_rx.recv().await
+        };
+        let Some(ev) = next_ev else { break };
+        if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
+            let mut blocked_by_takeover = *cancel_watch.borrow();
+            if let Some(ref conv_id) = supervised_conv_id {
                 if !blocked_by_takeover {
-                    if !content.trim().is_empty() {
+                    if status == ResponseStatus::Completed && !content.trim().is_empty() {
                         if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
                             .supervision
                             .record_assistant_reply(conv_id, &content, Vec::new(), None)
@@ -5081,19 +5182,30 @@ where
                         blocked_by_takeover = true;
                     }
                 }
-                if blocked_by_takeover {
-                    // Takeover committed right before/during completion: NEVER leak the late AI
-                    // reply as HTTP 200 — return paused `202` with empty choices!
+                if blocked_by_takeover || *cancel_watch.borrow() {
+                    // Takeover committed right before/during completion (even on Failed turns):
+                    // NEVER leak late AI output — return paused `202` with empty choices!
                     write_supervision_paused_response(stream, conv_id, false).await;
                     break;
                 }
             }
-            let finish_reason = if status == ResponseStatus::Cancelled { "cancelled" } else { "stop" };
+            if status == ResponseStatus::Failed {
+                let _ = write_http_json_cancellable(
+                    stream,
+                    502,
+                    &json!({ "error": { "message": error.unwrap_or_else(|| "turn failed".into()), "type": "api_error", "code": "turn_failed" } }),
+                    supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                )
+                .await;
+                break;
+            }
+            let cancelled = blocked_by_takeover || status == ResponseStatus::Cancelled;
+            let finish_reason = if cancelled { "cancelled" } else { "stop" };
             let mut msg = json!({
                 "role": "assistant",
-                "content": if status == ResponseStatus::Cancelled { String::new() } else { content },
+                "content": if cancelled { String::new() } else { content },
             });
-            if !reasoning.is_empty() && status != ResponseStatus::Cancelled {
+            if !reasoning.is_empty() && !cancelled {
                 msg["reasoning_content"] = json!(reasoning);
             }
             let out = json!({
@@ -5104,7 +5216,13 @@ where
                 "choices": [{ "index": 0, "message": msg, "finish_reason": finish_reason }],
                 "usage": openai_usage_json(&usage),
             });
-            let _ = write_http_json(stream, 200, &out).await;
+            let _ = write_http_json_cancellable(
+                stream,
+                200,
+                &out,
+                supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+            )
+            .await;
             break;
         }
     }
@@ -5219,14 +5337,22 @@ where
     if want_stream {
         if supervised_conv_id.is_some() && *cancel_watch.borrow() {
             if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
                 write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             }
             return;
         }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(headers.as_bytes()).await.is_err() {
+        let header_ok = write_all_cancellable(
+            stream,
+            headers.as_bytes(),
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        .unwrap_or(false);
+        if !header_ok {
             let _ = cancel_tx.send(true);
+            let _ = stream.shutdown().await;
             if let Some((ref conv_id, reg_id)) = active_turn_reg {
                 daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             }
@@ -5236,8 +5362,17 @@ where
             "type": "response.created",
             "response": { "id": resp_id, "object": "response", "created_at": created, "status": "in_progress", "model": model, "output": [] },
         });
-        if write_sse_event(stream, "response.created", &created_ev).await.is_err() {
+        let created_ok = write_sse_event_cancellable(
+            stream,
+            "response.created",
+            &created_ev,
+            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+        )
+        .await
+        .unwrap_or(false);
+        if !created_ok {
             let _ = cancel_tx.send(true);
+            let _ = stream.shutdown().await;
             if let Some((ref conv_id, reg_id)) = active_turn_reg {
                 daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
             }
@@ -5246,7 +5381,7 @@ where
         loop {
             let next_ev = if supervised_conv_id.is_some() {
                 tokio::select! {
-                    ev = live_rx.recv() => ev,
+                    biased;
                     _ = wait_cancelled(&mut cancel_watch) => {
                         let resp_obj = build_response_object(&resp_id, &item_id, created, &model, "cancelled", "", "", &TokenUsage::default(), None);
                         let done_ev = json!({ "type": "response.completed", "response": resp_obj });
@@ -5256,6 +5391,7 @@ where
                         let _ = stream.shutdown().await;
                         break;
                     }
+                    ev = live_rx.recv() => ev,
                 }
             } else {
                 live_rx.recv().await
@@ -5264,44 +5400,65 @@ where
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
                         break;
                     }
                     let ev_json = json!({ "type": "response.reasoning_summary_text.delta", "item_id": item_id, "delta": rc });
-                    if write_sse_event(stream, "response.reasoning_summary_text.delta", &ev_json).await.is_err() {
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "response.reasoning_summary_text.delta",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
                         break;
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
                     if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
                         break;
                     }
                     let ev_json = json!({ "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": text });
-                    if write_sse_event(stream, "response.output_text.delta", &ev_json).await.is_err() {
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "response.output_text.delta",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
                         let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
                         break;
                     }
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
-                    if status == ResponseStatus::Completed
-                        && let Some(ref conv_id) = supervised_conv_id
-                    {
-                        if !content.trim().is_empty() {
-                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
-                                daemon
-                                    .supervision
-                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                                    .await
-                            {
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        if !cancelled_by_takeover {
+                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                    daemon
+                                        .supervision
+                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                        .await
+                                {
+                                    cancelled_by_takeover = true;
+                                }
+                            } else if daemon.supervision.is_ai_paused(conv_id).await {
                                 cancelled_by_takeover = true;
                             }
-                        } else if daemon.supervision.is_ai_paused(conv_id).await {
-                            cancelled_by_takeover = true;
                         }
                     }
-                    let status_str = if cancelled_by_takeover {
+                    let suppressed = cancelled_by_takeover || status == ResponseStatus::Cancelled;
+                    let status_str = if suppressed {
                         "cancelled"
                     } else {
                         match status {
@@ -5310,22 +5467,28 @@ where
                             ResponseStatus::Failed => "failed",
                         }
                     };
-                    let out_content = if cancelled_by_takeover || status == ResponseStatus::Cancelled {
-                        ""
-                    } else {
-                        &content
-                    };
-                    let out_reasoning = if cancelled_by_takeover || status == ResponseStatus::Cancelled {
-                        ""
-                    } else {
-                        &reasoning
-                    };
-                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, error.as_deref());
-                    let done_type = if status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
+                    let out_content = if suppressed { "" } else { &content };
+                    let out_reasoning = if suppressed { "" } else { &reasoning };
+                    let out_error = if suppressed { None } else { error.as_deref() };
+                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, out_error);
+                    let done_type = if !suppressed && status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
                     let done_ev = json!({ "type": done_type, "response": resp_obj });
-                    let _ = write_sse_event(stream, done_type, &done_ev).await;
-                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
-                    let _ = stream.flush().await;
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        done_type,
+                        &done_ev,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if wrote {
+                        let _ = write_all_cancellable(
+                            stream,
+                            b"data: [DONE]\n\n",
+                            supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                        )
+                        .await;
+                    }
                     let _ = stream.shutdown().await;
                     break;
                 }
@@ -5337,14 +5500,27 @@ where
         return;
     }
 
-    while let Some(ev) = live_rx.recv().await {
+    loop {
+        let next_ev = if supervised_conv_id.is_some() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_watch) => {
+                    if let Some(ref conv_id) = supervised_conv_id {
+                        write_supervision_paused_response(stream, conv_id, false).await;
+                    }
+                    break;
+                }
+                ev = live_rx.recv() => ev,
+            }
+        } else {
+            live_rx.recv().await
+        };
+        let Some(ev) = next_ev else { break };
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
-            if status == ResponseStatus::Completed
-                && let Some(ref conv_id) = supervised_conv_id
-            {
-                let mut blocked_by_takeover = *cancel_watch.borrow();
+            let mut blocked_by_takeover = *cancel_watch.borrow();
+            if let Some(ref conv_id) = supervised_conv_id {
                 if !blocked_by_takeover {
-                    if !content.trim().is_empty() {
+                    if status == ResponseStatus::Completed && !content.trim().is_empty() {
                         if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
                             .supervision
                             .record_assistant_reply(conv_id, &content, Vec::new(), None)
@@ -5356,21 +5532,35 @@ where
                         blocked_by_takeover = true;
                     }
                 }
-                if blocked_by_takeover {
+                if blocked_by_takeover || *cancel_watch.borrow() {
+                    // Suppress accumulated content/reasoning for EVERY cancelled/paused turn,
+                    // regardless of terminal status (Completed, Cancelled, or Failed)!
                     write_supervision_paused_response(stream, conv_id, false).await;
                     break;
                 }
             }
-            let status_str = match status {
-                ResponseStatus::Completed => "completed",
-                ResponseStatus::Cancelled => "cancelled",
-                ResponseStatus::Failed => "failed",
+            let suppressed = blocked_by_takeover || status == ResponseStatus::Cancelled;
+            let status_str = if suppressed {
+                "cancelled"
+            } else {
+                match status {
+                    ResponseStatus::Completed => "completed",
+                    ResponseStatus::Cancelled => "cancelled",
+                    ResponseStatus::Failed => "failed",
+                }
             };
-            let code = if status == ResponseStatus::Failed { 502 } else { 200 };
-            let out_content = if status == ResponseStatus::Cancelled { "" } else { &content };
-            let out_reasoning = if status == ResponseStatus::Cancelled { "" } else { &reasoning };
-            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, error.as_deref());
-            let _ = write_http_json(stream, code, &resp_obj).await;
+            let code = if !suppressed && status == ResponseStatus::Failed { 502 } else { 200 };
+            let out_content = if suppressed { "" } else { &content };
+            let out_reasoning = if suppressed { "" } else { &reasoning };
+            let out_error = if suppressed { None } else { error.as_deref() };
+            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, out_error);
+            let _ = write_http_json_cancellable(
+                stream,
+                code,
+                &resp_obj,
+                supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+            )
+            .await;
             break;
         }
     }
@@ -5419,6 +5609,36 @@ fn build_response_object(
     })
 }
 
+async fn write_all_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    match cancel_watch {
+        Some(rx) => {
+            if *rx.borrow() {
+                return Ok(false);
+            }
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(rx) => Ok(false),
+                res = async {
+                    stream.write_all(bytes).await?;
+                    stream.flush().await
+                } => {
+                    res?;
+                    Ok(true)
+                }
+            }
+        }
+        None => {
+            stream.write_all(bytes).await?;
+            stream.flush().await?;
+            Ok(true)
+        }
+    }
+}
+
 async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) -> Result<()> {
     let line = format!("data: {}\n\n", serde_json::to_string(payload)?);
     stream.write_all(line.as_bytes()).await?;
@@ -5426,11 +5646,50 @@ async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) 
     Ok(())
 }
 
+async fn write_sse_data_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    payload: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let line = format!("data: {}\n\n", serde_json::to_string(payload)?);
+    write_all_cancellable(stream, line.as_bytes(), cancel_watch).await
+}
+
 async fn write_sse_event<S: AsyncWrite + Unpin>(stream: &mut S, event: &str, payload: &Value) -> Result<()> {
     let frame = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(payload)?);
     stream.write_all(frame.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+async fn write_sse_event_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    event: &str,
+    payload: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let frame = format!("event: {event}\ndata: {}\n\n", serde_json::to_string(payload)?);
+    write_all_cancellable(stream, frame.as_bytes(), cancel_watch).await
+}
+
+async fn write_http_json_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    body: &Value,
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    let reason = http_reason_phrase(code);
+    let payload = serde_json::to_vec(body)?;
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut buf = Vec::with_capacity(header.len() + payload.len());
+    buf.extend_from_slice(header.as_bytes());
+    buf.extend_from_slice(&payload);
+    let wrote = write_all_cancellable(stream, &buf, cancel_watch).await?;
+    let _ = stream.shutdown().await;
+    Ok(wrote)
 }
 
 struct ParsedHttpRequest {
@@ -8657,17 +8916,27 @@ mod tests {
         .await;
         assert_eq!(st_tk, 200);
 
-        // In-flight HTTP turn MUST finish promptly (well under the 5s server hold) as cancelled!
+        // In-flight HTTP turn MUST finish promptly (well under the 5s server hold) as paused/cancelled!
         let inflight_resp = tokio::time::timeout(Duration::from_secs(2), inflight_task)
             .await
             .expect("takeover MUST promptly cancel in-flight chat completion")
             .unwrap();
+        assert!(
+            inflight_resp.starts_with("HTTP/1.1 202 Accepted")
+                && inflight_resp.contains("X-Alex-Ai-Paused: true"),
+            "cancelled in-flight turn must return 202 paused immediately: {inflight_resp}"
+        );
         let (_, inflight_json_str) = inflight_resp.split_once("\r\n\r\n").unwrap();
         let inflight_json: Value = serde_json::from_str(inflight_json_str).unwrap();
         assert_eq!(
-            inflight_json["choices"][0]["finish_reason"],
-            json!("cancelled"),
-            "cancelled turn must report finish_reason=cancelled: {inflight_json}"
+            inflight_json["ai_paused"],
+            json!(true),
+            "cancelled turn must report ai_paused=true: {inflight_json}"
+        );
+        assert_eq!(
+            inflight_json["choices"],
+            json!([]),
+            "cancelled turn must emit zero AI choices: {inflight_json}"
         );
         // Zero assistant message may land in wa:inflight-1!
         let (_, inflight_msgs) = h.supervision.get_messages("wa:inflight-1", false).await.unwrap();
@@ -8854,6 +9123,170 @@ mod tests {
 
         llm_task.abort();
         webhook_task.abort();
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn supervision_blocked_outbound_writes_and_failed_multistep_responses_cancel_cleanly() {
+        // 1. Deterministic backpressured outbound write cancellation:
+        //    A tiny 16-byte duplex buffer stalls `write_all_cancellable` and `write_http_json_cancellable`
+        //    mid-write; triggering takeover cancellation MUST abort immediately without resuming writes!
+        let (mut client_read, mut server_write) = tokio::io::duplex(16);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let large_payload = vec![b'X'; 4096];
+        let write_task = tokio::spawn(async move {
+            let wrote = write_all_cancellable(
+                &mut server_write,
+                &large_payload,
+                Some(&mut cancel_rx),
+            )
+            .await
+            .unwrap();
+            let _ = server_write.shutdown().await;
+            wrote
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!write_task.is_finished(), "backpressured write must be blocked before takeover");
+        let _ = cancel_tx.send(true);
+        let wrote = tokio::time::timeout(Duration::from_secs(2), write_task)
+            .await
+            .expect("cancelled backpressured write must abort promptly")
+            .unwrap();
+        assert!(!wrote, "cancelled backpressured write MUST return Ok(false) and stop writing");
+        let mut drained = Vec::new();
+        client_read.read_to_end(&mut drained).await.unwrap();
+        assert!(
+            drained.len() < 128,
+            "aborted backpressured write must NOT resume flushing remaining 4 KiB payload, got {} bytes",
+            drained.len()
+        );
+
+        // 2. Deterministic non-streaming `/v1/responses` multi-step turn where step 1 accumulates
+        //    assistant content + reasoning + tool call and step 2 stalls & fails with HTTP 500
+        //    right as takeover cancels the active turn -> ZERO accumulated content/reasoning escapes!
+        let tmp = std::path::PathBuf::from(format!(
+            "/tmp/as9m-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step2_entered = Arc::new(tokio::sync::Notify::new());
+        let step2_release = Arc::new(tokio::sync::Notify::new());
+        let step_counter_c = Arc::clone(&step_counter);
+        let step2_entered_c = Arc::clone(&step2_entered);
+        let step2_release_c = Arc::clone(&step2_release);
+
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&step_counter_c);
+                let entered = Arc::clone(&step2_entered_c);
+                let release = Arc::clone(&step2_release_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let step = sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if step == 0 {
+                        // Step 1: accumulate partial reasoning + content + invoke a fast workspace tool
+                        let sse = concat!(
+                            "data: {\"id\":\"cmpl-step1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Secret step1 reasoning that MUST NOT escape\",\"content\":\"Partial step1 answer that MUST NOT escape\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pattern\\\":\\\"*\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"cmpl-step1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":5,\"total_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        // Step 2: wait until takeover fires, then return HTTP 500 (Failed terminal status)
+                        entered.notify_waiters();
+                        release.notified().await;
+                        let body = r#"{"error":{"message":"upstream step2 failure"}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws.clone());
+        cfg.alex_dir = tmp.join("alex");
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.model = "test-model".into();
+        cfg.allow_unauthenticated = true;
+        cfg.enable_tools = true;
+        cfg.enable_journal = false;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+        let bearer_tok = h.token.clone();
+
+        let (alice_tok, alice_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice")
+            .await;
+
+        let req_body = json!({
+            "model": "test-model",
+            "input": "Check files and reply",
+            "stream": false
+        })
+        .to_string();
+        let raw_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:fail-step2\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        let resp_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), step2_entered.notified())
+            .await
+            .expect("multi-step /v1/responses turn must reach step 2");
+        let tk_raw = format!(
+            "POST /_alex/conversations/wa%3Afail-step2/takeover HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: {SESSION_COOKIE_NAME}={alice_tok}\r\nOrigin: http://127.0.0.1\r\nX-Alex-Csrf: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            alice_info.csrf_token
+        );
+        let mut tk_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tk_sock.write_all(tk_raw.as_bytes()).await.unwrap();
+        let mut tk_resp = Vec::new();
+        tk_sock.read_to_end(&mut tk_resp).await.unwrap();
+        let tk_str = String::from_utf8_lossy(&tk_resp);
+        assert!(tk_str.starts_with("HTTP/1.1 200 OK"), "takeover must succeed: {tk_str}");
+        step2_release.notify_waiters();
+
+        let resp_text = tokio::time::timeout(Duration::from_secs(5), resp_task)
+            .await
+            .expect("cancelled multi-step /v1/responses must finish promptly")
+            .unwrap();
+        assert!(
+            resp_text.starts_with("HTTP/1.1 202 Accepted"),
+            "cancelled failed multi-step /v1/responses MUST return 202 paused, got: {resp_text}"
+        );
+        assert!(
+            !resp_text.contains("Partial step1 answer")
+                && !resp_text.contains("Secret step1 reasoning"),
+            "accumulated content & reasoning MUST be suppressed on cancelled failed turn: {resp_text}"
+        );
+
+        llm_task.abort();
         let _ = stx.send(true);
         h.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);
