@@ -1115,39 +1115,233 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
+fn is_bare_domain_candidate(cand: &str) -> bool {
+    if cand.is_empty() || cand.contains('@') {
+        return false;
+    }
+    let (authority, suffix) = match cand.find(['/', '?', '#']) {
+        Some(idx) => (&cand[..idx], &cand[idx..]),
+        None => (cand, ""),
+    };
+    let has_path_or_query = !suffix.is_empty();
+    let (host, has_port) = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty()
+                || port_str.len() > 5
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().is_none_or(|p| p == 0)
+            {
+                return false;
+            }
+            (h, true)
+        }
+        None => (authority, false),
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !label.as_bytes()[0].is_ascii_alphanumeric()
+            || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+        {
+            return false;
+        }
+    }
+    let raw_tld = labels[labels.len() - 1];
+    let host_has_alpha = host.bytes().any(|b| b.is_ascii_alphabetic());
+    let host_all_upper = host_has_alpha
+        && host
+            .bytes()
+            .filter(u8::is_ascii_alphabetic)
+            .all(|b| b.is_ascii_uppercase());
+    let tld_all_lower = raw_tld.bytes().all(|b| b.is_ascii_lowercase());
+    // Reject TitleCase missing-space sentence typos like `Sim.Com`, `Yes.It`, `Ok.Me`.
+    if !tld_all_lower && !host_all_upper {
+        return false;
+    }
+    let tld = raw_tld.to_ascii_lowercase();
+    let prev_raw = labels[labels.len() - 2];
+    let prev = prev_raw.to_ascii_lowercase();
+
+    const COMPOUND_SLDS: &[&str] = &[
+        "com", "org", "net", "gov", "edu", "co", "ac", "mil", "med", "adv", "eng", "jus", "leg",
+        "tur",
+    ];
+    const CCTLDS: &[&str] = &[
+        "ar", "au", "be", "br", "ca", "ch", "cl", "co", "de", "es", "eu", "fi", "fr", "il", "in",
+        "it", "jp", "kr", "mx", "nl", "no", "nz", "pe", "pt", "py", "se", "sg", "si", "uk", "us",
+        "uy", "za",
+    ];
+    if labels.len() >= 3
+        && COMPOUND_SLDS.contains(&prev.as_str())
+        && CCTLDS.contains(&tld.as_str())
+        && (prev_raw.bytes().all(|b| b.is_ascii_lowercase()) || host_all_upper)
+    {
+        return true;
+    }
+
+    const STANDALONE_TLDS: &[&str] = &[
+        "com", "org", "net", "gov", "edu", "io", "dev", "app", "ai", "xyz", "info", "biz", "site",
+        "online", "store", "cloud", "tech", "gg", "tv", "fm", "ly", "co", "br", "si", "uk", "au",
+        "ca", "jp", "nl", "ch", "fi", "nz", "sg", "kr", "za", "mx", "cl", "uy", "health", "care",
+        "clinic", "digital", "services", "solutions", "systems", "network", "agency", "studio",
+        "support", "docs", "live", "page", "link",
+    ];
+    if STANDALONE_TLDS.contains(&tld.as_str()) {
+        return true;
+    }
+
+    const CONTEXT_TLDS: &[&str] = &[
+        "ar", "be", "de", "es", "eu", "fr", "il", "in", "it", "me", "no", "pe", "pt", "se", "to",
+        "us",
+    ];
+    CONTEXT_TLDS.contains(&tld.as_str()) && (labels.len() >= 3 || has_path_or_query || has_port)
+}
+
+fn find_bare_domain_pos(tok: &str) -> Option<usize> {
+    let is_lead = |c: char| {
+        matches!(
+            c,
+            '(' | '[' | '{' | '<' | '"' | '\'' | '*' | '`' | '~' | '_'
+        )
+    };
+    let is_trail = |c: char| {
+        matches!(
+            c,
+            ')' | ']'
+                | '}'
+                | '>'
+                | '"'
+                | '\''
+                | '*'
+                | '`'
+                | '~'
+                | '_'
+                | '.'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+        )
+    };
+    let start0 = tok
+        .char_indices()
+        .find(|&(_, c)| !is_lead(c))
+        .map(|(idx, _)| idx)?;
+    let cand0 = tok[start0..].trim_end_matches(is_trail);
+    if is_bare_domain_candidate(cand0) {
+        return Some(start0);
+    }
+    for (idx, ch) in tok[start0..].char_indices() {
+        if matches!(ch, ':' | '=' | '(' | '[' | '{' | '<' | '"' | '\'' | ',' | ';') {
+            let next = start0 + idx + ch.len_utf8();
+            if next < tok.len() {
+                let next_start = tok[next..]
+                    .char_indices()
+                    .find(|&(_, c)| !is_lead(c))
+                    .map(|(off, _)| next + off)
+                    .unwrap_or(tok.len());
+                if next_start < tok.len() {
+                    let cand = tok[next_start..].trim_end_matches(is_trail);
+                    if is_bare_domain_candidate(cand) {
+                        return Some(next_start);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn strip_url_from_token(tok: &str) -> (String, Option<char>) {
+    let lower = tok.to_ascii_lowercase();
+    let url_pos = lower
+        .find("https://")
+        .or_else(|| lower.find("http://"))
+        .or_else(|| {
+            let p = lower.find("www.")?;
+            let ok = p == 0 || !lower.as_bytes()[p - 1].is_ascii_alphanumeric();
+            ok.then_some(p)
+        })
+        .or_else(|| find_bare_domain_pos(tok));
+    if let Some(pos) = url_pos {
+        let raw_prefix = tok[..pos].trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '"'
+                    | '\''
+                    | '*'
+                    | '`'
+                    | '~'
+                    | '_'
+                    | ':'
+                    | '='
+                    | ','
+                    | ';'
+            )
+        });
+        let prefix = if !raw_prefix.is_empty() && raw_prefix.len() < tok.len() {
+            let (cleaned_prefix, _) = strip_url_from_token(raw_prefix);
+            cleaned_prefix
+        } else {
+            String::new()
+        };
+        let kept = if !prefix.is_empty()
+            && !prefix.eq_ignore_ascii_case("link")
+            && !prefix.eq_ignore_ascii_case("url")
+        {
+            prefix
+        } else {
+            String::new()
+        };
+        let trailing_punct = tok
+            .trim_end_matches(|c: char| {
+                matches!(
+                    c,
+                    ')' | ']' | '}' | '>' | '"' | '\'' | '*' | '`' | '~' | '_'
+                )
+            })
+            .chars()
+            .last()
+            .filter(|c| matches!(c, '.' | '!' | '?'));
+        return (kept, trailing_punct);
+    }
+    (tok.to_string(), None)
+}
+
 fn strip_bare_urls(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for tok in line.split_whitespace() {
-        let lower = tok.to_ascii_lowercase();
-        let url_pos = lower
-            .find("https://")
-            .or_else(|| lower.find("http://"))
-            .or_else(|| {
-                let p = lower.find("www.")?;
-                let ok = p == 0 || !lower.as_bytes()[p - 1].is_ascii_alphanumeric();
-                ok.then_some(p)
-            });
-        if let Some(pos) = url_pos {
-            let prefix = tok[..pos]
-                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ':' | '=' | ','));
-            if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("link") && !prefix.eq_ignore_ascii_case("url") {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(prefix);
+        let (kept, trailing_punct) = strip_url_from_token(tok);
+        if !kept.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
             }
-            if let Some(p) = tok.chars().last().filter(|c| matches!(c, '.' | '!' | '?'))
-                && !out.is_empty()
-                && !out.ends_with(p)
-            {
-                out.push(p);
-            }
-            continue;
+            out.push_str(&kept);
         }
-        if !out.is_empty() {
-            out.push(' ');
+        if let Some(p) = trailing_punct
+            && !out.is_empty()
+            && !out.ends_with(p)
+        {
+            out.push(p);
         }
-        out.push_str(tok);
     }
     out
 }
@@ -4282,5 +4476,75 @@ mod tests {
         );
         let _ = in_tx.send(json!({ "type": "session.close" }));
         let _ = task.await;
+    }
+
+    #[test]
+    fn strip_bare_urls_removes_bare_domains_without_false_positives() {
+        // Positive cases: bare domains, compound ccTLDs, paths/queries/ports, markdown wrappers,
+        // prefix-delimited, and comma-joined bare domains are all stripped cleanly.
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Acesse portal.example.com.br para detalhes."),
+            "Acesse para detalhes."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Confira example.com."),
+            "Confira."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja em app.example.io/docs?tab=1#top!"),
+            "Veja em!"
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Status em api.example.si:8443/health agora."),
+            "Status em agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Abra **portal.example.com.br** ou _service.example.org_."
+            ),
+            "Abra ou."
+        );
+        assert_eq!(
+            strip_bare_urls("Abra `service.example.org`."),
+            "Abra."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts(
+                "Link em [portal.example.com.br](https://portal.example.com.br) agora."
+            ),
+            "Link em agora."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Veja link:example.com e site:foo.net/a."),
+            "Veja e site."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Portais example.com,example.org prontos."),
+            "Portais prontos."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Site (sub.example.de/planos) atualizado."),
+            "Site atualizado."
+        );
+        assert_eq!(
+            studio::sanitize_spoken_prose_for_tts("Consulte EXAMPLE.COM.BR hoje."),
+            "Consulte hoje."
+        );
+
+        // Negative cases: decimals, versions, IPv4, source/script filenames, TitleCase typos,
+        // ambiguous 2-letter prose tokens, and email addresses stay intact.
+        for safe in [
+            "O valor ficou em 3.5 pontos.",
+            "Versão v1.2.3 instalada em 127.0.0.1.",
+            "Confira README.md, main.rs, deploy.sh e script.py.",
+            "Sim.Com certeza, Ok.Me avisa, Yes.It works.",
+            "Escreva para suporte@example.com quando puder.",
+        ] {
+            assert_eq!(
+                studio::sanitize_spoken_prose_for_tts(safe),
+                safe,
+                "non-URL prose must stay untouched: {safe}"
+            );
+        }
     }
 }
