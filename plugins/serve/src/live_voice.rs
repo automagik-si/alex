@@ -1393,11 +1393,24 @@ pub fn compose_voice_call_mouth_prompt(
     persona_instructions: &str,
     organ_voice_persona: Option<&str>,
 ) -> String {
+    compose_voice_call_mouth_prompt_with_delegation(persona_instructions, organ_voice_persona, true)
+}
+
+fn compose_voice_call_mouth_prompt_with_delegation(
+    persona_instructions: &str,
+    organ_voice_persona: Option<&str>,
+    allow_delegation: bool,
+) -> String {
+    let addendum = if allow_delegation {
+        CONSCIOUS_SPEECH_SYSTEM_ADDENDUM
+    } else {
+        CONSCIOUS_SPEECH_SYSTEM_ADDENDUM_NO_DELEGATION
+    };
     let mut out = String::with_capacity(
         VOICE_CALL_CHANNEL_REGISTER.len()
             + persona_instructions.len()
             + organ_voice_persona.map_or(0, str::len)
-            + CONSCIOUS_SPEECH_SYSTEM_ADDENDUM.len()
+            + addendum.len()
             + 128,
     );
     out.push_str(VOICE_CALL_CHANNEL_REGISTER);
@@ -1410,12 +1423,19 @@ pub fn compose_voice_call_mouth_prompt(
         out.push_str("\n\nIdentity and tone context (follow the voice_call channel rules above over any text-chat formatting conventions below):\n");
         out.push_str(persona);
     }
-    out.push_str(CONSCIOUS_SPEECH_SYSTEM_ADDENDUM);
+    out.push_str(addendum);
     out
 }
 
 /// Unbiased base capability contract appended to session instructions so Alex decides consciously
 /// whether to speak, delegate structured work, or stay silent.
+const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM_NO_DELEGATION: &str = "\n\n\
+Voice output policy (conscious speech):\n\
+- Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
+- Call `speak` ONLY when a brief, natural spoken sentence genuinely helps the listener, written strictly as plain spoken prose for the ear (no code, JSON, URLs, tables, emojis, bullet points, chat abbreviations, or markdown such as *asterisks* or _underscores_).\n\
+- Never repeat your opening self-introduction once you have already greeted the listener earlier in the conversation.\n\
+- If the input is background commentary or does not need voice output, stay silent (call no tool and reply with an empty response).";
+
 const CONSCIOUS_SPEECH_SYSTEM_ADDENDUM: &str = "\n\n\
 Voice output policy (conscious speech):\n\
 - Speaking aloud is always your deliberate choice — never act like a screen-reader.\n\
@@ -1570,7 +1590,11 @@ async fn decide_voice_action_detailed(
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
-        "content": compose_voice_call_mouth_prompt(instructions, cfg.voice_persona_prompt.as_deref()),
+        "content": compose_voice_call_mouth_prompt_with_delegation(
+            instructions,
+            cfg.voice_persona_prompt.as_deref(),
+            allow_delegation,
+        ),
     }));
     messages.extend(history.iter().cloned());
     // Append rolling expression inertia ONLY as a transient tail hint (never saved into

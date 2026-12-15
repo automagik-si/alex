@@ -360,15 +360,28 @@ export function doubleTalkDetector(opts?: {
                 1e-7,
                 Math.min(0.25, Math.max(0, resPower - lowResPower) / (refPower - lowRefPower)),
               );
-              const inferredNoise = Math.max(0, resPower - slopeRatio * refPower);
-              stationaryNoisePower =
-                stationaryNoisePower === 0
-                  ? inferredNoise
-                  : stationaryNoisePower * 0.4 + inferredNoise * 0.6;
-              echoCouplingRatio = Math.max(
-                1e-7,
-                Math.min(0.25, echoCouplingRatio * 0.25 + slopeRatio * 0.75),
-              );
+              const residualStayedFlat = resPower <= lowResPower * 1.25;
+              if (residualStayedFlat) {
+                // Residual stayed flat despite >2x render power jump -> stationary room noise!
+                const inferredNoise = Math.max(0, resPower - slopeRatio * refPower);
+                stationaryNoisePower =
+                  stationaryNoisePower === 0
+                    ? inferredNoise
+                    : stationaryNoisePower * 0.4 + inferredNoise * 0.6;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * 0.25 + slopeRatio * 0.75),
+                );
+              } else {
+                // Residual grew with the volume jump -> genuine render-dependent multipath echo!
+                // Use asymmetric fast-attack / slow-release so transient LMS cancellation dips
+                // never collapse `echoCouplingRatio` and cause multipath self-barge-in.
+                const sAlpha = slopeRatio > echoCouplingRatio ? 0.65 : 0.03;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * (1 - sAlpha) + slopeRatio * sAlpha),
+                );
+              }
             } else {
               const excessPower = Math.max(0, resPower - stationaryNoisePower);
               const curRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));

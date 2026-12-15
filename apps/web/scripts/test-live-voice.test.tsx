@@ -1169,7 +1169,9 @@ test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20
   }
   expect(jumpEchoFalse).toBe(0);
   expect(jumpCallerHits).toBe(20);
+}, 20000);
 
+test('R11 volume jump with -49.2 dBFS stationary noise (45% single-path, 6 hops @ 20% -> 100%) detects 20/20 -32 dBFS callers with 0/20 false triggers', () => {
   // R11: Volume jump (6 hops @ 20% playback -> 100% playback) on 45% single-path coupling with
   // constant -49.2 dBFS stationary background noise and calibrated -32 dBFS caller starting at
   // hop 10 MUST yield 0/20 echo false triggers AND 20/20 quiet caller detections!
@@ -1245,7 +1247,7 @@ test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20
             ? Math.round(
                 (Math.sin((h * 400 + i) * 0.077 + trial) * 0.7 +
                   Math.cos((h * 400 + i) * 0.191) * 0.3) *
-                  1150,
+                  1530, // calibrated exact -32.0 dBFS RMS for the 2-tone sum
               )
             : 0;
         const v = echo + near + nextNoiseCaller();
@@ -1267,4 +1269,90 @@ test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20
   }
   expect(noiseJumpEchoFalse).toBe(0);
   expect(noiseJumpCallerHits).toBe(20);
+}, 20000);
+
+test('R12 multipath volume jump (R7 waveform, 40% direct + 5% +48-sample reflection, 6 hops @ 20% -> 100%) yields 0/20 false triggers and 20/20 callers', () => {
+  // R12: Multipath volume jump using R7 waveform (40% direct + 5% +48-sample reflection,
+  // 6 hops @ 20% -> 100% playback) MUST yield 0/20 echo-only false triggers (stabilizing
+  // echoCouplingRatio across transient LMS cancellation dips) AND 20/20 caller detections!
+  let r7MpJumpEchoFalse = 0;
+  let r7MpJumpCallerHits = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const delay = 200 + (trial % 5) * 20;
+    const guardEcho = speakerGuard();
+    const dtEcho = doubleTalkDetector();
+    const ringEcho = new Float32Array(delay + 48 + 400);
+    for (let h = 0; h < 24; h++) {
+      const renderPeak = h < 6 ? 6400 : 32000;
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = h * 400 + i;
+        ref[i] = Math.round(
+          (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+        );
+      }
+      ringEcho.copyWithin(0, 400);
+      for (let i = 0; i < 400; i++) ringEcho[delay + 48 + i] = ref[i];
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const v = ringEcho[48 + i] * 0.4 + ringEcho[i] * 0.05;
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(v)));
+      }
+      const est = guardEcho(mic, ref);
+      const d = dtEcho.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        r7MpJumpEchoFalse++;
+        break;
+      }
+    }
+
+    const guardCaller = speakerGuard();
+    const dtCaller = doubleTalkDetector();
+    const ringCaller = new Float32Array(delay + 48 + 400);
+    for (let h = 0; h < 30; h++) {
+      const renderPeak = h < 6 ? 6400 : 32000;
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = h * 400 + i;
+        ref[i] = Math.round(
+          (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+        );
+      }
+      ringCaller.copyWithin(0, 400);
+      for (let i = 0; i < 400; i++) ringCaller[delay + 48 + i] = ref[i];
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const echo = ringCaller[48 + i] * 0.4 + ringCaller[i] * 0.05;
+        const near =
+          h >= 16
+            ? Math.round(
+                (Math.sin((h * 400 + i) * 0.077 + trial) * 0.7 +
+                  Math.cos((h * 400 + i) * 0.191) * 0.3) *
+                  3600,
+              )
+            : 0;
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(echo + near)));
+      }
+      const est = guardCaller(mic, ref);
+      const d = dtCaller.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        if (h >= 16) r7MpJumpCallerHits++;
+        break;
+      }
+    }
+  }
+  expect(r7MpJumpEchoFalse).toBe(0);
+  expect(r7MpJumpCallerHits).toBe(20);
 }, 20000);
