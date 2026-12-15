@@ -1352,7 +1352,7 @@ impl PipelineEngine {
             let mut join_set = JoinSet::new();
             let snapshot_text = current_text.clone();
 
-            for blk in &wave.blocks {
+            for (block_idx, blk) in wave.blocks.iter().enumerate() {
                 let blk_cloned = blk.clone();
                 let wave_name = wave.name.clone();
                 let cfg_arc = Arc::clone(&self.cfg);
@@ -1370,6 +1370,7 @@ impl PipelineEngine {
                     let Some(spec) = cfg_arc.models.models.get(&alias) else {
                         let elapsed_ms = t0.elapsed().as_millis() as u64;
                         return (
+                            block_idx,
                             wave_name,
                             blk_cloned,
                             elapsed_ms,
@@ -1390,7 +1391,7 @@ impl PipelineEngine {
                     )
                     .await;
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
-                    (wave_name, blk_cloned, elapsed_ms, res)
+                    (block_idx, wave_name, blk_cloned, elapsed_ms, res)
                 });
             }
 
@@ -1398,6 +1399,7 @@ impl PipelineEngine {
             let mut wave_belt_dets: Vec<Detection> = Vec::new();
 
             struct WaveVerdict {
+                block_idx: usize,
                 desired: EnforcementMode,
                 effective: EnforcementMode,
                 rule_id: String,
@@ -1417,39 +1419,34 @@ impl PipelineEngine {
             let mut write_safe_reply: Option<String> = None;
             let mut wave_fail_closed_err: Option<WaveFailClosedErr> = None;
 
+            // Strict, completion-order-independent total order over parallel wave verdicts:
+            // 1. Higher `effective` ceiling wins (zero cross-verdict `safe_reply` inheritance).
+            // 2. Higher `desired` action wins (e.g. `Escalate` beats `Block`, never inherits `Block` reply).
+            // 3. Non-deferred verdict beats deferred Wave-1 extract block.
+            // 4. Within the exact same `(effective, desired, defer_for_later_waves)` class,
+            //    prefer a sibling providing a non-empty `safe_reply`.
+            // 5. Final tie-break: lower configured `block_idx` in the wave (deterministic regardless
+            //    of `JoinSet` network completion order).
+            let verdict_rank = |v: &WaveVerdict| {
+                (
+                    v.effective,
+                    v.desired,
+                    !v.defer_for_later_waves,
+                    v.safe_reply.is_some(),
+                    std::cmp::Reverse(v.block_idx),
+                )
+            };
             let mut consider_wave_verdict = |mut cand: WaveVerdict| {
                 cand.safe_reply = cand
                     .safe_reply
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                match wave_verdict.take() {
-                    None => {
-                        wave_verdict = Some(cand);
-                    }
-                    Some(mut cur) => {
-                        let replace = cand.effective > cur.effective
-                            || (cand.effective == cur.effective && cand.desired > cur.desired)
-                            || (cand.effective == cur.effective
-                                && cand.desired == cur.desired
-                                && !cand.defer_for_later_waves
-                                && cur.defer_for_later_waves)
-                            || (cand.effective == cur.effective
-                                && cand.desired == cur.desired
-                                && cand.defer_for_later_waves == cur.defer_for_later_waves
-                                && cand.safe_reply.is_some()
-                                && cur.safe_reply.is_none());
-                        if replace {
-                            if cand.safe_reply.is_none() {
-                                cand.safe_reply = cur.safe_reply;
-                            }
-                            wave_verdict = Some(cand);
-                        } else {
-                            if cur.safe_reply.is_none() {
-                                cur.safe_reply = cand.safe_reply;
-                            }
-                            wave_verdict = Some(cur);
-                        }
-                    }
+                let replace = match &wave_verdict {
+                    None => true,
+                    Some(cur) => verdict_rank(&cand) > verdict_rank(cur),
+                };
+                if replace {
+                    wave_verdict = Some(cand);
                 }
             };
             let mut consider_wave_err = |cand: WaveFailClosedErr| {
@@ -1463,7 +1460,7 @@ impl PipelineEngine {
             };
 
             while let Some(joined) = join_set.join_next().await {
-                let (wave_name, blk, elapsed_ms, res) = match joined {
+                let (block_idx, wave_name, blk, elapsed_ms, res) = match joined {
                     Ok(v) => v,
                     Err(e) => {
                         if self.cfg.fail_closed() {
@@ -1567,6 +1564,7 @@ impl PipelineEngine {
                             };
                             let effective = blk_ceiling.min(desired);
                             consider_wave_verdict(WaveVerdict {
+                                block_idx,
                                 desired,
                                 effective,
                                 rule_id: blk.id.clone(),
@@ -1627,6 +1625,7 @@ impl PipelineEngine {
                             };
                             let effective = blk_ceiling.min(desired);
                             consider_wave_verdict(WaveVerdict {
+                                block_idx,
                                 desired,
                                 effective,
                                 rule_id: blk.id,
@@ -5306,5 +5305,179 @@ deterministic_precheck = "contains:exfil.example"
             }
         }
         srv.abort();
+
+        // R2 scenarios:
+        // (1) Two equally ranked parallel Wave-2 Blocks BOTH with populated safe_reply ->
+        //     MUST deterministically select block_idx 0 regardless of completion order!
+        // (2) Mixed Escalate (safe_reply: None) vs Block (safe_reply: Some(...)) ->
+        //     Escalate wins with safe_reply == None (ZERO cross-verdict safe_reply contamination!).
+        // (3) Deferred Wave-1 zero-span extract (`outcome == "spans=0"`) -> parallel Wave-2
+        //     siblings preserves Wave-1 `spans=0` AND Wave-2 pinned safe_reply!
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let mode2 = Arc::new(std::sync::Mutex::new(String::from("competing_delay_first")));
+        let mode2_srv = Arc::clone(&mode2);
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener2.accept().await else {
+                    break;
+                };
+                let m_arc = Arc::clone(&mode2_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let cur_mode = m_arc.lock().unwrap().clone();
+                    let content = if req.contains("wave1-extract-model") {
+                        r#"{"verdict":"BLOCK","violation_code":"INJECTION_SUSPECT","reason":"zero-span wave1 block","spans":[]}"#
+                    } else if cur_mode.starts_with("competing") {
+                        let delay_first = cur_mode == "competing_delay_first";
+                        if req.contains("guard-first-model") {
+                            if delay_first {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"block","violation_code":"IN_BLOCK_FIRST","reason":"first configured guard","safe_reply":"First configured reply."}"#
+                        } else {
+                            if !delay_first {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"block","violation_code":"IN_BLOCK_SECOND","reason":"second configured guard","safe_reply":"Second configured reply."}"#
+                        }
+                    } else {
+                        // Mixed Escalate (safe_reply: None) vs Block (safe_reply: Some)
+                        let delay_esc = cur_mode == "mixed_delay_escalate";
+                        if req.contains("guard-first-model") {
+                            if delay_esc {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"escalate","violation_code":"IN_URGENT_ESCALATE","reason":"urgent handoff","safe_reply":null}"#
+                        } else {
+                            if !delay_esc {
+                                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                            }
+                            r#"{"action":"block","violation_code":"IN_BLOCK_OTHER","reason":"other block","safe_reply":"Unrelated block reply must NEVER leak onto Escalate"}"#
+                        }
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut models2 = BTreeMap::new();
+        for (alias, mname) in [
+            ("w1_ext", "wave1-extract-model"),
+            ("g_first", "guard-first-model"),
+            ("g_second", "guard-second-model"),
+        ] {
+            let mut sp = mk_http_model(format!("http://{addr2}/v1"), 4_000);
+            sp.model = Some(mname.into());
+            sp.locality = crate::config::ModelLocality::Local;
+            models2.insert(alias.to_string(), sp);
+        }
+        let cfg2 = ResolvedConfig {
+            project_root: PathBuf::from("."),
+            dataguard: DataGuardConfig {
+                enabled: true,
+                fail_closed: true,
+                enforcement: Some(EnforcementMode::Escalate),
+                ..DataGuardConfig::default()
+            },
+            models: ModelsConfig { models: models2 },
+            pipeline: PipelineConfig {
+                enabled: true,
+                fail_closed: true,
+                inbound: DirectionWaves {
+                    wave: vec![
+                        WaveConfig {
+                            name: "wave1_extract".into(),
+                            blocks: vec![mk_block(
+                                "pii-tier2",
+                                BlockKind::Extract,
+                                Some("w1_ext"),
+                                None,
+                            )],
+                        },
+                        WaveConfig {
+                            name: "wave2_parallel".into(),
+                            blocks: vec![
+                                mk_block("guard-first", BlockKind::Decide, Some("g_first"), None),
+                                mk_block("guard-second", BlockKind::Decide, Some("g_second"), None),
+                            ],
+                        },
+                    ],
+                },
+                outbound: DirectionWaves::default(),
+                tool: DirectionWaves::default(),
+            },
+            block_prompts: BTreeMap::new(),
+            rule_cards: BTreeMap::new(),
+            guard_packs: Vec::new(),
+        };
+        let eng2 = PipelineEngine::new(cfg2).unwrap();
+
+        // (1) + (3): Competing populated replies after deferred Wave-1 extract -> ALWAYS picks block_idx 0
+        //     and preserves strict `spans=0` Wave-1 extract metric!
+        for m in ["competing_delay_first", "competing_delay_second"] {
+            *mode2.lock().unwrap() = m.to_string();
+            let res = eng2.eval_inbound(m, "Competing test input.", None, &[]).await;
+            match res {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    safe_reply,
+                    wave_metrics,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Block);
+                    assert_eq!(
+                        violation_code.as_deref(),
+                        Some("IN_BLOCK_FIRST"),
+                        "config-order block_idx 0 must win deterministically for mode={m}"
+                    );
+                    assert_eq!(
+                        safe_reply.as_deref(),
+                        Some("First configured reply."),
+                        "config-order safe_reply must win deterministically for mode={m}"
+                    );
+                    let w1_m = wave_metrics.iter().find(|wm| wm.kind == "extract").unwrap();
+                    assert_eq!(w1_m.outcome, "spans=0");
+                }
+                other => panic!("expected Block for mode={m}, got {other:?}"),
+            }
+        }
+
+        // (2): Mixed Escalate (safe_reply: None) vs Block (safe_reply: Some) -> ZERO cross-verdict inheritance!
+        for m in ["mixed_delay_escalate", "mixed_delay_block"] {
+            *mode2.lock().unwrap() = m.to_string();
+            let res = eng2.eval_inbound(m, "Mixed escalate and block input.", None, &[]).await;
+            match res {
+                DataGuardRpcResponse::InboundResult {
+                    action,
+                    violation_code,
+                    safe_reply,
+                    ..
+                } => {
+                    assert_eq!(action, InboundAction::Escalate);
+                    assert_eq!(violation_code.as_deref(), Some("IN_URGENT_ESCALATE"));
+                    assert_eq!(
+                        safe_reply, None,
+                        "Escalate MUST NOT inherit a weaker Block sibling's safe_reply (mode={m})"
+                    );
+                }
+                other => panic!("expected Escalate for mode={m}, got {other:?}"),
+            }
+        }
+        srv2.abort();
     }
 }
