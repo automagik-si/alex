@@ -15,19 +15,54 @@ interface TerminalPaneProps {
   targetId: string;
   title: string;
   authMode?: boolean;
+  /** Strictly read-only observe mode (RFC 0008 diagnostic workers): hides Take Over and blocks stdin. */
+  observeOnly?: boolean;
+  /** Render inside a compact rounded diagnostic card instead of a full split-drawer column. */
+  embedded?: boolean;
   agentId?: CodingAgentId;
   csrfToken?: string;
-  onClose: () => void;
+  onOpenSplit?: () => void;
+  onClose?: () => void;
 }
 
 type ConnState = 'connecting' | 'attached' | 'closed' | 'error';
+
+function readActivePaletteTerminalTheme() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return {
+      background: '#0d0b0a',
+      foreground: '#ebe6da',
+      cursor: '#d9b45a',
+      selectionBackground: 'rgba(217, 180, 90, 0.28)',
+    };
+  }
+  const cs = getComputedStyle(document.documentElement);
+  const bg =
+    cs.getPropertyValue('--surface').trim() ||
+    cs.getPropertyValue('--ground').trim() ||
+    '#0f0d0c';
+  const fg = cs.getPropertyValue('--text').trim() || '#ebe6da';
+  const accent =
+    cs.getPropertyValue('--gold').trim() ||
+    cs.getPropertyValue('--accent').trim() ||
+    '#d9b45a';
+  return {
+    background: bg,
+    foreground: fg,
+    cursor: accent,
+    selectionBackground: 'rgba(217, 180, 90, 0.28)',
+  };
+}
 
 export function TerminalPane({
   targetId,
   title,
   authMode = false,
+  observeOnly = false,
+  embedded = false,
   agentId,
   csrfToken,
+  onOpenSplit,
   onClose,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -38,8 +73,11 @@ export function TerminalPane({
 
   const [connState, setConnState] = useState<ConnState>('connecting');
   const [observe, setObserve] = useState<boolean>(true);
+  const [serverObserveOnly, setServerObserveOnly] = useState<boolean>(observeOnly);
   const [isAuthMode, setIsAuthMode] = useState<boolean>(authMode);
-  const [statusNote, setStatusNote] = useState<string>('Attaching in read-only observe mode…');
+  const [statusNote, setStatusNote] = useState<string>(
+    observeOnly ? 'Attaching in sandboxed observe-only mode…' : 'Attaching in read-only observe mode…',
+  );
   const [authUrlInput, setAuthUrlInput] = useState<string>('');
   const [relayId, setRelayId] = useState<string>('');
   const [relayExpiresAt, setRelayExpiresAt] = useState<number | null>(null);
@@ -47,38 +85,38 @@ export function TerminalPane({
   const [relayNote, setRelayNote] = useState<string>('');
   const [relayBusy, setRelayBusy] = useState<boolean>(false);
 
-  observeRef.current = observe;
+  const lockedObserveOnly = observeOnly || serverObserveOnly;
+  observeRef.current = lockedObserveOnly ? true : observe;
 
   // Reset UI & relay state cleanly whenever the inspected terminal/job target changes.
   useEffect(() => {
     setConnState('connecting');
     setObserve(true);
+    setServerObserveOnly(observeOnly);
     setIsAuthMode(authMode);
-    setStatusNote('Attaching in read-only observe mode…');
+    setStatusNote(
+      observeOnly ? 'Attaching in sandboxed observe-only mode…' : 'Attaching in read-only observe mode…',
+    );
     setAuthUrlInput('');
     setRelayId('');
     setRelayExpiresAt(null);
     setRedirectUrl('');
     setRelayNote('');
     setRelayBusy(false);
-  }, [targetId, authMode]);
+  }, [targetId, authMode, observeOnly]);
 
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
 
     const term = new Terminal({
-      cursorBlink: true,
+      cursorBlink: !observeOnly,
+      disableStdin: observeOnly,
       fontFamily: '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
-      fontSize: 12.5,
+      fontSize: embedded ? 11.5 : 12.5,
       lineHeight: 1.32,
       scrollback: authMode ? 0 : 1500,
-      theme: {
-        background: '#0d0b0a',
-        foreground: '#ebe6da',
-        cursor: '#d9b45a',
-        selectionBackground: 'rgba(217, 180, 90, 0.28)',
-      },
+      theme: readActivePaletteTerminalTheme(),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -114,16 +152,28 @@ export function TerminalPane({
           const msg = JSON.parse(event.data) as {
             type?: string;
             observe?: boolean;
+            observe_only?: boolean;
             auth_mode?: boolean;
             message?: string;
             reason?: string;
           };
           if (msg.type === 'attached') {
-            const obs = msg.observe !== false;
+            const enforced = observeOnly || msg.observe_only === true;
+            const obs = enforced ? true : msg.observe !== false;
+            observeRef.current = enforced ? true : obs;
+            term.options.disableStdin = enforced;
+            term.options.cursorBlink = !enforced;
+            setServerObserveOnly(enforced);
             setObserve(obs);
             if (typeof msg.auth_mode === 'boolean') setIsAuthMode(msg.auth_mode);
             setConnState('attached');
-            setStatusNote(obs ? 'Observing live (read-only)' : 'Interactive control active');
+            setStatusNote(
+              enforced
+                ? 'Observe-only sandbox (read-only)'
+                : obs
+                  ? 'Observing live (read-only)'
+                  : 'Interactive control active',
+            );
           } else if (msg.type === 'closed') {
             setConnState('closed');
             setStatusNote(`Stream closed (${msg.reason ?? 'ended'})`);
@@ -165,7 +215,21 @@ export function TerminalPane({
     const ro = new ResizeObserver(onResize);
     ro.observe(container);
 
+    const mo =
+      typeof MutationObserver !== 'undefined' && typeof document !== 'undefined'
+        ? new MutationObserver(() => {
+            term.options.theme = readActivePaletteTerminalTheme();
+          })
+        : null;
+    if (mo && document.documentElement) {
+      mo.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['style', 'class', 'data-theme', 'data-palette'],
+      });
+    }
+
     return () => {
+      mo?.disconnect();
       ro.disconnect();
       dataSub.dispose();
       if (ws.readyState === WebSocket.OPEN) {
@@ -181,9 +245,10 @@ export function TerminalPane({
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [targetId, authMode]);
+  }, [targetId, authMode, observeOnly, embedded]);
 
   const toggleControl = useCallback(() => {
+    if (lockedObserveOnly) return;
     const ws = wsRef.current;
     const term = termRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -199,7 +264,7 @@ export function TerminalPane({
     } else {
       ws.send(JSON.stringify({ type: 'release' }));
     }
-  }, [observe]);
+  }, [observe, lockedObserveOnly]);
 
   const registerOAuthListener = async () => {
     if (!agentId || !authUrlInput.trim()) return;
@@ -257,33 +322,54 @@ export function TerminalPane({
   };
 
   return (
-    <section className="rfc7-terminal-pane" aria-label={`Live terminal ${title}`}>
+    <section
+      className={embedded ? 'rfc7-terminal-pane is-embedded' : 'rfc7-terminal-pane'}
+      data-observe-only={lockedObserveOnly ? 'true' : 'false'}
+      aria-label={`Live terminal ${title}`}
+    >
       <header className="rfc7-terminal-head">
         <div className="rfc7-terminal-title">
           <span className="rfc7-dot" data-state={connState} aria-hidden="true" />
           <strong>{title}</strong>
-          <span className="rfc7-badge" data-mode={observe ? 'observe' : 'control'}>
-            {observe ? 'Observe · Read-Only' : 'Interactive Control'}
+          <span className="rfc7-badge" data-mode={lockedObserveOnly || observe ? 'observe' : 'control'}>
+            {lockedObserveOnly
+              ? 'Observe-Only · Sandboxed'
+              : observe
+                ? 'Observe · Read-Only'
+                : 'Interactive Control'}
           </span>
         </div>
         <div className="rfc7-terminal-actions">
-          <button
-            type="button"
-            className="rfc7-btn-ghost"
-            disabled={connState !== 'attached'}
-            onClick={toggleControl}
-          >
-            {observe ? 'Take over' : 'Release to observe'}
-          </button>
-          <button
-            type="button"
-            className="rfc7-icon-btn"
-            aria-label="Detach terminal inspector (keeps task running)"
-            title="Detach (task keeps running)"
-            onClick={onClose}
-          >
-            <CloseIcon size={15} />
-          </button>
+          {!lockedObserveOnly && (
+            <button
+              type="button"
+              className="rfc7-btn-ghost"
+              disabled={connState !== 'attached'}
+              onClick={toggleControl}
+            >
+              {observe ? 'Take over' : 'Release to observe'}
+            </button>
+          )}
+          {onOpenSplit && (
+            <button
+              type="button"
+              className="rfc7-btn-ghost"
+              onClick={onOpenSplit}
+            >
+              Open Split Terminal
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              className="rfc7-icon-btn"
+              aria-label="Detach terminal inspector (keeps task running)"
+              title="Detach (task keeps running)"
+              onClick={onClose}
+            >
+              <CloseIcon size={15} />
+            </button>
+          )}
         </div>
       </header>
 

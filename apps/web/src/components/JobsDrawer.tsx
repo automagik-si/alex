@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  applyFlightEvent,
+  applyFlightSnapshot,
+  createDiagnosticsState,
+  fetchFlightRecorder,
+  markDiagnosticsDisconnected,
+  recoverDiagnosticsAfterDisconnect,
+  subscribeFlightRecorderEvents,
+  triggerDiagnoseRun,
+  type DiagnosticsStoreState,
+} from '../lib/diagnoseApi';
+import {
   cancelAlexJob,
   delegateCodingTask,
   discoverCodingAgentModels,
@@ -11,6 +22,9 @@ import {
   type AlexJob,
   type CodingAgentId,
 } from '../lib/identityApi';
+import { DiagnosticRunCard } from './diagnostics/DiagnosticRunCard';
+import { DiagnosticWaterfallCard } from './diagnostics/DiagnosticWaterfallCard';
+import { GitHubIssueCard } from './diagnostics/GitHubIssueCard';
 import { CloseIcon } from './icons';
 import { TerminalPane } from './TerminalPane';
 
@@ -30,7 +44,60 @@ const KIND_LABELS: Record<AlexJob['kind'], string> = {
   'voice.train': 'Voice LoRA',
   'code.delegate': 'Code Delegate',
   'simworld.eval': 'SimWorld Eval',
+  'diagnose.incident': 'Self-Diagnose',
 };
+
+export interface FlightAuthState {
+  authorized: boolean;
+  revoked: boolean;
+  reqGen: number;
+}
+
+export function createInitialFlightAuthState(): FlightAuthState {
+  return { authorized: false, revoked: false, reqGen: 0 };
+}
+
+/**
+ * Pure state transition for `fetchFlightRecorder()` responses & SSE snapshots:
+ * - Auth revocations (`401`/`403`) ALWAYS win over `reqGen` staleness (gated only on drawer-open
+ *   cancellation) so an SSE snapshot race can never swallow a revoked session!
+ * - Diagnostic cards/PTYs stay hidden until `authorized === true` is confirmed.
+ */
+export function applyFlightFetchAuthTransition(
+  prev: FlightAuthState,
+  reqGen: number,
+  res: { ok: boolean; status?: number; hasData: boolean },
+): { next: FlightAuthState; action: 'revoke' | 'apply' | 'ignore' } {
+  if (res.status === 401 || res.status === 403) {
+    return {
+      next: { authorized: false, revoked: true, reqGen: prev.reqGen + 1 },
+      action: 'revoke',
+    };
+  }
+  if (prev.revoked || reqGen !== prev.reqGen) {
+    return { next: prev, action: 'ignore' };
+  }
+  if (res.ok && res.hasData) {
+    return {
+      next: { authorized: true, revoked: false, reqGen: prev.reqGen },
+      action: 'apply',
+    };
+  }
+  return { next: prev, action: 'ignore' };
+}
+
+export function applyFlightSseSnapshotAuthTransition(prev: FlightAuthState): {
+  next: FlightAuthState;
+  accepted: boolean;
+} {
+  if (prev.revoked) {
+    return { next: prev, accepted: false };
+  }
+  return {
+    next: { authorized: true, revoked: false, reqGen: prev.reqGen + 1 },
+    accepted: true,
+  };
+}
 
 export function JobsDrawer({
   open,
@@ -41,7 +108,10 @@ export function JobsDrawer({
   onClose,
   onRefreshJobs,
 }: JobsDrawerProps) {
-  const [tab, setTab] = useState<'jobs' | 'delegate'>('jobs');
+  const [tab, setTab] = useState<'jobs' | 'diagnostics' | 'delegate'>('jobs');
+  const [diagState, setDiagState] = useState<DiagnosticsStoreState>(() => createDiagnosticsState());
+  const [diagAuthorized, setDiagAuthorized] = useState<boolean>(false);
+  const [diagAuthRevoked, setDiagAuthRevoked] = useState<boolean>(false);
   const [agents, setAgents] = useState<AgentStatus[]>([]);
   const [delegationOn, setDelegationOn] = useState<boolean>(false);
   const [selectedAgent, setSelectedAgent] = useState<CodingAgentId>('codex');
@@ -50,15 +120,20 @@ export function JobsDrawer({
   const [prompt, setPrompt] = useState<string>('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string>('');
+  const [diagAuthNotice, setDiagAuthNotice] = useState<string>('');
   const [watching, setWatching] = useState<{
     targetId: string;
     title: string;
     authMode: boolean;
+    observeOnly?: boolean;
     agentId?: CodingAgentId;
   } | null>(null);
   const openRef = useRef<boolean>(open);
   openRef.current = open;
   const openGenRef = useRef<number>(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const flightReqGenRef = useRef<number>(0);
 
   const loadAgents = useCallback(async () => {
     const res = await fetchCodingAgents();
@@ -73,6 +148,7 @@ export function JobsDrawer({
     if (!open) {
       openGenRef.current += 1;
       setWatching(null);
+      setDiagAuthorized(false);
     }
   }, [open]);
 
@@ -88,18 +164,94 @@ export function JobsDrawer({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    let authState: FlightAuthState = createInitialFlightAuthState();
+    let unsubFlight = () => {};
+    setDiagAuthorized(false);
+    setDiagAuthRevoked(false);
+    setDiagAuthNotice('');
+
+    const syncFlightSnapshot = () => {
+      const reqGen = authState.reqGen + 1;
+      authState = { ...authState, reqGen };
+      flightReqGenRef.current = reqGen;
+      return fetchFlightRecorder().then((res) => {
+        if (cancelled) return;
+        // Handle 401/403 revocation BEFORE `reqGen` staleness so an interleaved SSE snapshot
+        // bumping `reqGen` can NEVER swallow an auth-revocation response!
+        const transition = applyFlightFetchAuthTransition(authState, reqGen, {
+          ok: res.ok,
+          status: res.status,
+          hasData: Boolean(res.data),
+        });
+        authState = transition.next;
+        flightReqGenRef.current = authState.reqGen;
+        if (transition.action === 'revoke') {
+          unsubFlight();
+          unsubFlight = () => {};
+          setDiagAuthorized(false);
+          setDiagAuthRevoked(true);
+          setDiagState(createDiagnosticsState());
+          setWatching(null);
+          setDiagAuthNotice(res.error ?? 'Session unauthorized for diagnostics stream.');
+          return;
+        }
+        if (transition.action === 'apply' && res.data) {
+          setDiagAuthorized(true);
+          setDiagAuthNotice('');
+          setDiagState((prev) => applyFlightSnapshot(prev, res.data!));
+        }
+      });
+    };
+
     void loadAgents();
+    void syncFlightSnapshot();
+    unsubFlight = subscribeFlightRecorderEvents({
+      onSnapshot: (snap) => {
+        if (cancelled) return;
+        const t = applyFlightSseSnapshotAuthTransition(authState);
+        if (!t.accepted) return;
+        authState = t.next;
+        flightReqGenRef.current = authState.reqGen;
+        setDiagAuthorized(true);
+        setDiagAuthNotice('');
+        setDiagState((prev) => recoverDiagnosticsAfterDisconnect(prev, snap, null));
+      },
+      onEvent: (ev) => {
+        if (cancelled || authState.revoked) return;
+        setDiagState((prev) => applyFlightEvent(prev, ev));
+        // Re-sync snapshot on BOTH `fault.detected` and `fault.late` because `flight_recorder.rs`
+        // broadcasts incident events (not `voice.turn`) so newly faulting turns stay visible live!
+        if (ev.event === 'fault.detected' || ev.event === 'fault.late') {
+          void syncFlightSnapshot();
+        }
+      },
+      onConnectionChange: (live) => {
+        if (cancelled || authState.revoked) return;
+        if (!live) {
+          setDiagState((prev) => markDiagnosticsDisconnected(prev));
+          void syncFlightSnapshot();
+        } else {
+          setDiagState((prev) => ({ ...prev, connected: true }));
+        }
+      },
+    });
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       // Preserve Escape for interactive CLI apps inside xterm.js!
       if (e.target instanceof Element && e.target.closest('.rfc7-xterm-host')) {
         return;
       }
-      onClose();
+      onCloseRef.current();
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose, loadAgents]);
+    return () => {
+      cancelled = true;
+      flightReqGenRef.current += 1;
+      unsubFlight();
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open, loadAgents]);
 
   const activeAgentObj = agents.find((a) => a.id === selectedAgent);
   const activeModels = activeAgentObj?.models ?? [];
@@ -199,7 +351,26 @@ export function JobsDrawer({
     }
   };
 
+  const handleRunDeepDiagnosis = async (incidentId?: string) => {
+    setBusyAction(`diagnose:${incidentId ?? 'latest'}`);
+    setNotice('');
+    const res = await triggerDiagnoseRun(incidentId, csrfToken);
+    setBusyAction(null);
+    if (res.ok) {
+      setTab('diagnostics');
+      setNotice('Diagnostic workflow triggered inside read-only sandbox.');
+      onRefreshJobs();
+    } else {
+      setNotice(res.error ?? 'Could not start diagnostic workflow.');
+    }
+  };
+
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'running');
+  const diagnoseJobs = jobs.filter((j) => j.kind === 'diagnose.incident');
+
+  if (!open) {
+    return null;
+  }
 
   return createPortal(
     <>
@@ -235,6 +406,15 @@ export function JobsDrawer({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'diagnostics'}
+              className={tab === 'diagnostics' ? 'rfc7-tab is-active' : 'rfc7-tab'}
+              onClick={() => setTab('diagnostics')}
+            >
+              Diagnostics ({diagState.voiceTurns.length + diagnoseJobs.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'delegate'}
               className={tab === 'delegate' ? 'rfc7-tab is-active' : 'rfc7-tab'}
               onClick={() => setTab('delegate')}
@@ -252,7 +432,11 @@ export function JobsDrawer({
           </button>
         </header>
 
-        {notice && <div className="rfc7-notice" role="status">{notice}</div>}
+        {(diagAuthNotice || notice) && (
+          <div className="rfc7-notice" role="status">
+            {diagAuthNotice || notice}
+          </div>
+        )}
 
         <div className={open && watching ? 'rfc7-drawer-split' : 'rfc7-drawer-body'}>
           <div className="rfc7-drawer-col">
@@ -273,6 +457,46 @@ export function JobsDrawer({
                   </div>
                 ) : (
                   jobs.map((job) => {
+                    if (job.kind === 'diagnose.incident') {
+                      if (!diagAuthorized || diagAuthRevoked) {
+                        return null;
+                      }
+                      const showIssueCard = Boolean(
+                        job.metadata &&
+                          (job.metadata['outcome'] === 'awaiting_approval' ||
+                            job.metadata['issue_number'] != null ||
+                            job.metadata['local_report_path'] != null ||
+                            job.metadata['outcome'] === 'privacy_blocked' ||
+                            job.metadata['outcome'] === 'publish_failed' ||
+                            job.metadata['outcome'] === 'approval_expired'),
+                      );
+                      return (
+                        <div key={job.id} className="diag-stack">
+                          <DiagnosticRunCard
+                            job={job}
+                            csrfToken={csrfToken}
+                            cancelBusy={busyAction === `cancel:${job.id}`}
+                            hideEmbeddedTerminal={watching?.targetId === job.id}
+                            onCancel={(id) => void handleCancel(id)}
+                            onOpenSplitTerminal={(j) =>
+                              setWatching({
+                                targetId: j.id,
+                                title: j.title,
+                                authMode: false,
+                                observeOnly: true,
+                              })
+                            }
+                          />
+                          {showIssueCard && (
+                            <GitHubIssueCard
+                              job={job}
+                              csrfToken={csrfToken}
+                              onApproved={() => onRefreshJobs()}
+                            />
+                          )}
+                        </div>
+                      );
+                    }
                     const active = job.status === 'queued' || job.status === 'running';
                     const authMode = Boolean(job.metadata && job.metadata['auth_mode'] === true);
                     const agentRaw = job.metadata?.['agent'];
@@ -330,6 +554,81 @@ export function JobsDrawer({
                       </article>
                     );
                   })
+                )}
+              </div>
+            ) : tab === 'diagnostics' ? (
+              <div className="diag-stack">
+                {diagAuthRevoked ? (
+                  <div className="rfc7-empty">
+                    <p>Diagnostics session unauthorized.</p>
+                    <span>Sign in with an Owner or Operator session to view waterfalls and diagnostic runs.</span>
+                  </div>
+                ) : !diagAuthorized ? (
+                  <div className="rfc7-empty">
+                    <p>Verifying diagnostics session…</p>
+                    <span>Confirming Owner or Operator authorization before showing diagnostic runs.</span>
+                  </div>
+                ) : diagState.voiceTurns.length === 0 && diagnoseJobs.length === 0 ? (
+                  <div className="rfc7-empty">
+                    <p>No diagnostic waterfalls or incidents yet.</p>
+                    <span>
+                      Voice waterfalls, late playback fault updates, and autonomous self-diagnose
+                      runs appear here live.
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {diagState.voiceTurns.map((vt) => {
+                      const inc = diagState.incidents.find((i) => i.turn_id === vt.turn_id) ?? null;
+                      return (
+                        <DiagnosticWaterfallCard
+                          key={vt.turn_id}
+                          turn={vt}
+                          incident={inc}
+                          canDiagnose
+                          diagnoseBusy={busyAction === `diagnose:${inc?.incident_id ?? 'latest'}`}
+                          onRunDeepDiagnosis={(incId) => void handleRunDeepDiagnosis(incId)}
+                        />
+                      );
+                    })}
+                    {diagnoseJobs.map((job) => {
+                      const showIssueCard = Boolean(
+                        job.metadata &&
+                          (job.metadata['outcome'] === 'awaiting_approval' ||
+                            job.metadata['issue_number'] != null ||
+                            job.metadata['local_report_path'] != null ||
+                            job.metadata['outcome'] === 'privacy_blocked' ||
+                            job.metadata['outcome'] === 'publish_failed' ||
+                            job.metadata['outcome'] === 'approval_expired'),
+                      );
+                      return (
+                        <div key={job.id} className="diag-stack">
+                          <DiagnosticRunCard
+                            job={job}
+                            csrfToken={csrfToken}
+                            cancelBusy={busyAction === `cancel:${job.id}`}
+                            hideEmbeddedTerminal={watching?.targetId === job.id}
+                            onCancel={(id) => void handleCancel(id)}
+                            onOpenSplitTerminal={(j) =>
+                              setWatching({
+                                targetId: j.id,
+                                title: j.title,
+                                authMode: false,
+                                observeOnly: true,
+                              })
+                            }
+                          />
+                          {showIssueCard && (
+                            <GitHubIssueCard
+                              job={job}
+                              csrfToken={csrfToken}
+                              onApproved={() => onRefreshJobs()}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
                 )}
               </div>
             ) : (
@@ -489,6 +788,7 @@ export function JobsDrawer({
                 targetId={watching.targetId}
                 title={watching.title}
                 authMode={watching.authMode}
+                observeOnly={watching.observeOnly}
                 agentId={watching.agentId}
                 csrfToken={csrfToken}
                 onClose={() => setWatching(null)}

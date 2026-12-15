@@ -1,5 +1,8 @@
 import { defineRegistry } from '@json-render/react';
 import { ConnectWizardView, SourceTileView, type WizardOutcome } from '../components/ConnectWizard';
+import { DiagnosticRunCard } from '../components/diagnostics/DiagnosticRunCard';
+import { DiagnosticWaterfallCard } from '../components/diagnostics/DiagnosticWaterfallCard';
+import { GitHubIssueCard } from '../components/diagnostics/GitHubIssueCard';
 import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
 import { ExploreTaskCardView } from '../components/ExploreTaskCard';
 import { ExtractProgressCardView } from '../components/ExtractProgressCard';
@@ -198,6 +201,41 @@ export function createAlexRegistry(actions: AlexActions) {
       ),
 
       ExtractProgressCard: ({ props }) => <ExtractProgressCardView {...props} />,
+
+      DiagnosticWaterfallCard: ({ props }) => {
+        const parsed = catalog.data.components.DiagnosticWaterfallCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <DiagnosticWaterfallCard
+            turn={parsed.data.turn}
+            incident={parsed.data.incident ?? null}
+            canDiagnose={Boolean(parsed.data.canDiagnose)}
+          />
+        );
+      },
+
+      DiagnosticRunCard: ({ props }) => {
+        const parsed = catalog.data.components.DiagnosticRunCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <DiagnosticRunCard
+            job={parsed.data.job}
+            previewLogLines={parsed.data.previewLogLines}
+          />
+        );
+      },
+
+      GitHubIssueCard: ({ props }) => {
+        const parsed = catalog.data.components.GitHubIssueCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <GitHubIssueCard
+            job={parsed.data.job}
+            allowApprove={false}
+            initialApprovalPreview={parsed.data.initialApprovalPreview ?? null}
+          />
+        );
+      },
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },
