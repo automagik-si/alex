@@ -205,9 +205,10 @@ impl Capture {
         Self {
             vad: Vad::new(VadConfig {
                 sample_rate: RATE,
-                // 45 VAD frames * 20 ms = 900 ms silence hold: avoids chopping natural PT-BR/EN
-                // mid-sentence listing pauses (previously 28 frames = 560 ms).
-                hang_frames: 45,
+                // 55 VAD frames * 20 ms = 1,100 ms silence hold: provides clean headroom for
+                // natural 800-900 ms mid-sentence listing pauses plus trailing breath/fade
+                // without prematurely splitting multi-item caller enumerations.
+                hang_frames: 55,
                 ..Default::default()
             }),
             pre: VecDeque::new(),
@@ -2288,7 +2289,7 @@ mod tests {
         for _ in 0..9 {
             assert!(capture.append(&[2000; HOP], false, true).is_none());
         }
-        let (start, end, overlap, pcm) = (0..70)
+        let (start, end, overlap, pcm) = (0..80)
             .find_map(|_| capture.append(&[0; HOP], false, false))
             .unwrap();
         assert!(start < 18 * HOP as u64 && end > 27 * HOP as u64 && overlap);
@@ -2304,10 +2305,51 @@ mod tests {
             assert!(capture.append(&[4500; HOP], false, true).is_none());
         }
         assert!(capture.vad.speaking(), "near-end double-talk must open VAD during playback");
-        let (start, end, overlap, pcm) = (0..70)
+        let (start, end, overlap, pcm) = (0..80)
             .find_map(|_| capture.append(&[0; HOP], false, false))
             .expect("double-talk turn must close cleanly");
         assert!(overlap && end > start && !pcm.is_empty());
+    }
+
+    #[test]
+    fn mid_list_920ms_pause_does_not_split_utterance_before_1100ms_hang() {
+        let mut capture = Capture::new(0);
+        // Segment 1: caller begins enumerating items.
+        for _ in 0..12 {
+            assert!(capture.append(&[3500; HOP], false, false).is_none());
+        }
+        assert!(capture.vad.speaking());
+        // Natural ~933 ms pause (56 hops * 16.67 ms: e.g. 800 ms thinking pause + ~120 ms trailing fade)
+        // MUST keep the utterance open instead of splitting mid-list.
+        for _ in 0..56 {
+            assert!(
+                capture.append(&[0; HOP], false, false).is_none(),
+                "933 ms mid-list pause must not prematurely close utterance"
+            );
+        }
+        assert!(capture.vad.speaking());
+        // Segment 2: caller resumes enumeration -> still same utterance.
+        for _ in 0..12 {
+            assert!(capture.append(&[3500; HOP], false, false).is_none());
+        }
+        // Final silence: assert exact 55-frame (1,100 ms) boundary — first 66 silent hops
+        // remain open, and the 67th silent hop flushes the combined utterance.
+        for hop in 0..66 {
+            assert!(
+                capture.append(&[0; HOP], false, false).is_none(),
+                "final silence hop {hop} must not flush before exact 55-frame (1,100 ms) hang boundary"
+            );
+        }
+        let (start, end, overlap, pcm) = capture
+            .append(&[0; HOP], false, false)
+            .expect("67th final silence hop must flush at exact 55-frame (1,100 ms) hang boundary");
+        assert!(!overlap && end > start);
+        // `Capture::append` resamples 24 kHz -> 16 kHz (2/3 ratio), so each 12-hop segment
+        // contributes ~8*HOP voiced samples; >= 12*HOP proves BOTH segments stayed combined.
+        assert!(
+            pcm.iter().filter(|s| **s == 3500).count() >= 12 * HOP,
+            "both speech segments must be preserved inside one combined utterance"
+        );
     }
 }
 
@@ -2352,7 +2394,7 @@ mod transport {
             tx.send(json!({"type":"studio.start","allow_remote":true}))
                 .unwrap();
             assert_eq!(events.recv().await.unwrap()["type"], "studio.started");
-            for i in 0..80 {
+            for i in 0..100 {
                 let audio = le_from_samples(&[if i < 18 { 1000 } else { 0 }; HOP]);
                 tx.send(
                     json!({"type":"input_audio.append","offset":i*HOP,"audio":B64.encode(audio)}),
@@ -2680,7 +2722,7 @@ mod gateway_tests {
             tx.send(json!({"type": "input_audio.resync"})).unwrap();
             let audio = le_from_samples(&[1200; HOP]);
             tx.send(json!({"type": "input_audio.append", "offset": 4000, "audio": B64.encode(&audio)})).unwrap();
-            for i in 1..80u64 {
+            for i in 1..100u64 {
                 let frame = le_from_samples(&[if i < 18 { 1200 } else { 0 }; HOP]);
                 tx.send(json!({
                     "type": "input_audio.append",
@@ -3475,7 +3517,7 @@ mod gateway_tests {
                 tx.send(json!({"type": "input_audio.append", "audio": loud_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
                 off += HOP as u64;
             }
-            for _ in 0..65 {
+            for _ in 0..80 {
                 tx.send(json!({"type": "input_audio.append", "audio": quiet_pcm, "offset": off, "suppressed": false, "overlap": false})).unwrap();
                 off += HOP as u64;
             }
