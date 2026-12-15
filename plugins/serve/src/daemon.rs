@@ -4994,6 +4994,37 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let emit_ordinary_cancelled_chat_sse = |cmpl_id: &str, created: u64, model: &str| {
+            json!({
+                "id": cmpl_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
+            })
+        };
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            let final_chunk = emit_ordinary_cancelled_chat_sse(&cmpl_id, created, &model);
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_data(stream, &final_chunk).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
+            return;
+        }
+        // Barrier placed AFTER pre-check, immediately before `write_all_cancellable_status(headers)`
+        // so tests deterministically exercise `CancelledBeforeBytes` with zero race window!
         #[cfg(test)]
         {
             let barrier = daemon.pre_stream_header_barrier.lock().await.take();
@@ -5006,49 +5037,40 @@ where
                 }
             }
         }
-        if *cancel_watch.borrow() {
-            if let Some((ref conv_id, reg_id)) = active_turn_reg
-                && daemon.supervision.is_ai_paused(conv_id).await
-            {
-                write_supervision_paused_response(stream, conv_id, true).await;
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-                return;
-            }
-            // Ordinary pre-header cancellation (/cancel or session supersession, NOT takeover):
-            // emit standard HTTP 200 SSE headers + cancelled terminal chunk + [DONE].
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            let final_chunk = json!({
-                "id": cmpl_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
-            });
-            let _ = stream.write_all(headers.as_bytes()).await;
-            let _ = write_sse_data(stream, &final_chunk).await;
-            let _ = stream.write_all(b"data: [DONE]\n\n").await;
-            let _ = stream.flush().await;
-            let _ = stream.shutdown().await;
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-            }
-            return;
-        }
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        let header_ok = write_all_cancellable(
+        match write_all_cancellable_status(
             stream,
             headers.as_bytes(),
             supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
         )
         .await
-        .unwrap_or(false);
-        if !header_ok {
-            let _ = cancel_tx.send(true);
-            let _ = stream.shutdown().await;
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+        {
+            Ok(CancellableWrite::Complete) => {}
+            Ok(CancellableWrite::CancelledBeforeBytes) => {
+                if let Some((ref conv_id, _)) = active_turn_reg
+                    && daemon.supervision.is_ai_paused(conv_id).await
+                {
+                    write_supervision_paused_response(stream, conv_id, true).await;
+                } else {
+                    let final_chunk = emit_ordinary_cancelled_chat_sse(&cmpl_id, created, &model);
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = write_sse_data(stream, &final_chunk).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
             }
-            return;
+            Ok(CancellableWrite::CancelledMidWrite) | Err(_) => {
+                let _ = cancel_tx.send(true);
+                let _ = stream.shutdown().await;
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
         }
         let mut sent_role = false;
         loop {
@@ -5405,6 +5427,42 @@ where
     let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let emit_ordinary_cancelled_resp_sse = |resp_id: &str, item_id: &str, created: u64, model: &str| {
+            let resp_obj = build_response_object(
+                resp_id,
+                item_id,
+                created,
+                model,
+                "cancelled",
+                "",
+                "",
+                &TokenUsage::default(),
+                None,
+            );
+            json!({ "type": "response.completed", "response": resp_obj })
+        };
+        if *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg
+                && daemon.supervision.is_ai_paused(conv_id).await
+            {
+                write_supervision_paused_response(stream, conv_id, true).await;
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                return;
+            }
+            let done_ev = emit_ordinary_cancelled_resp_sse(&resp_id, &item_id, created, &model);
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+            let _ = stream.write_all(b"data: [DONE]\n\n").await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+            }
+            return;
+        }
+        // Barrier placed AFTER pre-check, immediately before `write_all_cancellable_status(headers)`
+        // so tests deterministically exercise `CancelledBeforeBytes` with zero race window!
         #[cfg(test)]
         {
             let barrier = daemon.pre_stream_header_barrier.lock().await.take();
@@ -5417,54 +5475,41 @@ where
                 }
             }
         }
-        if *cancel_watch.borrow() {
-            if let Some((ref conv_id, reg_id)) = active_turn_reg
-                && daemon.supervision.is_ai_paused(conv_id).await
-            {
-                write_supervision_paused_response(stream, conv_id, true).await;
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-                return;
-            }
-            // Ordinary pre-header cancellation (/cancel or session supersession, NOT takeover):
-            // emit standard HTTP 200 SSE headers + response.completed(cancelled) + [DONE].
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-            let resp_obj = build_response_object(
-                &resp_id,
-                &item_id,
-                created,
-                &model,
-                "cancelled",
-                "",
-                "",
-                &TokenUsage::default(),
-                None,
-            );
-            let done_ev = json!({ "type": "response.completed", "response": resp_obj });
-            let _ = stream.write_all(headers.as_bytes()).await;
-            let _ = write_sse_event(stream, "response.completed", &done_ev).await;
-            let _ = stream.write_all(b"data: [DONE]\n\n").await;
-            let _ = stream.flush().await;
-            let _ = stream.shutdown().await;
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
-            }
-            return;
-        }
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        let header_ok = write_all_cancellable(
+        match write_all_cancellable_status(
             stream,
             headers.as_bytes(),
             supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
         )
         .await
-        .unwrap_or(false);
-        if !header_ok {
-            let _ = cancel_tx.send(true);
-            let _ = stream.shutdown().await;
-            if let Some((ref conv_id, reg_id)) = active_turn_reg {
-                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+        {
+            Ok(CancellableWrite::Complete) => {}
+            Ok(CancellableWrite::CancelledBeforeBytes) => {
+                if let Some((ref conv_id, _)) = active_turn_reg
+                    && daemon.supervision.is_ai_paused(conv_id).await
+                {
+                    write_supervision_paused_response(stream, conv_id, true).await;
+                } else {
+                    let done_ev =
+                        emit_ordinary_cancelled_resp_sse(&resp_id, &item_id, created, &model);
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+                    let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                    let _ = stream.flush().await;
+                    let _ = stream.shutdown().await;
+                }
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
             }
-            return;
+            Ok(CancellableWrite::CancelledMidWrite) | Err(_) => {
+                let _ = cancel_tx.send(true);
+                let _ = stream.shutdown().await;
+                if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                    daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                }
+                return;
+            }
         }
         let created_ev = json!({
             "type": "response.created",
@@ -5747,34 +5792,81 @@ fn build_response_object(
     })
 }
 
-async fn write_all_cancellable<S: AsyncWrite + Unpin>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancellableWrite {
+    Complete,
+    CancelledBeforeBytes,
+    CancelledMidWrite,
+}
+
+async fn write_all_cancellable_status<S: AsyncWrite + Unpin>(
     stream: &mut S,
     bytes: &[u8],
     cancel_watch: Option<&mut watch::Receiver<bool>>,
-) -> Result<bool> {
+) -> Result<CancellableWrite> {
     match cancel_watch {
         Some(rx) => {
+            let mut written = 0usize;
+            while written < bytes.len() {
+                if *rx.borrow() {
+                    return Ok(if written == 0 {
+                        CancellableWrite::CancelledBeforeBytes
+                    } else {
+                        CancellableWrite::CancelledMidWrite
+                    });
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(rx) => {
+                        return Ok(if written == 0 {
+                            CancellableWrite::CancelledBeforeBytes
+                        } else {
+                            CancellableWrite::CancelledMidWrite
+                        });
+                    }
+                    res = stream.write(&bytes[written..]) => {
+                        let n = res?;
+                        if n == 0 {
+                            return Err(anyhow::anyhow!("unexpected EOF while writing response"));
+                        }
+                        written += n;
+                    }
+                }
+            }
             if *rx.borrow() {
-                return Ok(false);
+                return Ok(if written == 0 {
+                    CancellableWrite::CancelledBeforeBytes
+                } else {
+                    CancellableWrite::CancelledMidWrite
+                });
             }
             tokio::select! {
                 biased;
-                _ = wait_cancelled(rx) => Ok(false),
-                res = async {
-                    stream.write_all(bytes).await?;
-                    stream.flush().await
-                } => {
+                _ = wait_cancelled(rx) => Ok(if written == 0 {
+                    CancellableWrite::CancelledBeforeBytes
+                } else {
+                    CancellableWrite::CancelledMidWrite
+                }),
+                res = stream.flush() => {
                     res?;
-                    Ok(true)
+                    Ok(CancellableWrite::Complete)
                 }
             }
         }
         None => {
             stream.write_all(bytes).await?;
             stream.flush().await?;
-            Ok(true)
+            Ok(CancellableWrite::Complete)
         }
     }
+}
+
+async fn write_all_cancellable<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    cancel_watch: Option<&mut watch::Receiver<bool>>,
+) -> Result<bool> {
+    Ok(write_all_cancellable_status(stream, bytes, cancel_watch).await? == CancellableWrite::Complete)
 }
 
 async fn write_sse_data<S: AsyncWrite + Unpin>(stream: &mut S, payload: &Value) -> Result<()> {
