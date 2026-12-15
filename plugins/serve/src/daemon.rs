@@ -2997,36 +2997,51 @@ where
                     r = disp.route_http(person_key, &req.method, path, body_opt) => Some(r),
                     _ = wait_cancelled(&mut cancel_rx) => None,
                 };
+                let was_cancelled = *cancel_rx.borrow();
                 daemon.supervision.unregister_active_turn(&conv_id, reg_id).await;
-                match res {
-                    Some(r) => r,
-                    None => {
-                        write_supervision_paused_response(
-                            &mut stream,
-                            &conv_id,
-                            supervised_want_stream,
-                        )
-                        .await;
-                        return;
-                    }
+                if was_cancelled || res.is_none() {
+                    write_supervision_paused_response(
+                        &mut stream,
+                        &conv_id,
+                        supervised_want_stream,
+                    )
+                    .await;
+                    return;
                 }
+                res.unwrap()
             }
             None => disp.route_http(person_key, &req.method, path, body_opt).await,
         };
         match route_outcome {
             Ok(proxied) => {
-                if proxied.status == 200
-                    && let Some(ref conv_id) = supervised_conv_id
-                    && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
-                    && let Some(reply_text) = val
-                        .pointer("/choices/0/message/content")
-                        .and_then(Value::as_str)
-                    && !reply_text.trim().is_empty()
-                {
-                    let _ = daemon
-                        .supervision
-                        .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
+                if let Some(ref conv_id) = supervised_conv_id {
+                    let mut reply_blocked_by_takeover = false;
+                    if proxied.status == 200
+                        && let Ok(val) = serde_json::from_slice::<Value>(&proxied.body)
+                        && let Some(reply_text) = val
+                            .pointer("/choices/0/message/content")
+                            .and_then(Value::as_str)
+                        && !reply_text.trim().is_empty()
+                    {
+                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                            .supervision
+                            .record_assistant_reply(conv_id, reply_text, Vec::new(), None)
+                            .await
+                        {
+                            reply_blocked_by_takeover = true;
+                        }
+                    } else if daemon.supervision.is_ai_paused(conv_id).await {
+                        reply_blocked_by_takeover = true;
+                    }
+                    if reply_blocked_by_takeover {
+                        write_supervision_paused_response(
+                            &mut stream,
+                            conv_id,
+                            supervised_want_stream,
+                        )
                         .await;
+                        return;
+                    }
                 }
                 let reason = http_reason_phrase(proxied.status);
                 let header = format!(
@@ -4900,8 +4915,16 @@ where
 
     let cmpl_id = format!("chatcmpl-{response_id}");
     let created = utc_ms() / 1000;
+    let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
+        if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                write_supervision_paused_response(stream, conv_id, true).await;
+            }
+            return;
+        }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(headers.as_bytes()).await.is_err() {
             let _ = cancel_tx.send(true);
@@ -4911,9 +4934,34 @@ where
             return;
         }
         let mut sent_role = false;
-        while let Some(ev) = live_rx.recv().await {
+        loop {
+            let next_ev = if supervised_conv_id.is_some() {
+                tokio::select! {
+                    ev = live_rx.recv() => ev,
+                    _ = wait_cancelled(&mut cancel_watch) => {
+                        let final_chunk = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{ "index": 0, "delta": {}, "finish_reason": "cancelled" }],
+                        });
+                        let _ = write_sse_data(stream, &final_chunk).await;
+                        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
+            } else {
+                live_rx.recv().await
+            };
+            let Some(ev) = next_ev else { break };
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        break;
+                    }
                     let delta = if !sent_role {
                         sent_role = true;
                         json!({ "role": "assistant", "reasoning_content": rc })
@@ -4933,6 +4981,9 @@ where
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        break;
+                    }
                     let delta = if !sent_role {
                         sent_role = true;
                         json!({ "role": "assistant", "content": text })
@@ -4953,19 +5004,31 @@ where
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, usage, .. } => {
+                    let mut cancelled_by_takeover = *cancel_watch.borrow();
                     if status == ResponseStatus::Completed
                         && let Some(ref conv_id) = supervised_conv_id
-                        && !content.trim().is_empty()
                     {
-                        let _ = daemon
-                            .supervision
-                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                            .await;
+                        if !content.trim().is_empty() {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                daemon
+                                    .supervision
+                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                    .await
+                            {
+                                cancelled_by_takeover = true;
+                            }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
+                            cancelled_by_takeover = true;
+                        }
                     }
-                    let finish_reason = match status {
-                        ResponseStatus::Completed => "stop",
-                        ResponseStatus::Cancelled => "cancelled",
-                        ResponseStatus::Failed => "error",
+                    let finish_reason = if cancelled_by_takeover {
+                        "cancelled"
+                    } else {
+                        match status {
+                            ResponseStatus::Completed => "stop",
+                            ResponseStatus::Cancelled => "cancelled",
+                            ResponseStatus::Failed => "error",
+                        }
                     };
                     let final_chunk = json!({
                         "id": cmpl_id,
@@ -5003,16 +5066,34 @@ where
             }
             if status == ResponseStatus::Completed
                 && let Some(ref conv_id) = supervised_conv_id
-                && !content.trim().is_empty()
             {
-                let _ = daemon
-                    .supervision
-                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                    .await;
+                let mut blocked_by_takeover = *cancel_watch.borrow();
+                if !blocked_by_takeover {
+                    if !content.trim().is_empty() {
+                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                            .supervision
+                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                            .await
+                        {
+                            blocked_by_takeover = true;
+                        }
+                    } else if daemon.supervision.is_ai_paused(conv_id).await {
+                        blocked_by_takeover = true;
+                    }
+                }
+                if blocked_by_takeover {
+                    // Takeover committed right before/during completion: NEVER leak the late AI
+                    // reply as HTTP 200 — return paused `202` with empty choices!
+                    write_supervision_paused_response(stream, conv_id, false).await;
+                    break;
+                }
             }
             let finish_reason = if status == ResponseStatus::Cancelled { "cancelled" } else { "stop" };
-            let mut msg = json!({ "role": "assistant", "content": content });
-            if !reasoning.is_empty() {
+            let mut msg = json!({
+                "role": "assistant",
+                "content": if status == ResponseStatus::Cancelled { String::new() } else { content },
+            });
+            if !reasoning.is_empty() && status != ResponseStatus::Cancelled {
                 msg["reasoning_content"] = json!(reasoning);
             }
             let out = json!({
@@ -5133,8 +5214,16 @@ where
     let resp_id = format!("resp_{response_id}");
     let item_id = format!("msg_{response_id}");
     let created = utc_ms() / 1000;
+    let mut cancel_watch = cancel_tx.subscribe();
 
     if want_stream {
+        if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+            if let Some((ref conv_id, reg_id)) = active_turn_reg {
+                daemon.supervision.unregister_active_turn(conv_id, reg_id).await;
+                write_supervision_paused_response(stream, conv_id, true).await;
+            }
+            return;
+        }
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(headers.as_bytes()).await.is_err() {
             let _ = cancel_tx.send(true);
@@ -5154,9 +5243,29 @@ where
             }
             return;
         }
-        while let Some(ev) = live_rx.recv().await {
+        loop {
+            let next_ev = if supervised_conv_id.is_some() {
+                tokio::select! {
+                    ev = live_rx.recv() => ev,
+                    _ = wait_cancelled(&mut cancel_watch) => {
+                        let resp_obj = build_response_object(&resp_id, &item_id, created, &model, "cancelled", "", "", &TokenUsage::default(), None);
+                        let done_ev = json!({ "type": "response.completed", "response": resp_obj });
+                        let _ = write_sse_event(stream, "response.completed", &done_ev).await;
+                        let _ = stream.write_all(b"data: [DONE]\n\n").await;
+                        let _ = stream.flush().await;
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
+            } else {
+                live_rx.recv().await
+            };
+            let Some(ev) = next_ev else { break };
             match ev {
                 LiveTurnEvent::ReasoningDelta(rc) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        break;
+                    }
                     let ev_json = json!({ "type": "response.reasoning_summary_text.delta", "item_id": item_id, "delta": rc });
                     if write_sse_event(stream, "response.reasoning_summary_text.delta", &ev_json).await.is_err() {
                         let _ = cancel_tx.send(true);
@@ -5164,6 +5273,9 @@ where
                     }
                 }
                 LiveTurnEvent::ContentDelta(text) => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        break;
+                    }
                     let ev_json = json!({ "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": text });
                     if write_sse_event(stream, "response.output_text.delta", &ev_json).await.is_err() {
                         let _ = cancel_tx.send(true);
@@ -5172,21 +5284,43 @@ where
                 }
                 LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
+                    let mut cancelled_by_takeover = *cancel_watch.borrow();
                     if status == ResponseStatus::Completed
                         && let Some(ref conv_id) = supervised_conv_id
-                        && !content.trim().is_empty()
                     {
-                        let _ = daemon
-                            .supervision
-                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                            .await;
+                        if !content.trim().is_empty() {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                daemon
+                                    .supervision
+                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                    .await
+                            {
+                                cancelled_by_takeover = true;
+                            }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
+                            cancelled_by_takeover = true;
+                        }
                     }
-                    let status_str = match status {
-                        ResponseStatus::Completed => "completed",
-                        ResponseStatus::Cancelled => "cancelled",
-                        ResponseStatus::Failed => "failed",
+                    let status_str = if cancelled_by_takeover {
+                        "cancelled"
+                    } else {
+                        match status {
+                            ResponseStatus::Completed => "completed",
+                            ResponseStatus::Cancelled => "cancelled",
+                            ResponseStatus::Failed => "failed",
+                        }
                     };
-                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
+                    let out_content = if cancelled_by_takeover || status == ResponseStatus::Cancelled {
+                        ""
+                    } else {
+                        &content
+                    };
+                    let out_reasoning = if cancelled_by_takeover || status == ResponseStatus::Cancelled {
+                        ""
+                    } else {
+                        &reasoning
+                    };
+                    let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, error.as_deref());
                     let done_type = if status == ResponseStatus::Failed { "response.failed" } else { "response.completed" };
                     let done_ev = json!({ "type": done_type, "response": resp_obj });
                     let _ = write_sse_event(stream, done_type, &done_ev).await;
@@ -5207,12 +5341,25 @@ where
         if let LiveTurnEvent::Finished { status, content, reasoning, usage, error } = ev {
             if status == ResponseStatus::Completed
                 && let Some(ref conv_id) = supervised_conv_id
-                && !content.trim().is_empty()
             {
-                let _ = daemon
-                    .supervision
-                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                    .await;
+                let mut blocked_by_takeover = *cancel_watch.borrow();
+                if !blocked_by_takeover {
+                    if !content.trim().is_empty() {
+                        if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                            .supervision
+                            .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                            .await
+                        {
+                            blocked_by_takeover = true;
+                        }
+                    } else if daemon.supervision.is_ai_paused(conv_id).await {
+                        blocked_by_takeover = true;
+                    }
+                }
+                if blocked_by_takeover {
+                    write_supervision_paused_response(stream, conv_id, false).await;
+                    break;
+                }
             }
             let status_str = match status {
                 ResponseStatus::Completed => "completed",
@@ -5220,7 +5367,9 @@ where
                 ResponseStatus::Failed => "failed",
             };
             let code = if status == ResponseStatus::Failed { 502 } else { 200 };
-            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, &content, &reasoning, &usage, error.as_deref());
+            let out_content = if status == ResponseStatus::Cancelled { "" } else { &content };
+            let out_reasoning = if status == ResponseStatus::Cancelled { "" } else { &reasoning };
+            let resp_obj = build_response_object(&resp_id, &item_id, created, &model, status_str, out_content, out_reasoning, &usage, error.as_deref());
             let _ = write_http_json(stream, code, &resp_obj).await;
             break;
         }
@@ -7845,6 +7994,20 @@ mod tests {
             )
             .await;
 
+        // Wire an in-memory delivery bridge so live customer replies verify outbound delivery cleanly.
+        struct AcceptAllE2eBridge;
+        impl crate::supervision::SupervisionDeliveryBridge for AcceptAllE2eBridge {
+            fn deliver_supervisor_message<'a>(
+                &'a self,
+                _receipt: crate::supervision::OutboundDeliveryReceipt,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        h.supervision
+            .set_delivery_bridge(Some(Arc::new(AcceptAllE2eBridge)))
+            .await;
+
         // Seed a live escalated conversation with an X-Ray telemetry payload on an AI message.
         h.supervision
             .upsert_conversation(
@@ -8623,6 +8786,71 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer test-delivery-auth")
         );
+        drop(reqs);
+
+        // E. Late-completion takeover race: LLM finishes with full 200 OK reply right as takeover
+        //    commits BEFORE HTTP response write -> MUST return HTTP 202 + X-Alex-Ai-Paused: true,
+        //    ZERO late AI text on the wire, and ZERO assistant message persisted!
+        let (late_entered_tx, mut late_entered_rx) = watch::channel(false);
+        let (late_release_tx, late_release_rx) = watch::channel(false);
+        h.supervision
+            .set_pre_reply_commit_barrier(Some((late_entered_tx, late_release_rx)))
+            .await;
+        let late_body = json!({
+            "model": "test-model",
+            "messages": [{ "role": "user", "content": "Late race turn" }]
+        })
+        .to_string();
+        let late_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {bearer_tok}\r\nX-Alex-Conversation-Id: wa:late-1\r\nX-Alex-Channel-Id: whatsapp\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{late_body}",
+            late_body.len()
+        );
+        let late_task = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(late_raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8_lossy(&resp).to_string()
+        });
+        // Release the mock LLM immediately so it produces a full completion and hits our barrier!
+        tokio::time::timeout(Duration::from_secs(3), llm_entered.notified())
+            .await
+            .expect("late-race LLM must be entered");
+        llm_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*late_entered_rx.borrow_and_update() {
+                late_entered_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("late-race must reach record_assistant_reply barrier");
+        // Acquire takeover lease while the AI reply is paused right before commit!
+        let (st_late_tk, _) = cookie_post(
+            addr,
+            "/_alex/conversations/wa%3Alate-1/takeover",
+            &alice_tok,
+            &alice_info.csrf_token,
+            "{}",
+        )
+        .await;
+        assert_eq!(st_late_tk, 200);
+        let _ = late_release_tx.send(true);
+        let late_resp = tokio::time::timeout(Duration::from_secs(3), late_task)
+            .await
+            .expect("late-race response must finish cleanly")
+            .unwrap();
+        assert!(
+            late_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "late AI completion after takeover MUST return 202 paused, got: {late_resp}"
+        );
+        assert!(late_resp.contains("X-Alex-Ai-Paused: true"));
+        assert!(
+            !late_resp.contains("Late reply that must never land"),
+            "late AI reply text MUST NOT escape on the wire after takeover: {late_resp}"
+        );
+        let (_, late_msgs) = h.supervision.get_messages("wa:late-1", false).await.unwrap();
+        assert_eq!(late_msgs.len(), 1);
+        assert_eq!(late_msgs[0].sender_role, "customer");
 
         llm_task.abort();
         webhook_task.abort();

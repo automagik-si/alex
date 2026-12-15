@@ -304,6 +304,7 @@ pub enum SupervisionError {
         expires_at_ms: Option<u64>,
     },
     BadGateway(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -315,6 +316,7 @@ impl SupervisionError {
             Self::Forbidden(_) => 403,
             Self::Conflict { .. } => 409,
             Self::BadGateway(_) => 502,
+            Self::ServiceUnavailable(_) => 503,
             Self::Internal(_) => 500,
         }
     }
@@ -325,6 +327,7 @@ impl SupervisionError {
             | Self::BadRequest(m)
             | Self::Forbidden(m)
             | Self::BadGateway(m)
+            | Self::ServiceUnavailable(m)
             | Self::Internal(m) => {
                 json!({ "error": m })
             }
@@ -1005,6 +1008,8 @@ pub struct SupervisionStore {
     events: broadcast::Sender<SupervisionEvent>,
     #[cfg(test)]
     clock_override_ms: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pre_reply_commit_barrier: Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>,
 }
 
 impl SupervisionStore {
@@ -1113,6 +1118,8 @@ impl SupervisionStore {
             events,
             #[cfg(test)]
             clock_override_ms: Mutex::new(None),
+            #[cfg(test)]
+            pre_reply_commit_barrier: Mutex::new(None),
         })
     }
 
@@ -1129,6 +1136,14 @@ impl SupervisionStore {
     #[cfg(test)]
     pub async fn set_test_clock_ms(&self, ts: Option<u64>) {
         *self.clock_override_ms.lock().await = ts;
+    }
+
+    #[cfg(test)]
+    pub async fn set_pre_reply_commit_barrier(
+        &self,
+        barrier: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
+    ) {
+        *self.pre_reply_commit_barrier.lock().await = barrier;
     }
 
     #[cfg(test)]
@@ -1435,6 +1450,18 @@ impl SupervisionStore {
     ) -> std::result::Result<ConversationMessage, SupervisionError> {
         if !is_valid_conversation_id(conv_id) {
             return Err(SupervisionError::BadRequest("invalid conversation id".into()));
+        }
+        #[cfg(test)]
+        {
+            let pair = self.pre_reply_commit_barrier.lock().await.take();
+            if let Some((entered_tx, mut release_rx)) = pair {
+                let _ = entered_tx.send(true);
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
         let now = self.now_ms().await;
         let mut st = self.state.lock().await;
@@ -1891,21 +1918,22 @@ impl SupervisionStore {
                     && Self::clear_expired_lease(&mut c.summary, now)
                 {
                     let summary = c.summary.clone();
-                    if self.persist_state_locked(&staged_exp).is_ok() {
-                        *st = staged_exp;
-                        self.emit_locked(
-                            &st,
-                            now,
-                            "lease.changed",
-                            json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
-                        );
-                        self.emit_locked(
-                            &st,
-                            now,
-                            "conversation.updated",
-                            json!({ "conversation": summary }),
-                        );
-                    }
+                    // Fail closed if clearing an expired lease cannot be persisted so a stale
+                    // holder can NEVER slip past lease enforcement and trigger outbound delivery!
+                    self.persist_state_locked(&staged_exp)?;
+                    *st = staged_exp;
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "lease.changed",
+                        json!({ "conversation_id": conv_id, "lease": Value::Null, "ai_paused": false }),
+                    );
+                    self.emit_locked(
+                        &st,
+                        now,
+                        "conversation.updated",
+                        json!({ "conversation": summary }),
+                    );
                 }
             }
             let conv = st.conversations.get(conv_id).unwrap();
@@ -1959,20 +1987,24 @@ impl SupervisionStore {
             (requires_lease, msg, receipt)
         };
 
-        // Phase B (unlocked): when a real external delivery bridge is configured, dispatch the
-        // supervisor reply FIRST and fail closed with `502 Bad Gateway` on delivery error —
-        // producing ZERO persisted phantom message, ZERO SSE broadcast, and ZERO false receipt!
+        // Phase B (unlocked): live customer conversations (`NeedsHelp`/`Active`) STRICTLY require
+        // a configured external delivery bridge — fail closed with `503 Service Unavailable` when
+        // unconfigured or `502 Bad Gateway` on delivery error, producing ZERO persisted phantom
+        // message, ZERO SSE broadcast, and ZERO false `OutboundDeliveryReceipt`! (`Mother` and
+        // `Practice` threads stay direct with `delivery_receipt == None`.)
         let mut bridge_dispatched = false;
         if let Some(ref receipt) = delivery_receipt {
-            let bridge = self.delivery_bridge.lock().await.clone();
-            if let Some(b) = bridge {
-                if b.deliver_supervisor_message(receipt.clone()).await.is_err() {
-                    return Err(SupervisionError::BadGateway(
-                        "outbound channel delivery failed".into(),
-                    ));
-                }
-                bridge_dispatched = true;
+            let Some(b) = self.delivery_bridge.lock().await.clone() else {
+                return Err(SupervisionError::ServiceUnavailable(
+                    "outbound channel delivery bridge is not configured".into(),
+                ));
+            };
+            if b.deliver_supervisor_message(receipt.clone()).await.is_err() {
+                return Err(SupervisionError::BadGateway(
+                    "outbound channel delivery failed".into(),
+                ));
             }
+            bridge_dispatched = true;
         }
 
         // Phase C (re-acquire `self.state` lock): re-verify lease (unless external delivery
@@ -2270,6 +2302,18 @@ mod tests {
         fs::write(&soul_path, "Original immutable soul").unwrap();
 
         let store = SupervisionStore::open(runtime_dir.clone(), vec![repo_dir.clone()]).unwrap();
+        struct AcceptAllTestBridge;
+        impl SupervisionDeliveryBridge for AcceptAllTestBridge {
+            fn deliver_supervisor_message<'a>(
+                &'a self,
+                _receipt: OutboundDeliveryReceipt,
+            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        store
+            .set_delivery_bridge(Some(Arc::new(AcceptAllTestBridge)))
+            .await;
         store
             .upsert_conversation(
                 "conv-live-1",
@@ -2601,6 +2645,24 @@ mod tests {
         // Also ensure cancel_rx stays used cleanly.
         let _ = cancel_rx.borrow_and_update();
 
+        // 1b. Unconfigured delivery bridge on live customer thread MUST fail closed 503 with
+        //     ZERO persisted phantom message and ZERO false OutboundDeliveryReceipt (while
+        //     Practice threads still allow direct sends without a bridge)!
+        let uncfg_err = store
+            .post_message("wa:bridge-1", "curator:alice", "Alice", "No bridge configured")
+            .await
+            .unwrap_err();
+        assert_eq!(uncfg_err.status_code(), 503, "unconfigured live delivery bridge MUST return 503");
+        assert!(store.outbound_deliveries().await.is_empty());
+        assert!(store.get_messages("wa:bridge-1", false).await.unwrap().1.is_empty());
+
+        let prac = store.start_practice("whatsapp", None).await.unwrap();
+        let prac_msg = store
+            .post_message(&prac.id, "curator:alice", "Alice", "Practice direct message")
+            .await
+            .unwrap();
+        assert_eq!(prac_msg.text, "Practice direct message");
+
         // 2. Real HttpSupervisionDeliveryBridge: 500 failure -> 502 Bad Gateway, ZERO persisted
         //    phantom message, ZERO SSE event, ZERO false delivery receipt!
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2675,6 +2737,31 @@ mod tests {
                 .contains("authorization: bearer test-bridge-auth")
         );
         assert!(reqs[1].contains("Delivered cleanly!"));
+        drop(reqs);
+
+        // 4. Expired lease + persist failure MUST propagate 500 with ZERO webhook calls!
+        #[cfg(unix)]
+        {
+            let t_now = utc_ms();
+            store.set_test_clock_ms(Some(t_now + 120_000)).await;
+            let sup_dir = runtime_dir.join("supervision");
+            fs::set_permissions(&sup_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let exp_err = store
+                .post_message("wa:bridge-1", "curator:alice", "Alice", "Stale expired holder")
+                .await
+                .unwrap_err();
+            fs::set_permissions(&sup_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                exp_err.status_code(),
+                500,
+                "failed expired-lease cleanup persistence MUST fail closed 500 (never fall through)"
+            );
+            assert_eq!(
+                received_bodies.lock().await.len(),
+                2,
+                "expired-lease persist error MUST make ZERO outbound webhook calls"
+            );
+        }
 
         srv_task.abort();
         let _ = fs::remove_dir_all(&base);
