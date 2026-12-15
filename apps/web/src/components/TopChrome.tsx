@@ -105,6 +105,8 @@ interface TopChromeProps extends StatusProps {
   jobsOpen?: boolean;
   onToggleJobs?: () => void;
   onOpenIdentity?: () => void;
+  /** When false (e.g. Curator everyday workspace), hides technical JSON stream & Studio chrome. */
+  allowTechnicalChrome?: boolean;
 }
 
 /** A linha do topo: emblema da Alexandria, estado do motor ou as salas do estúdio, e o seletor de tema. */
@@ -126,25 +128,33 @@ export function TopChrome({
   jobsOpen = false,
   onToggleJobs,
   onOpenIdentity,
+  allowTechnicalChrome = true,
 }: TopChromeProps) {
   const other = theme === 'day' ? 'Noite' : 'Dia';
-  const inStudio = room !== 'conversation';
+  const inStudio = allowTechnicalChrome && room !== 'conversation';
 
   return (
     <header className="top" data-studio={inStudio ? '' : undefined}>
-      <button
-        type="button"
-        className="wordmark alex-menu-btn"
-        aria-expanded={menuOpen}
-        aria-controls="alexandria-menu"
-        aria-label={menuOpen ? 'Fechar salas da Alexandria' : 'Abrir salas da Alexandria'}
-        title="Salas da Alexandria"
-        onClick={onToggleMenu}
-      >
-        <AlexandriaEmblem />
-        <span>{identityName}</span>
-        {inStudio && activeVersion && <em className="wordmark-room">{activeVersion}</em>}
-      </button>
+      {allowTechnicalChrome ? (
+        <button
+          type="button"
+          className="wordmark alex-menu-btn"
+          aria-expanded={menuOpen}
+          aria-controls="alexandria-menu"
+          aria-label={menuOpen ? 'Fechar salas da Alexandria' : 'Abrir salas da Alexandria'}
+          title="Salas da Alexandria"
+          onClick={onToggleMenu}
+        >
+          <AlexandriaEmblem />
+          <span>{identityName}</span>
+          {inStudio && activeVersion && <em className="wordmark-room">{activeVersion}</em>}
+        </button>
+      ) : (
+        <span className="wordmark">
+          <AlexandriaEmblem />
+          <span>{identityName}</span>
+        </span>
+      )}
 
       {inStudio ? (
         <nav className="studio-tabs" aria-label="Salas do estúdio">
@@ -195,7 +205,7 @@ export function TopChrome({
             {activeJobsCount > 0 && <strong className="rfc-jobs-count">· {activeJobsCount}</strong>}
           </button>
         )}
-        {room === 'conversation' && (
+        {allowTechnicalChrome && room === 'conversation' && (
           <button
             type="button"
             className="tool stream-toggle"

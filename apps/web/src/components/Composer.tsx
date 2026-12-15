@@ -164,7 +164,7 @@ interface ComposerProps {
   onDictating: (listening: boolean) => void;
   onStartCx: () => void;
   onOpenConnect: () => void;
-  onToggleStream: () => void;
+  onToggleStream?: () => void;
   onReset: () => void;
 }
 
@@ -221,7 +221,7 @@ export function Composer({ started, streaming, generation, model, onModel, onSen
   const items: MenuItem[] = [
     { id: 'cx', label: 'Iniciar pelo atendimento (CX)', run: onStartCx },
     { id: 'connect', label: 'Abrir Etapa II · Conectar', run: onOpenConnect },
-    { id: 'stream', label: 'Ver fluxo JSON', hint: 'J', run: onToggleStream },
+    ...(onToggleStream ? [{ id: 'stream', label: 'Ver fluxo JSON', hint: 'J', run: onToggleStream }] : []),
     { id: 'voice', label: 'Conversa por voz', hint: 'Alt V', run: onVoice },
     ...(started ? [{ id: 'reset', label: 'Recomeçar conversa', tone: 'danger' as const, run: onReset }] : []),
   ];

@@ -1232,6 +1232,86 @@ describe('RFC 0008 PR 8C — Diagnostic state machine, replay cursors & UI cards
       });
       expect(doc.body.textContent).toContain('Cancel failed: busy');
 
+      // 5c. #142+#145 integration: focused `diagnose.incident` job (even with metadata.auth_mode=true)
+      //     MUST stay hidden & open ZERO PTY sockets when diagnostics auth is 403, and once authorized
+      //     MUST render "Observe Live" and auto-open TerminalPane strictly in observeOnly mode (ZERO "Take Over")!
+      const focusedDiagJob = mkDiagnoseJob({
+        id: 'job-diag-focused-1',
+        title: 'Diagnose voice stall',
+        status: 'running',
+        terminal_id: 'term-diag-focused-1',
+        metadata: { auth_mode: true, agent: 'codex' },
+      });
+      flightMode = '403';
+      const socketsBefore403 = openSockets.length;
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={false}
+            jobs={[focusedDiagJob]}
+            focusedJobId={focusedDiagJob.id}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={true}
+            jobs={[focusedDiagJob]}
+            focusedJobId={focusedDiagJob.id}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+        await Promise.resolve();
+      });
+      expect(doc.body.findAll((n) => n.attrs?.['data-focused-job'] === '1').length).toBe(0);
+      expect(openSockets.length).toBe(socketsBefore403);
+
+      flightMode = '200';
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={false}
+            jobs={[focusedDiagJob]}
+            focusedJobId={focusedDiagJob.id}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <JobsDrawer
+            open={true}
+            jobs={[focusedDiagJob]}
+            focusedJobId={focusedDiagJob.id}
+            sseConnected={true}
+            reconciledOnBoot={0}
+            csrfToken="csrf-1"
+            onClose={() => {}}
+            onRefreshJobs={() => {}}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const focusedCards = doc.body.findAll((n) => n.attrs?.['data-focused-job'] === '1');
+      expect(focusedCards.length).toBe(1);
+      expect(focusedCards[0].textContent).toContain('Observe Live');
+      expect(openSockets.length).toBeGreaterThan(socketsBefore403);
+      expect(doc.body.textContent).not.toContain('Take Over');
+
       // 6. Mounted GitHubIssueCard resets `approving` state across job.id transitions!
       const jobA = mkDiagnoseJob({
         id: 'job-approve-A',

@@ -12,6 +12,7 @@ import './styles/boletim.css';
 import './styles/city.css';
 import './styles/rfc0007.css';
 import './styles/diagnostics.css';
+import './styles/supervision.css';
 
 // Unfold's springs, published as CSS custom properties before the first paint.
 installSpringVars();
