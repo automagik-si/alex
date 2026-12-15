@@ -481,14 +481,23 @@ impl Daemon {
     }
 
     fn build_probe_executor(&self) -> ProbeExecutor {
-        let live_cfg = LiveVoiceConfig::from_env_with_base(
-            &self.cfg.base_url,
-            self.cfg.api_key_env.clone(),
-            self.cfg.allow_unauthenticated,
-        );
+        let base_url_c = self.cfg.base_url.clone();
+        let api_key_env_c = self.cfg.api_key_env.clone();
+        let allow_unauth_c = self.cfg.allow_unauthenticated;
+        let cwd_c = self.cfg.cwd.clone();
+        let alex_dir_c = self.cfg.alex_dir.clone();
         let (api_key, _) = self.resolve_auth();
         Arc::new(move || {
-            let cfg_c = live_cfg.clone();
+            let mut cfg_c = LiveVoiceConfig::from_env_with_base(
+                &base_url_c,
+                api_key_env_c.clone(),
+                allow_unauth_c,
+            );
+            if let Some(vp) =
+                crate::live_voice::load_confined_voice_profile(&cwd_c, Some(&alex_dir_c))
+            {
+                cfg_c.apply_confined_voice_profile(vp);
+            }
             let api_key_c = api_key.clone();
             Box::pin(async move {
                 let Ok(http) = reqwest::Client::builder()
@@ -2523,6 +2532,12 @@ where
                 daemon.cfg.api_key_env.clone(),
                 daemon.cfg.allow_unauthenticated,
             );
+            if let Some(vp) = crate::live_voice::load_confined_voice_profile(
+                &daemon.cfg.cwd,
+                Some(&daemon.cfg.alex_dir),
+            ) {
+                live_cfg.apply_confined_voice_profile(vp);
+            }
             live_cfg.voice_persona_prompt = crate::live_voice::load_confined_voice_persona_prompt(
                 &daemon.cfg.cwd,
                 Some(&daemon.cfg.alex_dir),
