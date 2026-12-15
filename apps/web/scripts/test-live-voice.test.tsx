@@ -1114,7 +1114,9 @@ test('R8 multipath room echo (40% direct + 5% +48-sample reflection) yields 0/20
   }
   expect(multipathEchoFalse).toBe(0);
   expect(multipathCallerHits).toBe(20);
+}, 20000);
 
+test('R10 render volume jump 20% -> 100% (+14 dB) on 3-tone multipath yields 0/20 false triggers and 20/20 callers', () => {
   // R10: Render volume jump 20% -> 100% (+14 dB) on multipath echo-only MUST yield 0/20 false
   // triggers via ERLE coupling tracking (`refDb + echoCouplingDb`), and still detect 20/20 callers!
   let jumpEchoFalse = 0;
@@ -1355,4 +1357,58 @@ test('R12 multipath volume jump (R7 waveform, 40% direct + 5% +48-sample reflect
   }
   expect(r7MpJumpEchoFalse).toBe(0);
   expect(r7MpJumpCallerHits).toBe(20);
+}, 20000);
+
+test('R13 combined multipath volume jump (6 hops @ 20% -> 100%) + quiet -32 dBFS (1530) hop-10 caller yields 0/20 false and 20/20 <300ms', () => {
+  let combinedEchoFalse = 0;
+  let combinedQuietHits = 0;
+  for (let trial = 0; trial < 20; trial++) {
+    const delay = 200 + (trial % 5) * 20;
+    const guard = speakerGuard();
+    const dt = doubleTalkDetector();
+    const ring = new Float32Array(delay + 48 + 400);
+    for (let h = 0; h < 28; h++) {
+      const renderPeak = h < 6 ? 6400 : 32000;
+      const ref = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const t = h * 400 + i;
+        ref[i] = Math.round(
+          (Math.sin(t * 0.041 + trial) * 0.6 + Math.sin(t * 0.113 + trial * 2) * 0.4) * renderPeak,
+        );
+      }
+      ring.copyWithin(0, 400);
+      for (let i = 0; i < 400; i++) ring[delay + 48 + i] = ref[i];
+      const mic = new Int16Array(400);
+      for (let i = 0; i < 400; i++) {
+        const echo = ring[48 + i] * 0.4 + ring[i] * 0.05;
+        const near =
+          h >= 10
+            ? Math.round(
+                (Math.sin((h * 400 + i) * 0.077 + trial) * 0.7 +
+                  Math.cos((h * 400 + i) * 0.191) * 0.3) *
+                  1530, // calibrated -32.0 dBFS quiet caller starting at hop 10!
+              )
+            : 0;
+        mic[i] = Math.max(-32768, Math.min(32767, Math.round(echo + near)));
+      }
+      const est = guard(mic, ref);
+      const d = dt.step({
+        residual: mic,
+        rendered: ref,
+        estimate: est,
+        playbackActive: true,
+        nowMs: h * 16.67,
+      });
+      if (d.bargeIn) {
+        if (h < 10) {
+          combinedEchoFalse++;
+        } else if ((h - 10) * 16.67 < 300) {
+          combinedQuietHits++;
+        }
+        break;
+      }
+    }
+  }
+  expect(combinedEchoFalse).toBe(0);
+  expect(combinedQuietHits).toBe(20);
 }, 20000);

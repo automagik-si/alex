@@ -231,7 +231,7 @@ export function doubleTalkDetector(opts?: {
   tailMs?: number;
 }) {
   const minSpeechDb = opts?.minSpeechDb ?? -46;
-  const echoMarginDb = opts?.echoMarginDb ?? 8;
+  const echoMarginDb = opts?.echoMarginDb ?? 7;
   const confirmHops = opts?.confirmHops ?? 3; // 3 * 16.67ms ~= 50ms
   const tailMs = opts?.tailMs ?? 200;
 
@@ -341,13 +341,17 @@ export function doubleTalkDetector(opts?: {
       const stronglyCorrelated = !!input.estimate?.suppressed || rho >= 0.72;
       if (stronglyCorrelated && !clearlyNearEnd) {
         if (residualDb > -88 && !!input.estimate?.suppressed && rho >= 0.92) {
-          // Asymmetric envelope tracking (fast attack, slow decay): track rising multipath
-          // residual quickly while preventing momentary LMS dips from collapsing the echo floor.
-          const alpha = residualDb > residualEchoFloorDb ? 0.25 : 0.03;
-          residualEchoFloorDb = Math.max(
-            -72,
-            Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
-          );
+          // Guard against caller-onset floor poisoning: NEVER attack-adapt upward on a sudden
+          // borderline near-end jump (e.g. +5.8 dB caller onset just under `echoMarginDb`).
+          // Only allow upward adaptation when residual is close to the current floor (<= +2.5 dB).
+          const closeToFloor = residualDb <= effectiveFloorDb + 2.5;
+          if (residualDb <= residualEchoFloorDb || closeToFloor) {
+            const alpha = residualDb > residualEchoFloorDb ? 0.25 : 0.03;
+            residualEchoFloorDb = Math.max(
+              -72,
+              Math.min(-24, residualEchoFloorDb * (1 - alpha) + residualDb * alpha),
+            );
+          }
           if (refPower > 0) {
             if (lowRefPower === 0 || refPower <= lowRefPower * 1.15) {
               lowRefPower = lowRefPower === 0 ? refPower : lowRefPower * 0.7 + refPower * 0.3;
@@ -372,11 +376,12 @@ export function doubleTalkDetector(opts?: {
                   1e-7,
                   Math.min(0.25, echoCouplingRatio * 0.25 + slopeRatio * 0.75),
                 );
-              } else {
+              } else if (slopeRatio <= echoCouplingRatio || closeToFloor) {
                 // Residual grew with the volume jump -> genuine render-dependent multipath echo!
-                // Use asymmetric fast-attack / slow-release so transient LMS cancellation dips
-                // never collapse `echoCouplingRatio` and cause multipath self-barge-in.
-                const sAlpha = slopeRatio > echoCouplingRatio ? 0.65 : 0.03;
+                // Use moderate downward release (0.22) so post-jump coupling settles cleanly within
+                // 3-4 hops without collapsing on a 1-hop LMS dip, and NEVER attack upward on a
+                // borderline caller onset spike (`!closeToFloor`).
+                const sAlpha = slopeRatio > echoCouplingRatio ? 0.35 : 0.22;
                 echoCouplingRatio = Math.max(
                   1e-7,
                   Math.min(0.25, echoCouplingRatio * (1 - sAlpha) + slopeRatio * sAlpha),
@@ -385,11 +390,13 @@ export function doubleTalkDetector(opts?: {
             } else {
               const excessPower = Math.max(0, resPower - stationaryNoisePower);
               const curRatio = Math.max(1e-7, Math.min(0.25, excessPower / refPower));
-              const cAlpha = curRatio > echoCouplingRatio ? 0.25 : 0.03;
-              echoCouplingRatio = Math.max(
-                1e-7,
-                Math.min(0.25, echoCouplingRatio * (1 - cAlpha) + curRatio * cAlpha),
-              );
+              if (curRatio <= echoCouplingRatio || closeToFloor) {
+                const cAlpha = curRatio > echoCouplingRatio ? 0.25 : 0.03;
+                echoCouplingRatio = Math.max(
+                  1e-7,
+                  Math.min(0.25, echoCouplingRatio * (1 - cAlpha) + curRatio * cAlpha),
+                );
+              }
             }
           }
           echoFloorSeeded = true;
