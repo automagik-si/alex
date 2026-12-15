@@ -207,18 +207,20 @@ export function mergeActiveConversationsPage(
     const existing = byId.get(conv.id);
     if (!existing) {
       byId.set(conv.id, conv);
-    } else if (conv.updated_at_ms > existing.updated_at_ms) {
-      byId.set(conv.id, conv);
-    } else if (conv.updated_at_ms === existing.updated_at_ms && pageAtLeastAsFresh) {
+    } else if (pageAtLeastAsFresh && conv.updated_at_ms >= existing.updated_at_ms) {
+      // Only refresh a retained entry when the paginated response is at least as fresh as the
+      // live SSE cursor (`page.seq >= prev.lastSeq`) AND has equal/newer `updated_at_ms`; a
+      // delayed page (`page.seq < prev.lastSeq`) MUST NEVER overwrite newer SSE lease/pause state.
       byId.set(conv.id, conv);
     }
-    // Otherwise keep `existing` because SSE already applied a strictly newer update/lease.
   }
   const merged = Array.from(byId.values());
   merged.sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.id.localeCompare(b.id));
   return {
     ...prev,
-    lastSeq: sameBoot ? Math.max(prev.lastSeq, page.seq) : prev.lastSeq,
+    // NEVER advance global `lastSeq` from a paginated HTTP response: an in-flight SSE event
+    // (e.g. `message.added` at seq=11 for another conversation) must not be dropped if a page
+    // fetch at seq=12 arrives first!
     active: merged,
     nextCursor: page.next_cursor ?? null,
   };

@@ -806,19 +806,47 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
     const mergedFresh = st.active.find((c) => c.id === 'wa:page2-open')!;
     expect(mergedFresh.last_preview).toBe('Fresh preview after reconnect');
     expect(mergedFresh.lease?.holder_display_name).toBe('Bob');
+    // Global `lastSeq` MUST NOT advance from a paginated HTTP response (stays at 14, not 15),
+    // so an in-flight SSE `message.added` at seq=15 for another conversation is NOT dropped!
+    expect(st.lastSeq).toBe(14);
+    st = applySupervisionEvent(
+      st,
+      {
+        boot_utc_ms: 4200,
+        seq: 15,
+        ts_ms: 5300,
+        event: 'message.added',
+        payload: {
+          conversation_id: page1Active.id,
+          message: {
+            id: 'm-inflight-15',
+            conversation_id: page1Active.id,
+            ts_ms: 5300,
+            sender_role: 'customer',
+            sender_name: 'Page 1 Customer',
+            text: 'In-flight SSE message must not be dropped',
+          },
+        },
+      },
+      false,
+    );
+    expect(st.lastSeq).toBe(15);
+    expect(st.messagesByConv[page1Active.id]?.some((m) => m.id === 'm-inflight-15')).toBe(true);
 
-    // A stale delayed page-2 response (older seq & older updated_at_ms) MUST NOT overwrite newer SSE state!
+    // A delayed page-2 response (`page.seq < st.lastSeq`) MUST NOT overwrite newer SSE lease/pause
+    // state EVEN IF the delayed page carries a higher `updated_at_ms`!
     st = mergeActiveConversationsPage(st, {
       boot_utc_ms: 4200,
-      seq: 12,
+      seq: 14,
       mother: motherConv,
       needs_help: [],
-      active: [{ ...page2Conv, updated_at_ms: 4000, last_preview: 'Stale preview', lease: null, ai_paused: false }],
+      active: [{ ...page2Conv, updated_at_ms: 99999, last_preview: 'Delayed page', lease: null, ai_paused: false }],
       practice: [],
       next_cursor: null,
     });
     const keptNewer = st.active.find((c) => c.id === 'wa:page2-open')!;
     expect(keptNewer.last_preview).toBe('Fresh preview after reconnect');
     expect(keptNewer.lease?.holder_display_name).toBe('Bob');
+    expect(keptNewer.ai_paused).toBe(true);
   });
 });
