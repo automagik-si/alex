@@ -187,7 +187,6 @@ export function JobsDrawer({
         return;
       }
       autoOpenedFocusRef.current = focusKey;
-      setTab('jobs');
       const active = job.status === 'queued' || job.status === 'running';
       if (active && job.terminal_id) {
         const authMode = Boolean(job.metadata && job.metadata['auth_mode'] === true);

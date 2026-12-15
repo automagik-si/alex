@@ -779,5 +779,46 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
     });
     expect(st.active.some((c) => c.id === 'wa:page2-open')).toBe(true);
     expect(st.active.some((c) => c.id === page1Active.id)).toBe(true);
+
+    // 5. R5: Loading page 2 after reconnect MUST merge fresher summaries/leases for retained IDs
+    //    while still preserving strictly newer SSE updates (seq/updated_at_ms)!
+    const fresherPage2: ConversationSummary = {
+      ...page2Conv,
+      updated_at_ms: 5200,
+      last_preview: 'Fresh preview after reconnect',
+      ai_paused: true,
+      lease: {
+        holder_principal_id: 'bob',
+        holder_display_name: 'Bob',
+        acquired_at_ms: 5100,
+        expires_at_ms: 9999999999999,
+      },
+    };
+    st = mergeActiveConversationsPage(st, {
+      boot_utc_ms: 4200,
+      seq: 15,
+      mother: motherConv,
+      needs_help: [],
+      active: [fresherPage2],
+      practice: [],
+      next_cursor: null,
+    });
+    const mergedFresh = st.active.find((c) => c.id === 'wa:page2-open')!;
+    expect(mergedFresh.last_preview).toBe('Fresh preview after reconnect');
+    expect(mergedFresh.lease?.holder_display_name).toBe('Bob');
+
+    // A stale delayed page-2 response (older seq & older updated_at_ms) MUST NOT overwrite newer SSE state!
+    st = mergeActiveConversationsPage(st, {
+      boot_utc_ms: 4200,
+      seq: 12,
+      mother: motherConv,
+      needs_help: [],
+      active: [{ ...page2Conv, updated_at_ms: 4000, last_preview: 'Stale preview', lease: null, ai_paused: false }],
+      practice: [],
+      next_cursor: null,
+    });
+    const keptNewer = st.active.find((c) => c.id === 'wa:page2-open')!;
+    expect(keptNewer.last_preview).toBe('Fresh preview after reconnect');
+    expect(keptNewer.lease?.holder_display_name).toBe('Bob');
   });
 });

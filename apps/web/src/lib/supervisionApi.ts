@@ -197,17 +197,28 @@ export function mergeActiveConversationsPage(
   prev: SupervisionState,
   page: ConversationsSnapshot,
 ): SupervisionState {
-  const seen = new Set(prev.active.map((c) => c.id));
-  const merged = [...prev.active];
-  for (const conv of page.active) {
-    if (!seen.has(conv.id)) {
-      seen.add(conv.id);
-      merged.push(conv);
-    }
+  const byId = new Map<string, ConversationSummary>();
+  for (const conv of prev.active) {
+    byId.set(conv.id, conv);
   }
+  const sameBoot = prev.bootUtcMs === null || prev.bootUtcMs === page.boot_utc_ms;
+  const pageAtLeastAsFresh = sameBoot && page.seq >= prev.lastSeq;
+  for (const conv of page.active) {
+    const existing = byId.get(conv.id);
+    if (!existing) {
+      byId.set(conv.id, conv);
+    } else if (conv.updated_at_ms > existing.updated_at_ms) {
+      byId.set(conv.id, conv);
+    } else if (conv.updated_at_ms === existing.updated_at_ms && pageAtLeastAsFresh) {
+      byId.set(conv.id, conv);
+    }
+    // Otherwise keep `existing` because SSE already applied a strictly newer update/lease.
+  }
+  const merged = Array.from(byId.values());
   merged.sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.id.localeCompare(b.id));
   return {
     ...prev,
+    lastSeq: sameBoot ? Math.max(prev.lastSeq, page.seq) : prev.lastSeq,
     active: merged,
     nextCursor: page.next_cursor ?? null,
   };
