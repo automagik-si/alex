@@ -159,6 +159,24 @@ export function applySupervisionSnapshot(
   snap: ConversationsSnapshot,
 ): SupervisionState {
   const rebooted = prev.bootUtcMs !== null && prev.bootUtcMs !== snap.boot_utc_ms;
+  // On same-boot reconnect snapshots, preserve already-loaded page 2+ active conversations that
+  // are not in the snapshot's first page so an open `SupervisionThreadView` on a deeper page
+  // NEVER unmounts and drops its draft before history refetch completes!
+  let nextActive = [...snap.active];
+  if (!rebooted && prev.active.length > 0) {
+    const snapIds = new Set<string>([
+      ...snap.needs_help.map((c) => c.id),
+      ...snap.active.map((c) => c.id),
+      ...snap.practice.map((c) => c.id),
+    ]);
+    for (const extra of prev.active) {
+      if (!snapIds.has(extra.id)) {
+        snapIds.add(extra.id);
+        nextActive.push(extra);
+      }
+    }
+    nextActive.sort((a, b) => b.updated_at_ms - a.updated_at_ms || a.id.localeCompare(b.id));
+  }
   return {
     ...prev,
     bootUtcMs: snap.boot_utc_ms,
@@ -168,7 +186,7 @@ export function applySupervisionSnapshot(
     authRevoked: false,
     mother: snap.mother,
     needsHelp: [...snap.needs_help],
-    active: [...snap.active],
+    active: nextActive,
     practice: [...snap.practice],
     nextCursor: snap.next_cursor ?? null,
     messagesByConv: rebooted ? {} : prev.messagesByConv,

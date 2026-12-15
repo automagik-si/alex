@@ -400,16 +400,16 @@ export function App() {
     let cancelled = false;
     setSupError(null);
     void fetchConversationMessages(selectedConvId).then((res) => {
-      if (cancelled || sessionEpoch !== supEpochRef.current) {
+      if (sessionEpoch !== supEpochRef.current) {
         return;
       }
-      // Check 401/403 revocation BEFORE `reqEpoch` staleness so switching threads or reconnects
-      // can NEVER swallow a session revocation response!
+      // Check 401/403 revocation BEFORE `cancelled || reqEpoch` staleness so switching threads or
+      // same-boot reconnects can NEVER swallow a same-session revocation response!
       if (res.status === 401 || res.status === 403) {
         revokeSupervisionSession();
         return;
       }
-      if (reqEpoch !== historyFetchEpochRef.current) {
+      if (cancelled || reqEpoch !== historyFetchEpochRef.current) {
         return;
       }
       if (res.ok && res.data) {

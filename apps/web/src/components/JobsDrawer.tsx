@@ -140,6 +140,7 @@ export function JobsDrawer({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const flightReqGenRef = useRef<number>(0);
+  const autoOpenedFocusRef = useRef<string | null>(null);
 
   const loadAgents = useCallback(async () => {
     const res = await fetchCodingAgents();
@@ -153,6 +154,7 @@ export function JobsDrawer({
   useEffect(() => {
     if (!open) {
       openGenRef.current += 1;
+      autoOpenedFocusRef.current = null;
       setWatching(null);
       setDiagAuthorized(false);
       setFetchedFocusedJob(null);
@@ -178,6 +180,13 @@ export function JobsDrawer({
     setFocusedJobError(null);
 
     const openInspectorForJob = (job: AlexJob) => {
+      const focusKey = `${openGenRef.current}:${job.id}`;
+      // Auto-open inspector/terminal AT MOST ONCE per drawer-open + focusedJobId so subsequent
+      // SSE updates to `jobs` never reopen a dismissed terminal or reset the user's active tab!
+      if (autoOpenedFocusRef.current === focusKey) {
+        return;
+      }
+      autoOpenedFocusRef.current = focusKey;
       setTab('jobs');
       const active = job.status === 'queued' || job.status === 'running';
       if (active && job.terminal_id) {

@@ -742,5 +742,42 @@ describe('RFC 0009 PR 9B — Human Supervision Cockpit, ConversationRail & Inlin
       />,
     );
     expect(emptyActiveWithCursor).toContain('Load more');
+
+    // 4. R4: Same-boot reconnect snapshot preserves already-loaded page 2+ active conversations
+    //    so an open SupervisionThreadView on a deeper page never unmounts & loses drafts!
+    const page1Active: ConversationSummary = {
+      ...liveNeedsHelp,
+      id: 'wa:page1-active',
+      bucket: 'active',
+      customer_label: 'Page 1 Customer',
+      updated_at_ms: 8000,
+    };
+    const page2Conv: ConversationSummary = {
+      ...page1Active,
+      id: 'wa:page2-open',
+      customer_label: 'Page 2 Customer',
+      updated_at_ms: 4000,
+    };
+    st = mergeActiveConversationsPage(st, {
+      boot_utc_ms: 4200,
+      seq: 13,
+      mother: motherConv,
+      needs_help: [],
+      active: [page2Conv],
+      practice: [],
+      next_cursor: null,
+    });
+    expect(st.active.some((c) => c.id === 'wa:page2-open')).toBe(true);
+    st = applySupervisionSnapshot(st, {
+      boot_utc_ms: 4200,
+      seq: 14,
+      mother: motherConv,
+      needs_help: [newerLeased],
+      active: [page1Active],
+      practice: [],
+      next_cursor: '50',
+    });
+    expect(st.active.some((c) => c.id === 'wa:page2-open')).toBe(true);
+    expect(st.active.some((c) => c.id === page1Active.id)).toBe(true);
   });
 });
