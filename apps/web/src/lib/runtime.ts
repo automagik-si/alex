@@ -1,3 +1,4 @@
+import { missingModelAccess } from './modelAccess';
 import { useEffect, useState } from 'react';
 import { computeTelemetry, detectLocale, energyNoteStats, energyNoteSystem, sanitizeEnergyNote, type TurnTelemetry } from './telemetry';
 
@@ -105,7 +106,7 @@ export interface ChatResult { text: string; model: string; telemetry: TurnTeleme
 
 /** Why the runtime could not answer. `kind` picks the fallback wording. */
 export class RuntimeError extends Error {
-  constructor(public kind: 'unreachable' | 'refused' | 'silent', message: string) {
+  constructor(public kind: 'modelAccess' | 'unreachable' | 'refused' | 'silent', message: string) {
     super(message);
     this.name = 'RuntimeError';
   }
@@ -186,6 +187,7 @@ export async function streamChat({ messages, model = CHAT_MODEL, signal, onReaso
 
     if (!res.ok) {
       const body = (await res.json().catch(() => null)) as ChatChunk | null;
+      if (missingModelAccess(res.status, body?.error)) throw new RuntimeError('modelAccess', 'unauthenticated');
       // A gateway error from the dev proxy means the daemon itself is down.
       const kind = res.status === 502 || res.status === 503 || res.status === 504 || (res.status === 500 && !body) ? 'unreachable' : 'refused';
       throw new RuntimeError(kind, body?.error ? errorText(body.error) : `o runtime respondeu ${res.status}`);

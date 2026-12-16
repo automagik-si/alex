@@ -29,10 +29,16 @@ use alex_harness::tui_session::{TuiSessionOptions, launch_interactive_tui};
 use alex_protocol::utc_ms;
 use anyhow::{Context, Result, bail};
 
+mod personal_tui;
 #[tokio::main]
 async fn main() -> Result<()> {
     alex_agentd::alex_llm::install_pq_provider();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var_os("ALEX_PERSONAL_BRIDGE").is_some()
+        && !matches!(args.first().map(String::as_str), None | Some("tui" | "--help" | "-h" | "--version" | "-V" | "help" | "codex"))
+    {
+        bail!("Personal mode accepts interactive chat only. Run alex without a prompt.");
+    }
     match args.first().map(String::as_str) {
         Some("-V") | Some("--version") => {
             println!("alex {}", env!("CARGO_PKG_VERSION"));
@@ -50,6 +56,9 @@ async fn main() -> Result<()> {
         None => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 return run_tui(&[]).await;
+            }
+            if std::env::var_os("ALEX_PERSONAL_BRIDGE").is_some() {
+                bail!("Personal chat requires an interactive terminal");
             }
             let mut piped = String::new();
             let _ = std::io::stdin().read_to_string(&mut piped);
@@ -963,6 +972,14 @@ fn run_stop_cmd() -> Result<()> {
 }
 
 async fn run_tui(args: &[String]) -> Result<()> {
+    if let Some(bridge) = std::env::var_os("ALEX_PERSONAL_BRIDGE") {
+        if !args.is_empty() && !args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+            bail!("Local TUI options are unavailable in personal mode");
+        }
+        if args.is_empty() {
+            return personal_tui::launch(bridge.into()).await;
+        }
+    }
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!("{}", render_help(&["tui"]));
         return Ok(());

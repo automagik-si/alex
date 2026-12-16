@@ -277,6 +277,11 @@ pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) ->
 }
 
 fn is_loopback_host(host: &str) -> bool {
+    // The private Arca router uses a named loopback virtual host. Limit this
+    // to its exact authority. Origin matching still checks scheme, host and port.
+    if host.eq_ignore_ascii_case("alex.localhost:18088") {
+        return true;
+    }
     let bare = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -781,6 +786,13 @@ mod tests {
         ));
 
         // Untrusted X-Forwarded-Proto: http MUST NOT downgrade non-loopback hosts!
+        let local = Some("alex.localhost:18088");
+        assert!(!is_secure_request(local, Some("http")));
+        assert!(is_secure_request(local, Some("https")));
+        assert!(is_secure_request(Some("alex.localhost.example.org:18088"), None));
+        assert!(is_secure_request(Some("other.localhost:18088"), None));
+        assert!(check_same_origin(local, Some("http://alex.localhost:18088"), Some("same-origin"), None, None, false, false));
+        assert!(!check_same_origin(local, Some("http://alex.localhost:18089"), None, None, None, false, false));
         assert!(is_secure_request(Some("alex.example.test"), Some("http")));
         assert!(is_secure_request(Some("alex.example.test"), Some("http, http")));
         assert!(!is_secure_request(Some("127.0.0.1:7700"), None));

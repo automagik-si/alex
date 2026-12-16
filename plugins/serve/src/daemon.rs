@@ -312,6 +312,7 @@ struct Daemon {
     attachments: AtomicU64,
     command_gen: AtomicU64,
     turn_seq: AtomicU64,
+    ui_session: Arc<std::sync::Mutex<()>>,
     session: Mutex<SessionState>,
     cancel_tx: Mutex<Option<watch::Sender<bool>>>,
     tool_ctx: Arc<ToolContext>,
@@ -2073,6 +2074,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         attachments: AtomicU64::new(0),
         command_gen: AtomicU64::new(0),
         turn_seq: AtomicU64::new(1),
+        ui_session: Arc::default(),
         session: Mutex::new(SessionState {
             model: start_model.clone(),
             thinking: start_thinking,
@@ -2977,6 +2979,29 @@ where
     }
     let (caller_scope, caller_display_name) =
         daemon.resolve_caller_scope_and_name(verified_cookie.as_ref(), &req);
+
+    // Personal UI history belongs to the owner of this daemon, never to a
+    // caller-supplied principal, a supervision conversation or a task.
+    if path == "/_alex/connect/session" {
+        if !daemon.cfg.enable_journal || verified_cookie.is_none()
+            || !matches!(caller_scope.role, CallerRole::Owner) || req.person_key.is_some()
+        {
+            let _ = write_http_json(&mut stream, 403, &json!({"ok":false})).await;
+            return;
+        }
+        let lock = daemon.ui_session.clone();
+        let dir = daemon.cfg.data_dir.clone();
+        let (code, reply) = tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().map_err(|_| anyhow::anyhow!("session unavailable"))?;
+            crate::ui_session::request(&dir, &req.method, &req.body)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| (500, json!({"ok":false})));
+        let _ = write_http_json(&mut stream, code, &reply).await;
+        return;
+    }
 
     // RFC 0009 runtime supervision ingress: runs BEFORE both FractalCx microVM dispatch and
     // local inference handlers on customer chat/responses/messages routes!
@@ -7196,6 +7221,15 @@ mod tests {
         cfg1.enable_journal = false;
         let (stx1, srx1) = watch::channel(false);
         let h1 = start_daemon(cfg1, srx1).await.unwrap();
+        let address = h1.listen_addr.unwrap();
+        let login = serde_json::to_vec(&json!({"token": h1.token})).unwrap();
+        let (status, headers, _) = tcp_http_custom(address, "POST", "/_alex/auth/login", &[], Some(&login)).await;
+        assert_eq!(status, 200);
+        let cookie = headers.lines().find(|line| line.to_lowercase().starts_with("set-cookie:"))
+            .unwrap().split_once(':').unwrap().1.trim().split(';').next().unwrap();
+        let (status, _, _) = tcp_http_custom(address, "GET", "/_alex/connect/session", &[("Cookie", cookie)], None).await;
+        assert_eq!(status, 403);
+        assert!(!rt_ephemeral.join("ui-session.json").exists());
         let (code1, body1) = tcp_http_raw(
             h1.listen_addr.unwrap(),
             "POST",
@@ -7462,6 +7496,10 @@ mod tests {
         cfg.ws_auth_token = Some("ws-fixed-owner-token-1234567890".into());
         cfg.allow_unauthenticated = true;
         cfg.enable_tools = false;
+        cfg.base_url = spawn_mock_sse(vec![concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"owner-reply\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ).into()]).await;
         let (stx, srx) = watch::channel(false);
         let h = start_daemon(cfg, srx).await.unwrap();
         let addr = h.listen_addr.unwrap();
@@ -7555,6 +7593,51 @@ mod tests {
             .to_string();
         let login_json: Value = serde_json::from_str(&b_ok).unwrap();
         let csrf_token = login_json["csrf_token"].as_str().unwrap().to_string();
+
+        // The two independent UI logins share one private owner snapshot.
+        let path = "/_alex/connect/session";
+        let headers = [("Host", "alex.localhost:18088"), ("Origin", "http://alex.localhost:18088")];
+        assert_eq!(tcp_http_custom(addr, "GET", path, &headers, None).await.0, 401);
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let (status, response, _) = tcp_http_custom(addr, "POST", "/_alex/auth/login", &headers, Some(&login_body)).await;
+            assert_eq!(status, 200);
+            let pair = response.lines().find(|line| line.to_lowercase().starts_with("set-cookie:"))
+                .unwrap().split_once(':').unwrap().1.trim().split(';').next().unwrap();
+            clients.push(pair.to_owned());
+        }
+        assert_ne!(clients[0], clients[1]);
+        let a = [headers[0], headers[1], ("Cookie", clients[0].as_str())];
+        let b = [headers[0], headers[1], ("Cookie", clients[1].as_str())];
+        let turn = json!({"model":"alex","stream":true,"messages":[{"role":"user","content":"hello"}]}).to_string();
+        let (status, _, reply) = tcp_http_custom(addr, "POST", "/v1/chat/completions", &a, Some(turn.as_bytes())).await;
+        assert_eq!(status, 200);
+        assert!(reply.contains("owner-reply"));
+        let snapshot = json!({
+            "schema":"alex.ui.session.v1","sessionId":"sess-aaaaaaaaaaaaaaaaaaaaaaaa","rev":1,
+            "turns":[{"role":"user","id":"user-1","text":"hello"}],"wire":[],
+            "counters":{"turn":1,"wire":0},"wizards":[],"activeCards":[],"extractTurns":[],
+            "nested":{"password":"must not persist"}
+        }).to_string();
+        let put = Some(snapshot.as_bytes());
+        let foreign = [a[0], ("Origin","https://example.org"), a[2]];
+        assert_eq!(tcp_http_custom(addr, "PUT", path, &foreign, put).await.0, 403);
+        assert_eq!(tcp_http_custom(addr, "PUT", path, &a, put).await.0, 200);
+        let (code, _, saved) = tcp_http_custom(addr, "GET", path, &b, None).await;
+        assert_eq!(code, 200);
+        assert!(!saved.contains("must not persist"));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["session"]["turns"][0]["text"], "hello");
+        assert_eq!(tcp_http_custom(addr, "PUT", path, &b, put).await.0, 409);
+        let mut shorter: Value = serde_json::from_str(&snapshot).unwrap();
+        shorter["rev"] = json!(12);
+        shorter["turns"] = json!([]);
+        let shorter = serde_json::to_vec(&shorter).unwrap();
+        assert_eq!(tcp_http_custom(addr, "PUT", path, &b, Some(&shorter)).await.0, 409);
+        let (_, _, retained) = tcp_http_custom(addr, "GET", path, &a, None).await;
+        assert_eq!(saved, retained);
+        assert_eq!(tcp_http_custom(addr, "DELETE", path, &b, None).await.0, 200);
+        let (_, _, cleared) = tcp_http_custom(addr, "GET", path, &a, None).await;
+        assert!(serde_json::from_str::<Value>(&cleared).unwrap()["session"].is_null());
 
         // 5. Cookie authenticates GET /_alex/identity (same-origin) and blocks cross-site reads (403).
         let (c_id_ok, _, b_id_ok) = tcp_http_custom(

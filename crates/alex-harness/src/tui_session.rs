@@ -221,7 +221,7 @@ pub async fn run_tui_backend(
         };
 
         match cmd {
-            TuiCommand::Cancel => {}
+            TuiCommand::Cancel | TuiCommand::RefreshPersonal => {}
             TuiCommand::SetModel(m) => {
                 apply_model(&mut opts.llm, &m);
             }
