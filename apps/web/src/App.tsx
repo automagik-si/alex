@@ -1,3 +1,4 @@
+import { measuredUsage } from './lib/modelAccess';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { JSONUIProvider } from '@json-render/react';
 import { AlexOrb, type OrbState } from './components/AlexOrb';
@@ -890,6 +891,7 @@ export function App() {
             <Composer
               started={started}
               streaming={busy}
+              usage={measuredUsage(alex.turns)}
               generation={up ? runtime.health.gen_id : null}
               model={alex.model}
               onModel={alex.setModel}

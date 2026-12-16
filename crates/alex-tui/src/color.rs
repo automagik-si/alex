@@ -82,25 +82,25 @@ pub fn supports_truecolor() -> bool {
 
 /// Canonical Alex TUI accent colors (degrade gracefully on 16-color terminals).
 pub fn accent_cyan() -> Color {
-    if supports_truecolor() { Color::Rgb(86, 212, 221) } else { Color::Cyan }
+    if supports_truecolor() { Color::Rgb(217, 180, 90) } else { Color::Yellow }
 }
 
 pub fn accent_violet() -> Color {
-    if supports_truecolor() { Color::Rgb(167, 139, 250) } else { Color::Magenta }
+    if supports_truecolor() { Color::Rgb(207, 148, 120) } else { Color::LightYellow }
 }
 
 pub fn muted_gray() -> Color {
-    if supports_truecolor() { Color::Rgb(138, 143, 152) } else { Color::DarkGray }
+    if supports_truecolor() { Color::Rgb(177, 168, 153) } else { Color::DarkGray }
 }
 
 /// Subtle shaded background for Codex-style borderless composer & user prompt rows.
 pub fn surface_bg() -> Color {
-    if supports_truecolor() { Color::Rgb(34, 37, 44) } else { Color::Reset }
+    if supports_truecolor() { Color::Rgb(31, 28, 25) } else { Color::Reset }
 }
 
 /// Subtle hairline border / divider color.
 pub fn hairline_gray() -> Color {
-    if supports_truecolor() { Color::Rgb(62, 68, 81) } else { Color::DarkGray }
+    if supports_truecolor() { Color::Rgb(59, 53, 47) } else { Color::DarkGray }
 }
 
 #[cfg(test)]

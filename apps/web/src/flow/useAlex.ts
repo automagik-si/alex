@@ -1,3 +1,4 @@
+import { modelNotice } from '../lib/modelAccess';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { JsonPatch, Spec } from '@json-render/core';
 import type { WizardOutcome } from '../components/ConnectWizard';
@@ -81,6 +82,7 @@ export interface AlexTurn {
   wait: string | null;
   prose: string;
   /** Only complete spoken sentences are safe as context after a voice interruption. */
+  modelAccessMissing?: boolean;
   spokenPrefix?: string;
   typing: boolean;
   /** json-render spec for this turn, built by patches. */
@@ -782,17 +784,24 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       if (!run.alive()) throw CANCELLED;
       patch(reply, { wait: null, prose: result.text.trim(), typing: false, telemetry: result.telemetry, meta: [runtimeMeta(), result.model] });
       reflect(reply, result.telemetry);
+      return true;
     } catch (err) {
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
+      if (err instanceof RuntimeError && err.kind === 'modelAccess') {
+        patch(reply, { wait: null, prose: '', typing: false, modelAccessMissing: true, meta: [] });
+        return false;
+      }
       patch(reply, { prose: '', typing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
       await say(run, reply, guidance(err, p, originChosen, stepTwo));
       patch(reply, { meta: ['Orientação local', err instanceof Error ? err.message : 'motor indisponível'] });
+      return true;
     }
   };
 
   const history = (): ChatMessage[] =>
     live.current.turns
+      .filter(t => t.role === 'user' || !modelNotice(t))
       .map((t): ChatMessage => (t.role === 'user' ? { role: 'user', content: t.text } : { role: 'assistant', content: t.spokenPrefix ?? t.prose }))
       .filter((m) => m.content)
       .slice(-HISTORY_LIMIT);
@@ -1079,11 +1088,11 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
         return;
       }
       const reply = alexTurn(chosen.thinking);
-      await answer(run, reply, [
+      if (!await answer(run, reply, [
         { role: 'system', content: `${live.current.identitySoul || SYSTEM_NOTE} ${purposeNote(chosen.label)}` },
         ...past,
         { role: 'user', content: `Quero que você atue como ${chosen.label.toLowerCase()}.` },
-      ]);
+      ])) return;
       await draw(run, reply, explorePathsPatches());
     });
   };
@@ -1395,7 +1404,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       const chatMessages: ChatMessage[] = systemPrompt
         ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
         : [...past, { role: 'user', content: message }];
-      await answer(run, reply, chatMessages);
+      if (!await answer(run, reply, chatMessages)) return;
       const alreadyOfferedPurpose =
         live.current.purposeOffered ||
         past.length > 0 ||
@@ -1618,7 +1627,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     for (const t of live.current.turns.slice(-HISTORY_LIMIT)) {
       if (t.role === 'user' && t.text.trim()) out.push({ role: 'user', content: t.text.trim() });
-      else if (t.role === 'alex' && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
+      else if (t.role === 'alex' && !modelNotice(t) && t.prose.trim()) out.push({ role: 'assistant', content: t.prose.trim() });
     }
     return out;
   }, []);
