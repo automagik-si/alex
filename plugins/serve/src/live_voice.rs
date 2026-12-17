@@ -864,14 +864,14 @@ fn live_http_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-/// Normalize an operator/profile language tag (e.g. `"pt"`, `"pt-BR"`, `"en-US"`) into the
-/// lowercase ISO-639 primary subtag expected by OpenAI-compatible `/v1/audio/transcriptions`
-/// (`"pt"`, `"en"`, `"es"`). Returns `None` for empty, `"auto"`, or malformed tags.
+/// Normalize an operator/profile language tag (e.g. `"pt"`, `"pt-BR"`, `"en-US"`, `"es-419"`,
+/// `"zh-Hans-CN"`) into the lowercase ISO-639 primary subtag expected by OpenAI-compatible
+/// `/v1/audio/transcriptions` (`"pt"`, `"en"`, `"es"`, `"zh"`).
+/// Returns `None` for empty, opt-out (`"auto"`, `"off"`, `"none"`), or structurally invalid tags.
 pub(crate) fn normalize_stt_language(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 16
-        || trimmed.eq_ignore_ascii_case("auto")
         || trimmed.starts_with('-')
         || trimmed.ends_with('-')
         || trimmed.contains("--")
@@ -881,9 +881,34 @@ pub(crate) fn normalize_stt_language(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let primary = trimmed.split('-').next()?;
-    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+    let mut subtags = trimmed.split('-');
+    let primary = subtags.next()?;
+    if !(2..=3).contains(&primary.len())
+        || !primary.bytes().all(|b| b.is_ascii_alphabetic())
+        || primary.eq_ignore_ascii_case("auto")
+        || primary.eq_ignore_ascii_case("off")
+        || primary.eq_ignore_ascii_case("none")
+    {
         return None;
+    }
+    for sub in subtags {
+        let valid_secondary = match sub.len() {
+            // ISO 3166-1 alpha-2 region (e.g. BR, US)
+            2 => sub.bytes().all(|b| b.is_ascii_alphabetic()),
+            // UN M.49 numeric region (e.g. 419, 001)
+            3 => sub.bytes().all(|b| b.is_ascii_digit()),
+            // ISO 15924 script (4 alpha, e.g. Hans) or BCP-47 variant (digit + 3 alnum, e.g. 1996)
+            4 => {
+                sub.bytes().all(|b| b.is_ascii_alphabetic())
+                    || sub.as_bytes()[0].is_ascii_digit()
+            }
+            // BCP-47 variant subtag (5..=8 alnum, e.g. valencia)
+            5..=8 => true,
+            _ => false,
+        };
+        if !valid_secondary {
+            return None;
+        }
     }
     Some(primary.to_ascii_lowercase())
 }
@@ -5307,16 +5332,28 @@ mod tests {
 
     #[tokio::test]
     async fn native_stt_multipart_sends_normalized_language_with_env_precedence() {
-        // 1. Unit checks on ISO-639 normalization & env precedence (including `"auto"` opt-out).
+        // 1. Unit checks on ISO-639 / BCP-47 normalization & opt-out values (`auto`/`off`/`none`).
         assert_eq!(normalize_stt_language("pt").as_deref(), Some("pt"));
         assert_eq!(normalize_stt_language("pt-BR").as_deref(), Some("pt"));
         assert_eq!(normalize_stt_language("EN-us").as_deref(), Some("en"));
+        assert_eq!(normalize_stt_language("es-419").as_deref(), Some("es"));
+        assert_eq!(normalize_stt_language("zh-Hans-CN").as_deref(), Some("zh"));
+        assert_eq!(normalize_stt_language("de-CH-1996").as_deref(), Some("de"));
         assert_eq!(normalize_stt_language("auto"), None);
         assert_eq!(normalize_stt_language("AUTO"), None);
+        assert_eq!(normalize_stt_language("off"), None);
+        assert_eq!(normalize_stt_language("OFF"), None);
+        assert_eq!(normalize_stt_language("off-US"), None);
+        assert_eq!(normalize_stt_language("none"), None);
+        assert_eq!(normalize_stt_language("NONE"), None);
         assert_eq!(normalize_stt_language("bad\nlang"), None);
         assert_eq!(normalize_stt_language("123"), None);
         assert_eq!(normalize_stt_language("pt-"), None);
         assert_eq!(normalize_stt_language("pt--BR"), None);
+        assert_eq!(normalize_stt_language("pt-1"), None);
+        assert_eq!(normalize_stt_language("pt-12"), None);
+        assert_eq!(normalize_stt_language("pt-1234567890123"), None);
+        assert_eq!(normalize_stt_language("pt_BR"), None);
 
         let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let captured_srv = Arc::clone(&captured);
@@ -5360,10 +5397,24 @@ mod tests {
             "ALEX_LIVE_LANGUAGE=auto must omit language instead of falling back to repo profile"
         );
         assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "off".into())),
+            None,
+            "ALEX_LIVE_LANGUAGE=off must omit language instead of sending literal 'off'"
+        );
+        assert_eq!(
+            resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "none".into())),
+            None,
+            "ALEX_LIVE_LANGUAGE=none must omit language instead of falling back to repo profile"
+        );
+        assert_eq!(
             resolve_stt_language(&cfg, |k| (k == "ALEX_LIVE_LANGUAGE").then(|| "bad\nval".into())),
             None,
             "invalid nonempty ALEX_LIVE_LANGUAGE must fail safe to None, not fall back to repo"
         );
+        // When neither env nor repo profile sets language, native /v1/live defaults to None (omit).
+        let mut cfg_default = cfg.clone();
+        cfg_default.voice_profile = None;
+        assert_eq!(resolve_stt_language(&cfg_default, |_| None), None);
 
         // 2. Real loopback HTTP multipart verification: `.alex/voice.json` language `"pt-BR"`
         //    emits ISO-639-1 `name="language"\r\n\r\npt` on the wire!

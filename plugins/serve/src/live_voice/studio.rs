@@ -144,16 +144,30 @@ impl Profile {
                     .then(|| cfg.stt_model.trim().to_owned())
                     .filter(|v| !v.is_empty())
             })?;
-        let language = nonempty("ALEX_LIVE_LANGUAGE")
-            .or_else(|| vp.and_then(|p| p.language.clone()))
-            .unwrap_or_else(|| "pt".into());
-        if !language
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            || model.contains(['\r', '\n'])
-        {
+        if model.contains(['\r', '\n']) {
             return None;
         }
+        // Strict operator-env precedence with safe omission (matching native STT):
+        // - Unset env and unset repo profile -> preserves default `"pt"`.
+        // - Explicit valid BCP-47/ISO-639 tag -> kept for legacy TTS (`recognize` normalizes to ISO-639).
+        // - Explicit opt-out (`auto`/`off`/`none`) or malformed nonempty tag (e.g. `pt_BR`, `pt-1`)
+        //   -> stored as empty string so STT omits `language` without disabling the Studio audio
+        //      session (`audio_unconfigured`) or falling back to repo `.alex/voice.json`.
+        let sanitize_profile_lang = |raw: String| {
+            let trimmed = raw.trim();
+            if super::normalize_stt_language(trimmed).is_some() {
+                trimmed.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        let language = match nonempty("ALEX_LIVE_LANGUAGE") {
+            Some(raw) => sanitize_profile_lang(raw),
+            None => vp
+                .and_then(|p| p.language.clone())
+                .map(sanitize_profile_lang)
+                .unwrap_or_else(|| "pt".into()),
+        };
         let local = stt.loopback() && tts.loopback();
         let tts_model =
             nonempty("ALEX_LIVE_TTS_MODEL").or_else(|| vp.and_then(|p| p.tts_model.clone()));
@@ -187,7 +201,11 @@ impl Profile {
 
     fn speech_payload(&self, text: &str) -> Value {
         let Some(model) = &self.tts_model else {
-            return json!({"text":text,"language":self.language,"format":"wav"});
+            let mut payload = json!({"text":text,"format":"wav"});
+            if !self.language.is_empty() {
+                payload["language"] = json!(self.language);
+            }
+            return payload;
         };
         let mut payload =
             json!({"input":text,"model":model,"response_format":"wav","stream":false});
@@ -2542,6 +2560,29 @@ mod gateway_tests {
             p_invalid_env.stream_pcm_rate, RATE,
             "nonempty invalid ALEX_LIVE_TTS_PCM_RATE must default safely to RATE, not repo profile"
         );
+
+        // Invalid or opt-out ALEX_LIVE_LANGUAGE (e.g. `pt_BR`, `off`, `pt-1`) must NOT disable
+        // the Studio audio session (`None` / `audio_unconfigured`) and must NOT fall back to repo
+        // `.alex/voice.json` `pt-BR`; it stores `""` so STT and legacy TTS omit `language`.
+        for raw_lang in ["pt_BR", "off", "none", "auto", "pt-1"] {
+            let p_bad_lang = Profile::configured(&cfg, Some("gw-secret"), |k| {
+                (k == "ALEX_LIVE_LANGUAGE").then(|| raw_lang.into())
+            })
+            .expect("invalid/opt-out ALEX_LIVE_LANGUAGE must not disable Studio audio");
+            assert_eq!(
+                p_bad_lang.language, "",
+                "ALEX_LIVE_LANGUAGE={raw_lang} must omit language instead of falling back to repo"
+            );
+        }
+
+        // Default-language parity: Studio defaults to `"pt"` when neither env nor repo sets language.
+        let mut cfg_no_lang = cfg.clone();
+        cfg_no_lang.voice_profile = None;
+        let p_default = Profile::configured(&cfg_no_lang, Some("gw-secret"), |k| {
+            (k == "ALEX_LIVE_STT_MODEL").then(|| "whisper-1".into())
+        })
+        .expect("Studio profile without language must still configure");
+        assert_eq!(p_default.language, "pt");
     }
 
     #[tokio::test]
@@ -2591,6 +2632,10 @@ mod gateway_tests {
             !bodies[1].contains("name=\"language\""),
             "Studio STT must omit multipart language field when language=auto"
         );
+
+        // Legacy native TTS payload omits `language` when cleared (e.g. invalid/opt-out env).
+        let cleared = make_profile("");
+        assert_eq!(cleared.speech_payload("oi"), json!({"text": "oi", "format": "wav"}));
     }
 
     fn profile(cfg: &LiveVoiceConfig, env: &[(&str, &str)]) -> Option<Profile> {
