@@ -3241,9 +3241,6 @@ export default async function run(args, ctx) {
 #[tokio::test]
 async fn http_write_js_tool_strips_host_idempotency_key_for_strict_schema_and_replays_cleanly() {
     use alex_serve::mount::{DualToolDispatcher, ToolsJsExecutor};
-    use alex_tools_js::contract::{
-        ToolAttestPayload, ToolAttestationRecord, ToolMeta, parse_tool_source,
-    };
     use alex_tools_js::transport::{HttpRequestSpec, HttpResponseData, HttpTransport};
 
     struct NoopTransport;
@@ -3266,42 +3263,13 @@ async fn http_write_js_tool_strips_host_idempotency_key_for_strict_schema_and_re
         }
     }
 
-    let write_attested_tool = |dir: &std::path::Path, name: &str, src: &str| {
-        let rel = format!("tools/{name}.js");
-        std::fs::write(dir.join(&rel), src).unwrap();
-        let parsed = parse_tool_source(&rel, src).unwrap();
-        if parsed.meta.requires_passkey_attestation() {
-            let payload = ToolAttestPayload::build(
-                "abcdefgh",
-                "svc-test",
-                &rel,
-                &parsed.sha256_raw,
-                &parsed.meta,
-            )
-            .unwrap();
-            let rec = ToolAttestationRecord {
-                args_digest: payload.args_digest(),
-                payload,
-                passkey_receipt: Some("passkey-test-receipt".into()),
-            };
-            let att_dir = dir.join(".alex/attestations");
-            std::fs::create_dir_all(&att_dir).unwrap();
-            std::fs::write(
-                att_dir.join(format!("{name}.tool_attest.json")),
-                serde_json::to_string_pretty(&rec).unwrap(),
-            )
-            .unwrap();
-        }
-    };
-
     let tmp = TempDir::new("js-idem-strip");
     let tools_dir = tmp.path().join("tools");
     std::fs::create_dir_all(&tools_dir).unwrap();
 
     // 1. Strict `httpWrite: true` JS tool with `additionalProperties: false` and NO `idempotency_key` in schema.
-    write_attested_tool(
-        tmp.path(),
-        "strict_write",
+    std::fs::write(
+        tools_dir.join("strict_write.js"),
         r#"
 let invocations = 0;
 export const meta = {
@@ -3326,14 +3294,14 @@ export default async function run(args, _ctx) {
   return { charged: args.amount, seen_keys: keys, invocations };
 }
 "#,
-    );
+    )
+    .unwrap();
 
     // 2. `httpWrite: true` JS tool that explicitly declares `idempotency_key` in its own schema
     //    as OPTIONAL (in `properties`, omitted from `required`) -> host MUST promote it into `required`
     //    when advertising schemas AND preserve it when passing args to QuickJS!
-    write_attested_tool(
-        tmp.path(),
-        "explicit_idem_write",
+    std::fs::write(
+        tools_dir.join("explicit_idem_write.js"),
         r#"
 export const meta = {
   name: "explicit_idem_write",
@@ -3353,7 +3321,8 @@ export default async function run(args, _ctx) {
   return { charged: args.amount, received_key: args.idempotency_key || null };
 }
 "#,
-    );
+    )
+    .unwrap();
 
     let js_exec =
         ToolsJsExecutor::load_with_transport(tmp.path(), false, Arc::new(NoopTransport)).unwrap();
