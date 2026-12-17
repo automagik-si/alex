@@ -865,10 +865,20 @@ fn live_http_builder() -> reqwest::ClientBuilder {
 }
 
 /// Normalize an operator/profile language tag (e.g. `"pt"`, `"pt-BR"`, `"en-US"`, `"es-419"`,
-/// `"zh-Hans-CN"`) into the lowercase ISO-639 primary subtag expected by OpenAI-compatible
-/// `/v1/audio/transcriptions` (`"pt"`, `"en"`, `"es"`, `"zh"`).
+/// `"zh-Hans-CN"`, `"zh-yue-HK"`) into the lowercase ISO-639 primary subtag expected by
+/// OpenAI-compatible `/v1/audio/transcriptions` (`"pt"`, `"en"`, `"es"`, `"zh"`).
+/// Enforces canonical BCP-47 (RFC 5646) subtag ordering & variant uniqueness:
+/// `lang [extlang{0,3}] [script] [region] [variant*]`.
 /// Returns `None` for empty, opt-out (`"auto"`, `"off"`, `"none"`), or structurally invalid tags.
 pub(crate) fn normalize_stt_language(raw: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Stage {
+        Extlang,
+        Script,
+        Region,
+        Variant,
+    }
+
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 16
@@ -891,22 +901,30 @@ pub(crate) fn normalize_stt_language(raw: &str) -> Option<String> {
     {
         return None;
     }
+
+    let mut stage = Stage::Extlang;
+    let mut extlang_count = 0usize;
+    let mut seen_variants: Vec<String> = Vec::new();
     for sub in subtags {
-        let valid_secondary = match sub.len() {
-            // ISO 3166-1 alpha-2 region (e.g. BR, US)
-            2 => sub.bytes().all(|b| b.is_ascii_alphabetic()),
-            // UN M.49 numeric region (e.g. 419, 001)
-            3 => sub.bytes().all(|b| b.is_ascii_digit()),
-            // ISO 15924 script (4 alpha, e.g. Hans) or BCP-47 variant (digit + 3 alnum, e.g. 1996)
-            4 => {
-                sub.bytes().all(|b| b.is_ascii_alphabetic())
-                    || sub.as_bytes()[0].is_ascii_digit()
+        let len = sub.len();
+        let all_alpha = sub.bytes().all(|b| b.is_ascii_alphabetic());
+        let all_digit = sub.bytes().all(|b| b.is_ascii_digit());
+        if stage == Stage::Extlang && extlang_count < 3 && len == 3 && all_alpha {
+            extlang_count += 1;
+        } else if stage <= Stage::Script && len == 4 && all_alpha {
+            stage = Stage::Region;
+        } else if stage <= Stage::Region
+            && ((len == 2 && all_alpha) || (len == 3 && all_digit))
+        {
+            stage = Stage::Variant;
+        } else if (len == 4 && sub.as_bytes()[0].is_ascii_digit()) || (5..=8).contains(&len) {
+            let lower = sub.to_ascii_lowercase();
+            if seen_variants.contains(&lower) {
+                return None;
             }
-            // BCP-47 variant subtag (5..=8 alnum, e.g. valencia)
-            5..=8 => true,
-            _ => false,
-        };
-        if !valid_secondary {
+            seen_variants.push(lower);
+            stage = Stage::Variant;
+        } else {
             return None;
         }
     }
@@ -5338,7 +5356,9 @@ mod tests {
         assert_eq!(normalize_stt_language("EN-us").as_deref(), Some("en"));
         assert_eq!(normalize_stt_language("es-419").as_deref(), Some("es"));
         assert_eq!(normalize_stt_language("zh-Hans-CN").as_deref(), Some("zh"));
+        assert_eq!(normalize_stt_language("zh-yue-HK").as_deref(), Some("zh"));
         assert_eq!(normalize_stt_language("de-CH-1996").as_deref(), Some("de"));
+        assert_eq!(normalize_stt_language("de-1996-1901").as_deref(), Some("de"));
         assert_eq!(normalize_stt_language("auto"), None);
         assert_eq!(normalize_stt_language("AUTO"), None);
         assert_eq!(normalize_stt_language("off"), None);
@@ -5354,6 +5374,12 @@ mod tests {
         assert_eq!(normalize_stt_language("pt-12"), None);
         assert_eq!(normalize_stt_language("pt-1234567890123"), None);
         assert_eq!(normalize_stt_language("pt_BR"), None);
+        // Out-of-order / duplicate BCP-47 subtags MUST be rejected.
+        assert_eq!(normalize_stt_language("pt-BR-Hans"), None);
+        assert_eq!(normalize_stt_language("pt-BR-US"), None);
+        assert_eq!(normalize_stt_language("zh-Hans-Hant"), None);
+        assert_eq!(normalize_stt_language("zh-Hans-yue"), None);
+        assert_eq!(normalize_stt_language("de-1996-1996"), None);
 
         let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let captured_srv = Arc::clone(&captured);
