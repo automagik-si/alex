@@ -272,7 +272,8 @@ impl Capture {
 
 async fn recognize(http: &reqwest::Client, profile: &Profile, samples: &[i16]) -> Option<String> {
     let wav = encode_mono_wav_16bit(samples, VAD_SAMPLE_RATE);
-    let (content_type, body) = build_stt_multipart(&wav, &profile.model, Some(&profile.language));
+    let stt_lang = super::normalize_stt_language(&profile.language);
+    let (content_type, body) = build_stt_multipart(&wav, &profile.model, stt_lang.as_deref());
     let response = profile
         .stt
         .post(http)
@@ -2540,6 +2541,55 @@ mod gateway_tests {
         assert_eq!(
             p_invalid_env.stream_pcm_rate, RATE,
             "nonempty invalid ALEX_LIVE_TTS_PCM_RATE must default safely to RATE, not repo profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn studio_recognize_normalizes_bcp47_language_to_iso639_and_omits_auto() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let origin = spawn_mock_http_server(move |head, body| {
+            assert!(head.starts_with("POST /asr "));
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).to_string());
+            (200, "application/json", br#"{"text":"ok"}"#.to_vec())
+        })
+        .await;
+        let http = super::super::live_http_builder().build().unwrap();
+        let make_profile = |lang: &str| Profile {
+            stt: Endpoint::new(&format!("{origin}/asr"), &origin, None, "unused", &|_| None)
+                .unwrap(),
+            tts: Endpoint::new(&format!("{origin}/say"), &origin, None, "unused", &|_| None)
+                .unwrap(),
+            model: "whisper-1".into(),
+            language: lang.into(),
+            tts_model: None,
+            voice: None,
+            local: true,
+            stream_tts: false,
+            stream_pcm_rate: RATE,
+        };
+
+        assert_eq!(
+            recognize(&http, &make_profile("pt-BR"), &[500i16; 480]).await.as_deref(),
+            Some("ok")
+        );
+        assert_eq!(
+            recognize(&http, &make_profile("auto"), &[500i16; 480]).await.as_deref(),
+            Some("ok")
+        );
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[0].contains("name=\"language\"\r\n\r\npt\r\n"),
+            "Studio STT must normalize pt-BR -> ISO-639-1 pt, got: {}",
+            bodies[0]
+        );
+        assert!(
+            !bodies[1].contains("name=\"language\""),
+            "Studio STT must omit multipart language field when language=auto"
         );
     }
 
