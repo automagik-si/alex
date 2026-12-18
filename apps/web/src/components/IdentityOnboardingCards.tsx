@@ -2,7 +2,6 @@ import { useEffect, useId, useState, type FormEvent } from 'react';
 import {
   CURATED_PALETTES,
   CURATED_PETS,
-  DEFAULT_VOICE_CONFIG,
   type IdentityManifest,
 } from '../lib/identityApi';
 import {
@@ -11,6 +10,8 @@ import {
   evaluatePaletteWcag,
   findCuratedPalette,
   findCuratedPet,
+  paletteFriendlyNote,
+  petFriendlyNote,
   type OnboardingChecklistItem,
   type OnboardingStepId,
 } from '../lib/identityOnboarding';
@@ -37,7 +38,6 @@ export function OnboardingChecklistCardView({
   activeStep,
   steps,
   identityName,
-  commitCount,
   headSha,
   saving,
   folded,
@@ -52,7 +52,7 @@ export function OnboardingChecklistCardView({
         <div className="fold-pad">
           <section
             className="wz id-onb-card id-onb-checklist"
-            aria-label="Lista de autoajuste de identidade"
+            aria-label="Progresso da sua identidade"
           >
             <header className="id-onb-head">
               <div className="id-onb-title-group">
@@ -60,7 +60,7 @@ export function OnboardingChecklistCardView({
                   <TuneIcon size={15} />
                 </span>
                 <div>
-                  <p className="rfc7-eyebrow">Autoajuste conversacional · alex.identity.v1</p>
+                  <p className="rfc7-eyebrow">Sua presença</p>
                   <h3 className="id-onb-heading">Identidade de {identityName || 'Alex'}</h3>
                 </div>
               </div>
@@ -110,8 +110,8 @@ export function OnboardingChecklistCardView({
             <footer className="id-onb-foot">
               <span className="id-onb-commit-note">
                 {headSha
-                  ? `Salvo progressivamente · ${headSha.slice(0, 8)} · commit #${commitCount}`
-                  : 'Cada passo salva progressivamente via PUT /_alex/identity'}
+                  ? 'Salvo automaticamente'
+                  : 'Cada passo é salvo automaticamente'}
               </span>
               <button
                 type="button"
@@ -235,7 +235,7 @@ export function IdentityNameCardView({
               </label>
 
               <label className="id-onb-field" htmlFor={taglineId}>
-                <span>Frase de propósito (tagline)</span>
+                <span>Frase de propósito</span>
                 <input
                   id={taglineId}
                   type="text"
@@ -248,14 +248,14 @@ export function IdentityNameCardView({
               </label>
 
               <label className="id-onb-field" htmlFor={creatorId}>
-                <span>Seu nome ou handle</span>
+                <span>Como prefere ser chamado</span>
                 <input
                   id={creatorId}
                   type="text"
                   maxLength={64}
                   value={draftCreator}
                   disabled={folded || saving}
-                  placeholder="owner"
+                  placeholder="Seu nome"
                   onChange={(e) => setDraftCreator(e.target.value)}
                 />
               </label>
@@ -330,7 +330,7 @@ export function IdentityPaletteCardView({
               <p className="rfc7-eyebrow">Passo 2 de 5 · Paleta e presença</p>
               <h3 className="id-onb-heading">Escolha a atmosfera visual</h3>
               <p className="rfc7-muted-note">
-                Toque em uma paleta para pré-visualizar na hora — todas respeitam contraste WCAG 2.2 AA em noite e dia.
+                Toque em uma paleta para pré-visualizar na hora — todas oferecem leitura confortável de dia e à noite.
               </p>
             </header>
 
@@ -357,7 +357,7 @@ export function IdentityPaletteCardView({
                     </span>
                     <strong>{palette.label}</strong>
                     <span className="id-onb-swatch-sub">
-                      Noite {palette.night.accent} · Dia {palette.day.accent}
+                      {paletteFriendlyNote(palette.id)}
                     </span>
                   </button>
                 );
@@ -456,11 +456,11 @@ export function IdentityPetCardView({
               <p className="rfc7-eyebrow">Passo 3 de 5 · Pet vivo</p>
               <h3 className="id-onb-heading">Qual presença acompanha nossa conversa?</h3>
               <p className="rfc7-muted-note">
-                Mantenha a coruja padrão Alex Owl, escolha um preset de <code>automagik-pets</code> ou descreva um companheiro sob medida.
+                Mantenha a coruja Alex Owl, escolha um dos companheiros abaixo ou descreva um sob medida para você.
               </p>
             </header>
 
-            <div className="rfc7-pet-grid" role="group" aria-label="Presets de pet vivo">
+            <div className="rfc7-pet-grid" role="group" aria-label="Opções de pet vivo">
               {CURATED_PETS.map((pet) => {
                 const isSelected = !hasCustomBrief && petId === pet.id;
                 return (
@@ -480,7 +480,7 @@ export function IdentityPetCardView({
                     </span>
                     <div>
                       <strong>{pet.name}</strong>
-                      <span>{pet.note}</span>
+                      <span>{petFriendlyNote(pet.id)}</span>
                     </div>
                   </button>
                 );
@@ -488,7 +488,7 @@ export function IdentityPetCardView({
             </div>
 
             <label className="id-onb-field" htmlFor={briefId}>
-              <span>Ou descreva um pet personalizado (enfileira Pet Studio em segundo plano)</span>
+              <span>Ou descreva um companheiro sob medida</span>
               <input
                 id={briefId}
                 type="text"
@@ -521,7 +521,7 @@ export function IdentityPetCardView({
                     {saving
                       ? 'Salvando…'
                       : hasCustomBrief
-                        ? 'Enfileirar pet personalizado'
+                        ? 'Criar companheiro sob medida'
                         : `Escolher ${activePet.name}`}
                   </span>
                   {!saving && <ArrowIcon size={13} />}
@@ -555,8 +555,6 @@ export interface IdentityVoiceCardProps {
 
 export function IdentityVoiceCardView({
   voiceMode,
-  provider,
-  sampleRateHz,
   hasAdapter,
   saving,
   error,
@@ -571,8 +569,6 @@ export function IdentityVoiceCardView({
     setMode(voiceMode);
   }, [voiceMode]);
 
-  const khz = Math.round((sampleRateHz || DEFAULT_VOICE_CONFIG.sample_rate_hz) / 1000);
-
   return (
     <div className={folded ? 'fold is-closed' : 'fold'} inert={folded}>
       <div className="fold-in">
@@ -582,7 +578,7 @@ export function IdentityVoiceCardView({
               <p className="rfc7-eyebrow">Passo 4 de 5 · Voz</p>
               <h3 className="id-onb-heading">Como você quer me ouvir falar?</h3>
               <p className="rfc7-muted-note">
-                Use a voz padrão instantânea ({provider || DEFAULT_VOICE_CONFIG.provider} · {khz} kHz) ou abra o estúdio guiado para treinar sua própria voz com consentimento revogável.
+                Comece agora com a voz natural do Alex ou grave sua própria voz no estúdio guiado quando quiser.
               </p>
             </header>
 
@@ -598,8 +594,8 @@ export function IdentityVoiceCardView({
                   <MicIcon size={18} />
                 </span>
                 <div>
-                  <strong>Voz padrão do Alex</strong>
-                  <span>{provider || DEFAULT_VOICE_CONFIG.provider} · {khz} kHz · imediato</span>
+                  <strong>Voz natural do Alex</strong>
+                  <span>Voz natural · pronta agora</span>
                 </div>
               </button>
 
@@ -614,11 +610,11 @@ export function IdentityVoiceCardView({
                   <TuneIcon size={18} />
                 </span>
                 <div>
-                  <strong>Estúdio guiado (50–70 frases)</strong>
+                  <strong>Gravar sua própria voz (estúdio guiado)</strong>
                   <span>
                     {hasAdapter
-                      ? 'Adaptador personalizado ativo · revogável'
-                      : 'Treino VoxCPM2 LoRA no editor avançado'}
+                      ? 'Sua voz personalizada está ativa · revogável quando quiser'
+                      : 'Gravação guiada com consentimento revogável a qualquer momento'}
                   </span>
                 </div>
               </button>
@@ -643,7 +639,7 @@ export function IdentityVoiceCardView({
                       disabled={folded || saving}
                       onClick={() => onApplyVoice('default')}
                     >
-                      Usar padrão por enquanto
+                      Usar voz natural por enquanto
                     </button>
                     <button
                       type="button"
@@ -662,7 +658,7 @@ export function IdentityVoiceCardView({
                     disabled={folded || saving}
                     onClick={() => onApplyVoice('default')}
                   >
-                    <span>{saving ? 'Salvando…' : 'Confirmar voz padrão'}</span>
+                    <span>{saving ? 'Salvando…' : 'Confirmar voz natural'}</span>
                     {!saving && <ArrowIcon size={13} />}
                   </button>
                 )}
@@ -726,14 +722,14 @@ export function IdentityCommitCardView({
     <div className={folded ? 'fold is-closed' : 'fold'} inert={folded}>
       <div className="fold-in">
         <div className="fold-pad">
-          <section className="wz id-onb-card" aria-label="Passo 5: Alma e gravação da identidade">
+          <section className="wz id-onb-card" aria-label="Passo 5: Personalidade e salvar identidade">
             <header className="id-onb-step-head">
-              <p className="rfc7-eyebrow">Passo 5 de 5 · Alma e gravar</p>
+              <p className="rfc7-eyebrow">Passo 5 de 5 · Personalidade e salvar</p>
               <h3 className="id-onb-heading">
-                {committed ? 'Identidade gravada com sucesso' : 'Revise sua alma e grave a identidade'}
+                {committed ? 'Identidade salva com sucesso' : 'Revise os detalhes e salve sua identidade'}
               </h3>
               <p className="rfc7-muted-note">
-                Cada gravação cria um commit Git reversível em <code>/_alex/identity</code> (sem nunca guardar segredos no repositório).
+                Tudo fica salvo com histórico reversível — você pode ajustar ou desfazer a qualquer momento, sempre sem guardar senhas ou segredos.
               </p>
             </header>
 
@@ -766,7 +762,7 @@ export function IdentityCommitCardView({
             </dl>
 
             <label className="id-onb-field" htmlFor={soulId}>
-              <span>SOUL.md (persona, tom e princípios portáveis)</span>
+              <span>Personalidade e tom</span>
               <textarea
                 id={soulId}
                 rows={4}
@@ -779,7 +775,7 @@ export function IdentityCommitCardView({
 
             {headSha && (
               <p className="rfc7-notice" role="status">
-                Último commit em /alex/repo: <code>{headSha.slice(0, 8)}</code> · commit #{commitCount}
+                Salvo automaticamente · histórico reversível ativo
               </p>
             )}
 
@@ -810,7 +806,7 @@ export function IdentityCommitCardView({
                       disabled={folded || saving}
                       onClick={onRevert}
                     >
-                      Reverter último commit
+                      Desfazer última alteração
                     </button>
                   </>
                 )}
@@ -831,10 +827,10 @@ export function IdentityCommitCardView({
                   {committed && !saving ? <TickIcon size={13} /> : null}
                   <span>
                     {saving
-                      ? 'Gravando…'
+                      ? 'Salvando…'
                       : committed
-                        ? 'Gravar nova revisão'
-                        : 'Gravar identidade'}
+                        ? 'Salvar alterações'
+                        : 'Salvar identidade'}
                   </span>
                   {!saving && <ArrowIcon size={13} />}
                 </button>

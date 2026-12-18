@@ -30,6 +30,7 @@ import {
   buildOnboardingSystemContext,
   createInitialOnboardingState,
   evaluatePaletteWcag,
+  formatVoiceLabel,
   hasIdentityMutations,
   nextIncompleteStep,
   parseConversationalIdentityIntent,
@@ -227,10 +228,12 @@ describe('Conversational Identity Onboarding — Her-style inline jsonRender flo
         onOpenAdvanced={() => {}}
       />,
     );
+    expect(checklistHtml).toContain('Sua presença');
     expect(checklistHtml).toContain('Identidade de Alex Hands');
     expect(checklistHtml).toContain('1/5 marcos');
+    expect(checklistHtml).toContain('Salvo automaticamente');
     expect(checklistHtml).toContain('Editor avançado');
-    expect(checklistHtml).toContain('a1b2c3d4');
+    expect(checklistHtml).not.toContain('a1b2c3d4');
 
     const nameHtml = renderToStaticMarkup(
       <IdentityNameCardView
@@ -295,9 +298,10 @@ describe('Conversational Identity Onboarding — Her-style inline jsonRender flo
         onSkip={() => {}}
       />,
     );
-    expect(voiceHtml).toContain('Voz padrão do Alex');
-    expect(voiceHtml).toContain('48 kHz');
-    expect(voiceHtml).toContain('Confirmar voz padrão');
+    expect(voiceHtml).toContain('Voz natural do Alex');
+    expect(voiceHtml).toContain('Voz natural · pronta agora');
+    expect(voiceHtml).toContain('Gravar sua própria voz (estúdio guiado)');
+    expect(voiceHtml).toContain('Confirmar voz natural');
 
     const commitHtml = renderToStaticMarkup(
       <IdentityCommitCardView
@@ -306,7 +310,7 @@ describe('Conversational Identity Onboarding — Her-style inline jsonRender flo
         soul="Fale com calma e clareza."
         paletteLabel="Aegean Night"
         petLabel="Copper Fox"
-        voiceLabel="Voz padrão · 48 kHz"
+        voiceLabel={formatVoiceLabel('default')}
         commitCount={2}
         headSha="a1b2c3d4"
         saving={false}
@@ -321,9 +325,202 @@ describe('Conversational Identity Onboarding — Her-style inline jsonRender flo
     expect(commitHtml).toContain('Alex Hands');
     expect(commitHtml).toContain('Aegean Night');
     expect(commitHtml).toContain('AA PASS');
-    expect(commitHtml).toContain('Gravar identidade');
+    expect(commitHtml).toContain('Personalidade e tom');
+    expect(commitHtml).toContain('Salvar identidade');
     expect(commitHtml).toContain('Editor avançado');
-    expect(commitHtml).toContain('Reverter último commit');
+    expect(commitHtml).toContain('Desfazer última alteração');
+  });
+
+  test('default rendered onboarding cards contain zero raw plumbing strings (progressive disclosure hygiene)', () => {
+    const state = createInitialOnboardingState({
+      ...SAMPLE_SNAPSHOT,
+      head_sha: '9aac255a1234',
+      commit_count: 3,
+    });
+    state.active = true;
+    state.completed.identity = true;
+    state.completed.palette = true;
+    state.completed.pet = true;
+    state.completed.voice = true;
+    state.completed.commit = true;
+    state.draft.name = 'Alex Hands';
+    state.activeStep = 'commit';
+
+    const stepsDefault = buildChecklistItems(state);
+    const stepsStudio = buildChecklistItems({ ...state, voiceMode: 'studio' });
+
+    const renderedCards = [
+      // Checklist (saved + unsaved)
+      renderToStaticMarkup(
+        <OnboardingChecklistCardView
+          turn="alex-1"
+          activeStep="commit"
+          steps={stepsDefault}
+          identityName="Alex Hands"
+          commitCount={3}
+          headSha="9aac255a1234"
+          saving={false}
+          folded={false}
+          onSelectStep={() => {}}
+          onOpenAdvanced={() => {}}
+        />,
+      ),
+      renderToStaticMarkup(
+        <OnboardingChecklistCardView
+          turn="alex-1b"
+          activeStep="identity"
+          steps={stepsStudio}
+          identityName="Alex"
+          commitCount={0}
+          headSha={null}
+          saving={false}
+          folded={false}
+          onSelectStep={() => {}}
+          onOpenAdvanced={() => {}}
+        />,
+      ),
+      // Step 1: Name
+      renderToStaticMarkup(
+        <IdentityNameCardView
+          turn="alex-2"
+          name="Alex Hands"
+          tagline="Parceiro calmo"
+          creatorHandle="owner"
+          saving={false}
+          error={null}
+          folded={false}
+          onApply={() => {}}
+          onSkip={() => {}}
+        />,
+      ),
+      // Step 2: Palette
+      renderToStaticMarkup(
+        <IdentityPaletteCardView
+          turn="alex-3"
+          selectedPaletteId="aegean-slate"
+          draft={state.draft}
+          saving={false}
+          error={null}
+          folded={false}
+          onPreviewPalette={() => {}}
+          onApplyPalette={() => {}}
+          onSkip={() => {}}
+        />,
+      ),
+      // Step 3: Pet
+      renderToStaticMarkup(
+        <IdentityPetCardView
+          turn="alex-4"
+          selectedPetId="fox-copper"
+          customBrief=""
+          saving={false}
+          error={null}
+          folded={false}
+          onApplyPet={() => {}}
+          onSkip={() => {}}
+        />,
+      ),
+      // Step 4: Voice (default + studio)
+      renderToStaticMarkup(
+        <IdentityVoiceCardView
+          turn="alex-5a"
+          voiceMode="default"
+          provider="openbmb/VoxCPM2"
+          sampleRateHz={48000}
+          hasAdapter={false}
+          saving={false}
+          error={null}
+          folded={false}
+          onApplyVoice={() => {}}
+          onOpenVoiceStudio={() => {}}
+          onSkip={() => {}}
+        />,
+      ),
+      renderToStaticMarkup(
+        <IdentityVoiceCardView
+          turn="alex-5b"
+          voiceMode="studio"
+          provider="openbmb/VoxCPM2"
+          sampleRateHz={48000}
+          hasAdapter={true}
+          saving={false}
+          error={null}
+          folded={false}
+          onApplyVoice={() => {}}
+          onOpenVoiceStudio={() => {}}
+          onSkip={() => {}}
+        />,
+      ),
+      // Step 5: Commit (draft + committed)
+      renderToStaticMarkup(
+        <IdentityCommitCardView
+          turn="alex-6a"
+          draft={state.draft}
+          soul="Fale com clareza e calma."
+          paletteLabel="Aegean Night"
+          petLabel="Copper Fox"
+          voiceLabel={formatVoiceLabel('default')}
+          commitCount={3}
+          headSha="9aac255a1234"
+          saving={false}
+          committed={false}
+          error={null}
+          folded={false}
+          onCommit={() => {}}
+          onRevert={() => {}}
+          onOpenAdvanced={() => {}}
+        />,
+      ),
+      renderToStaticMarkup(
+        <IdentityCommitCardView
+          turn="alex-6b"
+          draft={state.draft}
+          soul="Fale com clareza e calma."
+          paletteLabel="Aegean Night"
+          petLabel="Companheiro sob medida"
+          voiceLabel={formatVoiceLabel('studio')}
+          commitCount={3}
+          headSha="9aac255a1234"
+          saving={false}
+          committed={true}
+          error={null}
+          folded={false}
+          onCommit={() => {}}
+          onRevert={() => {}}
+          onOpenAdvanced={() => {}}
+        />,
+      ),
+    ];
+
+    const FORBIDDEN_PLUMBING = [
+      'ALEX.IDENTITY.V1',
+      '/_alex/identity',
+      '/alex/repo',
+      'VoxCPM2',
+      'LoRA',
+      'SOUL.md',
+      'sprites',
+      'automagik-pets',
+      'openbmb',
+      'commit #',
+      '9aac255a',
+      '48 kHz',
+    ];
+
+    for (const html of renderedCards) {
+      const lower = html.toLowerCase();
+      for (const forbidden of FORBIDDEN_PLUMBING) {
+        expect(lower).not.toContain(forbidden.toLowerCase());
+      }
+    }
+
+    // Technical props still flow through jsonRender specs for the Fluxo JSON drawer
+    const channel = createSpecChannel();
+    channel.apply(onboardingTurnPatches('alex-tech', state));
+    const spec = channel.spec();
+    expect(spec.elements['id-checklist'].props.headSha).toBe('9aac255a1234');
+    expect(spec.elements['id-checklist'].props.commitCount).toBe(3);
+    expect(spec.elements['id-step-commit'].props.voiceLabel).toBe('Voz natural · pronta agora');
   });
 
   test('normalizeRestoredTurns resets transient saving flag on onboarding cards', () => {
