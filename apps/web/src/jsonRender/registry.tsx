@@ -7,12 +7,21 @@ import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
 import { ExploreTaskCardView } from '../components/ExploreTaskCard';
 import { ExtractProgressCardView } from '../components/ExtractProgressCard';
 import { ArrowIcon } from '../components/icons';
+import {
+  IdentityCommitCardView,
+  IdentityNameCardView,
+  IdentityPaletteCardView,
+  IdentityPetCardView,
+  IdentityVoiceCardView,
+  OnboardingChecklistCardView,
+} from '../components/IdentityOnboardingCards';
 import { Mark } from '../components/Mark';
 import { SshStartCardView } from '../components/SshStartCard';
 import { ToolCallCardView } from '../components/ToolCallCard';
 import { VaultSealCardView } from '../components/VaultSealCard';
 import type { PurposeId } from '../data/purposes';
 import type { SourceId } from '../data/sources';
+import type { OnboardingStepId } from '../lib/identityOnboarding';
 import { catalog } from './catalog';
 
 /** What the host app does when a streamed element emits an action. */
@@ -34,6 +43,17 @@ export interface AlexActions {
   openManualWizard: (params: { turn?: string; origin?: string; preselected?: SourceId[] }) => void;
   /** Skip progressive Connect card cleanly. */
   skipConnectCard: (params: { turn: string }) => void;
+  /** Conversational identity onboarding actions. */
+  selectOnboardingStep: (params: { turn: string; step: OnboardingStepId }) => void;
+  applyOnboardingName: (params: { turn: string; name: string; tagline: string; creatorHandle: string }) => void;
+  previewOnboardingPalette: (params: { paletteId: string }) => void;
+  applyOnboardingPalette: (params: { turn: string; paletteId: string }) => void;
+  applyOnboardingPet: (params: { turn: string; petId: string; customBrief: string }) => void;
+  applyOnboardingVoice: (params: { turn: string; mode: 'default' | 'studio' }) => void;
+  commitOnboardingIdentity: (params: { turn: string; soul: string; commitMessage: string }) => void;
+  revertOnboardingIdentity: (params: { turn: string }) => void;
+  skipOnboardingStep: (params: { turn: string; step: OnboardingStepId }) => void;
+  openAdvancedIdentity: (params?: { beat?: 1 | 2 | 3 }) => void;
 }
 
 const Tick = () => (
@@ -236,6 +256,81 @@ export function createAlexRegistry(actions: AlexActions) {
           />
         );
       },
+
+      OnboardingChecklistCard: ({ props }) => {
+        const parsed = catalog.data.components.OnboardingChecklistCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <OnboardingChecklistCardView
+            {...parsed.data}
+            onSelectStep={(step) => actions.selectOnboardingStep({ turn: parsed.data.turn, step })}
+            onOpenAdvanced={(beat) => actions.openAdvancedIdentity({ beat })}
+          />
+        );
+      },
+
+      IdentityNameCard: ({ props }) => {
+        const parsed = catalog.data.components.IdentityNameCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <IdentityNameCardView
+            {...parsed.data}
+            onApply={(payload) => actions.applyOnboardingName({ turn: parsed.data.turn, ...payload })}
+            onSkip={() => actions.skipOnboardingStep({ turn: parsed.data.turn, step: 'identity' })}
+          />
+        );
+      },
+
+      IdentityPaletteCard: ({ props }) => {
+        const parsed = catalog.data.components.IdentityPaletteCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <IdentityPaletteCardView
+            {...parsed.data}
+            onPreviewPalette={(paletteId) => actions.previewOnboardingPalette({ paletteId })}
+            onApplyPalette={(paletteId) => actions.applyOnboardingPalette({ turn: parsed.data.turn, paletteId })}
+            onSkip={() => actions.skipOnboardingStep({ turn: parsed.data.turn, step: 'palette' })}
+          />
+        );
+      },
+
+      IdentityPetCard: ({ props }) => {
+        const parsed = catalog.data.components.IdentityPetCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <IdentityPetCardView
+            {...parsed.data}
+            onApplyPet={(payload) => actions.applyOnboardingPet({ turn: parsed.data.turn, ...payload })}
+            onSkip={() => actions.skipOnboardingStep({ turn: parsed.data.turn, step: 'pet' })}
+          />
+        );
+      },
+
+      IdentityVoiceCard: ({ props }) => {
+        const parsed = catalog.data.components.IdentityVoiceCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <IdentityVoiceCardView
+            {...parsed.data}
+            onApplyVoice={(mode) => actions.applyOnboardingVoice({ turn: parsed.data.turn, mode })}
+            onOpenVoiceStudio={() => actions.openAdvancedIdentity({ beat: 3 })}
+            onSkip={() => actions.skipOnboardingStep({ turn: parsed.data.turn, step: 'voice' })}
+          />
+        );
+      },
+
+      IdentityCommitCard: ({ props }) => {
+        const parsed = catalog.data.components.IdentityCommitCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <IdentityCommitCardView
+            {...parsed.data}
+            onCommit={(payload) => actions.commitOnboardingIdentity({ turn: parsed.data.turn, ...payload })}
+            onRevert={() => actions.revertOnboardingIdentity({ turn: parsed.data.turn })}
+            onOpenAdvanced={() => actions.openAdvancedIdentity({ beat: 1 })}
+          />
+        );
+      },
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },
@@ -243,6 +338,7 @@ export function createAlexRegistry(actions: AlexActions) {
       startOver: async () => { actions.startOver(); },
       openConnect: async (params) => { actions.openConnect({ from: params?.from ?? '' }); },
       runExplore: async () => { actions.runExplore({ depth: 'standard' }); },
+      openAdvancedIdentity: async (params) => { actions.openAdvancedIdentity(params ?? {}); },
     },
   });
 }

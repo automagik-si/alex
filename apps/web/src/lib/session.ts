@@ -70,6 +70,17 @@ export function normalizeRestoredTurns(turns: Turn[]): Turn[] {
         } else if (el.type === 'ToolCallCard' && el.props?.status === 'running') {
           el.props.status = 'done';
           touched = true;
+        } else if (
+          (el.type === 'OnboardingChecklistCard' ||
+            el.type === 'IdentityNameCard' ||
+            el.type === 'IdentityPaletteCard' ||
+            el.type === 'IdentityPetCard' ||
+            el.type === 'IdentityVoiceCard' ||
+            el.type === 'IdentityCommitCard') &&
+          el.props?.saving === true
+        ) {
+          el.props.saving = false;
+          touched = true;
         }
       }
       if (touched) spec = cloned;

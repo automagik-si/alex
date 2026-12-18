@@ -1215,3 +1215,325 @@
     border-top: 1px solid var(--line-strong);
   }
 }
+
+/* =============================================================================
+   Conversational Identity Onboarding — Her-style inline jsonRender cards
+   ============================================================================= */
+.id-onb-card {
+  gap: 14px;
+}
+
+.id-onb-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.id-onb-title-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.id-onb-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 1px solid var(--gold-line);
+  background: rgb(var(--gold-rgb) / 0.1);
+  color: var(--gold-ink);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.id-onb-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.id-onb-step-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.id-onb-heading {
+  margin: 0;
+  font-family: var(--display);
+  font-size: 1.18rem;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.id-onb-steps {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.id-onb-step-item {
+  margin: 0;
+}
+
+.id-onb-step-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--bt-line-2);
+  background: rgb(var(--ground-rgb) / 0.34);
+  color: var(--text);
+  font-family: var(--interface);
+  font-size: 12.5px;
+  text-align: left;
+  transition: border-color var(--duration-fast) var(--ease), background-color var(--duration-fast) var(--ease);
+}
+
+.id-onb-step-btn:hover:not(:disabled) {
+  border-color: var(--gold-line);
+  background: rgb(var(--surface-rgb) / 0.72);
+}
+
+.id-onb-step-btn.is-active {
+  border-color: var(--gold);
+  background: rgb(var(--gold-rgb) / 0.09);
+}
+
+.id-onb-step-btn.is-done {
+  border-color: rgb(var(--verified-rgb) / 0.35);
+}
+
+.id-onb-step-indicator {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.id-onb-step-btn.is-active .id-onb-step-indicator {
+  border-color: var(--gold);
+  background: var(--gold);
+  color: var(--rfc7-btn-ink, var(--accent-ink));
+}
+
+.id-onb-step-btn.is-done .id-onb-step-indicator {
+  border-color: rgb(var(--verified-rgb) / 0.55);
+  background: rgb(var(--verified-rgb) / 0.16);
+  color: var(--verified);
+}
+
+.id-onb-step-label {
+  font-weight: 500;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.id-onb-step-summary {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.id-onb-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--bt-line);
+}
+
+.id-onb-commit-note {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.id-onb-preset-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.id-onb-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--bt-line-2);
+  background: rgb(var(--ground-rgb) / 0.34);
+  color: var(--text);
+  text-align: left;
+  transition: border-color var(--duration-fast) var(--ease), background-color var(--duration-fast) var(--ease);
+}
+
+.id-onb-preset:hover:not(:disabled) {
+  border-color: var(--gold-line);
+  background: rgb(var(--surface-rgb) / 0.72);
+}
+
+.id-onb-preset.is-selected {
+  border-color: var(--gold);
+  background: rgb(var(--gold-rgb) / 0.1);
+}
+
+.id-onb-preset strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.id-onb-preset span {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.id-onb-fields {
+  display: grid;
+  gap: 10px;
+}
+
+.id-onb-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.id-onb-field input[type="text"],
+.id-onb-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--line-strong);
+  background: var(--ground);
+  color: var(--text);
+  font-family: var(--interface);
+  font-size: 13px;
+}
+
+.id-onb-field textarea {
+  resize: vertical;
+  min-height: 84px;
+  line-height: 1.5;
+}
+
+.id-onb-field input:focus,
+.id-onb-field textarea:focus {
+  outline: none;
+  border-color: var(--gold);
+}
+
+.id-onb-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.id-onb-swatch strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.id-onb-swatch-sub {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.id-onb-swatch.is-selected {
+  border-color: var(--gold);
+  background: rgb(var(--gold-rgb) / 0.1);
+}
+
+.id-onb-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  padding: 11px 13px;
+  border-radius: var(--radius-ctl);
+  border: 1px solid var(--bt-line-2);
+  background: rgb(var(--ground-rgb) / 0.34);
+  margin: 0;
+}
+
+.id-onb-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.id-onb-summary dt {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.id-onb-summary dd {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.id-onb-foot-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .id-onb-preset-row,
+  .id-onb-palette-grid,
+  .id-onb-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .id-onb-step-btn {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+
+  .id-onb-step-summary {
+    grid-column: 2;
+    max-width: none;
+  }
+}

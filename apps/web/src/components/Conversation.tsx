@@ -35,11 +35,11 @@ function TurnEnergy({ telemetry, note }: { telemetry: TurnTelemetry; note?: stri
   );
 }
 
-const AlexLine = memo(function AlexLine({ turn, registry, feedback }: { turn: AlexTurn; registry: ComponentRegistry; feedback?:ReactNode }) {
+const AlexLine = memo(function AlexLine({ turn, registry, identityName = 'Alex', feedback }: { turn: AlexTurn; registry: ComponentRegistry; identityName?: string; feedback?:ReactNode }) {
   return (
     <article className="turn turn-alex" data-bt-enter="new">
       <p className="turn-author">
-        <span>Alex</span>
+        <span>{identityName}</span>
         {turn.act && <span className="act">{turn.act.numeral}<i aria-hidden="true" />{turn.act.title}</span>}
       </p>
       {turn.wait && (
@@ -106,7 +106,7 @@ function useFollow() {
 }
 
 /** Uma coluna medida (720px, entrelinha 1.75): bolhas serenas para a pessoa, texto aberto para o Alex. */
-export function Conversation({ turns, registry, feedback }: { turns: Turn[]; registry: ComponentRegistry; feedback?: (id:string)=>ReactNode }) {
+export function Conversation({ turns, registry, identityName = 'Alex', feedback }: { turns: Turn[]; registry: ComponentRegistry; identityName?: string; feedback?: (id:string)=>ReactNode }) {
   const { log, inner } = useFollow();
   return (
     <div ref={log} className="log" role="log" aria-live="polite" aria-label="Conversa com o Alex" tabIndex={turns.length ? 0 : -1}>
@@ -114,7 +114,7 @@ export function Conversation({ turns, registry, feedback }: { turns: Turn[]; reg
         {turns.map((turn) =>
           turn.role === 'user'
             ? <UserLine key={turn.id} turn={turn} />
-            : <AlexLine key={turn.id} turn={turn} registry={registry} feedback={feedback?.(turn.id)} />,
+            : <AlexLine key={turn.id} turn={turn} registry={registry} identityName={identityName} feedback={feedback?.(turn.id)} />,
         )}
       </div>
     </div>

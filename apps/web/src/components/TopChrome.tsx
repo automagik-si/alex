@@ -184,11 +184,12 @@ export function TopChrome({
           <button
             type="button"
             className="tool rfc-identity-btn"
-            title="Moldar identidade (nome, paleta, pet e voz)"
+            title="Editor avançado de identidade (nome, paleta, pet e voz)"
+            aria-label="Editor avançado de identidade"
             onClick={onOpenIdentity}
           >
             <span className="rfc-identity-dot" aria-hidden="true" />
-            <span className="wide">Identidade</span>
+            <span className="wide">Editor avançado</span>
           </button>
         )}
         {onToggleJobs && (

@@ -3,6 +3,24 @@ import { schema } from '@json-render/react/schema';
 import { z } from 'zod';
 import { PURPOSE_IDS } from '../data/purposes';
 import { SOURCE_IDS } from '../data/sources';
+import { ONBOARDING_STEPS } from '../lib/identityOnboarding';
+
+const paletteSeedSchema = z.object({
+  bg: z.string(),
+  fg: z.string(),
+  accent: z.string(),
+});
+
+const identityManifestSchema = z.object({
+  schema: z.string(),
+  name: z.string(),
+  tagline: z.string(),
+  creator: z.object({ handle: z.string() }),
+  night: paletteSeedSchema,
+  day: paletteSeedSchema,
+  orb: z.tuple([z.string(), z.string()]),
+  tui: z.string(),
+});
 
 /**
  * Everything Alex may draw inside a chat turn. The runtime streams RFC 6902
@@ -402,6 +420,92 @@ export const catalog = defineCatalog(schema, {
       }),
       description: 'Host-controlled GitHub issue dispatch preview card (preview-only inline; Owner approval via Jobs drawer).',
     },
+
+    // Conversational Identity Onboarding (Her-style self-tuning inline cards)
+    OnboardingChecklistCard: {
+      props: z.object({
+        turn: z.string(),
+        activeStep: z.enum(ONBOARDING_STEPS),
+        steps: z.array(
+          z.object({
+            id: z.enum(ONBOARDING_STEPS),
+            label: z.string(),
+            status: z.enum(['pending', 'active', 'done']),
+            summary: z.string().nullable(),
+          }),
+        ),
+        identityName: z.string(),
+        commitCount: z.number().finite(),
+        headSha: z.string().nullable(),
+        saving: z.boolean(),
+        folded: z.boolean(),
+      }),
+      description: 'Live conversational self-tuning checklist with milestones, checkmarks, and direct step jump.',
+    },
+    IdentityNameCard: {
+      props: z.object({
+        turn: z.string(),
+        name: z.string(),
+        tagline: z.string(),
+        creatorHandle: z.string(),
+        saving: z.boolean(),
+        error: z.string().nullable(),
+        folded: z.boolean(),
+      }),
+      description: 'Inline card for tuning Alex name, tagline, creator handle, and quick identity presets.',
+    },
+    IdentityPaletteCard: {
+      props: z.object({
+        turn: z.string(),
+        selectedPaletteId: z.string().nullable(),
+        draft: identityManifestSchema,
+        saving: z.boolean(),
+        error: z.string().nullable(),
+        folded: z.boolean(),
+      }),
+      description: 'Inline card for picking WCAG 2.2 AA curated palettes with live theme & orb preview.',
+    },
+    IdentityPetCard: {
+      props: z.object({
+        turn: z.string(),
+        selectedPetId: z.string(),
+        customBrief: z.string(),
+        saving: z.boolean(),
+        error: z.string().nullable(),
+        folded: z.boolean(),
+      }),
+      description: 'Inline card for picking a Living Pet preset or queueing a custom Pet Studio job.',
+    },
+    IdentityVoiceCard: {
+      props: z.object({
+        turn: z.string(),
+        voiceMode: z.enum(['default', 'studio']),
+        provider: z.string(),
+        sampleRateHz: z.number().finite(),
+        hasAdapter: z.boolean(),
+        saving: z.boolean(),
+        error: z.string().nullable(),
+        folded: z.boolean(),
+      }),
+      description: 'Inline card for selecting Default Alex Voice (VoxCPM2 48 kHz) or launching the Voice Studio.',
+    },
+    IdentityCommitCard: {
+      props: z.object({
+        turn: z.string(),
+        draft: identityManifestSchema,
+        soul: z.string(),
+        paletteLabel: z.string(),
+        petLabel: z.string(),
+        voiceLabel: z.string(),
+        commitCount: z.number().finite(),
+        headSha: z.string().nullable(),
+        saving: z.boolean(),
+        committed: z.boolean(),
+        error: z.string().nullable(),
+        folded: z.boolean(),
+      }),
+      description: 'Inline card for editing SOUL.md and committing identity via PUT /_alex/identity.',
+    },
   },
   actions: {
     choosePurpose: {
@@ -423,6 +527,10 @@ export const catalog = defineCatalog(schema, {
     runExplore: {
       params: z.object({ from: z.string().optional() }),
       description: 'Run a live read-only SSH Explore task against the connected host.',
+    },
+    openAdvancedIdentity: {
+      params: z.object({ beat: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional() }),
+      description: 'Open MetamorphosisModal as the secondary advanced identity editor.',
     },
   },
 });

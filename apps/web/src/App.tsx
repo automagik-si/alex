@@ -204,7 +204,6 @@ export function App() {
   const runtime = useRuntime();
   const connect = useConnect();
   const [identitySnap, setIdentitySnap] = useState<IdentitySnapshot | null>(null);
-  const alex = useAlex(runtime, connect, identitySnap?.soul);
   const [route, setRoute] = useState<RouteState>(parseRouteFromLocation);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [streamOpen, setStreamOpen] = useState(initialStream);
@@ -221,6 +220,7 @@ export function App() {
   const [csrfToken, setCsrfToken] = useState<string | undefined>(undefined);
   const [previewIdentity, setPreviewIdentity] = useState<IdentityManifest | null>(null);
   const [identityOpen, setIdentityOpen] = useState(false);
+  const [identityModalBeat, setIdentityModalBeat] = useState<1 | 2 | 3>(1);
   const [jobsOpen, setJobsOpen] = useState(false);
   const [focusedJobId, setFocusedJobId] = useState<string | null>(null);
   const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
@@ -275,6 +275,35 @@ export function App() {
   // RFC 0009 §6 Gate 1: Curators (no training_xray / no diagnose) see ZERO technical chrome
   // (no JSON stream button/shortcut, no Jobs drawer/SSE, no Studio rooms).
   const allowTechnicalChrome = Boolean(authMe && (allowDiagnose || allowTrainingXray));
+
+  const openAdvancedIdentityModal = useCallback((beat: 1 | 2 | 3 = 1) => {
+    setIdentityModalBeat(beat);
+    setIdentityOpen(true);
+  }, []);
+
+  const identityBridge = useMemo(
+    () => ({
+      snapshot: identitySnap,
+      csrfToken,
+      allowOwnerIdentity,
+      onPreviewIdentity: setPreviewIdentity,
+      onCommitted: (snap: IdentitySnapshot) => {
+        setIdentitySnap(snap);
+        setPreviewIdentity(null);
+      },
+      onJobQueued: () => {
+        if (allowTechnicalChrome) {
+          void personalCoord.refreshJobs();
+        }
+      },
+      onOpenAdvancedEditor: (beat?: 1 | 2 | 3) => {
+        openAdvancedIdentityModal(beat ?? 1);
+      },
+    }),
+    [identitySnap, csrfToken, allowOwnerIdentity, allowTechnicalChrome, personalCoord, openAdvancedIdentityModal],
+  );
+
+  const alex = useAlex(runtime, connect, identitySnap?.soul, identityBridge);
 
   useEffect(() => {
     if (authState !== 'ready' || !allowTechnicalChrome) return;
@@ -776,7 +805,7 @@ export function App() {
           activeJobsCount={activeJobsCount}
           jobsOpen={allowTechnicalChrome && jobsOpen}
           onToggleJobs={allowTechnicalChrome ? () => setJobsOpen((v) => !v) : undefined}
-          onOpenIdentity={allowOwnerIdentity && identitySnap ? () => setIdentityOpen(true) : undefined}
+          onOpenIdentity={allowOwnerIdentity && identitySnap ? () => openAdvancedIdentityModal(1) : undefined}
           allowTechnicalChrome={allowTechnicalChrome}
         />
 
@@ -845,7 +874,7 @@ export function App() {
                       type="button"
                       className="rfc-arrival-shape wake"
                       style={wake(1140)}
-                      onClick={() => setIdentityOpen(true)}
+                      onClick={() => alex.startIdentityOnboarding()}
                     >
                       <span className="rfc-identity-dot" aria-hidden="true" />
                       <span>Moldar minha identidade</span>
@@ -881,7 +910,7 @@ export function App() {
 
             <JSONUIProvider registry={registry} handlers={handlers}>
               <ConnectContext.Provider value={connect}>
-                <Conversation turns={alex.turns} registry={registry} />
+                <Conversation turns={alex.turns} registry={registry} identityName={activeIdentityName} />
               </ConnectContext.Provider>
             </JSONUIProvider>
 
@@ -982,6 +1011,7 @@ export function App() {
       {allowOwnerIdentity && identitySnap && (
         <MetamorphosisModal
           open={identityOpen}
+          initialBeat={identityModalBeat}
           snapshot={identitySnap}
           csrfToken={csrfToken}
           onPreviewIdentity={setPreviewIdentity}
