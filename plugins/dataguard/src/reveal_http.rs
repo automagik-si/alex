@@ -17,10 +17,11 @@
 //!   `X-Content-Type-Options: nosniff`, and `Connection: close`; internal errors and untrusted
 //!   request fields are never echoed to clients or logs.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aws_lc_rs::digest;
@@ -51,6 +52,10 @@ const READ_CHUNK_BYTES: usize = 4 * 1024;
 /// Default bind address (loopback only).
 pub const DEFAULT_REVEAL_BIND: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8443);
+/// Initial exponential backoff after a transient resource-exhaustion `accept()` error (R7-7).
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+/// Maximum bounded backoff after repeated transient `accept()` errors (R7-7).
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct RevealTlsConfig {
@@ -65,8 +70,20 @@ pub struct RevealTransportConfig {
     pub tls: Option<RevealTlsConfig>,
     pub allow_insecure_loopback_http: bool,
     pub endpoint: RevealEndpointConfig,
+    /// Post-handshake HTTP request I/O timeout.
     pub io_timeout: Duration,
+    /// Tighter pre-auth TLS handshake timeout isolated from `io_timeout` (R7-5).
+    pub tls_handshake_timeout: Duration,
+    /// Maximum concurrent post-handshake authenticated HTTP request slots.
     pub max_concurrent_connections: usize,
+    /// Maximum concurrent pre-handshake TLS slots isolated from `max_concurrent_connections` (R7-5).
+    pub max_concurrent_handshakes: usize,
+    /// Maximum failed TLS handshakes per peer IP/prefix within `failed_tls_handshake_window` (R7-10).
+    pub max_failed_tls_handshakes_per_window: u32,
+    /// Sliding window for per-peer failed TLS handshake throttling (R7-10).
+    pub failed_tls_handshake_window: Duration,
+    /// Maximum distinct peer keys tracked in the failed-handshake throttle table (R7-10).
+    pub max_tracked_handshake_peers: usize,
 }
 
 impl Default for RevealTransportConfig {
@@ -77,7 +94,12 @@ impl Default for RevealTransportConfig {
             allow_insecure_loopback_http: false,
             endpoint: RevealEndpointConfig::default(),
             io_timeout: Duration::from_secs(10),
+            tls_handshake_timeout: Duration::from_secs(3),
             max_concurrent_connections: 64,
+            max_concurrent_handshakes: 32,
+            max_failed_tls_handshakes_per_window: 16,
+            failed_tls_handshake_window: Duration::from_secs(60),
+            max_tracked_handshake_peers: 4096,
         }
     }
 }
@@ -154,9 +176,10 @@ pub fn build_tls_acceptor(
         .with_context(|| format!("failed reading PEM private key {}", tls.key_pem_path.display()))?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // R7-10: Restrict ServerConfig strictly to TLS 1.3 (zero TLS 1.2 downgrade surface).
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .context("failed configuring TLS protocol versions")?;
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("failed configuring TLS 1.3 protocol version")?;
 
     let (server_cfg, mtls) = if let Some(ref ca_path) = tls.client_ca_pem_path {
         let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
@@ -192,10 +215,25 @@ pub fn build_tls_acceptor(
     })
 }
 
+/// Canonical peer IP/prefix rate-limit key (port stripped; IPv4-mapped IPv6 normalized;
+/// `127.0.0.0/8` loopback masked to `peer:127.0.0.0/8` per R7-4; non-loopback IPv6 masked to `/64`).
+pub fn derive_peer_ip_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if v4.is_loopback() => "peer:127.0.0.0/8".to_string(),
+        IpAddr::V4(v4) => format!("peer:{v4}"),
+        IpAddr::V6(v6) if v6.is_loopback() => "peer:::1".to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let prefix = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+            format!("peer:{prefix}/64")
+        }
+    }
+}
+
 /// Derive a non-rotatable rate-limit key strictly from authenticated transport identity:
 /// - When mTLS is active: SHA-256 hex digest of the verified leaf client certificate DER bytes.
-/// - Otherwise: canonical TCP peer IP (ephemeral port stripped; IPv4-mapped IPv6 normalized;
-///   non-loopback IPv6 masked to `/64` so host-bit rotation cannot evade rate limits).
+/// - Otherwise: canonical TCP peer IP/prefix via [`derive_peer_ip_key`] (`127.0.0.0/8` collapsed
+///   to `peer:127.0.0.0/8`, non-loopback IPv6 masked to `/64`).
 /// HTTP headers (`X-Forwarded-For`, `X-Real-IP`, etc.) are NEVER consulted.
 pub fn derive_client_key(
     peer_addr: SocketAddr,
@@ -210,15 +248,104 @@ pub fn derive_client_key(
         }
         format!("mtls:sha256:{hex}")
     } else {
-        match peer_addr.ip().to_canonical() {
-            IpAddr::V4(v4) => format!("peer:{v4}"),
-            IpAddr::V6(v6) if v6.is_loopback() => format!("peer:{v6}"),
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                let prefix = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
-                format!("peer:{prefix}/64")
+        derive_peer_ip_key(peer_addr.ip())
+    }
+}
+
+/// Bounded per-peer failed TLS handshake accounting & throttling table (R7-10).
+struct TlsHandshakeThrottle {
+    max_failures: u32,
+    window: Duration,
+    max_tracked_peers: usize,
+    /// peer_key -> (window_start, failure_count)
+    peers: BTreeMap<String, (Instant, u32)>,
+}
+
+impl TlsHandshakeThrottle {
+    fn new(max_failures: u32, window: Duration, max_tracked_peers: usize) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            window: window.max(Duration::from_millis(50)),
+            max_tracked_peers: max_tracked_peers.max(1),
+            peers: BTreeMap::new(),
+        }
+    }
+
+    fn is_throttled(&mut self, now: Instant, peer_key: &str) -> bool {
+        if let Some((start, count)) = self.peers.get(peer_key).copied() {
+            if now.saturating_duration_since(start) >= self.window {
+                self.peers.remove(peer_key);
+                false
+            } else {
+                count >= self.max_failures
+            }
+        } else {
+            false
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant, peer_key: &str) {
+        if self.peers.len() >= self.max_tracked_peers && !self.peers.contains_key(peer_key) {
+            let win = self.window;
+            self.peers
+                .retain(|_, (start, _)| now.saturating_duration_since(*start) < win);
+            // Never evict active tracked/throttled peers when the table is saturated.
+            if self.peers.len() >= self.max_tracked_peers {
+                return;
             }
         }
+        let entry = self
+            .peers
+            .entry(peer_key.to_string())
+            .or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= self.window {
+            *entry = (now, 1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+}
+
+/// Eagerly install OS daemon shutdown signal handlers (`SIGTERM` on Unix, alongside `SIGINT` /
+/// Ctrl-C) BEFORE advertising listener readiness, returning a future that resolves on the first
+/// received shutdown signal (R7-7).
+pub fn install_shutdown_signal() -> impl std::future::Future<Output = ()> {
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    async move {
+        #[cfg(unix)]
+        {
+            if let Some(mut sigterm) = sigterm {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn is_per_connection_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+    )
+}
+
+fn next_accept_backoff(current: Duration) -> Duration {
+    if current.is_zero() {
+        ACCEPT_BACKOFF_INITIAL
+    } else {
+        current.saturating_mul(2).min(ACCEPT_BACKOFF_MAX)
     }
 }
 
@@ -227,8 +354,12 @@ pub struct RevealHttpServer {
     listener: TcpListener,
     acceptor: Arc<RevealTlsAcceptor>,
     service: Arc<Mutex<PiiRevealService>>,
+    endpoint_enabled: bool,
     io_timeout: Duration,
+    handshake_timeout: Duration,
     conn_sem: Arc<Semaphore>,
+    handshake_sem: Arc<Semaphore>,
+    handshake_throttle: Arc<StdMutex<TlsHandshakeThrottle>>,
 }
 
 impl RevealHttpServer {
@@ -238,7 +369,8 @@ impl RevealHttpServer {
         cfg: &RevealTransportConfig,
     ) -> Result<Self> {
         let acceptor = build_tls_acceptor(store_dir, cfg)?;
-        if service.is_enabled() && !matches!(acceptor, RevealTlsAcceptor::Tls { mtls: true, .. }) {
+        let endpoint_enabled = service.is_enabled();
+        if endpoint_enabled && !matches!(acceptor, RevealTlsAcceptor::Tls { mtls: true, .. }) {
             bail!(
                 "POST /api/pii/reveal cannot be enabled without mTLS \
                  (--tls-cert, --tls-key, and --tls-client-ca)"
@@ -248,12 +380,26 @@ impl RevealHttpServer {
             .await
             .with_context(|| format!("failed binding reveal listener on {}", cfg.bind_addr))?;
         let max_conns = cfg.max_concurrent_connections.max(1);
+        let max_handshakes = cfg.max_concurrent_handshakes.max(1);
+        let io_timeout = cfg.io_timeout.max(Duration::from_secs(1));
+        let handshake_timeout = cfg
+            .tls_handshake_timeout
+            .max(Duration::from_millis(50))
+            .min(io_timeout);
         Ok(Self {
             listener,
             acceptor: Arc::new(acceptor),
             service: Arc::new(Mutex::new(service)),
-            io_timeout: cfg.io_timeout.max(Duration::from_secs(1)),
+            endpoint_enabled,
+            io_timeout,
+            handshake_timeout,
             conn_sem: Arc::new(Semaphore::new(max_conns)),
+            handshake_sem: Arc::new(Semaphore::new(max_handshakes)),
+            handshake_throttle: Arc::new(StdMutex::new(TlsHandshakeThrottle::new(
+                cfg.max_failed_tls_handshakes_per_window,
+                cfg.failed_tls_handshake_window,
+                cfg.max_tracked_handshake_peers,
+            ))),
         })
     }
 
@@ -265,31 +411,105 @@ impl RevealHttpServer {
         self.acceptor.mode_label()
     }
 
-    /// Run the accept loop until `shutdown` resolves.
+    #[cfg(test)]
+    fn permit_handles(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        (Arc::clone(&self.conn_sem), Arc::clone(&self.handshake_sem))
+    }
+
+    /// Run the accept loop until `shutdown` resolves, with bounded backoff on transient
+    /// `TcpListener::accept()` errors (R7-7), pre-handshake slot isolation (R7-5), and per-peer
+    /// failed TLS handshake throttling (R7-10).
     pub async fn serve_until<F>(self, shutdown: F) -> Result<()>
     where
         F: std::future::Future<Output = ()>,
     {
         tokio::pin!(shutdown);
+        let mut accept_backoff = Duration::ZERO;
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
                 accepted = self.listener.accept() => {
                     let (tcp, peer_addr) = match accepted {
-                        Ok(pair) => pair,
-                        Err(_) => continue,
+                        Ok(pair) => {
+                            accept_backoff = Duration::ZERO;
+                            pair
+                        }
+                        Err(err) => {
+                            if is_per_connection_accept_error(&err) {
+                                continue;
+                            }
+                            accept_backoff = next_accept_backoff(accept_backoff);
+                            tokio::select! {
+                                _ = &mut shutdown => break,
+                                _ = tokio::time::sleep(accept_backoff) => continue,
+                            }
+                        }
                     };
-                    let Ok(permit) = Arc::clone(&self.conn_sem).try_acquire_owned() else {
-                        drop(tcp);
-                        continue;
-                    };
-                    let acceptor = Arc::clone(&self.acceptor);
-                    let service = Arc::clone(&self.service);
-                    let timeout = self.io_timeout;
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        handle_connection(tcp, peer_addr, acceptor, service, timeout).await;
-                    });
+                    match self.acceptor.as_ref() {
+                        RevealTlsAcceptor::Tls { .. } => {
+                            let peer_key = derive_peer_ip_key(peer_addr.ip());
+                            let throttled = self
+                                .handshake_throttle
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_throttled(Instant::now(), &peer_key);
+                            if throttled {
+                                drop(tcp);
+                                continue;
+                            }
+                            let Ok(hs_permit) = Arc::clone(&self.handshake_sem).try_acquire_owned() else {
+                                drop(tcp);
+                                continue;
+                            };
+                            let acceptor = Arc::clone(&self.acceptor);
+                            let service = Arc::clone(&self.service);
+                            let conn_sem = Arc::clone(&self.conn_sem);
+                            let throttle = Arc::clone(&self.handshake_throttle);
+                            let endpoint_enabled = self.endpoint_enabled;
+                            let hs_timeout = self.handshake_timeout;
+                            let io_timeout = self.io_timeout;
+                            tokio::spawn(async move {
+                                handle_tls_connection(
+                                    tcp,
+                                    peer_addr,
+                                    peer_key,
+                                    hs_permit,
+                                    conn_sem,
+                                    throttle,
+                                    acceptor,
+                                    service,
+                                    endpoint_enabled,
+                                    hs_timeout,
+                                    io_timeout,
+                                )
+                                .await;
+                            });
+                        }
+                        RevealTlsAcceptor::InsecureLoopbackHttp => {
+                            let Ok(conn_permit) = Arc::clone(&self.conn_sem).try_acquire_owned() else {
+                                drop(tcp);
+                                continue;
+                            };
+                            let service = Arc::clone(&self.service);
+                            let endpoint_enabled = self.endpoint_enabled;
+                            let io_timeout = self.io_timeout;
+                            tokio::spawn(async move {
+                                let _conn_permit = conn_permit;
+                                let _ = tcp.set_nodelay(true);
+                                let mut tcp = tcp;
+                                let client_key = derive_client_key(peer_addr, None);
+                                serve_one_http_request(
+                                    &mut tcp,
+                                    &client_key,
+                                    service,
+                                    endpoint_enabled,
+                                    io_timeout,
+                                )
+                                .await;
+                                let _ = tokio::time::timeout(io_timeout, tcp.shutdown()).await;
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -297,36 +517,62 @@ impl RevealHttpServer {
     }
 }
 
-async fn handle_connection(
+#[allow(clippy::too_many_arguments)]
+async fn handle_tls_connection(
     tcp: tokio::net::TcpStream,
     peer_addr: SocketAddr,
+    peer_key: String,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    conn_sem: Arc<Semaphore>,
+    handshake_throttle: Arc<StdMutex<TlsHandshakeThrottle>>,
     acceptor: Arc<RevealTlsAcceptor>,
     service: Arc<Mutex<PiiRevealService>>,
-    timeout: Duration,
+    endpoint_enabled: bool,
+    handshake_timeout: Duration,
+    io_timeout: Duration,
 ) {
     let _ = tcp.set_nodelay(true);
-    match acceptor.as_ref() {
-        RevealTlsAcceptor::Tls { acceptor, mtls } => {
-            let Ok(Ok(mut tls_stream)) = tokio::time::timeout(timeout, acceptor.accept(tcp)).await
-            else {
-                // Handshake failed or timed out (e.g., missing/invalid mTLS cert): drop silently.
-                return;
-            };
-            let peer_certs = tls_stream.get_ref().1.peer_certificates();
-            if *mtls && peer_certs.is_none_or(|c| c.is_empty()) {
-                return;
-            }
-            let client_key = derive_client_key(peer_addr, peer_certs);
-            serve_one_http_request(&mut tls_stream, &client_key, service, timeout).await;
-            let _ = tokio::time::timeout(timeout, tls_stream.shutdown()).await;
+    let RevealTlsAcceptor::Tls { acceptor, mtls } = acceptor.as_ref() else {
+        return;
+    };
+    let handshake_res = tokio::time::timeout(handshake_timeout, acceptor.accept(tcp)).await;
+    let mut tls_stream = match handshake_res {
+        Ok(Ok(stream)) => stream,
+        _ => {
+            handshake_throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_failure(Instant::now(), &peer_key);
+            drop(handshake_permit);
+            return;
         }
-        RevealTlsAcceptor::InsecureLoopbackHttp => {
-            let mut tcp = tcp;
-            let client_key = derive_client_key(peer_addr, None);
-            serve_one_http_request(&mut tcp, &client_key, service, timeout).await;
-            let _ = tokio::time::timeout(timeout, tcp.shutdown()).await;
-        }
+    };
+    let peer_certs = tls_stream.get_ref().1.peer_certificates();
+    if *mtls && peer_certs.is_none_or(|c| c.is_empty()) {
+        handshake_throttle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(Instant::now(), &peer_key);
+        drop(handshake_permit);
+        return;
     }
+    let client_key = derive_client_key(peer_addr, peer_certs);
+    // R7-5: Release pre-handshake slot immediately before acquiring a post-mTLS request slot.
+    drop(handshake_permit);
+
+    let Ok(_conn_permit) = conn_sem.try_acquire_owned() else {
+        let _ = tokio::time::timeout(io_timeout, tls_stream.shutdown()).await;
+        return;
+    };
+    serve_one_http_request(
+        &mut tls_stream,
+        &client_key,
+        service,
+        endpoint_enabled,
+        io_timeout,
+    )
+    .await;
+    let _ = tokio::time::timeout(io_timeout, tls_stream.shutdown()).await;
 }
 
 enum Framing {
@@ -359,16 +605,21 @@ async fn serve_one_http_request<S>(
     stream: &mut S,
     client_key: &str,
     service: Arc<Mutex<PiiRevealService>>,
+    endpoint_enabled: bool,
     timeout: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (resp, extra_allow) =
-        match tokio::time::timeout(timeout, read_and_dispatch(stream, client_key, &service)).await {
-            Ok(Ok(r)) => (r, None),
-            Ok(Err(e)) => e.into_response(),
-            Err(_) => ParseError::Status(408, r#"{"error":"request_timeout"}"#, None).into_response(),
-        };
+    let (resp, extra_allow) = match tokio::time::timeout(
+        timeout,
+        read_and_dispatch(stream, client_key, &service, endpoint_enabled),
+    )
+    .await
+    {
+        Ok(Ok(r)) => (r, None),
+        Ok(Err(e)) => e.into_response(),
+        Err(_) => ParseError::Status(408, r#"{"error":"request_timeout"}"#, None).into_response(),
+    };
     let _ = tokio::time::timeout(timeout, write_http_response(stream, &resp, extra_allow)).await;
 }
 
@@ -376,6 +627,7 @@ async fn read_and_dispatch<S>(
     stream: &mut S,
     client_key: &str,
     service: &Arc<Mutex<PiiRevealService>>,
+    endpoint_enabled: bool,
 ) -> std::result::Result<RevealHttpResponse, ParseError>
 where
     S: AsyncRead + Unpin,
@@ -514,16 +766,13 @@ where
         Framing::ContentLength(cl)
     };
 
-    // Short-circuit disabled endpoint BEFORE reading body bytes (saves memory & avoids probing).
-    {
-        let guard = service.lock().await;
-        if !guard.is_enabled() {
-            return Err(ParseError::Status(
-                503,
-                r#"{"error":"reveal_endpoint_disabled"}"#,
-                None,
-            ));
-        }
+    // Short-circuit disabled endpoint BEFORE reading body bytes (saves memory, zero lock contention).
+    if !endpoint_enabled {
+        return Err(ParseError::Status(
+            503,
+            r#"{"error":"reveal_endpoint_disabled"}"#,
+            None,
+        ));
     }
 
     // 4. Stream body with strict 64 KiB cap while reading!
@@ -534,10 +783,17 @@ where
 
     // Invalid UTF-8 collapses via E1 through `handle_http_reveal_at` (counts against rate limit,
     // returns identical opaque `401 {"error":"unauthorized"}`).
-    let body_str = std::str::from_utf8(&body_bytes).unwrap_or("");
+    let body_owned = String::from_utf8(body_bytes).unwrap_or_default();
+    let client_key_owned = client_key.to_string();
 
-    let mut guard = service.lock().await;
-    Ok(guard.handle_http_reveal_at(now_unix(), client_key, body_str))
+    // R7-6: Offload synchronous disk I/O, flock, and ML-DSA-87 signing onto Tokio's blocking pool
+    // so reveal calls never stall async reactor worker threads.
+    let mut guard = Arc::clone(service).lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        guard.handle_http_reveal_at(now_unix(), &client_key_owned, &body_owned)
+    })
+    .await
+    .map_err(|_| ParseError::Status(503, r#"{"error":"service_unavailable"}"#, None))
 }
 
 async fn read_fixed_body<S>(
@@ -662,6 +918,46 @@ impl<'a, S: AsyncRead + Unpin> StreamCursor<'a, S> {
     }
 }
 
+/// Strict RFC 9112 §7.1.1 chunk-size line parser (R7-9):
+/// requires strict `[0-9a-fA-F]+` immediately before optional `;chunk-ext` with ZERO leading or
+/// trailing whitespace, zero non-canonical hex forms (`0x`, `+`, `-`, excess zero-padding), and
+/// zero ASCII CTL/DEL bytes.
+fn parse_chunk_size_line(size_line: &[u8]) -> std::result::Result<usize, ParseError> {
+    let size_str = std::str::from_utf8(size_line)
+        .map_err(|_| ParseError::Status(400, r#"{"error":"invalid_request"}"#, None))?;
+    if size_str
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(ParseError::Status(
+            400,
+            r#"{"error":"invalid_request"}"#,
+            None,
+        ));
+    }
+    let hex_part = match size_str.split_once(';') {
+        Some((h, _ext)) => h,
+        None => size_str,
+    };
+    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ParseError::Status(
+            400,
+            r#"{"error":"invalid_request"}"#,
+            None,
+        ));
+    }
+    // Reject non-canonical oversized zero-padded hex strings (e.g. >16 hex digits starting with '0').
+    if hex_part.len() > 16 && hex_part.starts_with('0') {
+        return Err(ParseError::Status(
+            400,
+            r#"{"error":"invalid_request"}"#,
+            None,
+        ));
+    }
+    usize::from_str_radix(hex_part, 16)
+        .map_err(|_| ParseError::Status(413, r#"{"error":"payload_too_large"}"#, None))
+}
+
 async fn read_chunked_body_bounded<S>(
     stream: &mut S,
     leftover: &[u8],
@@ -678,14 +974,7 @@ where
 
     loop {
         let size_line = cur.read_crlf_line(MAX_CHUNK_SIZE_LINE_BYTES).await?;
-        let size_str = std::str::from_utf8(&size_line)
-            .map_err(|_| ParseError::Status(400, r#"{"error":"invalid_request"}"#, None))?;
-        let hex_part = size_str.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ParseError::Status(400, r#"{"error":"invalid_request"}"#, None));
-        }
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| ParseError::Status(413, r#"{"error":"payload_too_large"}"#, None))?;
+        let chunk_len = parse_chunk_size_line(&size_line)?;
         if chunk_len == 0 {
             // Consume optional trailer headers until final empty CRLF line (bounded by max_wire).
             loop {
@@ -1358,6 +1647,317 @@ mod tests {
         let s = String::from_utf8(resp).unwrap();
         assert!(s.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "got: {s}");
         assert!(s.ends_with(r#"{"error":"reveal_endpoint_disabled"}"#));
+
+        let _ = tx.send(());
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transport_r7_4_loopback_slash8_masking_and_r7_7_accept_backoff_and_r7_9_chunk_parser() {
+        // R7-4: Entire 127.0.0.0/8 loopback range (including IPv4-mapped IPv6) collapses to ONE key.
+        assert_eq!(
+            derive_client_key("127.0.0.1:41001".parse().unwrap(), None),
+            "peer:127.0.0.0/8"
+        );
+        assert_eq!(
+            derive_client_key("127.0.0.2:59999".parse().unwrap(), None),
+            "peer:127.0.0.0/8"
+        );
+        assert_eq!(
+            derive_client_key("127.255.255.254:1234".parse().unwrap(), None),
+            "peer:127.0.0.0/8"
+        );
+        assert_eq!(
+            derive_client_key("[::ffff:127.0.0.42]:8080".parse().unwrap(), None),
+            "peer:127.0.0.0/8"
+        );
+        assert_eq!(
+            derive_client_key("192.0.2.10:8080".parse().unwrap(), None),
+            "peer:192.0.2.10"
+        );
+        assert_eq!(
+            derive_client_key("[::1]:51234".parse().unwrap(), None),
+            "peer:::1"
+        );
+
+        // R7-7: Accept error classification & bounded exponential backoff progression.
+        assert!(is_per_connection_accept_error(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "aborted",
+        )));
+        assert!(is_per_connection_accept_error(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )));
+        assert!(is_per_connection_accept_error(&std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "eintr",
+        )));
+        assert!(!is_per_connection_accept_error(&std::io::Error::other(
+            "EMFILE",
+        )));
+        let b1 = next_accept_backoff(Duration::ZERO);
+        let b2 = next_accept_backoff(b1);
+        let b3 = next_accept_backoff(b2);
+        assert_eq!(b1, ACCEPT_BACKOFF_INITIAL);
+        assert_eq!(b2, ACCEPT_BACKOFF_INITIAL * 2);
+        assert_eq!(b3, ACCEPT_BACKOFF_INITIAL * 4);
+        assert_eq!(next_accept_backoff(Duration::from_secs(10)), ACCEPT_BACKOFF_MAX);
+
+        // R7-9: Strict RFC 9112 §7.1.1 chunk-size line parser.
+        assert_eq!(parse_chunk_size_line(b"0").ok(), Some(0));
+        assert_eq!(parse_chunk_size_line(b"a").ok(), Some(10));
+        assert_eq!(parse_chunk_size_line(b"1F").ok(), Some(31));
+        assert_eq!(parse_chunk_size_line(b"2;ext=1").ok(), Some(2));
+        assert_eq!(parse_chunk_size_line(b"0;last=yes").ok(), Some(0));
+        for bad in [
+            b" 2".as_slice(),
+            b"2 ".as_slice(),
+            b"\t2".as_slice(),
+            b"2\t".as_slice(),
+            b"2 ;ext=1".as_slice(),
+            b"0x2".as_slice(),
+            b"+2".as_slice(),
+            b"-2".as_slice(),
+            b"".as_slice(),
+            b";ext=1".as_slice(),
+            b"00000000000000002".as_slice(),
+            b"2;ext=\x01".as_slice(),
+        ] {
+            let err = parse_chunk_size_line(bad);
+            assert!(
+                matches!(err, Err(ParseError::Status(400, _, _))),
+                "expected 400 for chunk-size line {:?}, got {:?}",
+                String::from_utf8_lossy(bad),
+                err.ok()
+            );
+        }
+
+        // R7-10: TlsHandshakeThrottle bounds tracking table without evicting throttled peers.
+        let t0 = Instant::now();
+        let mut throttle = TlsHandshakeThrottle::new(2, Duration::from_secs(60), 2);
+        assert!(!throttle.is_throttled(t0, "peer:198.51.100.1"));
+        throttle.record_failure(t0, "peer:198.51.100.1");
+        assert!(!throttle.is_throttled(t0, "peer:198.51.100.1"));
+        throttle.record_failure(t0, "peer:198.51.100.1");
+        assert!(throttle.is_throttled(t0, "peer:198.51.100.1"));
+        throttle.record_failure(t0, "peer:198.51.100.2");
+        throttle.record_failure(t0, "peer:198.51.100.3"); // saturated: must NOT evict peer 1!
+        assert!(throttle.is_throttled(t0, "peer:198.51.100.1"));
+        // After window expires, throttle resets cleanly.
+        assert!(!throttle.is_throttled(t0 + Duration::from_secs(61), "peer:198.51.100.1"));
+    }
+
+    #[tokio::test]
+    async fn transport_r7_5_handshake_slot_isolation_and_tighter_timeout() {
+        let base = temp_dir("r7-5-handshake-isolation");
+        let pki_dir = base.join("pki");
+        fs::create_dir_all(&pki_dir).unwrap();
+        let pki = build_mtls_fixture(&pki_dir);
+        let (store_dir, hwm_path, kp, viewer_fp, conv, tag, store) = setup_store(&base);
+
+        let cfg = RevealTransportConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: Some(RevealTlsConfig {
+                cert_pem_path: pki.server_cert_pem_path.clone(),
+                key_pem_path: pki.server_key_pem_path.clone(),
+                client_ca_pem_path: Some(pki.ca_pem_path.clone()),
+            }),
+            endpoint: RevealEndpointConfig {
+                enabled: true,
+                rate_limit_max_requests: 16,
+                rate_limit_window_secs: 60,
+                max_tracked_clients: 16,
+            },
+            io_timeout: Duration::from_secs(5),
+            tls_handshake_timeout: Duration::from_millis(200),
+            max_concurrent_connections: 8,
+            max_concurrent_handshakes: 2,
+            max_failed_tls_handshakes_per_window: 100, // don't throttle loopback during slot test
+            ..Default::default()
+        };
+        let svc = PiiRevealService::new(store, hwm_path, cfg.endpoint.clone()).unwrap();
+        let server = RevealHttpServer::bind(&store_dir, svc, &cfg).await.unwrap();
+        let (conn_sem, hs_sem) = server.permit_handles();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = server.serve_until(async { let _ = rx.await; }).await;
+        });
+
+        // Open 2 stalled raw TCP connections that NEVER start TLS handshake -> saturate handshake slots.
+        let _stall1 = TcpStream::connect(addr).await.unwrap();
+        let _stall2 = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        assert_eq!(
+            hs_sem.available_permits(),
+            0,
+            "both pre-handshake slots should be occupied by stalled peers"
+        );
+        assert_eq!(
+            conn_sem.available_permits(),
+            8,
+            "R7-5: stalled pre-handshake peers MUST hold ZERO post-mTLS request permits"
+        );
+
+        // Wait past tighter `tls_handshake_timeout` (200ms << io_timeout 5s): stalled peers evicted!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(
+            hs_sem.available_permits(),
+            2,
+            "tighter TLS handshake timeout must evict stalled peers and free handshake slots"
+        );
+
+        // Legitimate mTLS client succeeds cleanly after stalled handshakers timed out.
+        let c1 = make_tls_connector(pki.ca_der, Some((pki.client1_cert, pki.client1_key)));
+        let body = sign_reveal(
+            &kp,
+            &viewer_fp,
+            "tenant-a",
+            &conv,
+            vec![tag],
+            "nonce_r75_after_timeout_0001",
+            now_unix(),
+        );
+        let req = format!(
+            "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp = exchange_raw_tls(addr, &c1, req.as_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp}");
+        assert!(resp.contains("529.982.247-25"));
+
+        let _ = tx.send(());
+        let _ = task.await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn transport_r7_6_spawn_blocking_r7_9_chunked_strict_and_r7_10_tls13_throttle() {
+        let base = temp_dir("r7-6-9-10-hardening");
+        let pki_dir = base.join("pki");
+        fs::create_dir_all(&pki_dir).unwrap();
+        let pki = build_mtls_fixture(&pki_dir);
+        let (store_dir, hwm_path, kp, viewer_fp, conv, tag, store) = setup_store(&base);
+
+        let cfg = RevealTransportConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            tls: Some(RevealTlsConfig {
+                cert_pem_path: pki.server_cert_pem_path.clone(),
+                key_pem_path: pki.server_key_pem_path.clone(),
+                client_ca_pem_path: Some(pki.ca_pem_path.clone()),
+            }),
+            endpoint: RevealEndpointConfig {
+                enabled: true,
+                rate_limit_max_requests: 32,
+                rate_limit_window_secs: 60,
+                max_tracked_clients: 16,
+            },
+            tls_handshake_timeout: Duration::from_secs(2),
+            max_failed_tls_handshakes_per_window: 3,
+            failed_tls_handshake_window: Duration::from_millis(450),
+            ..Default::default()
+        };
+        let svc = PiiRevealService::new(store, hwm_path, cfg.endpoint.clone()).unwrap();
+        let server = RevealHttpServer::bind(&store_dir, svc, &cfg).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = server.serve_until(async { let _ = rx.await; }).await;
+        });
+
+        let c1 = make_tls_connector(
+            pki.ca_der.clone(),
+            Some((pki.client1_cert.clone(), pki.client1_key.clone_key())),
+        );
+
+        // 1. R7-9: Over real mTLS, strict RFC 9112 chunk-size rejects whitespace & non-canonical hex
+        //    with 400 while valid chunked body with `;chunk-ext` succeeds via R7-6 `spawn_blocking`!
+        for bad_chunk_hdr in [" 2", "2 ", "0x2", "+2", "2 ;ext=1"] {
+            let raw = format!(
+                "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{bad_chunk_hdr}\r\n{{}}\r\n0\r\n\r\n"
+            );
+            let r = exchange_raw_tls(addr, &c1, raw.as_bytes()).await;
+            assert!(
+                r.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "R7-9: chunk-size `{bad_chunk_hdr}` MUST return 400, got: {r}"
+            );
+        }
+
+        // Valid chunked reveal with `;ext=1` (also exercises R7-6 `spawn_blocking` offload!)
+        let body = sign_reveal(
+            &kp,
+            &viewer_fp,
+            "tenant-a",
+            &conv,
+            vec![tag.clone()],
+            "nonce_r76_r79_valid_chunk_0001",
+            now_unix(),
+        );
+        let chunked_ok = format!(
+            "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x};ext=ok\r\n{}\r\n0\r\n\r\n",
+            body.len(),
+            body
+        );
+        let resp_ok = exchange_raw_tls(addr, &c1, chunked_ok.as_bytes()).await;
+        assert!(resp_ok.starts_with("HTTP/1.1 200 OK\r\n"), "got: {resp_ok}");
+        assert!(resp_ok.contains("529.982.247-25"));
+
+        // 2. R7-10a: TLS 1.2-only client MUST be rejected by TLS 1.3-only ServerConfig!
+        let tls12_connector = {
+            let mut roots = RootCertStore::empty();
+            roots.add(pki.ca_der.clone()).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let cfg12 = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(vec![pki.client1_cert.clone()], pki.client1_key.clone_key())
+                .unwrap();
+            TlsConnector::from(Arc::new(cfg12))
+        };
+        let tcp12 = TcpStream::connect(addr).await.unwrap();
+        let res12 = tls12_connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp12)
+            .await;
+        assert!(
+            res12.is_err(),
+            "R7-10: TLS 1.2-only client MUST be rejected by TLS 1.3-only server"
+        );
+
+        // 3. R7-10b: Per-peer failed TLS handshake accounting/throttling!
+        //    That TLS 1.2 attempt was failure #1. Send 2 more failed handshakes (garbage bytes) ->
+        //    3 failures total hits `max_failed_tls_handshakes_per_window = 3`.
+        for _ in 0..2 {
+            let mut bad_tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = bad_tcp.write_all(b"NOT_A_TLS_CLIENT_HELLO\r\n").await;
+            let _ = bad_tcp.shutdown().await;
+            let mut sink = Vec::new();
+            let _ = bad_tcp.read_to_end(&mut sink).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Next connection from loopback MUST be throttled BEFORE TLS handshake (immediate drop)!
+        let tcp_throttled = TcpStream::connect(addr).await.unwrap();
+        let throttled_res = c1
+            .connect(ServerName::try_from("localhost").unwrap(), tcp_throttled)
+            .await;
+        assert!(
+            throttled_res.is_err(),
+            "R7-10: peer exceeding failed TLS handshake threshold MUST be throttled before handshake"
+        );
+
+        // After `failed_tls_handshake_window` (450ms) elapses, valid TLS 1.3 mTLS client succeeds!
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let req_after = "POST /api/pii/reveal HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let resp_after = exchange_raw_tls(addr, &c1, req_after.as_bytes()).await;
+        assert!(
+            resp_after.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "after throttle window expires, valid TLS 1.3 mTLS handshake must succeed again, got: {resp_after}"
+        );
 
         let _ = tx.send(());
         let _ = task.await;
