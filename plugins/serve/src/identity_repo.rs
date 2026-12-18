@@ -198,6 +198,10 @@ impl AlexVolumeLayout {
         self.repo_dir.join(".alex").join("cards")
     }
 
+    pub fn settings_dir(&self) -> PathBuf {
+        self.repo_dir.join(".alex").join("settings")
+    }
+
     /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions
     /// and symlink confinement.
     pub fn ensure_dirs(&self) -> Result<()> {

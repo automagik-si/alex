@@ -599,3 +599,19 @@ export function trainerActiveActionsPatches(): JsonPatch[] {
     ...restart(),
   ];
 }
+
+// --- Dynamic Settings Ontology inline cards ---
+
+export function settingControlPatches(turn: string, settingId: string): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'setting-control', el('SettingControlCard', { turn, settingId, folded: false })),
+  ];
+}
+
+export function settingsOverviewPatches(turn: string): JsonPatch[] {
+  return [
+    ...root(),
+    ...mount('root', 'settings-overview', el('SettingsOverviewCard', { turn, folded: false })),
+  ];
+}

@@ -91,6 +91,32 @@ export function useRuntime(intervalMs = 5000): RuntimeStatus {
 // ---------------------------------------------------------------------------
 export interface ChatMessage { role: 'system' | 'user' | 'assistant'; content: string }
 
+export interface LiveChildMeta {
+  child_id: string;
+  label: string;
+  kind: string;
+  slot?: string;
+  task_preview?: string;
+}
+
+export type LiveToolEvent =
+  | {
+      type: 'tool_started';
+      call_id: string;
+      tool: string;
+      args_preview: string;
+      child?: LiveChildMeta | null;
+    }
+  | {
+      type: 'tool_finished';
+      call_id: string;
+      tool: string;
+      ok: boolean;
+      duration_ms: number;
+      output_preview: string;
+      child?: LiveChildMeta | null;
+    };
+
 export interface ChatOptions {
   messages: ChatMessage[];
   model?: string;
@@ -99,6 +125,8 @@ export interface ChatOptions {
   onReasoning?: () => void;
   /** Fires with the full answer so far on each content delta. */
   onText?: (text: string) => void;
+  /** Fires on live tool_started / tool_finished SSE events (including spawned child metadata). */
+  onToolEvent?: (event: LiveToolEvent) => void;
 }
 
 export interface ChatResult { text: string; model: string; telemetry: TurnTelemetry }
@@ -137,6 +165,7 @@ interface ChatChunk {
   model?: string;
   error?: { message?: string } | string;
   usage?: Usage | null;
+  alex_event?: LiveToolEvent | null;
   choices?: { delta?: { content?: string | null; reasoning_content?: string | null }; message?: { content?: string | null }; finish_reason?: string | null }[];
 }
 
@@ -144,7 +173,7 @@ const count = (n: unknown): number | null => (typeof n === 'number' && Number.is
 
 const errorText = (e: ChatChunk['error']): string => (typeof e === 'string' ? e : e?.message || 'o runtime relatou um erro');
 
-export async function streamChat({ messages, model = CHAT_MODEL, signal, onReasoning, onText }: ChatOptions): Promise<ChatResult> {
+export async function streamChat({ messages, model = CHAT_MODEL, signal, onReasoning, onText, onToolEvent }: ChatOptions): Promise<ChatResult> {
   // One controller for the caller's cancel and our own idle timeout.
   const controller = new AbortController();
   const cancel = () => controller.abort();
@@ -198,6 +227,9 @@ export async function streamChat({ messages, model = CHAT_MODEL, signal, onReaso
       if (chunk.error) throw new RuntimeError('refused', errorText(chunk.error));
       if (chunk.model) answeredBy = chunk.model;
       if (chunk.usage) usage = chunk.usage;
+      if (chunk.alex_event && (chunk.alex_event.type === 'tool_started' || chunk.alex_event.type === 'tool_finished')) {
+        onToolEvent?.(chunk.alex_event);
+      }
       const choice = chunk.choices?.[0];
       if (choice?.finish_reason) finish = choice.finish_reason;
       const thought = choice?.delta?.reasoning_content;

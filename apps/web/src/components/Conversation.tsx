@@ -3,10 +3,12 @@ import { Renderer, type ComponentRegistry } from '@json-render/react';
 import { Streamdown, type ControlsConfig, type LinkSafetyConfig } from 'streamdown';
 import type { AlexTurn, Turn, UserTurn } from '../flow/useAlex';
 import { reduceMotion } from '../lib/motion';
+import { useSettingsStore } from '../lib/settingsRuntime';
 import { telemetryFields, type TurnTelemetry } from '../lib/telemetry';
 import { CardProseBlocks, type DynamicCardActionPayload } from './DynamicCardView';
 import { Mark } from './Mark';
 import { ALEX_STREAMDOWN_COMPONENTS } from './StreamdownCards';
+import { TurnActivityPanel } from './TurnActivityPanel';
 
 const STREAMDOWN_CONTROLS: ControlsConfig = false;
 
@@ -51,13 +53,14 @@ const UserLine = memo(function UserLine({ turn }: { turn: UserTurn }) {
 });
 
 /** Sob uma resposta em fluxo: custo, velocidade, latência e a frase do próprio Alex sobre isso. */
-function TurnEnergy({ telemetry, note }: { telemetry: TurnTelemetry; note?: string | null }) {
+function TurnEnergy({ telemetry, note, compact = false }: { telemetry: TurnTelemetry; note?: string | null; compact?: boolean }) {
+  const fields = compact ? telemetryFields(telemetry).slice(0, 2) : telemetryFields(telemetry);
   return (
     <aside className="turn-energy" aria-label="Telemetria do turno">
       <p className="energy-strip">
-        {telemetryFields(telemetry).map((f) => <span key={f.key} data-field={f.key} title={f.title}>{f.text}</span>)}
+        {fields.map((f) => <span key={f.key} data-field={f.key} title={f.title}>{f.text}</span>)}
       </p>
-      {note && <p className="energy-note" lang={telemetry.locale}>{note}</p>}
+      {!compact && note && <p className="energy-note" lang={telemetry.locale}>{note}</p>}
     </aside>
   );
 }
@@ -75,6 +78,7 @@ const AlexLine = memo(function AlexLine({
   feedback?: ReactNode;
   onCardAction?: (payload: DynamicCardActionPayload) => void;
 }) {
+  const { derived } = useSettingsStore();
   return (
     <article className="turn turn-alex" data-bt-enter="new">
       <p className="turn-author">
@@ -86,6 +90,14 @@ const AlexLine = memo(function AlexLine({
           <span className="bt-typing-label"><span className="bt-shimmer">{turn.wait}…</span></span>
         </div>
       )}
+      {((turn.toolCalls && turn.toolCalls.length > 0) || (turn.spawnedChildren && turn.spawnedChildren.length > 0)) && (
+        <TurnActivityPanel
+          toolCalls={turn.toolCalls ?? []}
+          spawnedChildren={turn.spawnedChildren ?? []}
+          toolCallsConfig={derived.toolCalls}
+          spawnedChildrenConfig={derived.spawnedChildren}
+        />
+      )}
       {turn.prose && (
         <CardProseBlocks
           text={turn.prose}
@@ -95,7 +107,13 @@ const AlexLine = memo(function AlexLine({
         />
       )}
       {feedback}
-      {turn.telemetry && !turn.typing && <TurnEnergy telemetry={turn.telemetry} note={turn.energyNote} />}
+      {turn.telemetry && !turn.typing && derived.telemetryStrip !== 'hide' && (
+        <TurnEnergy
+          telemetry={turn.telemetry}
+          note={turn.energyNote}
+          compact={derived.telemetryStrip === 'compact'}
+        />
+      )}
       {turn.spec && <div className="jr"><Renderer spec={turn.spec} registry={registry} loading={turn.drawing} /></div>}
       {turn.meta.length > 0 && (
         <p className="turn-meta">{turn.meta.map((m) => <span key={m}>{m}</span>)}</p>

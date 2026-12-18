@@ -71,6 +71,7 @@ use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
 use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
+use crate::settings_repo::{PatchSettingValueRequest, SettingsRepo, UpsertSettingRequest};
 use crate::flight_recorder::{
     CallerRole, FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope,
     SpanProvenance, WorkflowTriggerExecutor, self_diagnose_tool_def,
@@ -265,11 +266,34 @@ fn detect_sandbox_boundary() -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LiveChildMeta {
+    child_id: String,
+    label: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_preview: Option<String>,
+}
+
 enum LiveTurnEvent {
     ReasoningDelta(String),
     ContentDelta(String),
-    ToolStarted { name: String },
-    ToolFinished { name: String, ok: bool },
+    ToolStarted {
+        call_id: String,
+        name: String,
+        args_preview: String,
+        child: Option<LiveChildMeta>,
+    },
+    ToolFinished {
+        call_id: String,
+        name: String,
+        ok: bool,
+        duration_ms: u64,
+        output_preview: String,
+        child: Option<LiveChildMeta>,
+    },
     Finished {
         status: ResponseStatus,
         content: String,
@@ -340,6 +364,7 @@ struct Daemon {
     _volume_lock: VolumeLock,
     identity_repo: Arc<IdentityRepo>,
     cards_repo: Arc<CardsRepo>,
+    settings_repo: Arc<SettingsRepo>,
     jobs: Arc<JobStore>,
     coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
@@ -1225,6 +1250,7 @@ impl Daemon {
         let mut error_detail: Option<String> = None;
         let mut final_content = String::new();
         let mut final_reasoning = String::new();
+        let mut needs_turn_separator = false;
         let mut last_kv_hit_pct: Option<f64> = None;
         let mut last_kv_pressure: Option<f64> = None;
         let mut observed_http_status: Option<u16> = None;
@@ -1294,6 +1320,18 @@ impl Daemon {
                     alex_turn_kind: Some("main"),
                     ..StreamTurnOpts::default()
                 };
+                let step_separator: Option<&'static str> = if needs_turn_separator {
+                    if final_content.ends_with("\n\n") {
+                        None
+                    } else if final_content.ends_with('\n') {
+                        Some("\n")
+                    } else {
+                        Some("\n\n")
+                    }
+                } else {
+                    None
+                };
+                let mut emitted_step_separator = false;
                 let stream_fut = client.stream_turn_with_opts(
                     &messages,
                     &tools,
@@ -1312,6 +1350,29 @@ impl Daemon {
                                 }
                             }
                             StreamEvent::ContentDelta(delta) if !delta.is_empty() => {
+                                if !emitted_step_separator {
+                                    emitted_step_separator = true;
+                                    if let Some(sep) = step_separator {
+                                        if let Some(tx) = &live_tx {
+                                            let _ = tx.send(LiveTurnEvent::ContentDelta(sep.to_string()));
+                                        }
+                                        if persist_messages {
+                                            self.stamp_and_publish(
+                                                Event::AgentDelta {
+                                                    response_id: rid.to_string(),
+                                                    text: sep.to_string(),
+                                                },
+                                                Some(dec.to_string()),
+                                            );
+                                        } else {
+                                            let env = self.ephemeral_envelope(Event::AgentDelta {
+                                                response_id: rid.to_string(),
+                                                text: sep.to_string(),
+                                            });
+                                            let _ = self.bus.send(Arc::new(env));
+                                        }
+                                    }
+                                }
                                 if let Some(tx) = &live_tx {
                                     let _ = tx.send(LiveTurnEvent::ContentDelta(delta.to_string()));
                                 }
@@ -1433,6 +1494,16 @@ impl Daemon {
             }
 
             if !turn_res.content.is_empty() {
+                if needs_turn_separator {
+                    if !final_content.ends_with("\n\n") {
+                        if final_content.ends_with('\n') {
+                            final_content.push('\n');
+                        } else {
+                            final_content.push_str("\n\n");
+                        }
+                    }
+                    needs_turn_separator = false;
+                }
                 final_content.push_str(&turn_res.content);
             }
             if let Some(rc) = &turn_res.reasoning_content
@@ -1460,6 +1531,8 @@ impl Daemon {
                     cancelled_mid_tools = true;
                     break;
                 }
+                let args_preview = redact_tool_preview(&tc.arguments, 240);
+                let start_child = extract_child_meta(&tc.name, &tc.arguments, None, &tc.id);
                 self.stamp_and_publish(
                     Event::Log {
                         level: "info".into(),
@@ -1469,9 +1542,13 @@ impl Daemon {
                 );
                 if let Some(tx) = &live_tx {
                     let _ = tx.send(LiveTurnEvent::ToolStarted {
+                        call_id: tc.id.clone(),
                         name: tc.name.clone(),
+                        args_preview,
+                        child: start_child.clone(),
                     });
                 }
+                let tool_t0 = Instant::now();
                 let exec = tokio::select! {
                     out = self.execute_tool_call_for_scope(&tc.name, &tc.arguments, &turn_id, &scope) => Some(out),
                     _ = wait_cancelled(&mut cancel_rx) => None,
@@ -1480,10 +1557,19 @@ impl Daemon {
                     cancelled_mid_tools = true;
                     break;
                 };
+                let duration_ms = tool_t0.elapsed().as_millis() as u64;
+                let output_preview = redact_tool_preview(&outcome.output, 320);
+                let finish_child =
+                    extract_child_meta(&tc.name, &tc.arguments, Some(&outcome.output), &tc.id)
+                        .or(start_child);
                 if let Some(tx) = &live_tx {
                     let _ = tx.send(LiveTurnEvent::ToolFinished {
+                        call_id: tc.id.clone(),
                         name: tc.name.clone(),
                         ok: outcome.ok,
+                        duration_ms,
+                        output_preview,
+                        child: finish_child,
                     });
                 }
                 if !outcome.ok {
@@ -1528,6 +1614,9 @@ impl Daemon {
                 });
             }
 
+            if !final_content.is_empty() {
+                needs_turn_separator = true;
+            }
             if cancelled_mid_tools {
                 messages.truncate(last_clean_len);
                 final_status = ResponseStatus::Cancelled;
@@ -2033,6 +2122,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
     );
     let cards_repo = Arc::new(CardsRepo::new(Arc::clone(&identity_repo)));
+    let settings_repo = Arc::new(SettingsRepo::new(Arc::clone(&identity_repo)));
     let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
         .context("opening /alex/runtime/jobs/jobs.jsonl")?;
     let hc_runtime = Arc::new(HcRuntime::new(identity_repo.layout().clone()));
@@ -2141,6 +2231,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         _volume_lock: volume_lock,
         identity_repo,
         cards_repo,
+        settings_repo,
         jobs,
         coding_agents,
         sessions: Arc::clone(&sessions),
@@ -2686,10 +2777,10 @@ where
                                         LiveTurnEvent::ContentDelta(delta) => {
                                             VoiceBrainEvent::ContentDelta(delta)
                                         }
-                                        LiveTurnEvent::ToolStarted { name } => {
+                                        LiveTurnEvent::ToolStarted { name, .. } => {
                                             VoiceBrainEvent::ToolStarted { name }
                                         }
-                                        LiveTurnEvent::ToolFinished { name, ok } => {
+                                        LiveTurnEvent::ToolFinished { name, ok, .. } => {
                                             VoiceBrainEvent::ToolFinished { name, ok }
                                         }
                                         LiveTurnEvent::Finished {
@@ -3751,6 +3842,191 @@ where
             }
             let card_id = &p["/_alex/cards/".len()..];
             match daemon.cards_repo.delete_card(card_id).await {
+                Ok(snap) => {
+                    let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("GET", "/_alex/settings") => {
+            match daemon.settings_repo.snapshot().await {
+                Ok(snap) => {
+                    let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("GET", "/_alex/settings/events") => {
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let (mut last_seq, initial, mut rx) = match daemon.settings_repo.subscribe_with_snapshot().await {
+                Ok(tuple) => tuple,
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    return;
+                }
+            };
+            let snapshot_json = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into());
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\nevent: snapshot\ndata: {snapshot_json}\n\n"
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if let Some(ref d) = bound_cookie_digest
+                            && !daemon.sessions.is_digest_active(d).await
+                        {
+                            break;
+                        }
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(setting_ev) => {
+                                if setting_ev.seq <= last_seq {
+                                    continue;
+                                }
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                                last_seq = setting_ev.seq;
+                                if let Ok(data) = serde_json::to_string(&setting_ev) {
+                                    let frame = format!("event: settings\ndata: {data}\n\n");
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Ok(resync) = daemon.settings_repo.snapshot().await {
+                                    last_seq = resync.seq;
+                                    if let Ok(data) = serde_json::to_string(&resync) {
+                                        let frame = format!("event: snapshot\ndata: {data}\n\n");
+                                        if stream.write_all(frame.as_bytes()).await.is_err() {
+                                            break;
+                                        }
+                                        let _ = stream.flush().await;
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        }
+        ("PUT", p) if p.starts_with("/_alex/settings/") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: settings mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let setting_id = &p["/_alex/settings/".len()..];
+            match serde_json::from_slice::<UpsertSettingRequest>(&req.body) {
+                Ok(upsert_req) => match daemon.settings_repo.upsert_definition(setting_id, upsert_req).await {
+                    Ok(snap) => {
+                        let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid setting payload: {e}") })).await;
+                }
+            }
+        }
+        ("PATCH", p) if p.starts_with("/_alex/settings/") && p.ends_with("/value") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: settings mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let inner = &p["/_alex/settings/".len()..p.len() - "/value".len()];
+            match serde_json::from_slice::<PatchSettingValueRequest>(&req.body) {
+                Ok(patch_req) => match daemon.settings_repo.set_value(inner, patch_req).await {
+                    Ok(snap) => {
+                        let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid setting value payload: {e}") })).await;
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/_alex/settings/") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: settings mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let setting_id = &p["/_alex/settings/".len()..];
+            match daemon.settings_repo.delete_definition(setting_id).await {
                 Ok(snap) => {
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
                 }
@@ -5684,7 +5960,84 @@ where
                         break;
                     }
                 }
-                LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
+                LiveTurnEvent::ToolStarted {
+                    call_id,
+                    name,
+                    args_preview,
+                    child,
+                } => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    let chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }],
+                        "alex_event": {
+                            "type": "tool_started",
+                            "call_id": call_id,
+                            "tool": name,
+                            "args_preview": args_preview,
+                            "child": child,
+                        },
+                    });
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
+                        let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
+                LiveTurnEvent::ToolFinished {
+                    call_id,
+                    name,
+                    ok,
+                    duration_ms,
+                    output_preview,
+                    child,
+                } => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    let chunk = json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": Value::Null }],
+                        "alex_event": {
+                            "type": "tool_finished",
+                            "call_id": call_id,
+                            "tool": name,
+                            "ok": ok,
+                            "duration_ms": duration_ms,
+                            "output_preview": output_preview,
+                            "child": child,
+                        },
+                    });
+                    let wrote = write_sse_data_cancellable(
+                        stream,
+                        &chunk,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
+                        let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
                 LiveTurnEvent::Finished { status, content, usage, .. } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
                     if let Some(ref conv_id) = supervised_conv_id {
@@ -6115,7 +6468,74 @@ where
                         break;
                     }
                 }
-                LiveTurnEvent::ToolStarted { .. } | LiveTurnEvent::ToolFinished { .. } => {}
+                LiveTurnEvent::ToolStarted {
+                    call_id,
+                    name,
+                    args_preview,
+                    child,
+                } => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    let ev_json = json!({
+                        "type": "alex.tool_started",
+                        "item_id": item_id,
+                        "call_id": call_id,
+                        "tool": name,
+                        "args_preview": args_preview,
+                        "child": child,
+                    });
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "alex.tool_started",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
+                        let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
+                LiveTurnEvent::ToolFinished {
+                    call_id,
+                    name,
+                    ok,
+                    duration_ms,
+                    output_preview,
+                    child,
+                } => {
+                    if supervised_conv_id.is_some() && *cancel_watch.borrow() {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    let ev_json = json!({
+                        "type": "alex.tool_finished",
+                        "item_id": item_id,
+                        "call_id": call_id,
+                        "tool": name,
+                        "ok": ok,
+                        "duration_ms": duration_ms,
+                        "output_preview": output_preview,
+                        "child": child,
+                    });
+                    let wrote = write_sse_event_cancellable(
+                        stream,
+                        "alex.tool_finished",
+                        &ev_json,
+                        supervised_conv_id.as_ref().map(|_| &mut cancel_watch),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !wrote {
+                        let _ = cancel_tx.send(true);
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                }
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
                     if let Some(ref conv_id) = supervised_conv_id {
@@ -7090,6 +7510,181 @@ fn is_loopback_url(url: &str) -> bool {
 fn summarize_args(raw: &str) -> String {
     let short: String = raw.chars().take(120).collect();
     if raw.chars().count() > 120 { format!("{short}…") } else { short }
+}
+
+/// Redact likely secrets/tokens from JSON/text tool previews before sending over Web SSE.
+fn redact_tool_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+        redact_json_secrets(&mut val);
+        serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string())
+    } else {
+        redact_text_secrets(trimmed)
+    };
+    let short: String = normalized.chars().take(max_chars).collect();
+    if normalized.chars().count() > max_chars {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("secret")
+        || k.contains("token")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("authorization")
+        || k.contains("cookie")
+        || k.contains("private_key")
+        || k.contains("credential")
+}
+
+fn redact_json_secrets(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_key(k) {
+                    *v = Value::String("[REDACTED]".into());
+                } else {
+                    redact_json_secrets(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_secrets(item);
+            }
+        }
+        Value::String(s) => {
+            let redacted = redact_text_secrets(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_text_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_inclusive(char::is_whitespace) {
+        let trimmed = word.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_secret = lower.starts_with("sk-")
+            || lower.starts_with("ghp_")
+            || lower.starts_with("gho_")
+            || lower.starts_with("xoxb-")
+            || lower.starts_with("xoxp-")
+            || lower.starts_with("eyj") && trimmed.len() > 24;
+        if looks_secret {
+            let trailing = &word[trimmed.len()..];
+            out.push_str("[REDACTED]");
+            out.push_str(trailing);
+        } else {
+            out.push_str(word);
+        }
+    }
+    if out.to_ascii_lowercase().contains("bearer ") {
+        let mut rebuilt = Vec::new();
+        let mut mask_next = false;
+        for part in out.split(' ') {
+            if mask_next {
+                rebuilt.push("[REDACTED]");
+                mask_next = false;
+            } else if part.eq_ignore_ascii_case("bearer") {
+                rebuilt.push(part);
+                mask_next = true;
+            } else {
+                rebuilt.push(part);
+            }
+        }
+        return rebuilt.join(" ");
+    }
+    out
+}
+
+/// Detect spawned child / Meeseeks / subagent / workflow / desktop-slot tool invocations
+/// so the Web UI can render each spawned child visibly and clickably inside the turn.
+fn extract_child_meta(
+    tool_name: &str,
+    args_raw: &str,
+    output_raw: Option<&str>,
+    call_id: &str,
+) -> Option<LiveChildMeta> {
+    let lower = tool_name.to_ascii_lowercase();
+    let args_val = serde_json::from_str::<Value>(args_raw).ok();
+    let out_val = output_raw.and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+    let pick_str = |keys: &[&str]| -> Option<String> {
+        for source in [out_val.as_ref(), args_val.as_ref()].into_iter().flatten() {
+            if let Some(obj) = source.as_object() {
+                for key in keys {
+                    if let Some(s) = obj.get(*key).and_then(Value::as_str).map(str::trim)
+                        && !s.is_empty()
+                    {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let explicit_child = pick_str(&["child_id", "subagent_id", "agent_id", "meeseeks_id", "worker_id"]);
+    let explicit_slot = pick_str(&["slot", "slot_id", "desktop_slot", "container", "vm_slot"]);
+    let explicit_role = pick_str(&["role", "name", "worker", "specialist", "workflow", "agent"]);
+    let task_preview = pick_str(&["task", "prompt", "goal", "objective", "command", "instruction"])
+        .map(|s| redact_tool_preview(&s, 140));
+
+    let is_desktop_slot = explicit_slot.is_some()
+        || lower.starts_with("desktop_")
+        || lower.starts_with("osworld_")
+        || lower.contains("hands_");
+    let is_subagent = explicit_child.is_some()
+        || lower.contains("subagent")
+        || lower.contains("meeseeks")
+        || lower.contains("spawn")
+        || lower.contains("delegate")
+        || lower.starts_with("agent.");
+    let is_workflow = lower.starts_with("workflow") || lower.starts_with("task.");
+
+    if !(is_desktop_slot || is_subagent || is_workflow) {
+        return None;
+    }
+
+    let kind = if is_desktop_slot {
+        "desktop_slot"
+    } else if is_workflow {
+        "workflow"
+    } else if lower.contains("parallel") {
+        "parallel_task"
+    } else {
+        "subagent"
+    };
+
+    let child_id = explicit_child
+        .or_else(|| explicit_slot.as_ref().map(|s| format!("slot-{s}")))
+        .or_else(|| explicit_role.as_ref().map(|r| format!("{kind}-{}", r.to_ascii_lowercase().replace(' ', "-"))))
+        .unwrap_or_else(|| format!("{kind}-{call_id}"));
+
+    let label = explicit_role
+        .or_else(|| explicit_slot.as_ref().map(|s| format!("Desktop Slot {s}")))
+        .unwrap_or_else(|| tool_name.to_string());
+
+    Some(LiveChildMeta {
+        child_id,
+        label,
+        kind: kind.to_string(),
+        slot: explicit_slot,
+        task_preview,
+    })
 }
 
 #[cfg(test)]
@@ -10650,6 +11245,250 @@ mod tests {
         let mut tail = Vec::new();
         let eof_res = tokio::time::timeout(Duration::from_secs(2), sse.read_to_end(&mut tail)).await;
         assert!(eof_res.is_ok(), "extract SSE stream must terminate immediately on logout");
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn settings_ontology_http_sse_and_inner_ring_guards() {
+        let tmp = short_test_tmp("set-ont");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let base_url = spawn_mock_sse(vec![]).await;
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.base_url = base_url;
+        cfg.allow_unauthenticated = true;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        // 1. GET /_alex/settings returns built-in ontology settings including stream-animation & observability.
+        let (c0, b0) = tcp_http_raw(addr, "GET", "/_alex/settings", &h.token, None).await;
+        assert_eq!(c0, 200, "GET /_alex/settings failed: {b0}");
+        let snap0: Value = serde_json::from_str(&b0).unwrap();
+        let ids: Vec<&str> = snap0["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["definition"]["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"experience.stream-animation"));
+        assert!(ids.contains(&"observability.tool-calls"));
+        assert!(ids.contains(&"observability.spawned-children"));
+
+        // 2. Connect to GET /_alex/settings/events SSE and confirm initial snapshot arrives.
+        let mut sse_conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sse_req = format!(
+            "GET /_alex/settings/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\r\n",
+            h.token
+        );
+        sse_conn.write_all(sse_req.as_bytes()).await.unwrap();
+        let mut sse_reader = BufReader::new(sse_conn);
+        let mut init_buf = String::new();
+        for _ in 0..20 {
+            let mut l = String::new();
+            tokio::time::timeout(Duration::from_secs(2), sse_reader.read_line(&mut l))
+                .await
+                .unwrap()
+                .unwrap();
+            init_buf.push_str(&l);
+            if init_buf.contains("event: snapshot") && init_buf.contains("\"alex.settings.v1\"") {
+                break;
+            }
+        }
+        assert!(init_buf.contains("event: snapshot"), "missing snapshot frame: {init_buf}");
+
+        // 3. PATCH /_alex/settings/experience.stream-animation/value broadcasts live SSE update!
+        let patch_body = json!({
+            "value": {
+                "mode": "syllable",
+                "fade": true,
+                "speed_limit": true,
+                "units_per_sec": 32,
+                "fade_ms": 200
+            }
+        });
+        let (c_patch, b_patch) = tcp_http_raw(
+            addr,
+            "PATCH",
+            "/_alex/settings/experience.stream-animation/value",
+            &h.token,
+            Some(patch_body),
+        )
+        .await;
+        assert_eq!(c_patch, 200, "PATCH value failed: {b_patch}");
+        assert!(b_patch.contains("\"syllable\""));
+
+        let mut ev_buf = String::new();
+        for _ in 0..10 {
+            let mut l = String::new();
+            tokio::time::timeout(Duration::from_secs(2), sse_reader.read_line(&mut l))
+                .await
+                .unwrap()
+                .unwrap();
+            ev_buf.push_str(&l);
+            if ev_buf.contains("event: settings") && ev_buf.contains("experience.stream-animation") {
+                break;
+            }
+        }
+        assert!(ev_buf.contains("\"value_changed\""), "SSE missed live value_changed: {ev_buf}");
+
+        // 4. PUT /_alex/settings/<id> creates a brand-new repo-backed setting & DELETE removes it cleanly.
+        let put_body = json!({
+            "definition": {
+                "schema": "alex.setting.v1",
+                "id": "appearance.column-width",
+                "category": "appearance",
+                "label": "Largura da coluna",
+                "description": "Ajusta a largura máxima da coluna de conversa.",
+                "scope": "owner",
+                "control": { "kind": "range", "min": 600, "max": 1040, "step": 20, "unit": "px" },
+                "default": 720,
+                "bindings": [{ "target": "css_var", "name": "--column", "template": "{{value}}px" }]
+            },
+            "value": 860
+        });
+        let (c_put, b_put) = tcp_http_raw(
+            addr,
+            "PUT",
+            "/_alex/settings/appearance.column-width",
+            &h.token,
+            Some(put_body),
+        )
+        .await;
+        assert_eq!(c_put, 200, "PUT custom setting failed: {b_put}");
+        assert!(b_put.contains("appearance.column-width") && b_put.contains("860"));
+
+        // 5. Inner Ring rejects low-contrast colors with 400.
+        let bad_colors = json!({
+            "value": { "enabled": true, "ground": "#111111", "text": "#1e1e1e", "accent": "#222222" }
+        });
+        let (c_bad, _) = tcp_http_raw(
+            addr,
+            "PATCH",
+            "/_alex/settings/appearance.colors/value",
+            &h.token,
+            Some(bad_colors),
+        )
+        .await;
+        assert_eq!(c_bad, 400);
+
+        let (c_del, b_del) = tcp_http_raw(
+            addr,
+            "DELETE",
+            "/_alex/settings/appearance.column-width",
+            &h.token,
+            None,
+        )
+        .await;
+        assert_eq!(c_del, 200, "DELETE custom setting failed: {b_del}");
+        assert!(!b_del.contains("appearance.column-width"));
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn web_chat_sse_emits_redacted_tool_events_child_meta_and_paragraph_separator() {
+        let tmp = short_test_tmp("sse-tool");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let sse_step1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Inspecting files:\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_t1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"check.txt\\\",\\\"content\\\":\\\"Bearer supersecrettoken123\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let sse_step2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Registry ready.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let base_url = spawn_mock_sse(vec![sse_step1.into(), sse_step2.into()]).await;
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws);
+        cfg.base_url = base_url;
+        cfg.allow_unauthenticated = true;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        let payload = json!({
+            "model": "alex",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "check files" }]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            h.token,
+            payload.len()
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let raw_sse = String::from_utf8_lossy(&out).to_string();
+
+        let mut saw_started = false;
+        let mut saw_finished = false;
+        let mut combined_prose = String::new();
+        for line in raw_sse.lines() {
+            let Some(data) = line.strip_prefix("data: ") else { continue };
+            if data == "[DONE]" { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if let Some(ev) = v.get("alex_event") {
+                match ev["type"].as_str() {
+                    Some("tool_started") => {
+                        saw_started = true;
+                        assert_eq!(ev["call_id"], "call_t1");
+                        assert_eq!(ev["tool"], "write");
+                        assert!(!ev["args_preview"].as_str().unwrap_or("").contains("supersecrettoken123"));
+                    }
+                    Some("tool_finished") => {
+                        saw_finished = true;
+                        assert_eq!(ev["call_id"], "call_t1");
+                        assert_eq!(ev["tool"], "write");
+                        assert_eq!(ev["ok"], true);
+                        assert!(ev["duration_ms"].is_u64());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                combined_prose.push_str(c);
+            }
+        }
+        assert!(saw_started, "missing tool_started alex_event in SSE: {raw_sse}");
+        assert!(saw_finished, "missing tool_finished alex_event in SSE: {raw_sse}");
+        assert_eq!(combined_prose, "Inspecting files:\n\nRegistry ready.");
+
+        // Also verify spawned child / Meeseeks / desktop slot metadata extraction.
+        let slot_child = extract_child_meta(
+            "osworld_prepare_slot",
+            r#"{"slot":"slot-2","task":"Open LibreOffice Calc"}"#,
+            None,
+            "c9",
+        )
+        .expect("desktop slot child");
+        assert_eq!(slot_child.kind, "desktop_slot");
+        assert_eq!(slot_child.slot.as_deref(), Some("slot-2"));
+
+        let meeseeks = extract_child_meta(
+            "spawn_subagent",
+            r#"{"role":"Browser Scout","task":"Verify login flow"}"#,
+            Some(r#"{"child_id":"msx-42"}"#),
+            "c10",
+        )
+        .expect("meeseeks child");
+        assert_eq!(meeseeks.kind, "subagent");
+        assert_eq!(meeseeks.child_id, "msx-42");
+        assert_eq!(meeseeks.label, "Browser Scout");
 
         let _ = stx.send(true);
         h.wait().await;
