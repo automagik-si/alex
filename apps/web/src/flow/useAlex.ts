@@ -24,6 +24,11 @@ import {
   extractProgressPatches,
   extractSummaryPatches,
   extractTaskPatches,
+  onboardingChecklistUpdatePatches,
+  onboardingStepSavingPatches,
+  onboardingSwitchStepPatches,
+  onboardingTurnFoldPatches,
+  onboardingTurnPatches,
   originChosenPatches,
   originFoldPatches,
   originPickerPatches,
@@ -46,6 +51,28 @@ import {
 import { createSpecChannel, toJsonl, type SpecChannel } from '../jsonRender/stream';
 import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
 import { subscribeExtractEvents, type ExtractProgressEvent, type ExtractSummaryEvent } from '../lib/extract';
+import {
+  CURATED_PETS,
+  createAlexJob,
+  revertIdentitySnapshot,
+  updateIdentitySnapshot,
+  type IdentityManifest,
+  type IdentitySnapshot,
+} from '../lib/identityApi';
+import {
+  STEP_LABELS,
+  applyPaletteToManifest,
+  buildOnboardingSystemContext,
+  createInitialOnboardingState,
+  evaluatePaletteWcag,
+  findCuratedPalette,
+  findCuratedPet,
+  hasIdentityMutations,
+  nextIncompleteStep,
+  parseConversationalIdentityIntent,
+  type IdentityOnboardingState,
+  type OnboardingStepId,
+} from '../lib/identityOnboarding';
 import { CANCELLED, createRunner, reduceMotion, type Run } from '../lib/motion';
 import { DEFAULT_MODEL, fetchEnergyNote, isModelId, RuntimeError, streamChat, type ChatMessage, type ModelId, type RuntimeStatus } from '../lib/runtime';
 import {
@@ -209,7 +236,22 @@ function isServerOrigin(origin: string, purpose: PurposeId | null): boolean {
   return origin === 'khal' || (purpose === 'cx' && origin !== 'github');
 }
 
-export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySoul?: string | null) {
+export interface IdentityBridge {
+  snapshot: IdentitySnapshot | null;
+  csrfToken?: string;
+  allowOwnerIdentity: boolean;
+  onPreviewIdentity: (next: IdentityManifest | null) => void;
+  onCommitted: (snap: IdentitySnapshot) => void;
+  onJobQueued?: () => void;
+  onOpenAdvancedEditor: (beat?: 1 | 2 | 3) => void;
+}
+
+export function useAlex(
+  runtime: RuntimeStatus,
+  connect: ConnectApi,
+  identitySoul?: string | null,
+  identityBridge?: IdentityBridge,
+) {
   const boot = useMemo(() => {
     const cached = readCachedSession();
     if (!cached) return null;
@@ -234,6 +276,18 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     model,
     room,
     identitySoul: identitySoul?.trim() || null,
+    identityBridge: identityBridge ?? null,
+    onboarding: createInitialOnboardingState(identityBridge?.snapshot ?? null),
+    onboardingTurnId:
+      boot?.turns
+        ?.slice()
+        .reverse()
+        .find(
+          (t) =>
+            t.role === 'alex' &&
+            t.spec?.elements?.['id-checklist'] &&
+            t.spec.elements['id-checklist'].props?.folded === false,
+        )?.id ?? null,
     purposeOffered: Boolean(boot?.turns?.some((t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes))),
     voiceBrainTurns: new Map<string, { turnId: string; prose: string; tools: Array<{ name: string; status: 'running' | 'done' | 'error' }> }>(),
     notes: new Set<AbortController>(),
@@ -255,6 +309,26 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
   live.current.model = model;
   live.current.room = room;
   live.current.identitySoul = identitySoul?.trim() || null;
+  live.current.identityBridge = identityBridge ?? null;
+
+  useEffect(() => {
+    const snap = identityBridge?.snapshot ?? null;
+    if (!snap) return;
+    const cur = live.current.onboarding;
+    if (!cur.active) {
+      live.current.onboarding = createInitialOnboardingState(snap);
+    } else {
+      cur.headSha = snap.head_sha;
+      cur.commitCount = snap.commit_count;
+    }
+  }, [identityBridge?.snapshot]);
+
+  useEffect(() => {
+    if (identityBridge && !identityBridge.allowOwnerIdentity && live.current.onboarding.active) {
+      live.current.onboarding.active = false;
+      identityBridge.onPreviewIdentity(null);
+    }
+  }, [identityBridge]);
 
   const runner = useMemo(createRunner, []);
   const initialChannels = useMemo(() => {
@@ -439,6 +513,19 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       live.current.extractTurns = new Map(
         s.extractTurns.map((e) => [e.jobId, { turnId: e.turnId, label: e.label }]),
       );
+      const openOnboardingTurn = normalizedTurns
+        .slice()
+        .reverse()
+        .find(
+          (t) =>
+            t.role === 'alex' &&
+            t.spec?.elements?.['id-checklist'] &&
+            t.spec.elements['id-checklist'].props?.folded === false,
+        );
+      live.current.onboardingTurnId = openOnboardingTurn?.id ?? null;
+      if (openOnboardingTurn) {
+        live.current.onboarding.active = true;
+      }
       if (isModelId(s.model)) {
         live.current.model = s.model;
         setModelState(s.model);
@@ -738,7 +825,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     });
   };
 
-  const answer = async (run: Run, reply: string, messages: ChatMessage[]) => {
+  const answer = async (run: Run, reply: string, messages: ChatMessage[], fallbackText?: string) => {
     let streaming = false;
     dropNotes();
     try {
@@ -764,7 +851,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
       patch(reply, { prose: '', typing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
-      await say(run, reply, guidance(err, p, originChosen, stepTwo));
+      await say(run, reply, fallbackText ?? guidance(err, p, originChosen, stepTwo));
       patch(reply, { meta: ['Orientação local', err instanceof Error ? err.message : 'motor indisponível'] });
     }
   };
@@ -1305,6 +1392,427 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     });
   };
 
+  // --- Conversational Identity Onboarding (Her-style inline jsonRender) ----
+  const foldPreviousOnboardingTurn = async (
+    run: Run,
+    turnId: string | null,
+    receipt?: { label: string; value: string },
+  ) => {
+    if (!turnId) return;
+    const elems = channels.current.get(turnId)?.spec().elements;
+    if (!elems) return;
+    const keys = Object.keys(elems);
+    const foldPatches = onboardingTurnFoldPatches(keys, receipt);
+    if (!foldPatches.length) return;
+    amend(turnId, foldPatches);
+    if (receipt && !keys.includes('receipt')) {
+      await run.sleep(40);
+      amend(turnId, receiptOpenPatches());
+    }
+  };
+
+  const persistIdentityProgressively = async (
+    next: IdentityOnboardingState,
+    commitMessage: string,
+  ): Promise<{ ok: boolean; error?: string; snapshot?: IdentitySnapshot }> => {
+    const bridge = live.current.identityBridge;
+    if (!bridge || !bridge.allowOwnerIdentity) {
+      return { ok: false, error: 'Somente o proprietário pode salvar alterações de identidade.' };
+    }
+    const wcag = evaluatePaletteWcag(next.draft);
+    if (!wcag.valid) {
+      const msg = 'A paleta precisa passar no contraste WCAG 2.2 AA antes de salvar.';
+      next.lastError = msg;
+      return { ok: false, error: msg };
+    }
+    const res = await updateIdentitySnapshot(
+      {
+        identity: next.draft,
+        soul: next.soul,
+        voice: next.voice,
+        commit_message: commitMessage,
+      },
+      bridge.csrfToken,
+    );
+    if (res.ok && res.data) {
+      next.headSha = res.data.head_sha;
+      next.commitCount = res.data.commit_count;
+      next.progressiveSaves += 1;
+      next.lastError = null;
+      bridge.onCommitted(res.data);
+      bridge.onPreviewIdentity(null);
+      setShimmer((n) => n + 1);
+      return { ok: true, snapshot: res.data };
+    }
+    const errMsg = res.error ?? 'Não foi possível salvar a identidade agora.';
+    next.lastError = errMsg;
+    return { ok: false, error: errMsg };
+  };
+
+  const stepPromptText = (step: OnboardingStepId, name: string): string => {
+    if (step === 'identity') {
+      return 'Vamos começar pelo essencial: como você quer me chamar e qual frase resume o meu propósito por aqui?';
+    }
+    if (step === 'palette') {
+      return `Perfeito, ${name}. Agora escolha a paleta que melhor veste a nossa presença — toque em qualquer opção para pré-visualizar na hora, todas aprovadas em WCAG 2.2 AA.`;
+    }
+    if (step === 'pet') {
+      return 'Agora o nosso pet vivo: podemos manter a coruja Alex Owl, escolher um preset ou descrever um companheiro sob medida.';
+    }
+    if (step === 'voice') {
+      return 'Quase lá. Sobre a minha voz: você pode seguir com a voz padrão VoxCPM2 em 48 kHz ou abrir o estúdio guiado para gravar sua própria voz.';
+    }
+    return 'Chegamos ao último marco: revise o resumo e a alma em SOUL.md abaixo e clique em gravar para selar essa identidade no repositório.';
+  };
+
+  const startIdentityOnboarding = (initialStep?: OnboardingStepId): boolean => {
+    const bridge = live.current.identityBridge;
+    if (!bridge || !bridge.allowOwnerIdentity) return false;
+    return sequence(async (run) => {
+      retireInvites();
+      await foldOpenWizards(run);
+      await foldPreviousOnboardingTurn(run, live.current.onboardingTurnId);
+
+      const base = live.current.onboarding.active
+        ? live.current.onboarding
+        : createInitialOnboardingState(bridge.snapshot);
+      base.active = true;
+      base.lastError = null;
+      base.activeStep = initialStep ?? nextIncompleteStep(base.completed);
+      live.current.onboarding = base;
+
+      userTurn({ text: 'Moldar minha identidade', seed: true });
+      await run.sleep(reduceMotion() ? 0 : 280);
+      const turn = alexTurn('Abrindo autoajuste de identidade', { numeral: 'I', title: 'Identidade' });
+      await run.sleep(reduceMotion() ? 0 : 320);
+      await say(
+        run,
+        turn,
+        'Que bom começarmos por quem eu sou. Vamos ajustar meu nome, paleta, pet vivo, voz e alma por aqui mesmo — você pode usar os cartões abaixo ou apenas me dizer em conversa livre o que imagina.',
+      );
+      await draw(run, turn, onboardingTurnPatches(turn, base));
+      live.current.onboardingTurnId = turn;
+      patch(turn, { meta: ['alex.identity.v1', 'Autoajuste conversacional'] });
+    });
+  };
+
+  const selectOnboardingStep = (turn: string, step: OnboardingStepId) => {
+    const channel = channels.current.get(turn);
+    if (!channel) return;
+    const state = live.current.onboarding;
+    state.active = true;
+    state.activeStep = step;
+    state.lastError = null;
+    const keys = Object.keys(channel.spec().elements);
+    amend(turn, onboardingSwitchStepPatches(turn, state, keys));
+  };
+
+  const previewOnboardingPalette = (paletteId: string) => {
+    const bridge = live.current.identityBridge;
+    const palette = findCuratedPalette(paletteId);
+    if (!bridge || !palette) return;
+    const preview = applyPaletteToManifest(live.current.onboarding.draft, palette);
+    live.current.onboarding.selectedPaletteId = palette.id;
+    live.current.onboarding.draft = preview;
+    bridge.onPreviewIdentity(preview);
+  };
+
+  const applyOnboardingName = (
+    turn: string,
+    payload: { name: string; tagline: string; creatorHandle: string },
+  ): boolean =>
+    sequence(async (run) => {
+      const state = live.current.onboarding;
+      state.active = true;
+      state.draft = {
+        ...state.draft,
+        name: payload.name.trim() || state.draft.name,
+        tagline: payload.tagline.trim() || state.draft.tagline,
+        creator: { handle: payload.creatorHandle.trim() || state.draft.creator.handle },
+      };
+      live.current.identityBridge?.onPreviewIdentity(state.draft);
+
+      if (channels.current.get(turn)?.spec().elements['id-step-identity']) {
+        amend(turn, onboardingStepSavingPatches('identity', true, null));
+      }
+
+      const saved = await persistIdentityProgressively(
+        state,
+        `identity(onboarding): set name to ${state.draft.name}`,
+      );
+      if (!run.alive()) throw CANCELLED;
+
+      if (!saved.ok) {
+        if (channels.current.get(turn)?.spec().elements['id-step-identity']) {
+          amend(turn, onboardingStepSavingPatches('identity', false, saved.error ?? 'Falha ao salvar nome.'));
+        }
+        return;
+      }
+
+      state.completed.identity = true;
+      state.activeStep = nextIncompleteStep(state.completed, 'identity');
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Nome', value: state.draft.name });
+
+      userTurn({ text: `Chame-se ${state.draft.name}`, seed: true });
+      const nextTurn = alexTurn('Atualizando identidade');
+      await run.sleep(reduceMotion() ? 0 : 240);
+      await say(run, nextTurn, stepPromptText(state.activeStep, state.draft.name));
+      await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
+      live.current.onboardingTurnId = nextTurn;
+      patch(nextTurn, {
+        meta: [
+          'PUT /_alex/identity',
+          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Salvo progressivamente',
+        ],
+      });
+    });
+
+  const applyOnboardingPalette = (turn: string, paletteId: string): boolean =>
+    sequence(async (run) => {
+      const palette = findCuratedPalette(paletteId);
+      if (!palette) return;
+      const state = live.current.onboarding;
+      state.active = true;
+      state.selectedPaletteId = palette.id;
+      state.draft = applyPaletteToManifest(state.draft, palette);
+      live.current.identityBridge?.onPreviewIdentity(state.draft);
+
+      if (channels.current.get(turn)?.spec().elements['id-step-palette']) {
+        amend(turn, onboardingStepSavingPatches('palette', true, null));
+      }
+
+      const saved = await persistIdentityProgressively(
+        state,
+        `identity(onboarding): apply ${palette.label} palette`,
+      );
+      if (!run.alive()) throw CANCELLED;
+
+      if (!saved.ok) {
+        if (channels.current.get(turn)?.spec().elements['id-step-palette']) {
+          amend(turn, onboardingStepSavingPatches('palette', false, saved.error ?? 'Falha ao salvar paleta.'));
+        }
+        return;
+      }
+
+      state.completed.palette = true;
+      state.activeStep = nextIncompleteStep(state.completed, 'palette');
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Paleta', value: palette.label });
+
+      userTurn({ text: `Paleta ${palette.label}`, seed: true });
+      const nextTurn = alexTurn('Ajustando paleta e presença');
+      await run.sleep(reduceMotion() ? 0 : 240);
+      await say(
+        run,
+        nextTurn,
+        `Paleta ${palette.label} aplicada e salva com contraste WCAG 2.2 AA validado. ${stepPromptText(state.activeStep, state.draft.name)}`,
+      );
+      await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
+      live.current.onboardingTurnId = nextTurn;
+      patch(nextTurn, {
+        meta: [
+          'WCAG 2.2 AA PASS',
+          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Paleta aplicada',
+        ],
+      });
+    });
+
+  const applyOnboardingPet = (
+    turn: string,
+    payload: { petId: string; customBrief: string },
+  ): boolean =>
+    sequence(async (run) => {
+      const state = live.current.onboarding;
+      const bridge = live.current.identityBridge;
+      const preset = findCuratedPet(payload.petId) ?? CURATED_PETS[0];
+      const brief = payload.customBrief.trim().slice(0, 500);
+      const isCustom = brief.length > 0;
+      const petLabel = isCustom ? 'Pet personalizado' : preset.name;
+
+      state.active = true;
+      state.selectedPetId = preset.id;
+      state.customPetBrief = brief;
+
+      if (channels.current.get(turn)?.spec().elements['id-step-pet']) {
+        amend(turn, onboardingStepSavingPatches('pet', true, null));
+      }
+
+      let jobNote = '';
+      if (bridge?.allowOwnerIdentity && (isCustom || preset.id !== CURATED_PETS[0].id)) {
+        const jobRes = await createAlexJob(
+          {
+            kind: 'pet.studio',
+            title: isCustom ? 'Custom Pet Studio request' : `Pet preset: ${preset.name}`,
+            stage: 'Queued for headless Pet Studio runner',
+            metadata: isCustom
+              ? { mode: 'custom', brief, brief_chars: brief.length }
+              : { mode: 'preset', character: preset.character, ink: preset.ink },
+          },
+          bridge.csrfToken,
+        );
+        if (!run.alive()) throw CANCELLED;
+        if (!jobRes.ok) {
+          if (channels.current.get(turn)?.spec().elements['id-step-pet']) {
+            amend(turn, onboardingStepSavingPatches('pet', false, jobRes.error ?? 'Não foi possível enfileirar o pet.'));
+          }
+          return;
+        }
+        bridge.onJobQueued?.();
+        jobNote = ' Enfileirei o Pet Studio em segundo plano para preparar os sprites sem interromper nossa conversa.';
+      }
+
+      state.completed.pet = true;
+      state.activeStep = nextIncompleteStep(state.completed, 'pet');
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Pet vivo', value: petLabel });
+
+      userTurn({ text: isCustom ? `Pet personalizado: ${brief.slice(0, 72)}` : `Pet ${preset.name}`, seed: true });
+      const nextTurn = alexTurn('Registrando companheiro');
+      await run.sleep(reduceMotion() ? 0 : 240);
+      await say(
+        run,
+        nextTurn,
+        `${petLabel} escolhido.${jobNote} ${stepPromptText(state.activeStep, state.draft.name)}`,
+      );
+      await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
+      live.current.onboardingTurnId = nextTurn;
+      patch(nextTurn, { meta: ['Pet vivo', petLabel] });
+    });
+
+  const applyOnboardingVoice = (turn: string, mode: 'default' | 'studio'): boolean => {
+    if (mode === 'studio') {
+      live.current.identityBridge?.onOpenAdvancedEditor(3);
+      return true;
+    }
+    return sequence(async (run) => {
+      const state = live.current.onboarding;
+      state.active = true;
+      state.voiceMode = 'default';
+
+      if (channels.current.get(turn)?.spec().elements['id-step-voice']) {
+        amend(turn, onboardingStepSavingPatches('voice', true, null));
+      }
+
+      const saved = await persistIdentityProgressively(
+        state,
+        'identity(onboarding): confirm default VoxCPM2 voice profile',
+      );
+      if (!run.alive()) throw CANCELLED;
+
+      if (!saved.ok) {
+        if (channels.current.get(turn)?.spec().elements['id-step-voice']) {
+          amend(turn, onboardingStepSavingPatches('voice', false, saved.error ?? 'Falha ao salvar voz.'));
+        }
+        return;
+      }
+
+      state.completed.voice = true;
+      state.activeStep = nextIncompleteStep(state.completed, 'voice');
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Voz', value: 'VoxCPM2 · 48 kHz' });
+
+      userTurn({ text: 'Usar voz padrão do Alex', seed: true });
+      const nextTurn = alexTurn('Confirmando perfil de voz');
+      await run.sleep(reduceMotion() ? 0 : 240);
+      await say(
+        run,
+        nextTurn,
+        `Voz padrão VoxCPM2 em 48 kHz confirmada. ${stepPromptText(state.activeStep, state.draft.name)}`,
+      );
+      await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
+      live.current.onboardingTurnId = nextTurn;
+      patch(nextTurn, { meta: ['Voz', 'openbmb/VoxCPM2 · 48 kHz'] });
+    });
+  };
+
+  const commitOnboardingIdentity = (
+    turn: string,
+    payload: { soul: string; commitMessage: string },
+  ): boolean =>
+    sequence(async (run) => {
+      const state = live.current.onboarding;
+      state.active = true;
+      state.soul = payload.soul;
+
+      if (channels.current.get(turn)?.spec().elements['id-step-commit']) {
+        amend(turn, onboardingStepSavingPatches('commit', true, null));
+      }
+
+      const saved = await persistIdentityProgressively(
+        state,
+        payload.commitMessage || `identity: finalize ${state.draft.name}`,
+      );
+      if (!run.alive()) throw CANCELLED;
+
+      if (!saved.ok) {
+        if (channels.current.get(turn)?.spec().elements['id-step-commit']) {
+          amend(turn, onboardingStepSavingPatches('commit', false, saved.error ?? 'Falha ao gravar identidade.'));
+        }
+        return;
+      }
+
+      state.completed.identity = true;
+      state.completed.palette = true;
+      state.completed.commit = true;
+      state.active = false;
+
+      const shaLabel = state.headSha ? `${state.draft.name} · ${state.headSha.slice(0, 8)}` : state.draft.name;
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Identidade gravada', value: shaLabel });
+      live.current.onboardingTurnId = null;
+
+      userTurn({ text: 'Gravar identidade', seed: true });
+      const reply = alexTurn('Selando identidade');
+      await run.sleep(reduceMotion() ? 0 : 280);
+      await say(
+        run,
+        reply,
+        `Pronto — agora eu sou ${state.draft.name}, salvo no commit #${state.commitCount}${state.headSha ? ` (${state.headSha.slice(0, 8)})` : ''}. Quando quiser ajustar qualquer detalhe, basta me falar por aqui ou abrir Identidade no topo. Como posso ajudar você agora?`,
+      );
+      if (!live.current.purpose) {
+        live.current.purposeOffered = true;
+        await draw(run, reply, purposeChoicesPatches());
+      }
+      patch(reply, {
+        meta: [
+          'PUT /_alex/identity',
+          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Identidade gravada',
+        ],
+      });
+    });
+
+  const revertOnboardingIdentity = (turn: string): boolean =>
+    sequence(async (run) => {
+      const bridge = live.current.identityBridge;
+      if (!bridge?.allowOwnerIdentity) return;
+      if (channels.current.get(turn)?.spec().elements['id-step-commit']) {
+        amend(turn, onboardingStepSavingPatches('commit', true, null));
+      }
+      const res = await revertIdentitySnapshot(bridge.csrfToken);
+      if (!run.alive()) throw CANCELLED;
+      if (res.ok && res.data) {
+        bridge.onCommitted(res.data);
+        bridge.onPreviewIdentity(null);
+        const refreshed = createInitialOnboardingState(res.data);
+        refreshed.active = true;
+        refreshed.activeStep = 'commit';
+        live.current.onboarding = refreshed;
+        const keys = Object.keys(channels.current.get(turn)?.spec().elements ?? {});
+        amend(turn, onboardingSwitchStepPatches(turn, refreshed, keys));
+        setShimmer((n) => n + 1);
+      } else if (channels.current.get(turn)?.spec().elements['id-step-commit']) {
+        amend(turn, onboardingStepSavingPatches('commit', false, res.error ?? 'Reversão indisponível.'));
+      }
+    });
+
+  const skipOnboardingStep = (turn: string, step: OnboardingStepId) => {
+    const nextStep = nextIncompleteStep(live.current.onboarding.completed, step);
+    const fallbackOrder: OnboardingStepId[] = ['identity', 'palette', 'pet', 'voice', 'commit'];
+    const idx = fallbackOrder.indexOf(step);
+    const target = nextStep === step ? fallbackOrder[Math.min(idx + 1, fallbackOrder.length - 1)] : nextStep;
+    selectOnboardingStep(turn, target);
+  };
+
+  const openAdvancedIdentity = (opts?: { beat?: 1 | 2 | 3 }) => {
+    live.current.identityBridge?.onOpenAdvancedEditor(opts?.beat ?? 1);
+  };
+
   const send = (text: string): boolean => {
     const message = text.trim();
     if (!message) return false;
@@ -1312,8 +1820,191 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       const past = history();
       const mentioned = extractMentionedServices(message);
       const wantsExplore = EXPLORE_INTENT.test(message) || (mentioned.length >= 2 && /\b(?:vault|creds?|credentials?|ssh|server|vm|running)\b/i.test(message));
+      const bridge = live.current.identityBridge;
+      const canShapeIdentity = Boolean(bridge?.allowOwnerIdentity);
+      const identityIntent = canShapeIdentity
+        ? parseConversationalIdentityIntent(message, { onboardingActive: live.current.onboarding.active })
+        : {};
+      const hasIdentityEdits = hasIdentityMutations(identityIntent);
 
       userTurn({ text: message });
+
+      // Explicit request to open conversational identity onboarding without inline edits
+      if (canShapeIdentity && identityIntent.wantsStartOnboarding && !hasIdentityEdits) {
+        retireInvites();
+        await foldOpenWizards(run);
+        await foldPreviousOnboardingTurn(run, live.current.onboardingTurnId);
+        const onb = live.current.onboarding.active
+          ? live.current.onboarding
+          : createInitialOnboardingState(bridge?.snapshot ?? null);
+        onb.active = true;
+        onb.lastError = null;
+        onb.activeStep = identityIntent.requestedStep ?? nextIncompleteStep(onb.completed);
+        live.current.onboarding = onb;
+
+        const reply = alexTurn('Abrindo autoajuste de identidade', { numeral: 'I', title: 'Identidade' });
+        await say(
+          run,
+          reply,
+          'Vamos ajustar sua identidade juntos por aqui. Você pode escolher nos cartões abaixo ou apenas me dizer em conversa natural o nome, paleta, pet, voz ou alma que prefere.',
+        );
+        await draw(run, reply, onboardingTurnPatches(reply, onb));
+        live.current.onboardingTurnId = reply;
+        patch(reply, { meta: ['alex.identity.v1', 'Autoajuste conversacional'] });
+        return;
+      }
+
+      // Natural language identity updates (e.g. "chame-se Alex Hands, paleta Aegean Night")
+      if (canShapeIdentity && (hasIdentityEdits || (live.current.onboarding.active && identityIntent.requestedStep))) {
+        const onb = live.current.onboarding.active
+          ? live.current.onboarding
+          : createInitialOnboardingState(bridge?.snapshot ?? null);
+        onb.active = true;
+        onb.lastError = null;
+        const applied: string[] = [];
+        let needsIdentityPut = false;
+
+        if (identityIntent.name) {
+          onb.draft = { ...onb.draft, name: identityIntent.name };
+          onb.completed.identity = true;
+          applied.push(`nome "${identityIntent.name}"`);
+          needsIdentityPut = true;
+        }
+        if (identityIntent.tagline) {
+          onb.draft = { ...onb.draft, tagline: identityIntent.tagline };
+          onb.completed.identity = true;
+          applied.push(`tagline "${identityIntent.tagline}"`);
+          needsIdentityPut = true;
+        }
+        if (identityIntent.paletteId) {
+          const pal = findCuratedPalette(identityIntent.paletteId);
+          if (pal) {
+            onb.selectedPaletteId = pal.id;
+            onb.draft = applyPaletteToManifest(onb.draft, pal);
+            onb.completed.palette = true;
+            applied.push(`paleta ${pal.label}`);
+            needsIdentityPut = true;
+          }
+        }
+        if (identityIntent.petId) {
+          const pet = findCuratedPet(identityIntent.petId);
+          if (pet) {
+            onb.selectedPetId = pet.id;
+            onb.customPetBrief = '';
+            onb.completed.pet = true;
+            applied.push(`pet ${pet.name}`);
+            if (pet.id !== CURATED_PETS[0].id && bridge) {
+              const jobRes = await createAlexJob(
+                {
+                  kind: 'pet.studio',
+                  title: `Pet preset: ${pet.name}`,
+                  stage: 'Queued for headless Pet Studio runner',
+                  metadata: { mode: 'preset', character: pet.character, ink: pet.ink },
+                },
+                bridge.csrfToken,
+              );
+              if (jobRes.ok) bridge.onJobQueued?.();
+            }
+          }
+        }
+        if (identityIntent.voiceMode) {
+          onb.voiceMode = identityIntent.voiceMode;
+          if (identityIntent.voiceMode === 'default') {
+            onb.completed.voice = true;
+            applied.push('voz padrão VoxCPM2 (48 kHz)');
+            needsIdentityPut = true;
+          } else {
+            applied.push('estúdio de voz VoxCPM2');
+            bridge?.onOpenAdvancedEditor(3);
+          }
+        }
+        if (identityIntent.soulAppend) {
+          onb.soul = onb.soul.trim()
+            ? `${onb.soul.trim()}\n${identityIntent.soulAppend}`
+            : identityIntent.soulAppend;
+          applied.push('nota em SOUL.md');
+          needsIdentityPut = true;
+        }
+        if (identityIntent.wantsCommit) {
+          needsIdentityPut = true;
+        }
+
+        if (needsIdentityPut) {
+          bridge?.onPreviewIdentity(onb.draft);
+          const saveMsg = identityIntent.wantsCommit
+            ? `identity: finalize ${onb.draft.name} via conversational onboarding`
+            : `identity(onboarding): update ${applied.join(', ') || onb.draft.name}`;
+          const saved = await persistIdentityProgressively(onb, saveMsg);
+          if (!run.alive()) throw CANCELLED;
+          if (saved.ok && identityIntent.wantsCommit) {
+            onb.completed.identity = true;
+            onb.completed.palette = true;
+            onb.completed.commit = true;
+            onb.active = false;
+          }
+        }
+
+        if (identityIntent.requestedStep) {
+          onb.activeStep = identityIntent.requestedStep;
+        } else if (!identityIntent.wantsCommit) {
+          onb.activeStep = nextIncompleteStep(onb.completed);
+        }
+        live.current.onboarding = onb;
+
+        await foldPreviousOnboardingTurn(
+          run,
+          live.current.onboardingTurnId,
+          applied.length ? { label: 'Identidade', value: applied.join(' · ') } : undefined,
+        );
+
+        const reply = alexTurn(identityIntent.wantsCommit ? 'Selando identidade' : 'Ajustando identidade');
+        const systemBase = live.current.identitySoul || SYSTEM_NOTE;
+        const onbContext = buildOnboardingSystemContext(onb, applied);
+        const fallback = identityIntent.wantsCommit && onb.completed.commit
+          ? `Identidade de ${onb.draft.name} gravada com sucesso${onb.headSha ? ` no commit ${onb.headSha.slice(0, 8)}` : ''}. Quando quiser ajustar algo novo, é só me falar.`
+          : applied.length > 0
+            ? `Ajustei ${listPhrase(applied)} e salvei progressivamente.${onb.lastError ? ` (${onb.lastError})` : ''} ${stepPromptText(onb.activeStep, onb.draft.name)}`
+            : stepPromptText(onb.activeStep, onb.draft.name);
+
+        if (live.current.runtime.state === 'live' || live.current.runtime.state === 'degraded') {
+          await answer(
+            run,
+            reply,
+            [
+              { role: 'system', content: `${systemBase}${onbContext}` },
+              ...past,
+              { role: 'user', content: message },
+            ],
+            fallback,
+          );
+        } else {
+          await say(run, reply, fallback);
+        }
+
+        if (onb.active) {
+          await draw(run, reply, onboardingTurnPatches(reply, onb, { error: onb.lastError }));
+          live.current.onboardingTurnId = reply;
+          patch(reply, {
+            meta: [
+              'PUT /_alex/identity',
+              onb.headSha ? `${onb.headSha.slice(0, 8)} · commit #${onb.commitCount}` : STEP_LABELS[onb.activeStep],
+            ],
+          });
+        } else {
+          live.current.onboardingTurnId = null;
+          if (!live.current.purpose) {
+            live.current.purposeOffered = true;
+            await draw(run, reply, purposeChoicesPatches());
+          }
+          patch(reply, {
+            meta: [
+              'PUT /_alex/identity',
+              onb.headSha ? `${onb.headSha.slice(0, 8)} · commit #${onb.commitCount}` : 'Identidade gravada',
+            ],
+          });
+        }
+        return;
+      }
 
       if (wantsExplore) {
         const reply = alexTurn('Delegando tarefa de exploração');
@@ -1361,19 +2052,26 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
 
       const state = live.current.connect.current();
       const wantsConnect = CONNECT_INTENT.test(message) && live.current.stepTwo !== 'open';
+      const onboardingActive = live.current.onboarding.active;
+      const onboardingContext = onboardingActive ? buildOnboardingSystemContext(live.current.onboarding) : '';
       const reply = alexTurn('Alcançando meu motor');
       const customSoul = live.current.identitySoul;
       const systemPrompt = customSoul
-        ? wantsConnect
-          ? `${customSoul}${liveTopologyContext(state)} ${CONNECT_NOTE}`
-          : `${customSoul}${liveTopologyContext(state)}`
-        : wantsConnect
-          ? `${SYSTEM_NOTE}${liveTopologyContext(state)} ${CONNECT_NOTE}`
+        ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+        : wantsConnect || onboardingActive
+          ? `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
           : null;
       const chatMessages: ChatMessage[] = systemPrompt
         ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
         : [...past, { role: 'user', content: message }];
-      await answer(run, reply, chatMessages);
+      await answer(
+        run,
+        reply,
+        chatMessages,
+        onboardingActive
+          ? stepPromptText(live.current.onboarding.activeStep, live.current.onboarding.draft.name)
+          : undefined,
+      );
       const alreadyOfferedPurpose =
         live.current.purposeOffered ||
         past.length > 0 ||
@@ -1381,6 +2079,18 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
       if (wantsConnect) {
         await draw(run, reply, connectChipPatches(reply));
         live.current.invites.set(reply, chipTakenPatches());
+      } else if (onboardingActive) {
+        // Keep the live checklist & active step card synced right below Alex's conversational reply
+        if (live.current.onboardingTurnId && live.current.onboardingTurnId !== reply) {
+          const prevTurn = live.current.onboardingTurnId;
+          const prevElems = channels.current.get(prevTurn)?.spec().elements;
+          if (prevElems?.['id-checklist']) {
+            amend(prevTurn, onboardingChecklistUpdatePatches(prevTurn, live.current.onboarding, { folded: true }));
+          }
+          await foldPreviousOnboardingTurn(run, prevTurn);
+        }
+        await draw(run, reply, onboardingTurnPatches(reply, live.current.onboarding));
+        live.current.onboardingTurnId = reply;
       } else if (!live.current.purpose && !alreadyOfferedPurpose) {
         live.current.purposeOffered = true;
         await draw(run, reply, purposeChoicesPatches());
@@ -1427,6 +2137,9 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     live.current.activeCards = [];
     live.current.sshPluginShown = false;
     live.current.extractTurns.clear();
+    live.current.onboardingTurnId = null;
+    live.current.onboarding = createInitialOnboardingState(live.current.identityBridge?.snapshot ?? null);
+    live.current.identityBridge?.onPreviewIdentity(null);
     sessionMeta.current.sessionId = newClientSessionId();
     sessionMeta.current.rev = 0;
     sessionMeta.current.lastSavedKey = '';
@@ -1451,6 +2164,17 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     sealIntoVault,
     openManualWizard,
     skipConnectCard,
+    startIdentityOnboarding,
+    selectOnboardingStep,
+    applyOnboardingName,
+    previewOnboardingPalette,
+    applyOnboardingPalette,
+    applyOnboardingPet,
+    applyOnboardingVoice,
+    commitOnboardingIdentity,
+    revertOnboardingIdentity,
+    skipOnboardingStep,
+    openAdvancedIdentity,
   });
   latest.current = {
     choosePurpose,
@@ -1465,6 +2189,17 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     sealIntoVault,
     openManualWizard,
     skipConnectCard,
+    startIdentityOnboarding,
+    selectOnboardingStep,
+    applyOnboardingName,
+    previewOnboardingPalette,
+    applyOnboardingPalette,
+    applyOnboardingPet,
+    applyOnboardingVoice,
+    commitOnboardingIdentity,
+    revertOnboardingIdentity,
+    skipOnboardingStep,
+    openAdvancedIdentity,
   };
 
   const actions = useMemo<AlexActions>(() => ({
@@ -1486,9 +2221,23 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     sealIntoVault: ({ turn, services }) => { latest.current.sealIntoVault(turn, services); },
     openManualWizard: (opts) => { latest.current.openManualWizard(opts); },
     skipConnectCard: ({ turn }) => { latest.current.skipConnectCard(turn); },
+    selectOnboardingStep: ({ turn, step }) => { latest.current.selectOnboardingStep(turn, step); },
+    applyOnboardingName: ({ turn, ...payload }) => { latest.current.applyOnboardingName(turn, payload); },
+    previewOnboardingPalette: ({ paletteId }) => { latest.current.previewOnboardingPalette(paletteId); },
+    applyOnboardingPalette: ({ turn, paletteId }) => { latest.current.applyOnboardingPalette(turn, paletteId); },
+    applyOnboardingPet: ({ turn, ...payload }) => { latest.current.applyOnboardingPet(turn, payload); },
+    applyOnboardingVoice: ({ turn, mode }) => { latest.current.applyOnboardingVoice(turn, mode); },
+    commitOnboardingIdentity: ({ turn, ...payload }) => { latest.current.commitOnboardingIdentity(turn, payload); },
+    revertOnboardingIdentity: ({ turn }) => { latest.current.revertOnboardingIdentity(turn); },
+    skipOnboardingStep: ({ turn, step }) => { latest.current.skipOnboardingStep(turn, step); },
+    openAdvancedIdentity: (opts) => { latest.current.openAdvancedIdentity(opts); },
   }), []);
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);
+  const launchIdentityOnboarding = useCallback(
+    (step?: OnboardingStepId) => latest.current.startIdentityOnboarding(step),
+    [],
+  );
 
   const recordVoiceUser = useCallback((text: string): string => {
     const trimmed = text.trim();
@@ -1614,6 +2363,7 @@ export function useAlex(runtime: RuntimeStatus, connect: ConnectApi, identitySou
     actions,
     choosePurpose,
     openConnect: openStepTwo,
+    startIdentityOnboarding: launchIdentityOnboarding,
     send,
     stop,
     stopVoice,
