@@ -1,0 +1,362 @@
+/* =============================================================================
+   ALEXANDRIA · Streamdown Markdown Prose
+   Maps Vercel Streamdown's semantic data-streamdown elements to Alexandria's
+   Night/Day WCAG 2.2 AA design tokens (tokens.css) without Tailwind.
+   ============================================================================= */
+
+.prose .alex-streamdown {
+  display: flex;
+  flex-direction: column;
+  gap: 0.72em;
+  white-space: normal;
+  color: var(--text);
+}
+
+.prose .alex-streamdown > *:first-child {
+  margin-top: 0;
+}
+
+.prose .alex-streamdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.prose .alex-streamdown p {
+  margin: 0;
+}
+
+/* Headings */
+.prose .alex-streamdown [data-streamdown="heading-1"],
+.prose .alex-streamdown [data-streamdown="heading-2"],
+.prose .alex-streamdown [data-streamdown="heading-3"],
+.prose .alex-streamdown [data-streamdown="heading-4"],
+.prose .alex-streamdown [data-streamdown="heading-5"],
+.prose .alex-streamdown [data-streamdown="heading-6"] {
+  margin: 0.45em 0 0;
+  color: var(--text);
+  font-family: var(--display);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.prose .alex-streamdown [data-streamdown="heading-1"] {
+  font-size: 1.38em;
+  padding-bottom: 0.24em;
+  border-bottom: 1px solid var(--bt-line-2);
+}
+
+.prose .alex-streamdown [data-streamdown="heading-2"] {
+  font-size: 1.2em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid var(--bt-line);
+}
+
+.prose .alex-streamdown [data-streamdown="heading-3"] {
+  font-size: 1.06em;
+}
+
+.prose .alex-streamdown [data-streamdown="heading-4"],
+.prose .alex-streamdown [data-streamdown="heading-5"],
+.prose .alex-streamdown [data-streamdown="heading-6"] {
+  font-family: var(--interface);
+  font-size: 0.88em;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+}
+
+/* Inline emphasis & code */
+.prose .alex-streamdown [data-streamdown="strong"],
+.prose .alex-streamdown strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.prose .alex-streamdown em {
+  font-style: italic;
+}
+
+.prose .alex-streamdown del {
+  color: var(--text-muted);
+  text-decoration-color: var(--line-strong);
+}
+
+.prose .alex-streamdown [data-streamdown="inline-code"] {
+  padding: 0.08em 0.38em;
+  border-radius: 5px;
+  border: 1px solid var(--bt-line);
+  background: var(--surface);
+  color: var(--text);
+  font: 500 0.78em/1.4 var(--mono);
+  white-space: break-spaces;
+  word-break: break-word;
+}
+
+/* Links */
+.prose .alex-streamdown [data-streamdown="link"] {
+  color: var(--gold-ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--gold-line);
+  text-underline-offset: 0.2em;
+  transition: color var(--duration-fast) var(--ease), text-decoration-color var(--duration-fast) var(--ease);
+}
+
+.prose .alex-streamdown [data-streamdown="link"]:hover {
+  color: var(--text);
+  text-decoration-color: var(--gold-ink);
+}
+
+.prose .alex-streamdown [data-streamdown="link"]:focus-visible {
+  outline: 2px solid var(--gold-ink);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Lists */
+.prose .alex-streamdown [data-streamdown="unordered-list"],
+.prose .alex-streamdown [data-streamdown="ordered-list"] {
+  margin: 0;
+  padding-inline-start: 1.45em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.32em;
+}
+
+.prose .alex-streamdown [data-streamdown="unordered-list"] {
+  list-style-type: disc;
+}
+
+.prose .alex-streamdown [data-streamdown="ordered-list"] {
+  list-style-type: decimal;
+}
+
+.prose .alex-streamdown [data-streamdown="list-item"] {
+  padding-block: 0.04em;
+}
+
+.prose .alex-streamdown [data-streamdown="list-item"]::marker {
+  color: var(--gold-ink);
+}
+
+.prose .alex-streamdown [data-streamdown="list-item"] > p {
+  display: inline;
+}
+
+.prose .alex-streamdown [data-streamdown="list-item"] [data-streamdown="unordered-list"],
+.prose .alex-streamdown [data-streamdown="list-item"] [data-streamdown="ordered-list"] {
+  margin-top: 0.32em;
+}
+
+.prose .alex-streamdown [data-streamdown="list-item"] input[type="checkbox"] {
+  accent-color: var(--gold-ink);
+  margin-inline-end: 0.45em;
+  vertical-align: middle;
+}
+
+/* Blockquote & HR */
+.prose .alex-streamdown [data-streamdown="blockquote"] {
+  margin: 0.15em 0;
+  padding: 0.5em 0.9em;
+  border-inline-start: 2.5px solid var(--gold-ink);
+  border-radius: 0 8px 8px 0;
+  background: var(--bt-hover);
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.prose .alex-streamdown [data-streamdown="horizontal-rule"] {
+  margin: 0.55em 0;
+  border: 0;
+  border-top: 1px solid var(--line-strong);
+}
+
+/* GFM Tables */
+.prose .alex-streamdown [data-streamdown="table-wrapper"] {
+  margin: 0.2em 0;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: var(--card-shadow);
+}
+
+.prose .alex-streamdown [data-streamdown="table-wrapper"] > div {
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+.prose .alex-streamdown [data-streamdown="table"] {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.88rem/1.55 var(--interface);
+  color: var(--text);
+  text-align: start;
+}
+
+.prose .alex-streamdown [data-streamdown="table-header"] {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.prose .alex-streamdown [data-streamdown="table-header-cell"] {
+  padding: 9px 13px;
+  text-align: start;
+  font-weight: 600;
+  font-size: 0.76rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+  white-space: nowrap;
+}
+
+.prose .alex-streamdown [data-streamdown="table-body"] [data-streamdown="table-row"] {
+  border-top: 1px solid var(--line);
+  transition: background var(--duration-fast) var(--ease);
+}
+
+.prose .alex-streamdown [data-streamdown="table-body"] [data-streamdown="table-row"]:first-child {
+  border-top: 0;
+}
+
+.prose .alex-streamdown [data-streamdown="table-body"] [data-streamdown="table-row"]:hover {
+  background: var(--bt-hover);
+}
+
+.prose .alex-streamdown [data-streamdown="table-cell"] {
+  padding: 9px 13px;
+  vertical-align: top;
+  color: var(--text);
+}
+
+.prose .alex-streamdown [data-streamdown="table-cell"] [data-streamdown="inline-code"] {
+  font-size: 0.84em;
+}
+
+/* Fenced code blocks */
+.prose .alex-streamdown [data-streamdown="code-block"],
+.prose .alex-streamdown [data-streamdown="raw-code-block"] {
+  position: relative;
+  margin: 0.2em 0;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: var(--card-shadow);
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-header"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 34px;
+  padding: 6px 44px 6px 13px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  color: var(--text-muted);
+  font: 500 0.72rem/1 var(--mono);
+  letter-spacing: 0.05em;
+  text-transform: lowercase;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-actions"] {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-copy-button"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--bt-line-2);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--duration-fast) var(--ease), border-color var(--duration-fast) var(--ease), background var(--duration-fast) var(--ease);
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-copy-button"]:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--gold-line);
+  background: var(--surface-2);
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-copy-button"]:focus-visible {
+  outline: 2px solid var(--gold-ink);
+  outline-offset: 2px;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-copy-button"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-body"] {
+  overflow-x: auto;
+  overflow-y: auto;
+  padding: 13px 15px;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 0.84rem/1.6 var(--mono);
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-body"] pre {
+  margin: 0;
+  font: inherit;
+  background: transparent;
+  color: inherit;
+  white-space: pre;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-body"] code {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  white-space: pre;
+}
+
+.prose .alex-streamdown [data-streamdown="code-block-body"] pre code > span {
+  display: block;
+  min-height: 1.6em;
+}
+
+/* Streaming pulse dot at the end of the active prose block */
+.prose.is-typing .alex-streamdown > p:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown^="heading-"]:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown="blockquote"]:last-child > p:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown="unordered-list"]:last-child > [data-streamdown="list-item"]:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown="ordered-list"]:last-child > [data-streamdown="list-item"]:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-start: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  vertical-align: 0.12em;
+  animation: blink 1.1s ease-in-out infinite;
+}
+
+@media (max-width: 640px) {
+  .prose .alex-streamdown [data-streamdown="table"] {
+    font-size: 0.82rem;
+  }
+
+  .prose .alex-streamdown [data-streamdown="table-header-cell"],
+  .prose .alex-streamdown [data-streamdown="table-cell"] {
+    padding: 7px 10px;
+  }
+}

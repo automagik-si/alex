@@ -48,7 +48,13 @@ import {
   vaultSealFoldPatches,
   vaultSealPatches,
 } from '../jsonRender/specs';
-import { createSpecChannel, toJsonl, type SpecChannel } from '../jsonRender/stream';
+import {
+  createMixedResponseStream,
+  createSpecChannel,
+  toJsonl,
+  type MixedResponseStream,
+  type SpecChannel,
+} from '../jsonRender/stream';
 import type { ConnectState, ExploreReport, ExploreStep } from '../lib/connect';
 import { subscribeExtractEvents, type ExtractProgressEvent, type ExtractSummaryEvent } from '../lib/extract';
 import {
@@ -125,7 +131,7 @@ export interface WireLine { n: number; op: string; path: string; value?: string 
 export type FlowPhase = 'ready' | 'thinking' | 'streaming';
 export interface Presence { phase: FlowPhase; label: string }
 /** Where Step II stands: never opened, open in a wizard, finished with something connected, or left for later. */
-type StepTwo = 'none' | 'open' | 'done' | 'later';
+export type StepTwo = 'none' | 'open' | 'done' | 'later';
 type Tally = ReturnType<typeof connectTally>;
 
 const READY: Presence = { phase: 'ready', label: '' };
@@ -147,7 +153,24 @@ const purposeNote = (label: string): string =>
 const CONNECT_NOTE =
   'A Etapa II deste aplicativo (Conectar somente leitura) segue um fluxo progressivo: conectar SSH somente leitura com sua própria chave de sandbox, executar uma tarefa Explorar ao vivo para descobrir serviços ativos (Omni, Agno, Postgres, NATS, LangWatch, GitHub), deixar a pessoa escolher quais serviços conectar, habilitar apenas os módulos necessários ao vivo e selar as credenciais selecionadas direto do servidor no cofre pós-quântico Alex Vault (alex-pqc-v1) neste dispositivo com consentimento explícito — sem nunca expor segredos no chat ou no contexto do modelo.';
 
-const CONNECT_INTENT = /\b(?:connect(?:ion|ed|ing)?|step\s*(?:ii|2|two)|vault|seal|repos?|repositor(?:y|ies)|api[\s_-]?keys?|secrets?)\b|\.env\b/i;
+const CONNECT_INTENT =
+  /\b(?:(?:step|passo|etapa)\s*(?:ii|2|two|dois)|open\s+connect|abrir\s+(?:o\s+)?(?:passo\s*(?:ii|2|dois)|etapa\s*(?:ii|2|dois)|conectar)|conectar\s+somente\s+leitura|connect\s+(?:read[\s-]?only|(?:my|our|a)\s+(?:server|host|ssh|github|repos?|repositor(?:y|ies)|postgres|omni|agno|nats|services?|sources?))|conectar\s+(?:(?:meu|minha|meus|minhas|o|a|os|as)\s+)?(?:servidor|host|ssh|github|reposit[oó]rios?|postgres|omni|agno|nats|servi[cç]os?|fontes?))\b/i;
+
+/**
+ * Only offer the Step II fallback chip when Step II has never been opened,
+ * skipped, or completed (`stepTwo === 'none'`), no live jsonRender spec was
+ * already streamed on this turn, identity onboarding is inactive, and the
+ * user explicitly asked to open Step II or connect read-only sources.
+ */
+export function shouldOfferStepTwoChip(
+  message: string,
+  stepTwo: StepTwo,
+  opts?: { hasStreamedSpec?: boolean; onboardingActive?: boolean },
+): boolean {
+  if (stepTwo !== 'none') return false;
+  if (opts?.hasStreamedSpec || opts?.onboardingActive) return false;
+  return CONNECT_INTENT.test(message);
+}
 
 const EXPLORE_INTENT =
   /\b(?:inspect|explore|scan|discover|investigate|check\s+(?:the\s+)?(?:vm|server|host|ssh|machine|services)|what(?:'s| is)\s+running|find\s+(?:all\s+)?(?:the\s+)?services|extract\s+(?:the\s+)?(?:creds?|credentials?|secrets?)|get\s+(?:all\s+)?(?:the\s+)?(?:creds?|credentials?)|seal\s+(?:all\s+)?(?:the\s+)?(?:creds?|credentials?|services))\b/i;
@@ -288,7 +311,7 @@ export function useAlex(
             t.spec.elements['id-checklist'].props?.folded === false,
         )?.id ?? null,
     purposeOffered: Boolean(boot?.turns?.some((t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes))),
-    voiceBrainTurns: new Map<string, { turnId: string; prose: string; tools: Array<{ name: string; status: 'running' | 'done' | 'error' }> }>(),
+    voiceBrainTurns: new Map<string, { turnId: string; prose: string; channel: SpecChannel; stream: MixedResponseStream; hadDeltas: boolean; tools: Array<{ name: string; status: 'running' | 'done' | 'error' }> }>(),
     notes: new Set<AbortController>(),
     originChosen: boot?.originChosen ?? false,
     origin: boot?.origin ?? null as string | null,
@@ -824,8 +847,28 @@ export function useAlex(
     });
   };
 
-  const answer = async (run: Run, reply: string, messages: ChatMessage[], fallbackText?: string) => {
+  const answer = async (
+    run: Run,
+    reply: string,
+    messages: ChatMessage[],
+    fallbackText?: string,
+  ): Promise<{ hasSpec: boolean }> => {
     let streaming = false;
+    let consumed = 0;
+    let specChannel: SpecChannel | null = null;
+    let mixed: MixedResponseStream | null = null;
+    const getMixed = (): MixedResponseStream => {
+      if (!mixed) {
+        specChannel = createSpecChannel();
+        mixed = createMixedResponseStream(specChannel);
+      }
+      return mixed;
+    };
+    const registerSpecChannel = () => {
+      if (specChannel && channels.current.get(reply) !== specChannel) {
+        channels.current.set(reply, specChannel);
+      }
+    };
     dropNotes();
     try {
       const result = await streamChat({
@@ -840,18 +883,60 @@ export function useAlex(
         onText: (soFar) => {
           if (!run.alive()) return;
           if (!streaming) { streaming = true; setPresence({ phase: 'streaming', label: 'Respondendo' }); }
-          patch(reply, { wait: null, prose: soFar, typing: true });
+          if (soFar.length < consumed) {
+            consumed = 0;
+            channels.current.delete(reply);
+            specChannel = null;
+            mixed = null;
+          }
+          const delta = soFar.slice(consumed);
+          consumed = soFar.length;
+          const update = getMixed().push(delta);
+          if (update.newPatches.length) {
+            registerSpecChannel();
+            log(update.newPatches);
+            setPresence({ phase: 'streaming', label: 'Desenhando' });
+          }
+          patch(reply, {
+            wait: null,
+            prose: update.prose,
+            typing: true,
+            ...(update.spec ? { spec: update.spec, drawing: true } : update.inSpecBlock ? { drawing: true } : {}),
+          });
         },
       });
       if (!run.alive()) throw CANCELLED;
-      patch(reply, { wait: null, prose: result.text.trim(), typing: false, telemetry: result.telemetry, meta: [runtimeMeta(), result.model] });
+      if (result.text.length > consumed) {
+        const extra = getMixed().push(result.text.slice(consumed));
+        consumed = result.text.length;
+        if (extra.newPatches.length) {
+          registerSpecChannel();
+          log(extra.newPatches);
+        }
+      }
+      const settled = getMixed().flush();
+      if (settled.newPatches.length) {
+        registerSpecChannel();
+        log(settled.newPatches);
+      }
+      patch(reply, {
+        wait: null,
+        prose: settled.prose.trim(),
+        typing: false,
+        drawing: false,
+        ...(settled.spec ? { spec: settled.spec } : {}),
+        telemetry: result.telemetry,
+        meta: [runtimeMeta(), result.model],
+      });
       reflect(reply, result.telemetry);
+      return { hasSpec: Boolean(settled.spec) };
     } catch (err) {
       if (err === CANCELLED || !run.alive()) throw CANCELLED;
-      patch(reply, { prose: '', typing: false });
+      patch(reply, { prose: '', typing: false, drawing: false });
       const { purpose: p, originChosen, stepTwo } = live.current;
       await say(run, reply, fallbackText ?? guidance(err, p, originChosen, stepTwo));
       patch(reply, { meta: ['Orientação local', err instanceof Error ? err.message : 'motor indisponível'] });
+      return { hasSpec: false };
     }
   };
 
@@ -1303,6 +1388,7 @@ export function useAlex(
         live.current.activeCards = live.current.activeCards.filter((c) => !(c.turn === turn && c.kind === 'vault-seal'));
         setShimmer((n) => n + 1);
         live.current.stepTwo = 'done';
+        retireInvites();
         patch(turn, { meta: ['Alex Vault', `${res.vault.suite} · ${res.vault.entryCount} selada(s)`] });
 
         const sealedNames = res.sealed.map((s) => s.label);
@@ -1355,6 +1441,7 @@ export function useAlex(
       const state = live.current.connect.current();
       const tally = connectTally(state);
       live.current.stepTwo = tally.ready ? 'done' : 'later';
+      retireInvites();
       userTurn({ text: 'Pular por enquanto', seed: true });
       const reply = alexTurn('Deixando a porta aberta');
       await run.sleep(360);
@@ -1373,6 +1460,7 @@ export function useAlex(
       const skipped = outcome.skipped.map((id) => SOURCES[id].name);
       const any = connected.length > 0;
       live.current.stepTwo = any ? 'done' : 'later';
+      retireInvites();
       amend(turn, [...connectSettlePatches(any ? 'done' : 'skipped'), ...collapseTool(turn)]);
       await run.sleep(360);
       amend(turn, any ? connectFoldPatches('Conectado', connected.join(' · ')) : connectFoldPatches('Conectar', 'Deixado para depois'));
@@ -2034,8 +2122,8 @@ export function useAlex(
       }
 
       const state = live.current.connect.current();
-      const wantsConnect = CONNECT_INTENT.test(message) && live.current.stepTwo !== 'open';
       const onboardingActive = live.current.onboarding.active;
+      const wantsConnect = shouldOfferStepTwoChip(message, live.current.stepTwo, { onboardingActive });
       const onboardingContext = onboardingActive ? buildOnboardingSystemContext(live.current.onboarding) : '';
       const reply = alexTurn('Alcançando meu motor');
       const customSoul = live.current.identitySoul;
@@ -2047,7 +2135,7 @@ export function useAlex(
       const chatMessages: ChatMessage[] = systemPrompt
         ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
         : [...past, { role: 'user', content: message }];
-      await answer(
+      const answerResult = await answer(
         run,
         reply,
         chatMessages,
@@ -2059,10 +2147,10 @@ export function useAlex(
         live.current.purposeOffered ||
         past.length > 0 ||
         live.current.turns.some((t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes));
-      if (wantsConnect) {
+      if (shouldOfferStepTwoChip(message, live.current.stepTwo, { hasStreamedSpec: answerResult.hasSpec, onboardingActive })) {
         await draw(run, reply, connectChipPatches(reply));
         live.current.invites.set(reply, chipTakenPatches());
-      } else if (onboardingActive) {
+      } else if (onboardingActive && !answerResult.hasSpec) {
         // Keep the live checklist & active step card synced right below Alex's conversational reply
         if (live.current.onboardingTurnId && live.current.onboardingTurnId !== reply) {
           const prevTurn = live.current.onboardingTurnId;
@@ -2074,7 +2162,7 @@ export function useAlex(
         }
         await draw(run, reply, onboardingTurnPatches(reply, live.current.onboarding));
         live.current.onboardingTurnId = reply;
-      } else if (!live.current.purpose && !alreadyOfferedPurpose) {
+      } else if (!live.current.purpose && !alreadyOfferedPurpose && !answerResult.hasSpec) {
         live.current.purposeOffered = true;
         await draw(run, reply, purposeChoicesPatches());
       }
@@ -2251,7 +2339,15 @@ export function useAlex(
     const existing = live.current.voiceBrainTurns.get(jobId);
     if (existing) return existing.turnId;
     const id = `alex-${++counters.current.turn}`;
-    live.current.voiceBrainTurns.set(jobId, { turnId: id, prose: '', tools: [] });
+    const channel = createSpecChannel();
+    live.current.voiceBrainTurns.set(jobId, {
+      turnId: id,
+      prose: '',
+      channel,
+      stream: createMixedResponseStream(channel),
+      hadDeltas: false,
+      tools: [],
+    });
     push({
       id,
       role: 'alex',
@@ -2268,8 +2364,9 @@ export function useAlex(
   const updateVoiceBrainTool = useCallback((jobId: string, name: string, status: 'running' | 'done' | 'error') => {
     let entry = live.current.voiceBrainTurns.get(jobId);
     if (!entry) {
-      const id = startVoiceBrain(jobId);
-      entry = live.current.voiceBrainTurns.get(jobId) ?? { turnId: id, prose: '', tools: [] };
+      startVoiceBrain(jobId);
+      entry = live.current.voiceBrainTurns.get(jobId);
+      if (!entry) return;
     }
     const idx = entry.tools.findIndex((t) => t.name === name && t.status === 'running');
     if (status === 'running' || idx === -1) entry.tools.push({ name, status });
@@ -2287,42 +2384,75 @@ export function useAlex(
     if (!delta) return;
     let entry = live.current.voiceBrainTurns.get(jobId);
     if (!entry) {
-      const id = startVoiceBrain(jobId);
-      entry = live.current.voiceBrainTurns.get(jobId) ?? { turnId: id, prose: '', tools: [] };
+      startVoiceBrain(jobId);
+      entry = live.current.voiceBrainTurns.get(jobId);
+      if (!entry) return;
     }
-    entry.prose += delta;
-    patch(entry.turnId, { wait: null, prose: entry.prose, typing: true });
-  }, [patch, startVoiceBrain]);
+    entry.hadDeltas = true;
+    const update = entry.stream.push(delta);
+    entry.prose = update.prose;
+    if (update.newPatches.length) {
+      channels.current.set(entry.turnId, entry.channel);
+      log(update.newPatches);
+    }
+    patch(entry.turnId, {
+      wait: null,
+      prose: update.prose,
+      typing: true,
+      ...(update.spec ? { spec: update.spec, drawing: true } : update.inSpecBlock ? { drawing: true } : {}),
+    });
+  }, [log, patch, startVoiceBrain]);
 
   const finishVoiceBrain = useCallback((jobId: string, status: string, content: string, error?: string | null) => {
     const entry = live.current.voiceBrainTurns.get(jobId);
     if (!entry) return;
     live.current.voiceBrainTurns.delete(jobId);
-    const finalText = content.trim() || entry.prose.trim() || (status === 'cancelled' ? 'Tarefa interrompida.' : error || '');
+    if (!entry.hadDeltas && content.trim()) {
+      const pushed = entry.stream.push(content);
+      if (pushed.newPatches.length) {
+        channels.current.set(entry.turnId, entry.channel);
+        log(pushed.newPatches);
+      }
+    }
+    const settled = entry.stream.flush();
+    if (settled.newPatches.length) {
+      channels.current.set(entry.turnId, entry.channel);
+      log(settled.newPatches);
+    }
+    const finalText = settled.prose.trim() || (settled.spec ? '' : status === 'cancelled' ? 'Tarefa interrompida.' : error || '');
     const toolMeta = entry.tools.slice(-4).map((t) => (t.status === 'done' ? `✓ ${t.name}` : `✕ ${t.name}`));
     const badge = status === 'cancelled' ? 'Interrompido' : status === 'failed' ? 'Falhou' : 'Concluído';
     patch(entry.turnId, {
       wait: null,
       prose: finalText,
       typing: false,
+      drawing: false,
+      ...(settled.spec ? { spec: settled.spec } : {}),
       meta: ['Cérebro', ...toolMeta, badge],
     });
-  }, [patch]);
+  }, [log, patch]);
 
   const settleVoiceBrains = useCallback((badge: string) => {
     if (!live.current.voiceBrainTurns.size) return;
     const entries = [...live.current.voiceBrainTurns.values()];
     live.current.voiceBrainTurns.clear();
     for (const entry of entries) {
+      const settled = entry.stream.flush();
+      if (settled.newPatches.length) {
+        channels.current.set(entry.turnId, entry.channel);
+        log(settled.newPatches);
+      }
       const toolMeta = entry.tools.slice(-4).map((t) => (t.status === 'done' ? `✓ ${t.name}` : `✕ ${t.name}`));
       patch(entry.turnId, {
         wait: null,
-        prose: entry.prose.trim() || badge,
+        prose: settled.prose.trim() || (settled.spec ? '' : badge),
         typing: false,
+        drawing: false,
+        ...(settled.spec ? { spec: settled.spec } : {}),
         meta: ['Cérebro', ...toolMeta, badge],
       });
     }
-  }, [patch]);
+  }, [log, patch]);
 
   const recentHistory = useCallback((): Array<{ role: 'user' | 'assistant'; content: string }> => {
     const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
