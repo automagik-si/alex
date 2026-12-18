@@ -342,9 +342,8 @@ h1 {
 .turn-author { display: flex; align-items: center; gap: 12px; color: var(--gold-ink); font: 500 0.8rem/1.2 var(--interface); letter-spacing: 0.01em; }
 .act { display: inline-flex; align-items: center; gap: 8px; color: var(--text-faint); font: 500 0.58rem/1 var(--interface); letter-spacing: 0.26em; text-transform: uppercase; }
 .act i { width: 16px; height: 1px; background: var(--line-strong); }
-.prose { font: 400 1.16rem/1.75 var(--display); text-wrap: pretty; overflow-wrap: anywhere; white-space: pre-wrap; }
-.prose code { padding: 1px 5px; border-radius: 5px; background: var(--bt-hover); font: 500 0.74em var(--mono); white-space: nowrap; }
-.prose.is-typing::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-inline-start: 6px; border-radius: 50%; background: var(--gold); vertical-align: 0.12em; animation: blink 1.1s ease-in-out infinite; }
+.prose { font: 400 1.16rem/1.75 var(--display); text-wrap: pretty; overflow-wrap: anywhere; white-space: normal; }
+.prose code { padding: 1px 5px; border-radius: 5px; background: var(--bt-hover); font: 500 0.74em var(--mono); }
 .turn-meta { display: flex; flex-wrap: wrap; color: var(--text-faint); font: 400 0.68rem/1.6 var(--interface); letter-spacing: 0.02em; }
 .turn-meta span:not(:last-child)::after { content: "·"; margin-inline: var(--s8); color: var(--gold); }
 

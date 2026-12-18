@@ -6,6 +6,12 @@ import { GitHubIssueCard } from '../components/diagnostics/GitHubIssueCard';
 import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
 import { ExploreTaskCardView } from '../components/ExploreTaskCard';
 import { ExtractProgressCardView } from '../components/ExtractProgressCard';
+import {
+  InfoCardView,
+  MetricGridCardView,
+  SectionDividerView,
+  StatusBadgeView,
+} from '../components/GenerativeCards';
 import { ArrowIcon } from '../components/icons';
 import {
   IdentityCommitCardView,
@@ -330,6 +336,30 @@ export function createAlexRegistry(actions: AlexActions) {
             onOpenAdvanced={() => actions.openAdvancedIdentity({ beat: 1 })}
           />
         );
+      },
+
+      StatusBadge: ({ props }) => {
+        const parsed = catalog.data.components.StatusBadge.props.safeParse(props);
+        if (!parsed.success) return null;
+        return <StatusBadgeView {...parsed.data} />;
+      },
+
+      SectionDivider: ({ props }) => {
+        const parsed = catalog.data.components.SectionDivider.props.safeParse(props);
+        if (!parsed.success) return null;
+        return <SectionDividerView {...parsed.data} />;
+      },
+
+      MetricGridCard: ({ props, loading }) => {
+        const parsed = catalog.data.components.MetricGridCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return <MetricGridCardView {...parsed.data} streaming={Boolean(loading)} />;
+      },
+
+      InfoCard: ({ props, loading }) => {
+        const parsed = catalog.data.components.InfoCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return <InfoCardView {...parsed.data} streaming={Boolean(loading)} />;
       },
     },
     actions: {

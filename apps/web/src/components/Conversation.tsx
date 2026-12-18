@@ -1,14 +1,35 @@
 import { memo, useEffect, useRef, type ReactNode } from 'react';
 import { Renderer, type ComponentRegistry } from '@json-render/react';
+import { Streamdown, type ControlsConfig, type LinkSafetyConfig } from 'streamdown';
 import type { AlexTurn, Turn, UserTurn } from '../flow/useAlex';
 import { reduceMotion } from '../lib/motion';
 import { telemetryFields, type TurnTelemetry } from '../lib/telemetry';
 import { Mark } from './Mark';
+import { ALEX_STREAMDOWN_COMPONENTS } from './StreamdownCards';
 
-/** Apenas `código` em linha aparece como marcação nas respostas do Alex. */
-function prose(text: string): ReactNode[] {
-  return text.split(/(`[^`]+`)/).map((part, i) => (part.startsWith('`') && part.length > 2 ? <code key={i}>{part.slice(1, -1)}</code> : part));
-}
+const STREAMDOWN_CONTROLS: ControlsConfig = false;
+
+const STREAMDOWN_LINK_SAFETY: LinkSafetyConfig = {
+  enabled: false,
+};
+
+/** Renderiza prosa Markdown/GFM de Alex com Streamdown e cartões generativos sem piscar. */
+export const AlexProse = memo(function AlexProse({ text, typing }: { text: string; typing: boolean }) {
+  return (
+    <div className={typing ? 'prose is-typing' : 'prose'} data-bt-enter="after-collapse">
+      <Streamdown
+        className="alex-streamdown"
+        isAnimating={typing}
+        components={ALEX_STREAMDOWN_COMPONENTS}
+        lineNumbers={false}
+        controls={STREAMDOWN_CONTROLS}
+        linkSafety={STREAMDOWN_LINK_SAFETY}
+      >
+        {text}
+      </Streamdown>
+    </div>
+  );
+});
 
 /** A pessoa: uma bolha serena à direita. */
 const UserLine = memo(function UserLine({ turn }: { turn: UserTurn }) {
@@ -47,7 +68,7 @@ const AlexLine = memo(function AlexLine({ turn, registry, identityName = 'Alex',
           <span className="bt-typing-label"><span className="bt-shimmer">{turn.wait}…</span></span>
         </div>
       )}
-      {turn.prose && <p className={turn.typing ? 'prose is-typing' : 'prose'} data-bt-enter="after-collapse">{prose(turn.prose)}</p>}
+      {turn.prose && <AlexProse text={turn.prose} typing={turn.typing} />}
       {feedback}
       {turn.telemetry && !turn.typing && <TurnEnergy telemetry={turn.telemetry} note={turn.energyNote} />}
       {turn.spec && <div className="jr"><Renderer spec={turn.spec} registry={registry} loading={turn.drawing} /></div>}

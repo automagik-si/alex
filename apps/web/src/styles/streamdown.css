@@ -1,0 +1,956 @@
+/* =============================================================================
+   ALEXANDRIA · Streamdown & Smart Generative UI Cards
+   Serene, Her-like tactile card vocabulary mapped strictly to Alexandria's
+   Night/Day WCAG 2.2 AA tokens (tokens.css). Zero Tailwind dependency.
+   ============================================================================= */
+
+@keyframes sd-row-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sd-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sd-pulse-dot {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Prose root & typography
+   --------------------------------------------------------------------------- */
+.prose .alex-streamdown {
+  display: flex;
+  flex-direction: column;
+  gap: 0.78em;
+  white-space: normal;
+  color: var(--text);
+}
+
+.prose .alex-streamdown > *:first-child {
+  margin-top: 0;
+}
+
+.prose .alex-streamdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.prose .alex-streamdown p {
+  margin: 0;
+}
+
+.prose .alex-streamdown [data-streamdown="heading-1"],
+.prose .alex-streamdown [data-streamdown="heading-2"],
+.prose .alex-streamdown [data-streamdown="heading-3"],
+.prose .alex-streamdown [data-streamdown="heading-4"],
+.prose .alex-streamdown [data-streamdown="heading-5"],
+.prose .alex-streamdown [data-streamdown="heading-6"] {
+  margin: 0.45em 0 0;
+  color: var(--text);
+  font-family: var(--display);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.prose .alex-streamdown [data-streamdown="heading-1"] {
+  font-size: 1.38em;
+  padding-bottom: 0.24em;
+  border-bottom: 1px solid var(--bt-line-2);
+}
+
+.prose .alex-streamdown [data-streamdown="heading-2"] {
+  font-size: 1.2em;
+  padding-bottom: 0.2em;
+  border-bottom: 1px solid var(--bt-line);
+}
+
+.prose .alex-streamdown [data-streamdown="heading-3"] {
+  font-size: 1.06em;
+}
+
+.prose .alex-streamdown [data-streamdown="heading-4"],
+.prose .alex-streamdown [data-streamdown="heading-5"],
+.prose .alex-streamdown [data-streamdown="heading-6"] {
+  font-family: var(--interface);
+  font-size: 0.86em;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+}
+
+.prose .alex-streamdown [data-streamdown="strong"],
+.prose .alex-streamdown strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.prose .alex-streamdown em {
+  font-style: italic;
+}
+
+.prose .alex-streamdown del {
+  color: var(--text-muted);
+  text-decoration-color: var(--line-strong);
+}
+
+.prose .sd-inline-code,
+.prose .alex-streamdown [data-streamdown="inline-code"] {
+  padding: 0.08em 0.4em;
+  border-radius: 6px;
+  border: 1px solid var(--bt-line-2);
+  background: var(--surface);
+  color: var(--text);
+  font: 500 0.78em/1.4 var(--mono);
+  white-space: break-spaces;
+  word-break: break-word;
+}
+
+.prose .alex-streamdown [data-streamdown="link"] {
+  color: var(--gold-ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--gold-line);
+  text-underline-offset: 0.2em;
+  transition: color var(--duration-fast) var(--ease), text-decoration-color var(--duration-fast) var(--ease);
+}
+
+.prose .alex-streamdown [data-streamdown="link"]:hover {
+  color: var(--text);
+  text-decoration-color: var(--gold-ink);
+}
+
+.prose .alex-streamdown [data-streamdown="link"]:focus-visible {
+  outline: 2px solid var(--gold-ink);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* Regular lists */
+.prose .sd-ul,
+.prose .alex-streamdown [data-streamdown="ordered-list"] {
+  margin: 0;
+  padding-inline-start: 1.45em;
+  display: flex;
+  flex-direction: column;
+  gap: 0.34em;
+}
+
+.prose .sd-ul {
+  list-style-type: disc;
+}
+
+.prose .alex-streamdown [data-streamdown="ordered-list"] {
+  list-style-type: decimal;
+}
+
+.prose .sd-li,
+.prose .alex-streamdown [data-streamdown="ordered-list"] [data-streamdown="list-item"] {
+  padding-block: 0.04em;
+}
+
+.prose .sd-li::marker,
+.prose .alex-streamdown [data-streamdown="ordered-list"] [data-streamdown="list-item"]::marker {
+  color: var(--gold-ink);
+}
+
+.prose .sd-li > p {
+  display: inline;
+}
+
+/* ---------------------------------------------------------------------------
+   Shared elevated Alexandria Card shell (used in both prose & @json-render)
+   --------------------------------------------------------------------------- */
+.sd-card {
+  border-radius: 14px;
+  border: 1px solid var(--card-edge);
+  background: var(--card);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  color: var(--text);
+  font-family: var(--interface);
+  animation: sd-card-enter 240ms var(--ease-enter) both;
+}
+
+.sd-card.is-streaming {
+  border-color: var(--gold-line);
+}
+
+.sd-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  animation: sd-pulse-dot 1.2s ease-in-out infinite;
+}
+
+/* Shared Copy button */
+.sd-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--bt-line-2);
+  background: var(--surface);
+  color: var(--text-muted);
+  font: 500 0.72rem/1 var(--interface);
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition:
+    color var(--duration-fast) var(--ease),
+    border-color var(--duration-fast) var(--ease),
+    background var(--duration-fast) var(--ease);
+}
+
+.sd-copy-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--gold-line);
+  background: var(--surface-2);
+}
+
+.sd-copy-btn:focus-visible {
+  outline: 2px solid var(--gold-ink);
+  outline-offset: 2px;
+}
+
+.sd-copy-btn.is-copied {
+  color: var(--verified);
+  border-color: color-mix(in srgb, var(--verified) 45%, transparent);
+}
+
+.sd-copy-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ---------------------------------------------------------------------------
+   Semantic Status Badges (WCAG 2.2 AA >= 4.5:1 in Night & Day)
+   --------------------------------------------------------------------------- */
+.sd-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 500 0.72rem/1.2 var(--interface);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.sd-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.sd-badge--ok {
+  color: var(--verified);
+  border-color: color-mix(in srgb, var(--verified) 38%, var(--line));
+  background: color-mix(in srgb, var(--verified) 10%, var(--surface));
+}
+
+.sd-badge--warn {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 38%, var(--line));
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+}
+
+.sd-badge--error {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 42%, var(--line));
+  background: color-mix(in srgb, var(--warning) 10%, var(--surface));
+}
+
+.sd-badge--info {
+  color: var(--lapis);
+  border-color: color-mix(in srgb, var(--lapis) 38%, var(--line));
+  background: color-mix(in srgb, var(--lapis) 10%, var(--surface));
+}
+
+.sd-badge--neutral {
+  color: var(--text-muted);
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+}
+
+/* ---------------------------------------------------------------------------
+   Editorial Section Divider
+   --------------------------------------------------------------------------- */
+.sd-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0.55em 0;
+  color: var(--text-faint);
+}
+
+.sd-divider::before,
+.sd-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--line-strong), transparent);
+}
+
+.sd-divider-mark {
+  width: 6px;
+  height: 6px;
+  transform: rotate(45deg);
+  border: 1px solid var(--gold-ink);
+  opacity: 0.72;
+}
+
+.sd-divider-label {
+  font: 500 0.68rem/1 var(--interface);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------------------
+   1) Row-by-row Streaming Data Table Card
+   --------------------------------------------------------------------------- */
+.sd-table-chrome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 13px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.sd-table-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font: 500 0.72rem/1.2 var(--interface);
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-table-scroll {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 360px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sd-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 400 0.88rem/1.55 var(--interface);
+  color: var(--text);
+  text-align: start;
+}
+
+.sd-thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-2);
+  box-shadow: inset 0 -1px 0 var(--line-strong);
+}
+
+.sd-th {
+  padding: 9px 14px;
+  text-align: start;
+  font: 600 0.72rem/1.25 var(--interface);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+  white-space: nowrap;
+}
+
+.sd-tbody .sd-tr {
+  border-top: 1px solid var(--line);
+  transition: background var(--duration-fast) var(--ease);
+  animation: sd-row-enter 220ms var(--ease-enter) both;
+}
+
+.sd-tbody .sd-tr:first-child {
+  border-top: 0;
+}
+
+.sd-tbody .sd-tr:hover {
+  background: var(--bt-hover);
+}
+
+.sd-td {
+  padding: 10px 14px;
+  vertical-align: middle;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.sd-td .sd-inline-code {
+  font-size: 0.84em;
+}
+
+/* ---------------------------------------------------------------------------
+   2) Elevated Streaming Code Card
+   --------------------------------------------------------------------------- */
+.sd-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 38px;
+  padding: 6px 10px 6px 12px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.sd-code-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sd-lang-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--gold-ink);
+  font: 500 0.7rem/1.3 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+}
+
+.sd-code-lines {
+  color: var(--text-muted);
+  font: 400 0.7rem/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-code-body {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 400px;
+  padding: 13px 15px;
+  background: var(--ground);
+  color: var(--text);
+  font: 400 0.84rem/1.62 var(--mono);
+  -webkit-overflow-scrolling: touch;
+}
+
+.sd-code-pre {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  white-space: pre;
+}
+
+.sd-code-pre code {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  white-space: pre;
+}
+
+/* ---------------------------------------------------------------------------
+   3) Smart Blockquote → Alexandria Callout Cards
+   --------------------------------------------------------------------------- */
+.sd-callout {
+  margin: 0;
+  padding: 12px 15px 13px 16px;
+  border-inline-start: 3px solid var(--gold-ink);
+  font-family: var(--display);
+}
+
+.sd-callout-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  font: 600 0.72rem/1.2 var(--interface);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+}
+
+.sd-callout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45em;
+  color: var(--text);
+  font-size: 0.96em;
+  line-height: 1.65;
+}
+
+.sd-callout-body p {
+  margin: 0;
+}
+
+.sd-callout--quote {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.sd-callout--note {
+  border-inline-start-color: var(--lapis);
+}
+
+.sd-callout--note .sd-callout-head {
+  color: var(--lapis);
+}
+
+.sd-callout--tip {
+  border-inline-start-color: var(--verified);
+}
+
+.sd-callout--tip .sd-callout-head {
+  color: var(--verified);
+}
+
+.sd-callout--important {
+  border-inline-start-color: var(--gold-ink);
+}
+
+.sd-callout--important .sd-callout-head {
+  color: var(--gold-ink);
+}
+
+.sd-callout--warning {
+  border-inline-start-color: var(--amber);
+}
+
+.sd-callout--warning .sd-callout-head {
+  color: var(--amber);
+}
+
+.sd-callout--caution {
+  border-inline-start-color: var(--warning);
+}
+
+.sd-callout--caution .sd-callout-head {
+  color: var(--warning);
+}
+
+/* ---------------------------------------------------------------------------
+   4) Smart Task List → Interactive/Status Checklist Card
+   --------------------------------------------------------------------------- */
+.sd-checklist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: var(--surface-2);
+}
+
+.sd-checklist-title {
+  font: 600 0.72rem/1.2 var(--interface);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+}
+
+.sd-checklist-count {
+  font: 500 0.74rem/1.2 var(--interface);
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-checklist-track {
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.sd-checklist-fill {
+  height: 100%;
+  background: var(--verified);
+  transition: width 260ms var(--ease-enter);
+}
+
+.sd-checklist-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sd-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--bt-line);
+  font: 400 0.92rem/1.5 var(--interface);
+  color: var(--text);
+  animation: sd-row-enter 200ms var(--ease-enter) both;
+}
+
+.sd-task-item:first-child {
+  border-top: 0;
+}
+
+.sd-task-item.is-checked .sd-task-label {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--line-strong);
+}
+
+.sd-check-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 19px;
+  height: 19px;
+  margin-top: 2px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--verified);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease),
+    background var(--duration-fast) var(--ease);
+}
+
+.sd-check-box:hover {
+  border-color: var(--gold-ink);
+}
+
+.sd-check-box:focus-visible {
+  outline: 2px solid var(--gold-ink);
+  outline-offset: 2px;
+}
+
+.sd-check-box.is-checked {
+  border-color: var(--verified);
+  background: color-mix(in srgb, var(--verified) 16%, var(--surface));
+}
+
+.sd-check-svg {
+  width: 12px;
+  height: 12px;
+}
+
+.sd-task-label {
+  min-width: 0;
+  flex: 1;
+}
+
+.sd-task-label p {
+  margin: 0;
+  display: inline;
+}
+
+/* ---------------------------------------------------------------------------
+   5) Generative MetricGridCard & InfoCard (streamed via @json-render or fence)
+   --------------------------------------------------------------------------- */
+.sd-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 15px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.sd-card-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sd-card-eyebrow {
+  font: 600 0.66rem/1.2 var(--interface);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--gold-ink);
+}
+
+.sd-card-title {
+  margin: 0;
+  font: 600 0.98rem/1.3 var(--display);
+  color: var(--text);
+}
+
+.sd-card-sub {
+  margin: 0;
+  font: 400 0.8rem/1.45 var(--interface);
+  color: var(--text-muted);
+}
+
+.sd-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 1px;
+  background: var(--line);
+}
+
+.sd-metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 13px 15px;
+  background: var(--surface);
+  animation: sd-row-enter 220ms var(--ease-enter) both;
+}
+
+.sd-metric-label {
+  font: 500 0.7rem/1.25 var(--interface);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sd-metric-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sd-metric-value {
+  font: 600 1.28rem/1.15 var(--interface);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.sd-metric-tile--ok .sd-metric-value {
+  color: var(--verified);
+}
+
+.sd-metric-tile--warn .sd-metric-value {
+  color: var(--amber);
+}
+
+.sd-metric-tile--error .sd-metric-value {
+  color: var(--warning);
+}
+
+.sd-metric-tile--info .sd-metric-value {
+  color: var(--lapis);
+}
+
+.sd-metric-unit {
+  font: 500 0.78rem/1 var(--mono);
+  color: var(--text-muted);
+}
+
+.sd-metric-delta {
+  font: 500 0.72rem/1.2 var(--interface);
+  color: var(--text-muted);
+}
+
+.sd-metric-delta--ok {
+  color: var(--verified);
+}
+
+.sd-metric-delta--warn {
+  color: var(--amber);
+}
+
+.sd-metric-delta--error {
+  color: var(--warning);
+}
+
+.sd-info-card--note {
+  border-inline-start: 3px solid var(--lapis);
+}
+
+.sd-info-card--tip {
+  border-inline-start: 3px solid var(--verified);
+}
+
+.sd-info-card--important {
+  border-inline-start: 3px solid var(--gold-ink);
+}
+
+.sd-info-card--warning {
+  border-inline-start: 3px solid var(--amber);
+}
+
+.sd-info-card--caution {
+  border-inline-start: 3px solid var(--warning);
+}
+
+.sd-info-body {
+  margin: 0;
+  padding: 12px 15px;
+  font: 400 0.92rem/1.6 var(--interface);
+  color: var(--text);
+}
+
+.sd-kv-grid {
+  margin: 0;
+  padding: 4px 15px 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.sd-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 0;
+  border-top: 1px solid var(--bt-line);
+  animation: sd-row-enter 200ms var(--ease-enter) both;
+}
+
+.sd-kv-row:first-child {
+  border-top: 0;
+}
+
+.sd-kv-key {
+  font: 500 0.78rem/1.4 var(--interface);
+  color: var(--text-muted);
+}
+
+.sd-kv-val {
+  margin: 0;
+  font: 500 0.86rem/1.4 var(--interface);
+  color: var(--text);
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.sd-info-items {
+  list-style: none;
+  margin: 0;
+  padding: 4px 15px 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.sd-info-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--bt-line);
+  font: 400 0.88rem/1.45 var(--interface);
+  color: var(--text);
+}
+
+.sd-info-item:first-child {
+  border-top: 0;
+}
+
+.sd-info-item .sd-check-box {
+  cursor: default;
+}
+
+.sd-info-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sd-info-item-detail {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.sd-card-placeholder {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 15px;
+}
+
+.sd-shimmer-bar {
+  display: block;
+  height: 10px;
+  border-radius: 6px;
+  background: var(--bt-hover);
+  width: 82%;
+}
+
+.sd-shimmer-bar.is-short {
+  width: 48%;
+}
+
+/* ---------------------------------------------------------------------------
+   Streaming pulse dot at the end of the active prose block
+   --------------------------------------------------------------------------- */
+.prose.is-typing .alex-streamdown > p:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown^="heading-"]:last-child::after,
+.prose.is-typing .alex-streamdown > .sd-ul:last-child > .sd-li:last-child::after,
+.prose.is-typing .alex-streamdown > [data-streamdown="ordered-list"]:last-child > [data-streamdown="list-item"]:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-start: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  vertical-align: 0.12em;
+  animation: blink 1.1s ease-in-out infinite;
+}
+
+@media (max-width: 640px) {
+  .sd-table {
+    font-size: 0.82rem;
+  }
+
+  .sd-th,
+  .sd-td {
+    padding: 8px 10px;
+  }
+
+  .sd-metrics-grid {
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sd-card,
+  .sd-tbody .sd-tr,
+  .sd-task-item,
+  .sd-metric-tile,
+  .sd-kv-row,
+  .sd-live-dot {
+    animation: none !important;
+  }
+}
