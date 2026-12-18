@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alex_serve::daemon::{DaemonConfig, start_daemon};
 use alex_serve::oidc_auth::{
     DEFAULT_OIDC_CLIENT_ID, DEFAULT_OIDC_ISSUER, OIDC_CALLBACK_PATH, OIDC_FLOW_COOKIE_NAME,
-    OIDC_OWNER_SCHEMA_V1, OIDC_START_PATH, OidcConfig,
+    OIDC_OWNER_SCHEMA_V1, OIDC_PENDING_FILE_NAME, OIDC_START_PATH, OidcClient, OidcConfig,
 };
+use alex_serve::web_auth::{OwnerSessionStore, WEB_SESSION_KEY_BYTES, WEB_SESSION_KEY_FILE_NAME};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::Engine as _;
@@ -1779,4 +1780,355 @@ async fn oidc_non_loopback_with_localhost_subdomain_public_origin_e2e() {
 
     let _ = tx.send(true);
     h.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_pending_login_persists_across_oidc_client_instances_single_use() {
+    let tmp = TempDirGuard::new("oidcpend");
+    let alex_dir = tmp.0.join("alex");
+    std::fs::create_dir_all(&alex_dir).unwrap();
+
+    let cfg = OidcConfig {
+        issuer: "https://id.automagik.si/api/auth".into(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec!["sub-owner".into()],
+        allowed_emails: vec![],
+        public_origin: Some("https://alex.example.test".into()),
+        owner_claim_enabled: false,
+    };
+    let redirect_uri = format!("https://alex.example.test{OIDC_CALLBACK_PATH}");
+
+    // Instance #1 starts a login and writes <alex_dir>/runtime/auth/oidc_pending.json (0600).
+    let client1 = OidcClient::new_with_alex_dir(cfg.clone(), Some(alex_dir.clone())).unwrap();
+    let started = client1.begin_login(redirect_uri.clone()).await.unwrap();
+    let (_, raw_q) = started.authorize_url.split_once('?').unwrap();
+    let params = parse_query(raw_q);
+    let state = params["state"].clone();
+    let nonce = params["nonce"].clone();
+    let code_challenge = params["code_challenge"].clone();
+
+    let pending_path = alex_dir
+        .join("runtime")
+        .join("auth")
+        .join(OIDC_PENDING_FILE_NAME);
+    assert!(pending_path.exists(), "expected persisted oidc_pending.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::symlink_metadata(&pending_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on oidc_pending.json, got {mode:04o}");
+    }
+    drop(client1);
+
+    // Brand-new Instance #2 pointing at the same alex_dir verifies & consumes the PendingLogin.
+    let client2 = OidcClient::new_with_alex_dir(cfg.clone(), Some(alex_dir.clone())).unwrap();
+    let consumed = client2
+        .consume_state(&state)
+        .await
+        .expect("fresh OidcClient must load & consume persisted PendingLogin");
+    assert_eq!(consumed.state, state);
+    assert_eq!(consumed.nonce, nonce);
+    assert_eq!(consumed.flow_binding, started.flow_binding);
+    assert_eq!(consumed.redirect_uri, redirect_uri);
+    assert_eq!(
+        B64.encode(Sha256::digest(consumed.code_verifier.as_bytes())),
+        code_challenge
+    );
+
+    // Single-use: replay on instance #2 and fresh instance #3 fails.
+    assert!(client2.consume_state(&state).await.is_none());
+    let client3 = OidcClient::new_with_alex_dir(cfg, Some(alex_dir)).unwrap();
+    assert!(client3.consume_state(&state).await.is_none());
+    let persisted_after = std::fs::read_to_string(&pending_path).unwrap();
+    assert!(
+        !persisted_after.contains(&state),
+        "consumed state must be removed from oidc_pending.json"
+    );
+    assert!(
+        !persisted_after.contains(&consumed.code_verifier),
+        "consumed code_verifier must be removed from oidc_pending.json"
+    );
+}
+
+#[tokio::test]
+async fn oidc_pending_login_and_owner_session_survive_firecracker_restart_e2e() {
+    let idp = MockIdp::start().await;
+    let issuer = idp.issuer();
+    let tmp = TempDirGuard::new("oidcrestart");
+    let public_origin = "https://alex.example.test";
+    let expected_redirect = format!("{public_origin}{OIDC_CALLBACK_PATH}");
+
+    let mut cfg = base_daemon_cfg(&tmp);
+    let alex_dir = cfg.alex_dir.clone();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.clone(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: Some(public_origin.into()),
+        owner_claim_enabled: true,
+    });
+    cfg.owner_token_login_enabled = false;
+
+    let key_path = alex_dir
+        .join("runtime")
+        .join("auth")
+        .join(WEB_SESSION_KEY_FILE_NAME);
+    let pending_path = alex_dir
+        .join("runtime")
+        .join("auth")
+        .join(OIDC_PENDING_FILE_NAME);
+
+    // 1. Daemon #1 starts: web_session.key is created (32 bytes, 0600).
+    let (tx1, rx1) = watch::channel(false);
+    let h1 = start_daemon(cfg.clone(), rx1).await.unwrap();
+    let addr1 = h1.listen_addr.unwrap();
+
+    assert!(key_path.exists(), "expected web_session.key on daemon start");
+    let key_bytes_1 = std::fs::read(&key_path).unwrap();
+    assert_eq!(key_bytes_1.len(), WEB_SESSION_KEY_BYTES);
+    let key_b64 = B64.encode(&key_bytes_1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on web_session.key, got {mode:04o}");
+    }
+
+    // 2. Browser initiates OIDC login on Daemon #1 (/start).
+    let (st, head, _) = http_req(
+        addr1,
+        "GET",
+        OIDC_START_PATH,
+        &[("Host", "alex.example.test")],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302, "expected 302 from /start, got head={head}");
+    let flow_sc = find_set_cookie(&head, OIDC_FLOW_COOKIE_NAME)
+        .expect("expected alex_oidc_flow Set-Cookie");
+    assert!(flow_sc.contains("Secure"));
+    let flow_cookie = flow_sc.split(';').next().unwrap().trim().to_string();
+    let loc = header_value(&head, "Location").unwrap();
+    let q = parse_query(loc.split_once('?').unwrap().1);
+    assert_eq!(q["redirect_uri"], expected_redirect);
+
+    assert!(pending_path.exists(), "expected oidc_pending.json after /start");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::symlink_metadata(&pending_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on oidc_pending.json, got {mode:04o}");
+    }
+    let pending_raw_before = std::fs::read_to_string(&pending_path).unwrap();
+    let pending_json: Value = serde_json::from_str(&pending_raw_before).unwrap();
+    let code_verifier = pending_json["entries"][0]["code_verifier"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Simulate Firecracker APP_IDLE=30s scale-to-zero mid-login: shut down Daemon #1!
+    let _ = tx1.send(true);
+    h1.wait().await;
+
+    idp.issue_code(
+        "code-after-scale-to-zero",
+        "alex-local",
+        &expected_redirect,
+        &q["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-owner-restart",
+            "name": "Restart Owner",
+        }),
+    )
+    .await;
+
+    // 4. Fresh Daemon #2 wakes on callback pointing at the SAME alex_dir.
+    let (tx2, rx2) = watch::channel(false);
+    let h2 = start_daemon(cfg.clone(), rx2).await.unwrap();
+    let addr2 = h2.listen_addr.unwrap();
+    assert_eq!(
+        std::fs::read(&key_path).unwrap(),
+        key_bytes_1,
+        "web_session.key must be reused across restart"
+    );
+
+    let cb_path = format!(
+        "{OIDC_CALLBACK_PATH}?code=code-after-scale-to-zero&state={}&iss={}",
+        q["state"],
+        pct_encode(&issuer)
+    );
+    let (st, head, _) = http_req(
+        addr2,
+        "GET",
+        &cb_path,
+        &[
+            ("Host", "alex.example.test"),
+            ("Sec-Fetch-Site", "cross-site"),
+            ("Cookie", &flow_cookie),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        st, 302,
+        "callback on fresh daemon after scale-to-zero must succeed, got head={head}"
+    );
+    assert_eq!(header_value(&head, "Location").as_deref(), Some("/"));
+    assert_flow_cleared(&head);
+    let sess_cookie = extract_cookie_pair(&head, "alex_session")
+        .expect("expected alex_session cookie after cross-restart callback");
+
+    // Replay of the same callback fails (single-use) and leaks zero secrets in error payload.
+    let (st, head, body) = http_req(
+        addr2,
+        "GET",
+        &cb_path,
+        &[
+            ("Host", "alex.example.test"),
+            ("Accept", "application/json"),
+            ("Cookie", &flow_cookie),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "invalid_state");
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    for secret in [
+        q["state"].as_str(),
+        q["nonce"].as_str(),
+        code_verifier.as_str(),
+        flow_cookie.as_str(),
+        sess_cookie.as_str(),
+        key_b64.as_str(),
+    ] {
+        assert!(!body.contains(secret), "secret leaked in error payload: {body}");
+        assert!(!head.contains(secret), "secret leaked in response headers: {head}");
+    }
+
+    // Verify owner session on Daemon #2.
+    let (st, _, body) = http_req(
+        addr2,
+        "GET",
+        "/_alex/auth/session",
+        &[("Host", "alex.example.test"), ("Cookie", &sess_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sess2: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sess2["authenticated"], true);
+    assert_eq!(sess2["auth_method"], "cookie");
+    let csrf_before = sess2["csrf_token"].as_str().unwrap().to_string();
+
+    // 5. Simulate Firecracker pitstop service_update: shut down Daemon #2 and start Daemon #3!
+    let _ = tx2.send(true);
+    h2.wait().await;
+
+    let (tx3, rx3) = watch::channel(false);
+    let h3 = start_daemon(cfg, rx3).await.unwrap();
+    let addr3 = h3.listen_addr.unwrap();
+
+    // Standalone OwnerSessionStore pointed at alex_dir also validates the cookie.
+    let raw_cookie_val = sess_cookie.split_once('=').unwrap().1;
+    let standalone_store = OwnerSessionStore::open_in_alex_dir(&alex_dir).unwrap();
+    let standalone_info = standalone_store
+        .verify(raw_cookie_val)
+        .await
+        .expect("fresh OwnerSessionStore must validate pre-restart cookie");
+    assert_eq!(standalone_info.display_name, "Restart Owner");
+    assert_eq!(standalone_info.csrf_token, csrf_before);
+
+    // Pre-restart session cookie remains valid on Daemon #3!
+    let (st, _, body) = http_req(
+        addr3,
+        "GET",
+        "/_alex/auth/session",
+        &[("Host", "alex.example.test"), ("Cookie", &sess_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let sess3: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sess3["authenticated"], true);
+    assert_eq!(sess3["auth_method"], "cookie");
+    assert_eq!(sess3["csrf_token"], csrf_before);
+
+    let (st, _, body) = http_req(
+        addr3,
+        "GET",
+        "/_alex/auth/me",
+        &[("Host", "alex.example.test"), ("Cookie", &sess_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let me3: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(me3["role"], "owner");
+    assert_eq!(me3["display_name"], "Restart Owner");
+
+    // Tampered cookie rejected without leaking secrets.
+    let mut bad_cookie = sess_cookie.clone();
+    let last = bad_cookie.pop().unwrap();
+    bad_cookie.push(if last == 'A' { 'B' } else { 'A' });
+    let (st, _, body) = http_req(
+        addr3,
+        "GET",
+        "/_alex/auth/session",
+        &[("Host", "alex.example.test"), ("Cookie", &bad_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["authenticated"], false);
+    assert!(!body.contains(&key_b64));
+    assert!(!body.contains(raw_cookie_val));
+
+    // Logout on Daemon #3 revokes the pre-restart cookie.
+    let (st, _, body) = http_req(
+        addr3,
+        "POST",
+        "/_alex/auth/logout",
+        &[
+            ("Host", "alex.example.test"),
+            ("Origin", public_origin),
+            ("Cookie", &sess_cookie),
+            ("X-Alex-Csrf", &csrf_before),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["authenticated"], false);
+
+    let (st, _, body) = http_req(
+        addr3,
+        "GET",
+        "/_alex/auth/session",
+        &[("Host", "alex.example.test"), ("Cookie", &sess_cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["authenticated"], false);
+
+    let _ = tx3.send(true);
+    h3.wait().await;
 }

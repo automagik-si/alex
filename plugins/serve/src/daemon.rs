@@ -2068,7 +2068,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     )
     .context("initializing /alex/runtime/diagnose_policy.json & incidents ledger")?;
     let _diagnose_cleanup_task = diagnose.spawn_periodic_cleanup(shutdown_rx.clone());
-    let sessions = Arc::new(OwnerSessionStore::new());
+    let sessions = Arc::new(
+        OwnerSessionStore::open_in_alex_dir(&cfg.alex_dir)
+            .with_context(|| format!("initializing web session store at {}", cfg.alex_dir.display()))?,
+    );
     let supervision = Arc::new(
         SupervisionStore::open(
             alex_layout.runtime_dir.clone(),
