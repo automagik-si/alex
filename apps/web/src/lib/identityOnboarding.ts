@@ -61,8 +61,34 @@ export const STEP_LABELS: Record<OnboardingStepId, string> = {
   palette: 'Paleta e presença',
   pet: 'Pet vivo',
   voice: 'Voz',
-  commit: 'Alma e gravar',
+  commit: 'Personalidade e salvar',
 };
+
+const PALETTE_FRIENDLY_NOTES: Record<string, string> = {
+  'alexandria-gold': 'Ouro sereno · noite e dia',
+  'aegean-slate': 'Azul noturno · leitura suave',
+  'sage-parchment': 'Sálvia botânica · calma natural',
+  'copper-nocturne': 'Cobre rosado · toque acolhedor',
+};
+
+const PET_FRIENDLY_NOTES: Record<string, string> = {
+  'owl-gold': 'Companheira padrão · atenta e serena',
+  'fox-copper': 'Ágil e observadora',
+  'cat-aegean': 'Presença calma para leitura e foco',
+  'octopus-ivory': 'Curioso e pronto para várias frentes',
+};
+
+export function paletteFriendlyNote(paletteId: string): string {
+  return PALETTE_FRIENDLY_NOTES[paletteId] ?? 'Noite e dia equilibrados';
+}
+
+export function petFriendlyNote(petId: string): string {
+  return PET_FRIENDLY_NOTES[petId] ?? 'Companheiro vivo para a conversa';
+}
+
+export function formatVoiceLabel(mode: 'default' | 'studio'): string {
+  return mode === 'studio' ? 'Sua voz (estúdio guiado)' : 'Voz natural · pronta agora';
+}
 
 export interface PaletteWcagReport {
   valid: boolean;
@@ -210,14 +236,12 @@ export function buildChecklistItems(state: IdentityOnboardingState): OnboardingC
   const summaries: Record<OnboardingStepId, string | null> = {
     identity: state.draft.name.trim() || 'Alex',
     palette: palette ? palette.label : 'Paleta personalizada',
-    pet: state.customPetBrief.trim() ? 'Pet personalizado' : pet.name,
-    voice: state.voiceMode === 'studio' ? 'Estúdio VoxCPM2' : 'Voz padrão · 48 kHz',
+    pet: state.customPetBrief.trim() ? 'Companheiro sob medida' : pet.name,
+    voice: state.voiceMode === 'studio' ? 'Estúdio guiado' : 'Voz natural',
     commit:
-      state.commitCount > 0 && state.headSha
-        ? `Commit #${state.commitCount} · ${state.headSha.slice(0, 7)}`
-        : state.completed.commit
-          ? 'Identidade gravada'
-          : null,
+      state.completed.commit || (state.commitCount > 0 && Boolean(state.headSha))
+        ? 'Salvo automaticamente'
+        : null,
   };
 
   return ONBOARDING_STEPS.map((id) => {
@@ -449,17 +473,17 @@ export function buildOnboardingSystemContext(
   const petsList = CURATED_PETS.map((p) => p.name).join(', ');
   const appliedNote =
     justApplied && justApplied.length > 0
-      ? ` Acabamos de aplicar e salvar progressivamente: ${justApplied.join('; ')}.`
+      ? ` Acabamos de aplicar e salvar automaticamente: ${justApplied.join('; ')}.`
       : '';
 
   return (
-    ` Modo de autoajuste conversacional de identidade ativo (${doneCount}/${ONBOARDING_STEPS.length} marcos concluídos).` +
+    ` Modo de personalização conversacional de identidade ativo (${doneCount}/${ONBOARDING_STEPS.length} marcos concluídos).` +
     ` Checklist atual: ${lines.join(' | ')}.` +
     ` Etapa em foco: ${STEP_LABELS[state.activeStep]}.` +
-    ` Identidade em rascunho: nome "${state.draft.name}", tagline "${state.draft.tagline}".` +
-    ` Paletas WCAG AA disponíveis: ${palettesList}.` +
+    ` Identidade em rascunho: nome "${state.draft.name}", frase de propósito "${state.draft.tagline}".` +
+    ` Paletas disponíveis: ${palettesList}.` +
     ` Pets vivos disponíveis: ${petsList}.` +
     appliedNote +
-    ' Conduza com calor e leveza no estilo "Her" em 1 a 3 frases naturais em português do Brasil, sem listas ou markdown, lembrando que a pessoa pode clicar nos cartões abaixo ou apenas falar o que quer mudar.'
+    ' Conduza com calor e leveza no estilo "Her" em 1 a 3 frases naturais em português do Brasil, sem listas, sem markdown e sem jargões técnicos (não mencione Git, commits, SHAs, rotas de API, arquivos ou nomes de modelos), lembrando que a pessoa pode clicar nos cartões abaixo ou apenas falar o que quer mudar.'
   );
 }

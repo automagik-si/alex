@@ -60,7 +60,6 @@ import {
   type IdentitySnapshot,
 } from '../lib/identityApi';
 import {
-  STEP_LABELS,
   applyPaletteToManifest,
   buildOnboardingSystemContext,
   createInitialOnboardingState,
@@ -1454,15 +1453,15 @@ export function useAlex(
       return 'Vamos começar pelo essencial: como você quer me chamar e qual frase resume o meu propósito por aqui?';
     }
     if (step === 'palette') {
-      return `Perfeito, ${name}. Agora escolha a paleta que melhor veste a nossa presença — toque em qualquer opção para pré-visualizar na hora, todas aprovadas em WCAG 2.2 AA.`;
+      return `Perfeito, ${name}. Agora escolha a atmosfera visual que mais combina com a gente — toque em qualquer opção para pré-visualizar na hora, todas pensadas para leitura confortável de dia e à noite.`;
     }
     if (step === 'pet') {
-      return 'Agora o nosso pet vivo: podemos manter a coruja Alex Owl, escolher um preset ou descrever um companheiro sob medida.';
+      return 'Agora o nosso pet vivo: podemos manter a coruja Alex Owl, escolher outro companheiro abaixo ou descrever um sob medida para você.';
     }
     if (step === 'voice') {
-      return 'Quase lá. Sobre a minha voz: você pode seguir com a voz padrão VoxCPM2 em 48 kHz ou abrir o estúdio guiado para gravar sua própria voz.';
+      return 'Quase lá. Sobre a minha voz: você pode começar agora com a voz natural do Alex ou abrir o estúdio guiado para gravar a sua própria voz.';
     }
-    return 'Chegamos ao último marco: revise o resumo e a alma em SOUL.md abaixo e clique em gravar para selar essa identidade no repositório.';
+    return 'Chegamos ao último passo: revise o resumo e a personalidade e tom abaixo e clique em salvar para deixar tudo do seu jeito.';
   };
 
   const startIdentityOnboarding = (initialStep?: OnboardingStepId): boolean => {
@@ -1483,16 +1482,16 @@ export function useAlex(
 
       userTurn({ text: 'Moldar minha identidade', seed: true });
       await run.sleep(reduceMotion() ? 0 : 280);
-      const turn = alexTurn('Abrindo autoajuste de identidade', { numeral: 'I', title: 'Identidade' });
+      const turn = alexTurn('Preparando sua presença', { numeral: 'I', title: 'Identidade' });
       await run.sleep(reduceMotion() ? 0 : 320);
       await say(
         run,
         turn,
-        'Que bom começarmos por quem eu sou. Vamos ajustar meu nome, paleta, pet vivo, voz e alma por aqui mesmo — você pode usar os cartões abaixo ou apenas me dizer em conversa livre o que imagina.',
+        'Que bom começarmos por quem eu sou. Vamos escolher meu nome, visual, companheiro, voz e personalidade por aqui mesmo — você pode usar os cartões abaixo ou apenas me dizer em conversa livre o que imagina.',
       );
       await draw(run, turn, onboardingTurnPatches(turn, base));
       live.current.onboardingTurnId = turn;
-      patch(turn, { meta: ['alex.identity.v1', 'Autoajuste conversacional'] });
+      patch(turn, { meta: ['Sua presença', 'Salvo automaticamente'] });
     });
   };
 
@@ -1560,10 +1559,7 @@ export function useAlex(
       await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
       live.current.onboardingTurnId = nextTurn;
       patch(nextTurn, {
-        meta: [
-          'PUT /_alex/identity',
-          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Salvo progressivamente',
-        ],
+        meta: ['Sua presença', 'Salvo automaticamente'],
       });
     });
 
@@ -1604,15 +1600,12 @@ export function useAlex(
       await say(
         run,
         nextTurn,
-        `Paleta ${palette.label} aplicada e salva com contraste WCAG 2.2 AA validado. ${stepPromptText(state.activeStep, state.draft.name)}`,
+        `Paleta ${palette.label} aplicada e salva. ${stepPromptText(state.activeStep, state.draft.name)}`,
       );
       await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
       live.current.onboardingTurnId = nextTurn;
       patch(nextTurn, {
-        meta: [
-          'WCAG 2.2 AA PASS',
-          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Paleta aplicada',
-        ],
+        meta: [palette.label, 'Salvo automaticamente'],
       });
     });
 
@@ -1626,7 +1619,7 @@ export function useAlex(
       const preset = findCuratedPet(payload.petId) ?? CURATED_PETS[0];
       const brief = payload.customBrief.trim().slice(0, 500);
       const isCustom = brief.length > 0;
-      const petLabel = isCustom ? 'Pet personalizado' : preset.name;
+      const petLabel = isCustom ? 'Companheiro sob medida' : preset.name;
 
       state.active = true;
       state.selectedPetId = preset.id;
@@ -1652,12 +1645,12 @@ export function useAlex(
         if (!run.alive()) throw CANCELLED;
         if (!jobRes.ok) {
           if (channels.current.get(turn)?.spec().elements['id-step-pet']) {
-            amend(turn, onboardingStepSavingPatches('pet', false, jobRes.error ?? 'Não foi possível enfileirar o pet.'));
+            amend(turn, onboardingStepSavingPatches('pet', false, jobRes.error ?? 'Não foi possível preparar seu companheiro agora.'));
           }
           return;
         }
         bridge.onJobQueued?.();
-        jobNote = ' Enfileirei o Pet Studio em segundo plano para preparar os sprites sem interromper nossa conversa.';
+        jobNote = ' Preparando seu companheiro em segundo plano sem interromper nossa conversa.';
       }
 
       state.completed.pet = true;
@@ -1706,19 +1699,19 @@ export function useAlex(
 
       state.completed.voice = true;
       state.activeStep = nextIncompleteStep(state.completed, 'voice');
-      await foldPreviousOnboardingTurn(run, turn, { label: 'Voz', value: 'VoxCPM2 · 48 kHz' });
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Voz', value: 'Voz natural · pronta agora' });
 
-      userTurn({ text: 'Usar voz padrão do Alex', seed: true });
+      userTurn({ text: 'Usar voz natural do Alex', seed: true });
       const nextTurn = alexTurn('Confirmando perfil de voz');
       await run.sleep(reduceMotion() ? 0 : 240);
       await say(
         run,
         nextTurn,
-        `Voz padrão VoxCPM2 em 48 kHz confirmada. ${stepPromptText(state.activeStep, state.draft.name)}`,
+        `Perfeito — vou falar com a minha voz natural, pronta agora. ${stepPromptText(state.activeStep, state.draft.name)}`,
       );
       await draw(run, nextTurn, onboardingTurnPatches(nextTurn, state));
       live.current.onboardingTurnId = nextTurn;
-      patch(nextTurn, { meta: ['Voz', 'openbmb/VoxCPM2 · 48 kHz'] });
+      patch(nextTurn, { meta: ['Voz', 'Voz natural · pronta agora'] });
     });
   };
 
@@ -1753,27 +1746,23 @@ export function useAlex(
       state.completed.commit = true;
       state.active = false;
 
-      const shaLabel = state.headSha ? `${state.draft.name} · ${state.headSha.slice(0, 8)}` : state.draft.name;
-      await foldPreviousOnboardingTurn(run, turn, { label: 'Identidade gravada', value: shaLabel });
+      await foldPreviousOnboardingTurn(run, turn, { label: 'Sua presença', value: state.draft.name });
       live.current.onboardingTurnId = null;
 
-      userTurn({ text: 'Gravar identidade', seed: true });
-      const reply = alexTurn('Selando identidade');
+      userTurn({ text: 'Salvar identidade', seed: true });
+      const reply = alexTurn('Salvando sua identidade');
       await run.sleep(reduceMotion() ? 0 : 280);
       await say(
         run,
         reply,
-        `Pronto — agora eu sou ${state.draft.name}, salvo no commit #${state.commitCount}${state.headSha ? ` (${state.headSha.slice(0, 8)})` : ''}. Quando quiser ajustar qualquer detalhe, basta me falar por aqui ou abrir Identidade no topo. Como posso ajudar você agora?`,
+        `Pronto — agora eu sou ${state.draft.name}, e tudo ficou salvo com segurança. Quando quiser ajustar qualquer detalhe, basta me falar por aqui ou abrir Identidade no topo. Como posso ajudar você agora?`,
       );
       if (!live.current.purpose) {
         live.current.purposeOffered = true;
         await draw(run, reply, purposeChoicesPatches());
       }
       patch(reply, {
-        meta: [
-          'PUT /_alex/identity',
-          state.headSha ? `${state.headSha.slice(0, 8)} · commit #${state.commitCount}` : 'Identidade gravada',
-        ],
+        meta: ['Sua presença', 'Salvo automaticamente'],
       });
     });
 
@@ -1842,15 +1831,15 @@ export function useAlex(
         onb.activeStep = identityIntent.requestedStep ?? nextIncompleteStep(onb.completed);
         live.current.onboarding = onb;
 
-        const reply = alexTurn('Abrindo autoajuste de identidade', { numeral: 'I', title: 'Identidade' });
+        const reply = alexTurn('Preparando sua presença', { numeral: 'I', title: 'Identidade' });
         await say(
           run,
           reply,
-          'Vamos ajustar sua identidade juntos por aqui. Você pode escolher nos cartões abaixo ou apenas me dizer em conversa natural o nome, paleta, pet, voz ou alma que prefere.',
+          'Vamos ajustar sua identidade juntos por aqui. Você pode escolher nos cartões abaixo ou apenas me dizer em conversa natural o nome, visual, companheiro, voz ou personalidade que prefere.',
         );
         await draw(run, reply, onboardingTurnPatches(reply, onb));
         live.current.onboardingTurnId = reply;
-        patch(reply, { meta: ['alex.identity.v1', 'Autoajuste conversacional'] });
+        patch(reply, { meta: ['Sua presença', 'Salvo automaticamente'] });
         return;
       }
 
@@ -1873,7 +1862,7 @@ export function useAlex(
         if (identityIntent.tagline) {
           onb.draft = { ...onb.draft, tagline: identityIntent.tagline };
           onb.completed.identity = true;
-          applied.push(`tagline "${identityIntent.tagline}"`);
+          applied.push(`propósito "${identityIntent.tagline}"`);
           needsIdentityPut = true;
         }
         if (identityIntent.paletteId) {
@@ -1911,10 +1900,10 @@ export function useAlex(
           onb.voiceMode = identityIntent.voiceMode;
           if (identityIntent.voiceMode === 'default') {
             onb.completed.voice = true;
-            applied.push('voz padrão VoxCPM2 (48 kHz)');
+            applied.push('voz natural');
             needsIdentityPut = true;
           } else {
-            applied.push('estúdio de voz VoxCPM2');
+            applied.push('estúdio de voz');
             bridge?.onOpenAdvancedEditor(3);
           }
         }
@@ -1922,7 +1911,7 @@ export function useAlex(
           onb.soul = onb.soul.trim()
             ? `${onb.soul.trim()}\n${identityIntent.soulAppend}`
             : identityIntent.soulAppend;
-          applied.push('nota em SOUL.md');
+          applied.push('personalidade e tom');
           needsIdentityPut = true;
         }
         if (identityIntent.wantsCommit) {
@@ -1957,13 +1946,13 @@ export function useAlex(
           applied.length ? { label: 'Identidade', value: applied.join(' · ') } : undefined,
         );
 
-        const reply = alexTurn(identityIntent.wantsCommit ? 'Selando identidade' : 'Ajustando identidade');
+        const reply = alexTurn(identityIntent.wantsCommit ? 'Salvando sua identidade' : 'Ajustando sua presença');
         const systemBase = live.current.identitySoul || SYSTEM_NOTE;
         const onbContext = buildOnboardingSystemContext(onb, applied);
         const fallback = identityIntent.wantsCommit && onb.completed.commit
-          ? `Identidade de ${onb.draft.name} gravada com sucesso${onb.headSha ? ` no commit ${onb.headSha.slice(0, 8)}` : ''}. Quando quiser ajustar algo novo, é só me falar.`
+          ? `Pronto — a identidade de ${onb.draft.name} foi salva com segurança. Quando quiser ajustar algo novo, é só me falar.`
           : applied.length > 0
-            ? `Ajustei ${listPhrase(applied)} e salvei progressivamente.${onb.lastError ? ` (${onb.lastError})` : ''} ${stepPromptText(onb.activeStep, onb.draft.name)}`
+            ? `Ajustei ${listPhrase(applied)} e salvei automaticamente.${onb.lastError ? ` (${onb.lastError})` : ''} ${stepPromptText(onb.activeStep, onb.draft.name)}`
             : stepPromptText(onb.activeStep, onb.draft.name);
 
         if (live.current.runtime.state === 'live' || live.current.runtime.state === 'degraded') {
@@ -1985,10 +1974,7 @@ export function useAlex(
           await draw(run, reply, onboardingTurnPatches(reply, onb, { error: onb.lastError }));
           live.current.onboardingTurnId = reply;
           patch(reply, {
-            meta: [
-              'PUT /_alex/identity',
-              onb.headSha ? `${onb.headSha.slice(0, 8)} · commit #${onb.commitCount}` : STEP_LABELS[onb.activeStep],
-            ],
+            meta: ['Sua presença', 'Salvo automaticamente'],
           });
         } else {
           live.current.onboardingTurnId = null;
@@ -1997,10 +1983,7 @@ export function useAlex(
             await draw(run, reply, purposeChoicesPatches());
           }
           patch(reply, {
-            meta: [
-              'PUT /_alex/identity',
-              onb.headSha ? `${onb.headSha.slice(0, 8)} · commit #${onb.commitCount}` : 'Identidade gravada',
-            ],
+            meta: ['Sua presença', 'Salvo automaticamente'],
           });
         }
         return;

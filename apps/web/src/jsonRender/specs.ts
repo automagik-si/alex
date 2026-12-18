@@ -8,6 +8,7 @@ import {
   buildChecklistItems,
   findCuratedPalette,
   findCuratedPet,
+  formatVoiceLabel,
   type IdentityOnboardingState,
   type OnboardingStepId,
 } from '../lib/identityOnboarding';
@@ -426,8 +427,8 @@ function onboardingStepElement(
       draft: state.draft,
       soul: state.soul,
       paletteLabel: palette ? palette.label : 'Paleta personalizada',
-      petLabel: state.customPetBrief.trim() ? 'Pet personalizado' : pet.name,
-      voiceLabel: state.voiceMode === 'studio' ? 'Estúdio VoxCPM2' : 'Voz padrão · 48 kHz',
+      petLabel: state.customPetBrief.trim() ? 'Companheiro sob medida' : pet.name,
+      voiceLabel: formatVoiceLabel(state.voiceMode),
       commitCount: state.commitCount,
       headSha: state.headSha,
       saving,
