@@ -25,10 +25,12 @@ import {
 import { Mark } from '../components/Mark';
 import { SshStartCardView } from '../components/SshStartCard';
 import { ToolCallCardView } from '../components/ToolCallCard';
+import { TrainerSetupCardView } from '../components/TrainerSetupCard';
 import { VaultSealCardView } from '../components/VaultSealCard';
 import type { PurposeId } from '../data/purposes';
 import type { SourceId } from '../data/sources';
 import type { OnboardingStepId } from '../lib/identityOnboarding';
+import type { TrainerLoopMode } from '../lib/trainerPurpose';
 import { catalog } from './catalog';
 
 /** What the host app does when a streamed element emits an action. */
@@ -63,6 +65,10 @@ export interface AlexActions {
   openAdvancedIdentity: (params?: { beat?: 1 | 2 | 3 }) => void;
   /** Declarative `alex.card.v1` card action callback (e.g. submit prompt template to chat). */
   triggerCardAction?: (params: DynamicCardActionPayload) => void;
+  /** Trainer purpose setup card actions. */
+  updateTrainerDraft: (params: { turn: string; pluginSlug: string; loopMode: TrainerLoopMode }) => void;
+  confirmTrainerSetup: (params: { turn: string; pluginSlug: string; loopMode: TrainerLoopMode }) => void;
+  reopenTrainerSetup: () => void;
 }
 
 const Tick = () => (
@@ -379,6 +385,18 @@ export function createAlexRegistry(actions: AlexActions) {
           />
         );
       },
+
+      TrainerSetupCard: ({ props }) => {
+        const parsed = catalog.data.components.TrainerSetupCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <TrainerSetupCardView
+            {...parsed.data}
+            onChangeDraft={(payload) => actions.updateTrainerDraft({ turn: parsed.data.turn, ...payload })}
+            onConfirm={(payload) => actions.confirmTrainerSetup({ turn: parsed.data.turn, ...payload })}
+          />
+        );
+      },
     },
     actions: {
       choosePurpose: async (params) => { if (params) actions.choosePurpose(params); },
@@ -387,6 +405,7 @@ export function createAlexRegistry(actions: AlexActions) {
       openConnect: async (params) => { actions.openConnect({ from: params?.from ?? '' }); },
       runExplore: async () => { actions.runExplore({ depth: 'standard' }); },
       openAdvancedIdentity: async (params) => { actions.openAdvancedIdentity(params ?? {}); },
+      reopenTrainerSetup: async () => { actions.reopenTrainerSetup(); },
     },
   });
 }

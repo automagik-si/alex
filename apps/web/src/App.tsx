@@ -41,6 +41,7 @@ import { useRuntime } from './lib/runtime';
 import { fetchScorecardsDoc } from './lib/simworldApi';
 import type { Vote } from './components/VoiceFeedback';
 import { fetchDatasets, type RoomId } from './lib/studio';
+import { buildTrainerSystemContext } from './lib/trainerPurpose';
 import {
   applyDirectConversationUpdate,
   applyDirectMessageAdded,
@@ -745,8 +746,15 @@ export function App() {
   const toggleMenu = useCallback(() => setMenuOpen((v) => !v), []);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const toggleTheme = useCallback(() => setTheme((t) => (t === 'day' ? 'night' : 'day')), []);
+  const voiceInstructions = useMemo(() => {
+    const base = identitySnap?.soul?.trim() ?? '';
+    const trainerCtx = alex.trainer.active ? buildTrainerSystemContext(alex.trainer).trim() : '';
+    const combined = [base, trainerCtx].filter(Boolean).join('\n\n');
+    return combined || null;
+  }, [identitySnap?.soul, alex.trainer]);
+
   const inlineVoice = useInlineVoice({
-    instructions: identitySnap?.soul ?? null,
+    instructions: voiceInstructions,
     level,
     recentHistory: alex.recentHistory,
     onUserWords: alex.recordVoiceUser,

@@ -2,6 +2,7 @@ import type { Spec } from '@json-render/core';
 import type { PurposeId } from '../data/purposes';
 import type { ModelId } from './runtime';
 import type { RoomId } from './studio';
+import type { TrainerSessionConfig } from './trainerPurpose';
 import type { Turn, WireLine } from '../flow/useAlex';
 
 export type StepTwoState = 'none' | 'open' | 'done' | 'later';
@@ -12,6 +13,7 @@ export interface PersistedUiSession {
   rev: number;
   updatedAt: string;
   purpose: PurposeId | null;
+  trainer?: TrainerSessionConfig;
   origin: string | null;
   originChosen: boolean;
   stepTwo: StepTwoState;

@@ -42,6 +42,10 @@ import {
   toolCallErrorPatches,
   toolCallStartPatches,
   toolRowPatch,
+  trainerActiveActionsPatches,
+  trainerSetupConfirmPatches,
+  trainerSetupFoldPatches,
+  trainerSetupPatches,
   vaultSealBusyPatches,
   vaultSealDonePatches,
   vaultSealErrorPatches,
@@ -93,6 +97,16 @@ import {
 } from '../lib/session';
 import { readStoredRoom, writeStoredRoom, type RoomId } from '../lib/studio';
 import type { TurnTelemetry } from '../lib/telemetry';
+import {
+  applyTrainerSelection,
+  buildTrainerSystemContext,
+  createInitialTrainerConfig,
+  findTrainerLoopMode,
+  formatTrainerConfirmationCopy,
+  formatTrainerReceipt,
+  type TrainerLoopMode,
+  type TrainerSessionConfig,
+} from '../lib/trainerPurpose';
 import { connectTally, type ConnectApi, type SshFound } from './useConnect';
 
 export interface UserTurn {
@@ -146,7 +160,7 @@ const SYSTEM_NOTE =
   'Suas palavras podem ser lidas em voz alta, então escreva como soa naturalmente na fala.';
 
 const purposeNote = (label: string): string =>
-  `A pessoa acabou de escolher seu propósito: ${label}. Seja sincero nesta prévia: apenas os caminhos de Atendimento (CX) e Código estão conectados de ponta a ponta hoje. ` +
+  `A pessoa acabou de escolher seu propósito: ${label}. Seja sincero nesta prévia: apenas os caminhos de Atendimento (CX), Código e Trainer estão conectados de ponta a ponta hoje. ` +
   `Para ${label} ainda não há nada conectado, então não diga que tem acesso a repositórios, agendas, colegas, arquivos ou ferramentas. ` +
   'Receba a escolha com cordialidade, diga com suas próprias palavras o que você faria por ela e faça uma pergunta simples sobre o que ela quer primeiro.';
 
@@ -248,7 +262,8 @@ function guidance(err: unknown, purpose: PurposeId | null, originChosen: boolean
     stepTwo === 'done' ? 'A Etapa II já foi concluída; Observação e Guardião é o próximo passo quando você quiser.'
     : stepTwo === 'open' ? 'O cartão Conectar acima está aberto: escolha o que devo ler ou pule por enquanto.'
     : !purpose ? 'Comece escolhendo para que vou servir — toque em um propósito e eu sigo daqui.'
-    : !isWired(purpose) ? 'Me diga o que você gostaria primeiro. Quando quiser ver um fluxo completo de ponta a ponta, Atendimento (CX) e Código já estão prontos.'
+    : purpose === 'trainer' ? 'Configure o plugin alvo e o modo do ciclo no cartão Trainer acima, ou me diga qual benchmark ou dataset vamos calibrar.'
+    : !isWired(purpose) ? 'Me diga o que você gostaria primeiro. Quando quiser ver um fluxo completo de ponta a ponta, Atendimento (CX), Código e Trainer já estão prontos.'
     : !originChosen ? 'O seletor acima ainda está aberto: escolha por onde devo começar.'
     : 'A conexão está pronta quando você quiser — eu faço apenas leitura.';
   return `${why} ${next}`;
@@ -283,6 +298,11 @@ export function useAlex(
   const [turns, setTurns] = useState<Turn[]>(() => boot?.turns ?? []);
   const [presence, setPresence] = useState<Presence>(READY);
   const [purpose, setPurpose] = useState<PurposeId | null>(() => (boot?.purpose ?? null));
+  const [trainer, setTrainer] = useState<TrainerSessionConfig>(() =>
+    boot?.trainer
+      ? createInitialTrainerConfig(boot.trainer)
+      : createInitialTrainerConfig({ active: boot?.purpose === 'trainer' }),
+  );
   const [wire, setWire] = useState<WireLine[]>(() => boot?.wire ?? []);
   const [shimmer, setShimmer] = useState(0);
   const [model, setModelState] = useState<ModelId>(() =>
@@ -293,6 +313,17 @@ export function useAlex(
   const live = useRef({
     turns,
     purpose,
+    trainer,
+    trainerTurnId:
+      boot?.turns
+        ?.slice()
+        .reverse()
+        .find(
+          (t) =>
+            t.role === 'alex' &&
+            t.spec?.elements?.['trainer-setup'] &&
+            t.spec.elements['trainer-setup'].props?.folded === false,
+        )?.id ?? null,
     runtime,
     connect,
     model,
@@ -326,6 +357,7 @@ export function useAlex(
   });
   live.current.turns = turns;
   live.current.purpose = purpose;
+  live.current.trainer = trainer;
   live.current.runtime = runtime;
   live.current.connect = connect;
   live.current.model = model;
@@ -391,6 +423,7 @@ export function useAlex(
     rev: sessionMeta.current.rev,
     updatedAt: new Date().toISOString(),
     purpose: live.current.purpose,
+    trainer: live.current.trainer,
     origin: live.current.origin,
     originChosen: live.current.originChosen,
     stepTwo: live.current.stepTwo,
@@ -525,6 +558,20 @@ export function useAlex(
         (t) => t.role === 'alex' && Boolean(t.spec?.elements?.purposes),
       );
       live.current.purpose = s.purpose;
+      const hydratedTrainer = s.trainer
+        ? createInitialTrainerConfig(s.trainer)
+        : createInitialTrainerConfig({ active: s.purpose === 'trainer' });
+      live.current.trainer = hydratedTrainer;
+      const openTrainerTurn = normalizedTurns
+        .slice()
+        .reverse()
+        .find(
+          (t) =>
+            t.role === 'alex' &&
+            t.spec?.elements?.['trainer-setup'] &&
+            t.spec.elements['trainer-setup'].props?.folded === false,
+        );
+      live.current.trainerTurnId = openTrainerTurn?.id ?? null;
       live.current.origin = s.origin;
       live.current.originChosen = s.originChosen;
       live.current.stepTwo = s.stepTwo;
@@ -564,6 +611,7 @@ export function useAlex(
         turns: normalizedTurns,
         wire: s.wire,
         purpose: s.purpose,
+        trainer: hydratedTrainer,
         origin: s.origin,
         originChosen: s.originChosen,
         stepTwo: s.stepTwo,
@@ -577,6 +625,7 @@ export function useAlex(
       setTurns(normalizedTurns);
       setWire(s.wire);
       setPurpose(s.purpose);
+      setTrainer(hydratedTrainer);
     };
 
     const upsertJob = (
@@ -651,6 +700,8 @@ export function useAlex(
           channels.current.clear();
           live.current.turns = [];
           live.current.purpose = null;
+          live.current.trainer = createInitialTrainerConfig();
+          live.current.trainerTurnId = null;
     live.current.purposeOffered = false;
     live.current.voiceBrainTurns.clear();
           live.current.origin = null;
@@ -669,6 +720,7 @@ export function useAlex(
           setTurns([]);
           setWire([]);
           setPurpose(null);
+          setTrainer(createInitialTrainerConfig());
         }
       }
 
@@ -712,6 +764,7 @@ export function useAlex(
       turns,
       wire,
       purpose,
+      trainer,
       origin: live.current.origin,
       originChosen: live.current.originChosen,
       stepTwo: live.current.stepTwo,
@@ -747,6 +800,10 @@ export function useAlex(
             channels.current = map;
             live.current.turns = normalized;
             live.current.purpose = res.session.purpose;
+            const healedTrainer = res.session.trainer
+              ? createInitialTrainerConfig(res.session.trainer)
+              : createInitialTrainerConfig({ active: res.session.purpose === 'trainer' });
+            live.current.trainer = healedTrainer;
             live.current.origin = res.session.origin;
             live.current.originChosen = res.session.originChosen;
             live.current.stepTwo = res.session.stepTwo;
@@ -762,6 +819,7 @@ export function useAlex(
               turns: normalized,
               wire: res.session.wire,
               purpose: res.session.purpose,
+              trainer: healedTrainer,
               origin: res.session.origin,
               originChosen: res.session.originChosen,
               stepTwo: res.session.stepTwo,
@@ -774,6 +832,7 @@ export function useAlex(
             setTurns(normalized);
             setWire(res.session.wire);
             setPurpose(res.session.purpose);
+            setTrainer(healedTrainer);
           }
         }
       });
@@ -808,7 +867,7 @@ export function useAlex(
         sessionMeta.current.saveTimer = null;
       }
     };
-  }, [buildSnapshot, model, purpose, room, turns, wire]);
+  }, [buildSnapshot, model, purpose, room, trainer, turns, wire]);
 
   const sequence = (script: (run: Run) => Promise<void>): boolean => {
     if (counters.current.busy) return false;
@@ -1209,6 +1268,13 @@ export function useAlex(
     }
   };
 
+  const foldPreviousTrainerTurn = (turnId: string | null) => {
+    if (!turnId) return;
+    const elems = channels.current.get(turnId)?.spec().elements;
+    if (!elems?.['trainer-setup'] || elems['trainer-setup'].props.folded === true) return;
+    amend(turnId, trainerSetupFoldPatches());
+  };
+
   // --- sequences -----------------------------------------------------------
   const choosePurpose = (id: PurposeId): boolean => {
     const chosen = getPurpose(id);
@@ -1218,6 +1284,35 @@ export function useAlex(
       live.current.purpose = id;
       live.current.originChosen = false;
       setPurpose(id);
+      if (id === 'trainer') {
+        retireInvites();
+        await foldOpenWizards(run);
+        foldPreviousTrainerTurn(live.current.trainerTurnId);
+        const nextTrainer = createInitialTrainerConfig({
+          pluginSlug: live.current.trainer.pluginSlug,
+          loopMode: live.current.trainer.loopMode,
+          active: true,
+          configured: false,
+        });
+        live.current.trainer = nextTrainer;
+        setTrainer(nextTrainer);
+        userTurn({ text: chosen.label, purpose: id });
+        await run.sleep(reduceMotion() ? 0 : 400);
+        const turn = alexTurn(chosen.thinking, chosen.act);
+        await run.sleep(reduceMotion() ? 0 : 420);
+        await say(run, turn, chosen.intro);
+        await draw(run, turn, trainerSetupPatches(turn, nextTrainer));
+        live.current.trainerTurnId = turn;
+        patch(turn, { meta: ['Trainer', 'Higiene de benchmark ativa'] });
+        return;
+      }
+      if (live.current.trainer.active) {
+        foldPreviousTrainerTurn(live.current.trainerTurnId);
+        live.current.trainerTurnId = null;
+        const inactiveTrainer = { ...live.current.trainer, active: false };
+        live.current.trainer = inactiveTrainer;
+        setTrainer(inactiveTrainer);
+      }
       userTurn({ text: chosen.label, purpose: id });
       await run.sleep(reduceMotion() ? 0 : 400);
       if (isWired(id)) {
@@ -1236,6 +1331,79 @@ export function useAlex(
       await draw(run, reply, explorePathsPatches());
     });
   };
+
+  const updateTrainerDraft = (_turn: string, pluginSlug: string, loopMode: TrainerLoopMode) => {
+    const next = applyTrainerSelection(live.current.trainer, {
+      pluginSlug,
+      loopMode,
+      configured: false,
+    });
+    live.current.trainer = next;
+    setTrainer(next);
+  };
+
+  const confirmTrainerSetup = (turn: string, pluginSlug: string, loopMode: TrainerLoopMode): boolean => {
+    const setupEl = channels.current.get(turn)?.spec().elements['trainer-setup'];
+    if (!setupEl || setupEl.props.settled === 'confirmed') return false;
+    return sequence(async (run) => {
+      const next = applyTrainerSelection(live.current.trainer, {
+        pluginSlug,
+        loopMode,
+        configured: true,
+      });
+      live.current.purpose = 'trainer';
+      setPurpose('trainer');
+      live.current.trainer = next;
+      setTrainer(next);
+      live.current.trainerTurnId = null;
+
+      const receipt = formatTrainerReceipt(next);
+      amend(turn, trainerSetupConfirmPatches('Trainer', receipt));
+      await run.sleep(40);
+      amend(turn, receiptOpenPatches());
+      setShimmer((n) => n + 1);
+      await run.sleep(reduceMotion() ? 0 : 320);
+
+      userTurn({ text: receipt, seed: true });
+      const reply = alexTurn('Calibrando ciclo de treino', { numeral: 'II', title: 'Ciclo ativo' });
+      await run.sleep(reduceMotion() ? 0 : 320);
+      await say(run, reply, formatTrainerConfirmationCopy(next));
+      await draw(run, reply, trainerActiveActionsPatches());
+      patch(reply, {
+        meta: ['Trainer', next.pluginSlug, findTrainerLoopMode(next.loopMode).shortLabel],
+      });
+    });
+  };
+
+  const reopenTrainerSetup = (): boolean =>
+    sequence(async (run) => {
+      retireInvites();
+      await foldOpenWizards(run);
+      foldPreviousTrainerTurn(live.current.trainerTurnId);
+      const next = createInitialTrainerConfig({
+        pluginSlug: live.current.trainer.pluginSlug,
+        loopMode: live.current.trainer.loopMode,
+        active: true,
+        configured: false,
+      });
+      live.current.purpose = 'trainer';
+      setPurpose('trainer');
+      live.current.trainer = next;
+      setTrainer(next);
+
+      userTurn({ text: 'Ajustar treino', seed: true });
+      await run.sleep(reduceMotion() ? 0 : 280);
+      const turn = alexTurn('Abrindo calibração Trainer', { numeral: 'I', title: 'Trainer' });
+      await run.sleep(reduceMotion() ? 0 : 280);
+      await say(
+        run,
+        turn,
+        'Escolha o novo plugin alvo ou modo do ciclo abaixo — atualizo o contexto de treino assim que confirmar.',
+      );
+      await draw(run, turn, trainerSetupPatches(turn, next));
+      live.current.trainerTurnId = turn;
+      patch(turn, { meta: ['Trainer', 'Ajuste de ciclo'] });
+    });
 
   const chooseOrigin = (turn: string, purposeId: PurposeId, originId: string): boolean => {
     const origin = getPurpose(purposeId)?.origins.find((o) => o.id === originId);
@@ -2125,12 +2293,16 @@ export function useAlex(
       const onboardingActive = live.current.onboarding.active;
       const wantsConnect = shouldOfferStepTwoChip(message, live.current.stepTwo, { onboardingActive });
       const onboardingContext = onboardingActive ? buildOnboardingSystemContext(live.current.onboarding) : '';
+      const trainerActive = live.current.purpose === 'trainer' || live.current.trainer.active;
+      const trainerContext = trainerActive
+        ? buildTrainerSystemContext({ ...live.current.trainer, active: true })
+        : '';
       const reply = alexTurn('Alcançando meu motor');
       const customSoul = live.current.identitySoul;
       const systemPrompt = customSoul
-        ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
-        : wantsConnect || onboardingActive
-          ? `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+        ? `${customSoul}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
+        : wantsConnect || onboardingActive || Boolean(trainerContext)
+          ? `${SYSTEM_NOTE}${liveTopologyContext(state)}${onboardingContext}${trainerContext}${wantsConnect ? ` ${CONNECT_NOTE}` : ''}`
           : null;
       const chatMessages: ChatMessage[] = systemPrompt
         ? [{ role: 'system', content: systemPrompt }, ...past, { role: 'user', content: message }]
@@ -2198,6 +2370,8 @@ export function useAlex(
     counters.current.turn = 0;
     counters.current.wire = 0;
     live.current.purpose = null;
+    live.current.trainer = createInitialTrainerConfig();
+    live.current.trainerTurnId = null;
     live.current.purposeOffered = false;
     live.current.voiceBrainTurns.clear();
     live.current.originChosen = false;
@@ -2219,6 +2393,7 @@ export function useAlex(
     setTurns([]);
     setWire([]);
     setPurpose(null);
+    setTrainer(createInitialTrainerConfig());
     setPresence(READY);
   };
 
@@ -2247,6 +2422,9 @@ export function useAlex(
     skipOnboardingStep,
     openAdvancedIdentity,
     send,
+    updateTrainerDraft,
+    confirmTrainerSetup,
+    reopenTrainerSetup,
   });
   latest.current = {
     choosePurpose,
@@ -2273,6 +2451,9 @@ export function useAlex(
     skipOnboardingStep,
     openAdvancedIdentity,
     send,
+    updateTrainerDraft,
+    confirmTrainerSetup,
+    reopenTrainerSetup,
   };
 
   const actions = useMemo<AlexActions>(() => ({
@@ -2308,6 +2489,13 @@ export function useAlex(
       const next = (prompt ?? intent ?? label).trim();
       if (next) latest.current.send(next);
     },
+    updateTrainerDraft: ({ turn, pluginSlug, loopMode }) => {
+      latest.current.updateTrainerDraft(turn, pluginSlug, loopMode);
+    },
+    confirmTrainerSetup: ({ turn, pluginSlug, loopMode }) => {
+      latest.current.confirmTrainerSetup(turn, pluginSlug, loopMode);
+    },
+    reopenTrainerSetup: () => { latest.current.reopenTrainerSetup(); },
   }), []);
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);
@@ -2473,6 +2661,7 @@ export function useAlex(
     turns,
     presence,
     purpose,
+    trainer,
     wire,
     shimmer,
     model,
