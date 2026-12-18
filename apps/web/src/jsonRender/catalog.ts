@@ -570,6 +570,19 @@ export const catalog = defineCatalog(schema, {
       }),
       description: 'Tactile Alexandria structured info, status, and checklist summary card.',
     },
+
+    // Declarative repo-backed Generative UI Cards (`alex.card.v1`)
+    DynamicCard: {
+      props: z.object({
+        templateId: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+        data: z.record(z.string(), z.unknown()).optional(),
+        title: z.string().nullable().optional(),
+        tone: z.enum(['neutral', 'info', 'success', 'warning', 'danger']).nullable().optional(),
+        compact: z.boolean().optional(),
+      }),
+      description:
+        'Declarative repo-backed Generative UI card (`alex.card.v1`) rendered from built-in defaults or `.alex/cards/<id>.json`.',
+    },
   },
   actions: {
     choosePurpose: {

@@ -194,6 +194,10 @@ impl AlexVolumeLayout {
         self.incidents_dir.join("ledger.json")
     }
 
+    pub fn cards_dir(&self) -> PathBuf {
+        self.repo_dir.join(".alex").join("cards")
+    }
+
     /// Ensure the complete `/alex/{repo,runtime}/*` directory hierarchy exists with strict permissions
     /// and symlink confinement.
     pub fn ensure_dirs(&self) -> Result<()> {
@@ -424,6 +428,27 @@ impl IdentityRepo {
 
     pub fn layout(&self) -> &AlexVolumeLayout {
         &self.layout
+    }
+
+    pub(crate) async fn lock_repo(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.git_lock.lock().await
+    }
+
+    pub(crate) fn head_info_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) -> (Option<String>, u64) {
+        (self.head_sha_sync(), self.commit_count_sync())
+    }
+
+    pub(crate) fn commit_scoped_changes_locked(
+        &self,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        changes: &[(&str, Option<Vec<u8>>)],
+        message: &str,
+        trailer: &str,
+    ) -> Result<bool, IdentityError> {
+        let old_head = self
+            .head_sha_checked_sync()
+            .map_err(|e| IdentityError::Internal(format!("{e:#}")))?;
+        self.commit_managed_transaction_with_trailer(old_head.as_deref(), changes, message, trailer)
     }
 
     fn ensure_git_bootstrap(&self) -> Result<()> {
@@ -769,6 +794,21 @@ impl IdentityRepo {
         changes: &[(&str, Option<Vec<u8>>)],
         message: &str,
     ) -> Result<bool, IdentityError> {
+        self.commit_managed_transaction_with_trailer(
+            expected_old_head,
+            changes,
+            message,
+            MANAGED_COMMIT_TRAILER,
+        )
+    }
+
+    fn commit_managed_transaction_with_trailer(
+        &self,
+        expected_old_head: Option<&str>,
+        changes: &[(&str, Option<Vec<u8>>)],
+        message: &str,
+        trailer: &str,
+    ) -> Result<bool, IdentityError> {
         // Snapshot exact prior default-index entries (all stages) and worktree contents for ONLY
         // the target managed paths. Refuse upfront if any target path has an unresolved merge conflict.
         let mut prior_index_entries: HashMap<&str, Vec<(String, String, String)>> = HashMap::new();
@@ -895,7 +935,7 @@ impl IdentityRepo {
 
         // Create the commit object with our application-managed trailer and atomically advance HEAD
         // using explicit CAS old-OID (all-zero OID when HEAD is expected to be unborn).
-        let full_message = format!("{message}\n\n{MANAGED_COMMIT_TRAILER}");
+        let full_message = format!("{message}\n\n{trailer}");
         let mut ct_args = vec!["commit-tree", new_tree.as_str()];
         if let Some(head_sha) = expected_old_head {
             ct_args.push("-p");
@@ -1803,7 +1843,7 @@ pub(crate) fn open_dir_fd_nofollow(path: &Path) -> Result<OwnedFd> {
 }
 
 #[cfg(unix)]
-fn open_confined_subdir(root: &Path, parts: &[&str]) -> Result<OwnedFd> {
+pub(crate) fn open_confined_subdir(root: &Path, parts: &[&str]) -> Result<OwnedFd> {
     let mut dir_fd = open_dir_fd_nofollow(root)?;
     for part in parts {
         validate_path_component(part)?;
@@ -1825,7 +1865,7 @@ fn open_confined_subdir(root: &Path, parts: &[&str]) -> Result<OwnedFd> {
 }
 
 #[cfg(unix)]
-fn fstat_fd(fd: RawFd) -> Result<libc::stat> {
+pub(crate) fn fstat_fd(fd: RawFd) -> Result<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(std::io::Error::last_os_error()).context("fstat failed");

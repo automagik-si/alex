@@ -2246,6 +2246,7 @@ export function useAlex(
     revertOnboardingIdentity,
     skipOnboardingStep,
     openAdvancedIdentity,
+    send,
   });
   latest.current = {
     choosePurpose,
@@ -2271,6 +2272,7 @@ export function useAlex(
     revertOnboardingIdentity,
     skipOnboardingStep,
     openAdvancedIdentity,
+    send,
   };
 
   const actions = useMemo<AlexActions>(() => ({
@@ -2302,6 +2304,10 @@ export function useAlex(
     revertOnboardingIdentity: ({ turn }) => { latest.current.revertOnboardingIdentity(turn); },
     skipOnboardingStep: ({ turn, step }) => { latest.current.skipOnboardingStep(turn, step); },
     openAdvancedIdentity: (opts) => { latest.current.openAdvancedIdentity(opts); },
+    triggerCardAction: ({ prompt, intent, label }) => {
+      const next = (prompt ?? intent ?? label).trim();
+      if (next) latest.current.send(next);
+    },
   }), []);
 
   const openStepTwo = useCallback(() => latest.current.openConnect(), []);

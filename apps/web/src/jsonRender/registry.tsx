@@ -4,6 +4,7 @@ import { DiagnosticRunCard } from '../components/diagnostics/DiagnosticRunCard';
 import { DiagnosticWaterfallCard } from '../components/diagnostics/DiagnosticWaterfallCard';
 import { GitHubIssueCard } from '../components/diagnostics/GitHubIssueCard';
 import { DiscoveredSelectCardView } from '../components/DiscoveredSelectCard';
+import { DynamicCardView, type DynamicCardActionPayload } from '../components/DynamicCardView';
 import { ExploreTaskCardView } from '../components/ExploreTaskCard';
 import { ExtractProgressCardView } from '../components/ExtractProgressCard';
 import {
@@ -60,6 +61,8 @@ export interface AlexActions {
   revertOnboardingIdentity: (params: { turn: string }) => void;
   skipOnboardingStep: (params: { turn: string; step: OnboardingStepId }) => void;
   openAdvancedIdentity: (params?: { beat?: 1 | 2 | 3 }) => void;
+  /** Declarative `alex.card.v1` card action callback (e.g. submit prompt template to chat). */
+  triggerCardAction?: (params: DynamicCardActionPayload) => void;
 }
 
 const Tick = () => (
@@ -360,6 +363,21 @@ export function createAlexRegistry(actions: AlexActions) {
         const parsed = catalog.data.components.InfoCard.props.safeParse(props);
         if (!parsed.success) return null;
         return <InfoCardView {...parsed.data} streaming={Boolean(loading)} />;
+      },
+
+      DynamicCard: ({ props }) => {
+        const parsed = catalog.data.components.DynamicCard.props.safeParse(props);
+        if (!parsed.success) return null;
+        return (
+          <DynamicCardView
+            templateId={parsed.data.templateId}
+            data={parsed.data.data}
+            titleOverride={parsed.data.title ?? null}
+            toneOverride={parsed.data.tone ?? null}
+            compact={Boolean(parsed.data.compact)}
+            onAction={(payload) => actions.triggerCardAction?.(payload)}
+          />
+        );
       },
     },
     actions: {
