@@ -276,7 +276,7 @@ pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) ->
         .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub fn is_loopback_host(host: &str) -> bool {
     let bare = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
@@ -400,7 +400,7 @@ fn origin_matches_host(origin: &str, host: Option<&str>, is_secure: bool) -> boo
     orig_port == req_port && orig_host.eq_ignore_ascii_case(req_host_part)
 }
 
-fn parse_authority_host_port<'a>(authority: &'a str, scheme: &str) -> Option<(&'a str, u16)> {
+pub fn parse_authority_host_port<'a>(authority: &'a str, scheme: &str) -> Option<(&'a str, u16)> {
     let default_port = if scheme == "https" { 443 } else { 80 };
     if let Some(rest) = authority.strip_prefix('[') {
         let close = rest.find(']')?;
@@ -433,15 +433,8 @@ fn parse_decimal_port(raw: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
-fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    aws_lc_rs::constant_time::verify_slices_are_equal(a, b).is_ok()
 }
 
 fn sha256_hex(data: &[u8]) -> String {

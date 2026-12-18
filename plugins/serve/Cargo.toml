@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-mounts = ["dep:alex-mount-abi", "dep:alex-organ", "dep:alex-tools-js", "dep:aws-lc-rs", "dep:url"]
+mounts = ["dep:alex-mount-abi", "dep:alex-organ", "dep:alex-tools-js", "dep:url"]
 
 [dependencies]
 alex-harness = { path = "../../crates/alex-harness" }
@@ -25,7 +25,7 @@ alex-voice = { path = "../../crates/alex-voice" }
 alex-mount-abi = { path = "../mount-abi", optional = true }
 alex-organ = { path = "../organ", optional = true }
 alex-tools-js = { path = "../tools-js", optional = true }
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"], optional = true }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 url = { version = "2", optional = true }
 alex-protocol.workspace = true
 anyhow.workspace = true

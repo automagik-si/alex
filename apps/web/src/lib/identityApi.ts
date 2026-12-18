@@ -107,6 +107,18 @@ export interface AuthSessionState {
   expires_at_ms?: number;
 }
 
+export interface AuthMethodsResponse {
+  automagik_id: {
+    enabled: boolean;
+    issuer: string;
+    client_id: string;
+    start_path?: string;
+  };
+  owner_token: {
+    enabled: boolean;
+  };
+}
+
 export const DEFAULT_IDENTITY: IdentityManifest = {
   schema: 'alex.identity.v1',
   name: 'Alex',
@@ -410,9 +422,14 @@ export function applyIdentityToDocument(identity: IdentityManifest, theme: 'nigh
 
 async function apiJson<T>(
   path: string,
-  opts: { method?: string; body?: unknown; csrfToken?: string } = {},
+  opts: {
+    method?: string;
+    body?: unknown;
+    csrfToken?: string;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...opts.headers };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (opts.csrfToken) headers['X-Alex-Csrf'] = opts.csrfToken;
   try {
@@ -448,6 +465,37 @@ async function apiJson<T>(
 }
 
 export const fetchAuthSession = () => apiJson<AuthSessionState>('/_alex/auth/session');
+
+export const fetchAuthMethods = () => apiJson<AuthMethodsResponse>('/_alex/auth/methods');
+
+const DEFAULT_OIDC_START_PATH = '/_alex/auth/oidc/start';
+
+export function startAutomagikIdLogin(startPath?: string) {
+  const raw = typeof startPath === 'string' ? startPath : '';
+  const candidate = raw.trim();
+  let path = DEFAULT_OIDC_START_PATH;
+  if (
+    candidate.startsWith('/') &&
+    !candidate.startsWith('//') &&
+    !/[\u0000-\u001f\u007f\\]/.test(raw)
+  ) {
+    try {
+      const resolved = new URL(candidate, window.location.origin);
+      if (
+        resolved.origin === window.location.origin &&
+        resolved.pathname.startsWith('/_alex/auth/') &&
+        resolved.pathname !== '/_alex/auth/'
+      ) {
+        path = `${resolved.pathname}${resolved.search}`;
+      }
+    } catch {
+      path = DEFAULT_OIDC_START_PATH;
+    }
+  }
+  return apiJson<{ authorize_url: string }>(path, {
+    headers: { Accept: 'application/json' },
+  });
+}
 
 export const loginOwnerToken = (token: string) =>
   apiJson<{ authenticated: boolean; csrf_token?: string; expires_at_ms?: number }>(
