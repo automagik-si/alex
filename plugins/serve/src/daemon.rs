@@ -79,6 +79,11 @@ use crate::live_voice::{
     LiveVoiceConfig, VoiceBrainEvent, VoiceBrainStarter, VoiceTelemetrySink,
     serve_live_voice_websocket_with_brain_and_recorder,
 };
+use crate::oidc_auth::{
+    DEFAULT_OIDC_CLIENT_ID, DEFAULT_OIDC_ISSUER, OIDC_CALLBACK_PATH, OIDC_FLOW_COOKIE_NAME,
+    OIDC_START_PATH, OidcClient, OidcConfig, OidcError, accept_prefers_json,
+    build_flow_clear_cookie_header, build_flow_set_cookie_header, compute_redirect_uri,
+};
 use crate::web_auth::{
     OwnerSessionStore, SESSION_COOKIE_NAME, SpaAssetOutcome, build_clear_cookie_header,
     build_set_cookie_header, check_safe_read_same_site, check_same_origin, extract_cookie,
@@ -157,6 +162,12 @@ pub struct DaemonConfig {
     pub supervision_delivery_url: Option<String>,
     /// Optional Bearer token (`ALEX_SUPERVISION_DELIVERY_TOKEN`) for outbound supervision delivery.
     pub supervision_delivery_token: Option<String>,
+    /// Optional Automagik ID OIDC configuration (`ALEX_OIDC_*` / `--oidc-*`).
+    /// When `None`, OIDC login is disabled.
+    pub oidc: Option<OidcConfig>,
+    /// Whether `POST /_alex/auth/login` (owner-token browser login) is enabled (default `true`).
+    /// Disabling requires `oidc` to be configured; Bearer / `X-Api-Key` API auth remains intact.
+    pub owner_token_login_enabled: bool,
     /// Optional hot-mountable Rust plugin registry (`alex.mount.v1`, enabled via `--features mounts`).
     #[cfg(feature = "mounts")]
     pub mount_registry: Option<Arc<crate::mount::MountRegistry>>,
@@ -199,6 +210,7 @@ impl DaemonConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let (oidc, owner_token_login_enabled) = OidcConfig::from_env();
         Self {
             mode: ServerMode::AppServer,
             socket_path: runtime_dir.join("control.sock"),
@@ -226,6 +238,8 @@ impl DaemonConfig {
             ws_auth_token: None,
             supervision_delivery_url,
             supervision_delivery_token,
+            oidc,
+            owner_token_login_enabled,
             #[cfg(feature = "mounts")]
             mount_registry: None,
         }
@@ -326,6 +340,7 @@ struct Daemon {
     jobs: Arc<JobStore>,
     coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
+    oidc: Option<Arc<OidcClient>>,
     flight_recorder: Arc<FlightRecorder>,
     diagnose: Arc<DiagnoseManager>,
     supervision: Arc<SupervisionStore>,
@@ -1799,6 +1814,22 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         }
     }
 
+    let oidc = match cfg.oidc.clone() {
+        Some(oidc_cfg) => Some(Arc::new(
+            OidcClient::new_with_alex_dir(oidc_cfg, Some(cfg.alex_dir.clone()))
+                .context("initializing Automagik ID OIDC client")?,
+        )),
+        None => None,
+    };
+    if !cfg.owner_token_login_enabled && oidc.is_none() {
+        bail!("owner token browser login cannot be disabled without enabling Automagik ID OIDC");
+    }
+    if non_loopback_listen && cfg.oidc.as_ref().is_some_and(|o| o.public_origin.is_none()) {
+        bail!(
+            "non-loopback listen address with OIDC enabled strictly requires --oidc-public-origin / ALEX_OIDC_PUBLIC_ORIGIN"
+        );
+    }
+
     // Acquire exclusive `/alex` volume lock BEFORE mutating any shared runtime sockets or observer files
     // so a rejected duplicate daemon can never disconnect an already-running daemon.
     let alex_layout = AlexVolumeLayout::new(cfg.alex_dir.clone());
@@ -2100,6 +2131,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         jobs,
         coding_agents,
         sessions: Arc::clone(&sessions),
+        oidc,
         flight_recorder,
         diagnose,
         supervision: Arc::clone(&supervision),
@@ -2376,6 +2408,13 @@ where
         .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
         && req.sec_websocket_key.is_some();
     let is_secure = is_secure_request(req.host.as_deref(), req.x_forwarded_proto.as_deref());
+    let oidc_public_https = daemon.oidc.as_ref().is_some_and(|o| {
+        o.config()
+            .public_origin
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"))
+    });
+    let cookie_secure = is_secure || oidc_public_https;
     let cookie_token = req
         .cookie
         .as_deref()
@@ -2721,6 +2760,15 @@ where
 
     // Owner-bound secure HttpOnly session endpoints (RFC 0007 §3.1).
     if path == "/_alex/auth/login" && req.method == "POST" {
+        if !daemon.cfg.owner_token_login_enabled {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({ "authenticated": false, "error": "owner token browser login is disabled" }),
+            )
+            .await;
+            return;
+        }
         if has_query_token_param(&req.path) {
             let _ = write_http_json(
                 &mut stream,
@@ -2771,7 +2819,7 @@ where
             let _ = daemon.sessions.revoke(old_tok).await;
         }
         let (raw_cookie, info) = daemon.sessions.create().await;
-        let set_cookie = build_set_cookie_header(&raw_cookie, is_secure);
+        let set_cookie = build_set_cookie_header(&raw_cookie, cookie_secure);
         let _ = write_http_json_with_headers(
             &mut stream,
             200,
@@ -2823,7 +2871,7 @@ where
         } else if let Some(raw_tok) = cookie_token {
             let _ = daemon.sessions.revoke(raw_tok).await;
         }
-        let clear_cookie = build_clear_cookie_header(is_secure);
+        let clear_cookie = build_clear_cookie_header(cookie_secure);
         let _ = write_http_json_with_headers(
             &mut stream,
             200,
@@ -2884,6 +2932,202 @@ where
             &json!({ "authenticated": false, "auth_method": "none" }),
         )
         .await;
+        return;
+    }
+
+    if path == "/_alex/auth/methods" && req.method == "GET" {
+        if !check_safe_read_same_site(
+            req.host.as_deref(),
+            req.origin.as_deref(),
+            req.sec_fetch_site.as_deref(),
+            is_secure,
+        ) {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({ "error": "cross-origin auth methods check refused" }),
+            )
+            .await;
+            return;
+        }
+        let automagik_id = match daemon.oidc.as_ref() {
+            Some(oidc) => json!({
+                "enabled": true,
+                "issuer": oidc.config().issuer,
+                "client_id": oidc.config().client_id,
+                "start_path": OIDC_START_PATH,
+                "claim_pending": oidc.is_claim_pending().await,
+            }),
+            None => json!({
+                "enabled": false,
+                "issuer": DEFAULT_OIDC_ISSUER,
+                "client_id": DEFAULT_OIDC_CLIENT_ID,
+                "claim_pending": false,
+            }),
+        };
+        let _ = write_http_json(
+            &mut stream,
+            200,
+            &json!({
+                "automagik_id": automagik_id,
+                "owner_token": {
+                    "enabled": daemon.cfg.owner_token_login_enabled,
+                },
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if path == OIDC_START_PATH && req.method == "GET" {
+        if !check_safe_read_same_site(
+            req.host.as_deref(),
+            req.origin.as_deref(),
+            req.sec_fetch_site.as_deref(),
+            is_secure,
+        ) {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                &json!({ "error": "cross-origin OIDC start refused" }),
+            )
+            .await;
+            return;
+        }
+        let wants_json = accept_prefers_json(req.accept.as_deref());
+        let Some(oidc) = daemon.oidc.as_ref() else {
+            let err = OidcError::Disabled;
+            let _ = write_http_json_with_headers(
+                &mut stream,
+                err.status(),
+                &[("Referrer-Policy", "no-referrer")],
+                &json!({ "error": err.message(), "code": err.code() }),
+            )
+            .await;
+            return;
+        };
+        let bound_tcp_port = daemon.listen_addr.map(|a| a.port());
+        let (_origin, redirect_uri) = match compute_redirect_uri(
+            oidc.config().public_origin.as_deref(),
+            req.host.as_deref(),
+            is_secure,
+            bound_tcp_port,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = write_http_json_with_headers(
+                    &mut stream,
+                    err.status(),
+                    &[("Referrer-Policy", "no-referrer")],
+                    &json!({ "error": err.message(), "code": err.code() }),
+                )
+                .await;
+                return;
+            }
+        };
+        let started = match oidc.begin_login(redirect_uri).await {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = write_http_json_with_headers(
+                    &mut stream,
+                    err.status(),
+                    &[("Referrer-Policy", "no-referrer")],
+                    &json!({ "error": err.message(), "code": err.code() }),
+                )
+                .await;
+                return;
+            }
+        };
+        let flow_cookie = build_flow_set_cookie_header(&started.flow_binding, cookie_secure);
+        if wants_json {
+            let _ = write_http_json_with_headers(
+                &mut stream,
+                200,
+                &[
+                    ("Referrer-Policy", "no-referrer"),
+                    ("Set-Cookie", flow_cookie.as_str()),
+                ],
+                &json!({ "authorize_url": started.authorize_url }),
+            )
+            .await;
+        } else {
+            let _ = write_http_redirect(
+                &mut stream,
+                &started.authorize_url,
+                &[("Set-Cookie", flow_cookie.as_str())],
+            )
+            .await;
+        }
+        return;
+    }
+
+    if path == OIDC_CALLBACK_PATH && req.method == "GET" {
+        let raw_query = req.path.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let wants_json = accept_prefers_json(req.accept.as_deref());
+        let flow_cookie = req
+            .cookie
+            .as_deref()
+            .and_then(|c| extract_cookie(c, OIDC_FLOW_COOKIE_NAME));
+        let bound_tcp_port = daemon.listen_addr.map(|a| a.port());
+        let outcome: std::result::Result<_, OidcError> = match daemon.oidc.as_ref() {
+            None => Err(OidcError::Disabled),
+            Some(oidc) => match compute_redirect_uri(
+                oidc.config().public_origin.as_deref(),
+                req.host.as_deref(),
+                is_secure,
+                bound_tcp_port,
+            ) {
+                Ok((expected_origin, _)) => {
+                    oidc.complete_callback(raw_query, flow_cookie, Some(&expected_origin))
+                        .await
+                }
+                Err(err) => Err(err),
+            },
+        };
+        let clear_flow = build_flow_clear_cookie_header(cookie_secure);
+        match outcome {
+            Ok(owner) => {
+                if let Some(old_tok) = cookie_token {
+                    let _ = daemon.sessions.revoke(old_tok).await;
+                }
+                let (raw_cookie, _info) = daemon
+                    .sessions
+                    .create_with_role(crate::flight_recorder::CallerRole::Owner, owner.display_name)
+                    .await;
+                let set_cookie = build_set_cookie_header(&raw_cookie, cookie_secure);
+                let _ = write_http_redirect(
+                    &mut stream,
+                    "/",
+                    &[
+                        ("Set-Cookie", set_cookie.as_str()),
+                        ("Set-Cookie", clear_flow.as_str()),
+                    ],
+                )
+                .await;
+            }
+            Err(err) => {
+                if wants_json {
+                    let _ = write_http_json_with_headers(
+                        &mut stream,
+                        err.status(),
+                        &[
+                            ("Referrer-Policy", "no-referrer"),
+                            ("Set-Cookie", clear_flow.as_str()),
+                        ],
+                        &json!({ "error": err.message(), "code": err.code() }),
+                    )
+                    .await;
+                } else {
+                    let loc = format!("/?auth_error={}", err.code());
+                    let _ = write_http_redirect(
+                        &mut stream,
+                        &loc,
+                        &[("Set-Cookie", clear_flow.as_str())],
+                    )
+                    .await;
+                }
+            }
+        }
         return;
     }
 
@@ -5952,6 +6196,7 @@ struct ParsedHttpRequest {
     person_key: Option<String>,
     cookie: Option<String>,
     host: Option<String>,
+    accept: Option<String>,
     origin: Option<String>,
     x_forwarded_proto: Option<String>,
     sec_fetch_site: Option<String>,
@@ -6001,6 +6246,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut seen_person_key = false;
     let mut cookie: Option<String> = None;
     let mut host: Option<String> = None;
+    let mut accept: Option<String> = None;
     let mut origin: Option<String> = None;
     let mut x_forwarded_proto: Option<String> = None;
     let mut sec_fetch_site: Option<String> = None;
@@ -6062,6 +6308,23 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                         return Err((400, "duplicate_header"));
                     }
                     host = Some(val.to_string());
+                }
+                "accept" if !val.is_empty() => {
+                    match accept.as_mut() {
+                        Some(existing) => {
+                            existing.push_str(", ");
+                            existing.push_str(val);
+                        }
+                        None => accept = Some(val.to_string()),
+                    }
+                    #[cfg(feature = "mounts")]
+                    headers
+                        .entry(key)
+                        .and_modify(|existing: &mut String| {
+                            existing.push_str(", ");
+                            existing.push_str(val);
+                        })
+                        .or_insert_with(|| val.to_string());
                 }
                 "origin" => {
                     if origin.is_some() {
@@ -6158,6 +6421,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         person_key,
         cookie,
         host,
+        accept,
         origin,
         x_forwarded_proto,
         sec_fetch_site,
@@ -6180,6 +6444,7 @@ fn http_reason_phrase(code: u16) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        302 => "Found",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -6187,6 +6452,7 @@ fn http_reason_phrase(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -6231,6 +6497,38 @@ async fn write_http_json_for_method<S: AsyncWrite + Unpin>(
     if !head_only {
         stream.write_all(&payload).await?;
     }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn write_http_redirect<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    location: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<()> {
+    anyhow::ensure!(
+        !location.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+        "redirect Location must not contain CR/LF/NUL"
+    );
+    for (k, v) in extra_headers {
+        anyhow::ensure!(
+            !k.is_empty()
+                && !k.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b == b':')
+                && !v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
+            "redirect header must not contain CR/LF/NUL"
+        );
+    }
+    let mut header = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n"
+    );
+    for (k, v) in extra_headers {
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
 }

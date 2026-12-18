@@ -182,6 +182,10 @@ impl AlexVolumeLayout {
         self.daemon_dir.join("volume.lock")
     }
 
+    pub fn oidc_owner_json_path(&self) -> PathBuf {
+        self.auth_dir.join("oidc_owner.json")
+    }
+
     pub fn diagnose_policy_path(&self) -> PathBuf {
         self.runtime_dir.join("diagnose_policy.json")
     }
