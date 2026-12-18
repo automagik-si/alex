@@ -26,6 +26,7 @@ pub mod mount;
 pub mod oidc_auth;
 pub mod supervision;
 pub mod tls_doctor;
+pub mod ui_connect;
 pub mod web_auth;
 
 /// Unified default runtime/data root: `$ALEX_DATA_DIR`, else `$ALEX_HOME` / `~/.alex`.

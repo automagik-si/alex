@@ -275,6 +275,7 @@ function isServerOrigin(origin: string, purpose: PurposeId | null): boolean {
 
 export interface IdentityBridge {
   snapshot: IdentitySnapshot | null;
+  authReady?: boolean;
   csrfToken?: string;
   allowOwnerIdentity: boolean;
   onPreviewIdentity: (next: IdentityManifest | null) => void;
@@ -520,12 +521,15 @@ export function useAlex(
     patch(id, { wait: null, spec: channel.spec() });
   }, [ensureChannel, log, patch]);
 
+  const authReady = identityBridge?.authReady ?? true;
+
   // Authoritative single-immutable-session hydration + live zero-PII extraction stream.
   // 1) Reconcile with ~/.alex/live-runtime/ui-session.json first so browser refresh,
   //    another device/tab, or a server restart resumes the EXACT live screen.
   // 2) Connect to /_alex/connect/extract/events right after hydration so live or
   //    persisted extraction cards patch seamlessly in place with zero duplicates.
   useEffect(() => {
+    if (!authReady) return;
     let cancelled = false;
     let unsubExtract: (() => void) | null = null;
 
@@ -751,7 +755,7 @@ export function useAlex(
       cancelled = true;
       unsubExtract?.();
     };
-  }, [amend, ensureChannel, log, patch, push]);
+  }, [authReady, amend, ensureChannel, log, patch, push]);
 
   // Persist the single immutable session atomically to ~/.alex/live-runtime/ui-session.json
   // + localStorage cache whenever settled state advances, plus best-effort flush on pagehide.
@@ -781,7 +785,11 @@ export function useAlex(
       sessionMeta.current.lastSavedKey = key;
       const snap = buildSnapshot();
       writeCachedSession(snap);
-      void saveServerSession(snap, { keepalive }).then((res) => {
+      if (live.current.identityBridge?.authReady === false) return;
+      void saveServerSession(snap, {
+        keepalive,
+        csrfToken: live.current.identityBridge?.csrfToken,
+      }).then((res) => {
         if (res.ok && res.session) {
           sessionMeta.current.sessionId = res.session.sessionId;
           sessionMeta.current.rev = Math.max(sessionMeta.current.rev, res.session.rev);
@@ -2389,7 +2397,9 @@ export function useAlex(
     sessionMeta.current.rev = 0;
     sessionMeta.current.lastSavedKey = '';
     clearCachedSession();
-    void resetServerSession();
+    if (live.current.identityBridge?.authReady !== false) {
+      void resetServerSession(live.current.identityBridge?.csrfToken);
+    }
     setTurns([]);
     setWire([]);
     setPurpose(null);

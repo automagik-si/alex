@@ -286,6 +286,7 @@ export function App() {
   const identityBridge = useMemo(
     () => ({
       snapshot: identitySnap,
+      authReady: authState === 'ready',
       csrfToken,
       allowOwnerIdentity,
       onPreviewIdentity: setPreviewIdentity,
@@ -302,7 +303,7 @@ export function App() {
         openAdvancedIdentityModal(beat ?? 1);
       },
     }),
-    [identitySnap, csrfToken, allowOwnerIdentity, allowTechnicalChrome, personalCoord, openAdvancedIdentityModal],
+    [identitySnap, authState, csrfToken, allowOwnerIdentity, allowTechnicalChrome, personalCoord, openAdvancedIdentityModal],
   );
 
   const alex = useAlex(runtime, connect, identitySnap?.soul, identityBridge);
