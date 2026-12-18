@@ -62,6 +62,7 @@ use crate::coding_agents::{
     CodingAgentId, CodingAgentManager, CompleteOAuthRelayRequest, DelegateTaskRequest,
     RegisterOAuthRelayRequest,
 };
+use crate::cards_repo::{CardsRepo, MAX_CARD_BYTES, PutCardRequest};
 use crate::diagnose::{
     ApproveJobRequest, DiagnoseManager, DiagnosePolicy, DiagnoseTriggerOutcome,
     DiagnoseTriggerRequest, HcDiagnoseWorkerRunner, LiveGitHubIssueTransport,
@@ -337,6 +338,7 @@ struct Daemon {
     mount_dispatcher: crate::mount::DualToolDispatcher,
     _volume_lock: VolumeLock,
     identity_repo: Arc<IdentityRepo>,
+    cards_repo: Arc<CardsRepo>,
     jobs: Arc<JobStore>,
     coding_agents: Arc<CodingAgentManager>,
     sessions: Arc<OwnerSessionStore>,
@@ -2028,6 +2030,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         IdentityRepo::open_or_init(alex_layout.clone())
             .with_context(|| format!("initializing /alex identity repo at {}", cfg.alex_dir.display()))?,
     );
+    let cards_repo = Arc::new(CardsRepo::new(Arc::clone(&identity_repo)));
     let jobs = JobStore::open_and_reconcile_in_layout(identity_repo.layout())
         .context("opening /alex/runtime/jobs/jobs.jsonl")?;
     let hc_runtime = Arc::new(HcRuntime::new(identity_repo.layout().clone()));
@@ -2131,6 +2134,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         mount_dispatcher,
         _volume_lock: volume_lock,
         identity_repo,
+        cards_repo,
         jobs,
         coding_agents,
         sessions: Arc::clone(&sessions),
@@ -3676,6 +3680,70 @@ where
                 return;
             }
             match daemon.identity_repo.revert_last().await {
+                Ok(snap) => {
+                    let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("GET", "/_alex/cards") => {
+            match daemon.cards_repo.snapshot().await {
+                Ok(snap) => {
+                    let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                }
+            }
+        }
+        ("PUT", p) if p.starts_with("/_alex/cards/") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: card mutations require Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let card_id = &p["/_alex/cards/".len()..];
+            if req.body.len() > MAX_CARD_BYTES + 4096 {
+                let _ = write_http_json(
+                    &mut stream,
+                    400,
+                    &json!({ "error": format!("card payload exceeds {MAX_CARD_BYTES} byte limit") }),
+                )
+                .await;
+                return;
+            }
+            match serde_json::from_slice::<PutCardRequest>(&req.body) {
+                Ok(put_req) => match daemon.cards_repo.put_card(card_id, put_req).await {
+                    Ok(snap) => {
+                        let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
+                    }
+                    Err(e) => {
+                        let _ = write_http_json(&mut stream, e.http_status(), &json!({ "error": e.to_string() })).await;
+                    }
+                },
+                Err(e) => {
+                    let _ = write_http_json(&mut stream, 400, &json!({ "error": format!("invalid card payload: {e}") })).await;
+                }
+            }
+        }
+        ("DELETE", p) if p.starts_with("/_alex/cards/") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: card deletion requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let card_id = &p["/_alex/cards/".len()..];
+            match daemon.cards_repo.delete_card(card_id).await {
                 Ok(snap) => {
                     let _ = write_http_json(&mut stream, 200, &json!(snap)).await;
                 }
@@ -9987,6 +10055,241 @@ mod tests {
         }
 
         llm_task.abort();
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_cards_repo_owner_csrf_and_crud_end_to_end() {
+        let tmp = short_test_tmp("cards");
+        let ws = tmp.join("w");
+        let rt = tmp.join("r");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut cfg = DaemonConfig::from_defaults(rt.clone(), ws);
+        cfg.alex_dir = tmp.join("alex");
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        cfg.enable_tools = false;
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.unwrap();
+        let addr = h.listen_addr.unwrap();
+
+        // 1. Unauthenticated GET /_alex/cards is refused (401).
+        let (c_unauth, _, _) = tcp_http_custom(addr, "GET", "/_alex/cards", &[], None).await;
+        assert_eq!(c_unauth, 401);
+
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        // 2. Owner cookie login mints session cookie + CSRF token.
+        let login_body = json!({ "token": h.token }).to_string();
+        let (c_login, login_hdrs, login_resp) = tcp_http_custom(
+            addr,
+            "POST",
+            "/_alex/auth/login",
+            &[("Origin", origin.as_str())],
+            Some(login_body.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_login, 200, "login failed: {login_resp}");
+        let login_json: Value = serde_json::from_str(&login_resp).unwrap();
+        let csrf = login_json["csrf_token"].as_str().unwrap().to_string();
+        let set_cookie = login_hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.trim().split(';').next().unwrap().to_string())
+            })
+            .expect("Set-Cookie header");
+
+        // 3. GET /_alex/cards returns built-in templates with source = "builtin".
+        let (c_get0, _, b_get0) = tcp_http_custom(
+            addr,
+            "GET",
+            "/_alex/cards",
+            &[("Cookie", &set_cookie), ("Sec-Fetch-Site", "same-origin")],
+            None,
+        )
+        .await;
+        assert_eq!(c_get0, 200, "GET /_alex/cards failed: {b_get0}");
+        let snap0: Value = serde_json::from_str(&b_get0).unwrap();
+        assert_eq!(snap0["schema"], json!("alex.cards.v1"));
+        let cards0 = snap0["cards"].as_array().unwrap();
+        assert!(cards0.iter().any(|c| c["template"]["id"] == "decision-desk" && c["source"] == "builtin"));
+        assert!(cards0.iter().any(|c| c["template"]["id"] == "status-summary" && c["source"] == "builtin"));
+
+        let custom_payload = json!({
+            "schema": "alex.card.v1",
+            "id": "deploy-gate",
+            "title": "Deploy {{service}}",
+            "description": "Release readiness for {{env}}",
+            "tone": "success",
+            "layout": [
+                {
+                    "type": "metrics",
+                    "title": "SLO",
+                    "items": [{ "label": "Latency", "value": "{{p95}}", "unit": "ms", "tone": "success" }]
+                },
+                {
+                    "type": "fields",
+                    "items": [{ "label": "Commit", "value": "{{sha}}", "mono": true }]
+                }
+            ],
+            "actions": [
+                { "label": "Ship", "prompt": "Ship {{service}} {{sha}}", "intent": "deploy.ship", "tone": "success" }
+            ]
+        })
+        .to_string();
+
+        // 4. PUT /_alex/cards/deploy-gate blocks missing Origin/CSRF, cross-origin, and wrong X-Alex-Csrf (403).
+        let (c_no_csrf, _, _) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/deploy-gate",
+            &[("Cookie", &set_cookie)],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_no_csrf, 403, "PUT without Origin or CSRF must be refused");
+
+        let (c_evil_origin, _, _) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/deploy-gate",
+            &[("Cookie", &set_cookie), ("Origin", "http://evil.test")],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_evil_origin, 403, "cross-origin PUT must be refused");
+
+        let (c_bad_csrf, _, _) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/deploy-gate",
+            &[
+                ("Cookie", &set_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", "wrong-csrf"),
+            ],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_bad_csrf, 403, "PUT with wrong X-Alex-Csrf must be refused");
+
+        // 5. Curator session WITH valid CSRF MUST be refused on PUT & DELETE (403 Owner-only).
+        let (cur_tok, cur_info) = h
+            .sessions
+            .create_with_role(CallerRole::Curator, "Alice Curator")
+            .await;
+        let cur_cookie = format!("{SESSION_COOKIE_NAME}={cur_tok}");
+        let (c_cur_put, _, _) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/deploy-gate",
+            &[
+                ("Cookie", &cur_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &cur_info.csrf_token),
+            ],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_cur_put, 403, "Curator MUST be refused on PUT /_alex/cards/<id>");
+
+        let (c_cur_del, _, _) = tcp_http_custom(
+            addr,
+            "DELETE",
+            "/_alex/cards/decision-desk",
+            &[
+                ("Cookie", &cur_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &cur_info.csrf_token),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_cur_del, 403, "Curator MUST be refused on DELETE /_alex/cards/<id>");
+
+        // 6. Owner PUT /_alex/cards/..%2Fevil rejected (400).
+        let (c_trav, _, _) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/..%2Fevil",
+            &[
+                ("Cookie", &set_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &csrf),
+            ],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_trav, 400, "path traversal slug must be rejected");
+
+        // 7. Owner PUT /_alex/cards/deploy-gate succeeds, writes repo file, git-commits cleanly.
+        let (c_put, _, b_put) = tcp_http_custom(
+            addr,
+            "PUT",
+            "/_alex/cards/deploy-gate",
+            &[
+                ("Cookie", &set_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &csrf),
+            ],
+            Some(custom_payload.as_bytes()),
+        )
+        .await;
+        assert_eq!(c_put, 200, "Owner PUT /_alex/cards/deploy-gate failed: {b_put}");
+        let snap1: Value = serde_json::from_str(&b_put).unwrap();
+        assert!(
+            snap1["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["template"]["id"] == "deploy-gate" && c["source"] == "repo")
+        );
+        assert!(tmp.join("alex/repo/.alex/cards/deploy-gate.json").is_file());
+
+        // 8. Owner DELETE built-in default refused (409).
+        let (c_del_bi, _, _) = tcp_http_custom(
+            addr,
+            "DELETE",
+            "/_alex/cards/decision-desk",
+            &[
+                ("Cookie", &set_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &csrf),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_del_bi, 409, "deleting built-in card must return 409");
+
+        // 9. Owner DELETE custom repo card succeeds (200) and removes file from repo.
+        let (c_del_ok, _, b_del_ok) = tcp_http_custom(
+            addr,
+            "DELETE",
+            "/_alex/cards/deploy-gate",
+            &[
+                ("Cookie", &set_cookie),
+                ("Origin", origin.as_str()),
+                ("X-Alex-Csrf", &csrf),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(c_del_ok, 200, "deleting custom card failed: {b_del_ok}");
+        let snap2: Value = serde_json::from_str(&b_del_ok).unwrap();
+        assert!(
+            snap2["cards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["template"]["id"] != "deploy-gate")
+        );
+        assert!(!tmp.join("alex/repo/.alex/cards/deploy-gate.json").exists());
+
         let _ = stx.send(true);
         h.wait().await;
         let _ = std::fs::remove_dir_all(&tmp);

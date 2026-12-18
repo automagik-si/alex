@@ -24,6 +24,7 @@ import { useAlex } from './flow/useAlex';
 import { ConnectContext, useConnect } from './flow/useConnect';
 import { useInlineVoice } from './flow/useInlineVoice';
 import { createAlexRegistry } from './jsonRender/registry';
+import { fetchCardsSnapshot, resetCardsStore } from './lib/cardsApi';
 import {
   applyIdentityToDocument,
   fetchAuthSession,
@@ -304,6 +305,14 @@ export function App() {
   );
 
   const alex = useAlex(runtime, connect, identitySnap?.soul, identityBridge);
+
+  useEffect(() => {
+    if (authState !== 'ready') {
+      resetCardsStore();
+      return;
+    }
+    void fetchCardsSnapshot();
+  }, [authState]);
 
   useEffect(() => {
     if (authState !== 'ready' || !allowTechnicalChrome) return;
@@ -910,7 +919,12 @@ export function App() {
 
             <JSONUIProvider registry={registry} handlers={handlers}>
               <ConnectContext.Provider value={connect}>
-                <Conversation turns={alex.turns} registry={registry} identityName={activeIdentityName} />
+                <Conversation
+                  turns={alex.turns}
+                  registry={registry}
+                  identityName={activeIdentityName}
+                  onCardAction={alex.actions.triggerCardAction}
+                />
               </ConnectContext.Provider>
             </JSONUIProvider>
 

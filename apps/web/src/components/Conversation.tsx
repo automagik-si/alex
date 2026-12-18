@@ -4,6 +4,7 @@ import { Streamdown, type ControlsConfig, type LinkSafetyConfig } from 'streamdo
 import type { AlexTurn, Turn, UserTurn } from '../flow/useAlex';
 import { reduceMotion } from '../lib/motion';
 import { telemetryFields, type TurnTelemetry } from '../lib/telemetry';
+import { CardProseBlocks, type DynamicCardActionPayload } from './DynamicCardView';
 import { Mark } from './Mark';
 import { ALEX_STREAMDOWN_COMPONENTS } from './StreamdownCards';
 
@@ -31,6 +32,11 @@ export const AlexProse = memo(function AlexProse({ text, typing }: { text: strin
   );
 });
 
+const renderStreamdownProse = (text: string, typing: boolean) => (
+  <AlexProse text={text} typing={typing} />
+);
+
+
 /** A pessoa: uma bolha serena à direita. */
 const UserLine = memo(function UserLine({ turn }: { turn: UserTurn }) {
   const lead = turn.mark ? <Mark id={turn.mark} /> : turn.purpose || turn.seed ? <i className="seed" aria-hidden="true" /> : null;
@@ -56,7 +62,19 @@ function TurnEnergy({ telemetry, note }: { telemetry: TurnTelemetry; note?: stri
   );
 }
 
-const AlexLine = memo(function AlexLine({ turn, registry, identityName = 'Alex', feedback }: { turn: AlexTurn; registry: ComponentRegistry; identityName?: string; feedback?:ReactNode }) {
+const AlexLine = memo(function AlexLine({
+  turn,
+  registry,
+  identityName = 'Alex',
+  feedback,
+  onCardAction,
+}: {
+  turn: AlexTurn;
+  registry: ComponentRegistry;
+  identityName?: string;
+  feedback?: ReactNode;
+  onCardAction?: (payload: DynamicCardActionPayload) => void;
+}) {
   return (
     <article className="turn turn-alex" data-bt-enter="new">
       <p className="turn-author">
@@ -68,7 +86,14 @@ const AlexLine = memo(function AlexLine({ turn, registry, identityName = 'Alex',
           <span className="bt-typing-label"><span className="bt-shimmer">{turn.wait}…</span></span>
         </div>
       )}
-      {turn.prose && <AlexProse text={turn.prose} typing={turn.typing} />}
+      {turn.prose && (
+        <CardProseBlocks
+          text={turn.prose}
+          typing={turn.typing}
+          onAction={onCardAction}
+          renderProse={renderStreamdownProse}
+        />
+      )}
       {feedback}
       {turn.telemetry && !turn.typing && <TurnEnergy telemetry={turn.telemetry} note={turn.energyNote} />}
       {turn.spec && <div className="jr"><Renderer spec={turn.spec} registry={registry} loading={turn.drawing} /></div>}
@@ -127,7 +152,19 @@ function useFollow() {
 }
 
 /** Uma coluna medida (720px, entrelinha 1.75): bolhas serenas para a pessoa, texto aberto para o Alex. */
-export function Conversation({ turns, registry, identityName = 'Alex', feedback }: { turns: Turn[]; registry: ComponentRegistry; identityName?: string; feedback?: (id:string)=>ReactNode }) {
+export function Conversation({
+  turns,
+  registry,
+  identityName = 'Alex',
+  feedback,
+  onCardAction,
+}: {
+  turns: Turn[];
+  registry: ComponentRegistry;
+  identityName?: string;
+  feedback?: (id: string) => ReactNode;
+  onCardAction?: (payload: DynamicCardActionPayload) => void;
+}) {
   const { log, inner } = useFollow();
   return (
     <div ref={log} className="log" role="log" aria-live="polite" aria-label="Conversa com o Alex" tabIndex={turns.length ? 0 : -1}>
@@ -135,7 +172,7 @@ export function Conversation({ turns, registry, identityName = 'Alex', feedback 
         {turns.map((turn) =>
           turn.role === 'user'
             ? <UserLine key={turn.id} turn={turn} />
-            : <AlexLine key={turn.id} turn={turn} registry={registry} identityName={identityName} feedback={feedback?.(turn.id)} />,
+            : <AlexLine key={turn.id} turn={turn} registry={registry} identityName={identityName} feedback={feedback?.(turn.id)} onCardAction={onCardAction} />,
         )}
       </div>
     </div>
