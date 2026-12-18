@@ -506,6 +506,70 @@ export const catalog = defineCatalog(schema, {
       }),
       description: 'Inline card for editing SOUL.md and committing identity via PUT /_alex/identity.',
     },
+
+    // Smart Generative UI Cards (streamable via ```json-render, ```spec, ```card, ```metrics)
+    StatusBadge: {
+      props: z.object({
+        label: z.string(),
+        tone: z.enum(['ok', 'warn', 'error', 'info', 'neutral']).optional(),
+      }),
+      description: 'Crisp WCAG 2.2 AA semantic status badge pill.',
+    },
+    SectionDivider: {
+      props: z.object({
+        label: z.string().nullable().optional(),
+      }),
+      description: 'Clean editorial hairline section divider with optional centered kicker label.',
+    },
+    MetricGridCard: {
+      props: z.object({
+        title: z.string().nullable().optional(),
+        subtitle: z.string().nullable().optional(),
+        status: z.enum(['ok', 'warn', 'error', 'info', 'neutral']).optional(),
+        badge: z.string().nullable().optional(),
+        items: z
+          .array(
+            z.object({
+              label: z.string(),
+              value: z.string(),
+              unit: z.string().nullable().optional(),
+              delta: z.string().nullable().optional(),
+              tone: z.enum(['ok', 'warn', 'error', 'info', 'neutral']).optional(),
+            }),
+          )
+          .default([]),
+      }),
+      description: 'Live streaming key-value metric grid card in Alexandria Night/Day styling.',
+    },
+    InfoCard: {
+      props: z.object({
+        title: z.string(),
+        eyebrow: z.string().nullable().optional(),
+        subtitle: z.string().nullable().optional(),
+        tone: z.enum(['neutral', 'note', 'tip', 'important', 'warning', 'caution']).optional(),
+        badge: z.string().nullable().optional(),
+        body: z.string().nullable().optional(),
+        fields: z
+          .array(
+            z.object({
+              label: z.string(),
+              value: z.string(),
+              tone: z.enum(['ok', 'warn', 'error', 'info', 'neutral']).optional(),
+            }),
+          )
+          .optional(),
+        items: z
+          .array(
+            z.object({
+              label: z.string(),
+              done: z.boolean().optional(),
+              detail: z.string().nullable().optional(),
+            }),
+          )
+          .optional(),
+      }),
+      description: 'Tactile Alexandria structured info, status, and checklist summary card.',
+    },
   },
   actions: {
     choosePurpose: {

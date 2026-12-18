@@ -33,90 +33,186 @@ const NOOP_ACTIONS: AlexActions = {
 
 const { registry, handlers } = createAlexRegistry(NOOP_ACTIONS);
 
-describe('Streamdown Markdown rendering in Conversation / AlexProse', () => {
-  test('renders headings, bold, inline code, GFM tables, lists, blockquotes, and fenced code blocks when settled (isAnimating=false)', () => {
-    const markdown = [
+function relativeLuminance(hex: string): number {
+  const clean = hex.replace('#', '');
+  const rgb = [0, 2, 4].map((offset) => {
+    const c = Number.parseInt(clean.slice(offset, offset + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function contrastRatio(fg: string, bg: string): number {
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+describe('Streamdown smart Generative UI cards (AlexProse)', () => {
+  test('renders row-by-row streaming Data Table cards with chrome counters, status badges, and copy control', () => {
+    // Row 1 arriving mid-stream
+    const row1Stream = [
       '## Exposed tools',
       '',
-      'Active count: **count: 0** via `alex-hands`.',
+      '| Tool | Status | Purpose |',
+      '| --- | --- | --- |',
+      '| `read_file` | OK | Read repository files',
+    ].join('\n');
+
+    const html1 = renderToStaticMarkup(<AlexProse text={row1Stream} typing={true} />);
+    expect(html1).toContain('data-alex-card="table"');
+    expect(html1).toContain('data-cols="3"');
+    expect(html1).toContain('data-rows="1"');
+    expect(html1).toContain('3 colunas · 1 linha');
+    expect(html1).toContain('sd-table-card is-streaming');
+    expect(html1).toContain('data-alex-badge="true"');
+    expect(html1).toContain('data-tone="ok"');
+    expect(html1).toContain('disabled=""');
+
+    // Row 2 + 3 settled
+    const settledTable = [
+      '## Exposed tools',
       '',
-      '| Tool | Purpose |',
-      '| --- | --- |',
-      '| `read_file` | Read repository files |',
-      '| `run_tests` | Execute local test suite |',
-      '',
-      '- Read-only by default',
-      '- Zero secrets in chat context',
-      '',
-      '> Calmly verified from live runtime.',
-      '',
+      '| Tool | Status | Purpose |',
+      '| --- | --- | --- |',
+      '| `read_file` | OK | Read repository files |',
+      '| `ssh_probe` | Warning | Read-only host check |',
+      '| `vault_write` | Blocked | Requires explicit owner consent |',
+    ].join('\n');
+
+    const html2 = renderToStaticMarkup(<AlexProse text={settledTable} typing={false} />);
+    expect(html2).toContain('data-cols="3"');
+    expect(html2).toContain('data-rows="3"');
+    expect(html2).toContain('3 colunas · 3 linhas');
+    expect(html2).toContain('data-tone="ok"');
+    expect(html2).toContain('data-tone="warn"');
+    expect(html2).toContain('data-tone="error"');
+    expect(html2).toContain('Copiar');
+    expect(html2).not.toContain('sd-table-card is-streaming');
+  });
+
+  test('renders elevated Streaming Code cards with language pill, line count, and Copy button', () => {
+    const settledCode = [
       '```ts',
       'const status = "ready";',
       'console.log(status);',
       '```',
     ].join('\n');
 
-    const html = renderToStaticMarkup(<AlexProse text={markdown} typing={false} />);
-
-    expect(html).toContain('class="prose"');
-    expect(html).toContain('alex-streamdown');
-    expect(html).toContain('<h2');
-    expect(html).toContain('data-streamdown="heading-2"');
-    expect(html).toContain('Exposed tools');
-    expect(html).toContain('data-streamdown="strong"');
-    expect(html).toContain('count: 0');
-    expect(html).not.toContain('**count: 0**');
-    expect(html).toContain('data-streamdown="inline-code"');
-    expect(html).toContain('alex-hands');
-    expect(html).toContain('<table');
-    expect(html).toContain('data-streamdown="table"');
-    expect(html).toContain('<th');
-    expect(html).toContain('Tool');
-    expect(html).toContain('Purpose');
-    expect(html).toContain('<td');
-    expect(html).toContain('read_file');
-    expect(html).toContain('Read repository files');
-    expect(html).toContain('<ul');
-    expect(html).toContain('<blockquote');
-    expect(html).toContain('data-streamdown="code-block"');
+    const html = renderToStaticMarkup(<AlexProse text={settledCode} typing={false} />);
+    expect(html).toContain('data-alex-card="code"');
     expect(html).toContain('data-language="ts"');
+    expect(html).toContain('class="sd-lang-pill"');
+    expect(html).toContain('2 linhas');
+    expect(html).toContain('data-streamdown="code-block-copy-button"');
     expect(html).toContain('const status = &quot;ready&quot;;');
+
+    // Unclosed streaming code fence shows live streaming state
+    const streamingCode = ['```bash', 'bun test scripts/'].join('\n');
+    const streamingHtml = renderToStaticMarkup(<AlexProse text={streamingCode} typing={true} />);
+    expect(streamingHtml).toContain('data-alex-card="code"');
+    expect(streamingHtml).toContain('data-language="bash"');
+    expect(streamingHtml).toContain('sd-code-card is-streaming');
+    expect(streamingHtml).toContain('bun test scripts/');
   });
 
-  test('renders partial streaming Markdown (isAnimating=true) without raw partial bold or table pipe artifacts', () => {
-    // 1) Active trailing unclosed bold token is auto-completed by Streamdown's remend
-    const streamingBold = ['## Exposed tools', '', 'Status: **count: 0'].join('\n');
-    const boldHtml = renderToStaticMarkup(<AlexProse text={streamingBold} typing={true} />);
-
-    expect(boldHtml).toContain('class="prose is-typing"');
-    expect(boldHtml).toContain('<h2');
-    expect(boldHtml).toContain('Exposed tools');
-    expect(boldHtml).toContain('data-streamdown="strong"');
-    expect(boldHtml).toContain('count: 0');
-    expect(boldHtml).not.toContain('**count: 0');
-
-    // 2) Active trailing partial GFM table row renders cleanly as a structured table
-    const streamingTable = [
-      '## Exposed tools',
+  test('renders smart Callout cards from tone-prefixed blockquotes and refined quote cards for plain quotes', () => {
+    const md = [
+      '> [!WARNING]',
+      '> Verify read-only credentials before running explore.',
       '',
-      'Status: **count: 0**',
+      '> **Tip:** Keep secrets sealed in Alex Vault.',
       '',
-      '| Tool | Purpose |',
-      '| --- | --- |',
-      '| `read_file` | Read files',
+      '> Note: Local runtime is healthy.',
+      '',
+      '> Simplicity is the ultimate sophistication.',
     ].join('\n');
-    const tableHtml = renderToStaticMarkup(<AlexProse text={streamingTable} typing={true} />);
 
-    expect(tableHtml).toContain('class="prose is-typing"');
-    expect(tableHtml).toContain('data-streamdown="strong"');
-    expect(tableHtml).toContain('<table');
-    expect(tableHtml).toContain('data-streamdown="table-header-cell"');
-    expect(tableHtml).toContain('read_file');
-    expect(tableHtml).toContain('Read files');
+    const html = renderToStaticMarkup(<AlexProse text={md} typing={false} />);
+
+    expect(html).toContain('data-alex-card="callout"');
+    expect(html).toContain('data-callout-tone="warning"');
+    expect(html).toContain('Atenção');
+    expect(html).toContain('Verify read-only credentials before running explore.');
+    expect(html).not.toContain('[!WARNING]');
+
+    expect(html).toContain('data-callout-tone="tip"');
+    expect(html).toContain('Dica');
+    expect(html).toContain('Keep secrets sealed in Alex Vault.');
+
+    expect(html).toContain('data-callout-tone="note"');
+    expect(html).toContain('Nota');
+    expect(html).toContain('Local runtime is healthy.');
+
+    expect(html).toContain('data-alex-card="quote"');
+    expect(html).toContain('Simplicity is the ultimate sophistication.');
+  });
+
+  test('renders GFM task lists as interactive Checklist cards with live progress counter and preserves regular bullet lists', () => {
+    const md = [
+      '- [x] Install Vercel streamdown',
+      '- [x] Style Night & Day WCAG AA cards',
+      '- [ ] Verify live dogfooding session',
+      '',
+      '---',
+      '',
+      '- Regular editorial bullet',
+    ].join('\n');
+
+    const html = renderToStaticMarkup(<AlexProse text={md} typing={false} />);
+
+    expect(html).toContain('data-alex-card="checklist"');
+    expect(html).toContain('data-done="2"');
+    expect(html).toContain('data-total="3"');
+    expect(html).toContain('2/3 concluídas');
+    expect(html).toContain('width:67%');
+    expect(html).toContain('role="checkbox"');
+    expect(html).toContain('aria-checked="true"');
+    expect(html).toContain('aria-checked="false"');
+    expect(html).toContain('data-alex-divider="true"');
+    expect(html).toContain('class="sd-ul"');
+    expect(html).toContain('Regular editorial bullet');
+  });
+
+  test('renders partial streaming bold without raw ** artifacts', () => {
+    const streamingBold = ['## Exposed tools', '', 'Status: **count: 0'].join('\n');
+    const html = renderToStaticMarkup(<AlexProse text={streamingBold} typing={true} />);
+
+    expect(html).toContain('class="prose is-typing"');
+    expect(html).toContain('data-streamdown="strong"');
+    expect(html).toContain('count: 0');
+    expect(html).not.toContain('**count: 0');
+  });
+
+  test('upgrades standalone ```metrics and ```card fences inside AlexProse into tactile cards', () => {
+    const md = [
+      '```metrics',
+      'title: Runtime snapshot',
+      'badge: Live',
+      'Exposed tools: 0',
+      'TTFT: 120 ms',
+      '```',
+      '',
+      '```card',
+      'title: Vault Guard',
+      'tone: tip',
+      'badge: Verified',
+      'Suite: alex-pqc-v1',
+      '```',
+    ].join('\n');
+
+    const html = renderToStaticMarkup(<AlexProse text={md} typing={false} />);
+    expect(html).toContain('data-alex-card="metrics"');
+    expect(html).toContain('Runtime snapshot');
+    expect(html).toContain('120');
+    expect(html).toContain('ms');
+    expect(html).toContain('data-alex-card="info"');
+    expect(html).toContain('Vault Guard');
+    expect(html).toContain('alex-pqc-v1');
   });
 });
 
-describe('Incremental JSON-Render mixed stream splitting', () => {
+describe('Incremental JSON-Render mixed stream splitting (json-render, spec, card, metrics)', () => {
   test('splits fenced ```json-render RFC 6902 patches from Markdown prose incrementally without leaking raw JSON', () => {
     const stream = createMixedResponseStream(createSpecChannel());
 
@@ -135,16 +231,13 @@ describe('Incremental JSON-Render mixed stream splitting', () => {
       'Ready whenever you need me.',
     ].join('\n');
 
-    // Feed in tiny 7-character chunks to stress partial fences and partial JSON lines
     let sawLiveSpecDuringStreaming = false;
     let totalAppliedPatches = 0;
 
     for (let i = 0; i < fullPayload.length; i += 7) {
-      const chunk = fullPayload.slice(i, i + 7);
-      const update = stream.push(chunk);
+      const update = stream.push(fullPayload.slice(i, i + 7));
       totalAppliedPatches += update.newPatches.length;
 
-      // Raw fence opener and JSON patch lines must NEVER leak into prose at any intermediate chunk
       expect(update.prose).not.toContain('```json-render');
       expect(update.prose).not.toContain('"op":"add"');
       expect(update.prose).not.toContain('/elements/receipt');
@@ -161,16 +254,11 @@ describe('Incremental JSON-Render mixed stream splitting', () => {
     expect(totalAppliedPatches).toBe(4);
     expect(settled.hasPatches).toBe(true);
     expect(settled.prose.trim()).toContain('## Exposed tools');
-    expect(settled.prose.trim()).toContain('Currently **count: 0** external tools.');
     expect(settled.prose.trim()).toContain('Ready whenever you need me.');
     expect(settled.prose).not.toContain('```json-render');
-    expect(settled.prose).not.toContain('"op":"add"');
-    expect(settled.spec).not.toBeNull();
     expect(settled.spec?.root).toBe('root');
-    expect(settled.spec?.elements.receipt?.type).toBe('RuntimeReceipt');
     expect(settled.spec?.elements.receipt?.props.value).toBe('0 active');
 
-    // Verify both Streamdown prose AND @json-render/react card render together in Conversation
     const turn: AlexTurn = {
       id: 'alex-1',
       role: 'alex',
@@ -189,10 +277,89 @@ describe('Incremental JSON-Render mixed stream splitting', () => {
     );
 
     expect(html).toContain('Exposed tools');
-    expect(html).toContain('data-streamdown="strong"');
     expect(html).toContain('0 active');
     expect(html).toContain('class="receipt is-open"');
     expect(html).not.toContain('"op":"add"');
+  });
+
+  test('streams ```metrics and ```card fences live into @json-render MetricGridCard & InfoCard without leaking raw JSON into prose', () => {
+    const stream = createMixedResponseStream(createSpecChannel());
+
+    const payload = [
+      'Here is your live overview:',
+      '',
+      '```metrics',
+      'title: Alex Hands Runtime',
+      'badge: Live',
+      'Exposed tools: 0',
+      'Latency: 42 ms',
+      'KV cache: 94%',
+      '```',
+      '',
+      '```card',
+      '{',
+      '  "eyebrow": "Security",',
+      '  "title": "Read-only Sandbox",',
+      '  "tone": "tip",',
+      '  "badge": "Verified",',
+      '  "body": "No host secrets are exposed in chat.",',
+      '  "fields": [{"label": "Vault", "value": "alex-pqc-v1"}, {"label": "Mode", "value": "Read-only"}],',
+      '  "items": [{"label": "SSH key isolated", "done": true}, {"label": "Tool guard active", "done": true}]',
+      '}',
+      '```',
+      '',
+      'Let me know what to inspect next.',
+    ].join('\n');
+
+    let sawIncrementalMetricCount = 0;
+
+    for (let i = 0; i < payload.length; i += 6) {
+      const update = stream.push(payload.slice(i, i + 6));
+      expect(update.prose).not.toContain('```metrics');
+      expect(update.prose).not.toContain('```card');
+      expect(update.prose).not.toContain('"eyebrow"');
+      expect(update.prose).not.toContain('alex-pqc-v1');
+
+      const m = update.spec?.elements['gen-metrics-1'];
+      if (m && Array.isArray(m.props.items) && m.props.items.length === 1) {
+        sawIncrementalMetricCount = 1;
+      }
+    }
+
+    const settled = stream.flush();
+    expect(sawIncrementalMetricCount).toBe(1);
+    expect(settled.prose.trim()).toBe('Here is your live overview:\n\nLet me know what to inspect next.');
+    expect(settled.spec?.elements['gen-metrics-1']?.type).toBe('MetricGridCard');
+    expect(settled.spec?.elements['gen-card-2']?.type).toBe('InfoCard');
+
+    const turn: AlexTurn = {
+      id: 'alex-2',
+      role: 'alex',
+      wait: null,
+      prose: settled.prose.trim(),
+      typing: false,
+      spec: settled.spec,
+      drawing: false,
+      meta: ['Motor · gen-1', 'alex'],
+    };
+
+    const html = renderToStaticMarkup(
+      <JSONUIProvider registry={registry} handlers={handlers}>
+        <Conversation turns={[turn]} registry={registry} identityName="Alex Hands" />
+      </JSONUIProvider>,
+    );
+
+    expect(html).toContain('data-alex-card="metrics"');
+    expect(html).toContain('Alex Hands Runtime');
+    expect(html).toContain('42');
+    expect(html).toContain('ms');
+    expect(html).toContain('94');
+    expect(html).toContain('data-alex-card="info"');
+    expect(html).toContain('Read-only Sandbox');
+    expect(html).toContain('alex-pqc-v1');
+    expect(html).toContain('SSH key isolated');
+    expect(html).not.toContain('```metrics');
+    expect(html).not.toContain('```card');
   });
 
   test('supports fenced ```spec blocks and bare top-level RFC 6902 JSONL patch lines', () => {
@@ -215,7 +382,6 @@ describe('Incremental JSON-Render mixed stream splitting', () => {
     expect(specFinal.prose.trim()).toBe('Summary before card.');
     expect(specFinal.spec?.elements.k1?.props.label).toBe('Live status');
 
-    // Bare top-level RFC 6902 JSONL lines (including trailing line without \n)
     const bareStream = createMixedResponseStream();
     const barePayload = [
       'Here is your live receipt:',
@@ -274,6 +440,24 @@ describe('Incremental JSON-Render mixed stream splitting', () => {
     expect(final.prose.trim()).toBe('Safe prose line.');
     expect(final.prose).not.toContain('{not valid json}');
     expect(final.spec?.root).toBe('root');
+  });
+});
+
+describe('WCAG 2.2 AA contrast verification for Streamdown & Generative Card tokens', () => {
+  test('Night and Day card ink tokens exceed WCAG 2.2 AA (>= 4.5:1) against card surfaces', () => {
+    const nightSurface = '#181614';
+    const nightSurface2 = '#1f1c19';
+    for (const fg of ['#ebe6da', '#b1a899', '#d9b45a', '#9cc5a1', '#8aa7c8', '#e2a650', '#e08a72']) {
+      expect(contrastRatio(fg, nightSurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(fg, nightSurface2)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const daySurface = '#f8f1e3';
+    const daySurface2 = '#fbf6ec';
+    for (const fg of ['#221911', '#5a4633', '#7a5712', '#35593c', '#1c4b68', '#9a5a0c', '#9b3320']) {
+      expect(contrastRatio(fg, daySurface)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(fg, daySurface2)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });
 

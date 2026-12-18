@@ -5,23 +5,22 @@ import type { AlexTurn, Turn, UserTurn } from '../flow/useAlex';
 import { reduceMotion } from '../lib/motion';
 import { telemetryFields, type TurnTelemetry } from '../lib/telemetry';
 import { Mark } from './Mark';
+import { ALEX_STREAMDOWN_COMPONENTS } from './StreamdownCards';
 
-const STREAMDOWN_CONTROLS: ControlsConfig = {
-  code: { copy: true, download: false },
-  table: false,
-};
+const STREAMDOWN_CONTROLS: ControlsConfig = false;
 
 const STREAMDOWN_LINK_SAFETY: LinkSafetyConfig = {
   enabled: false,
 };
 
-/** Renderiza prosa Markdown/GFM de Alex com Streamdown sem piscar nem vazar tokens parciais. */
+/** Renderiza prosa Markdown/GFM de Alex com Streamdown e cartões generativos sem piscar. */
 export const AlexProse = memo(function AlexProse({ text, typing }: { text: string; typing: boolean }) {
   return (
     <div className={typing ? 'prose is-typing' : 'prose'} data-bt-enter="after-collapse">
       <Streamdown
         className="alex-streamdown"
         isAnimating={typing}
+        components={ALEX_STREAMDOWN_COMPONENTS}
         lineNumbers={false}
         controls={STREAMDOWN_CONTROLS}
         linkSafety={STREAMDOWN_LINK_SAFETY}
