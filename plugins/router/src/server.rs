@@ -255,6 +255,76 @@ async fn handle_connection(mut stream: TcpStream, runtime: Arc<AlexRouterRuntime
                 }
             }
         }
+        ("POST", "/v1/fractal/turn") => {
+            let turn_req: crate::fractal::FractalTurnRequest = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[],
+                        &json!({"error": {"message": format!("invalid fractal turn JSON: {e}"), "type": "invalid_request_error"}}),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let header_domain = req.headers.get("x-alex-domain").map(String::as_str);
+            let header_effort = req.headers.get("x-alex-effort").map(String::as_str);
+            let header_item_id = req.headers.get("x-alex-item-id").map(String::as_str);
+            match runtime
+                .execute_fractal_turn(turn_req, header_domain, header_effort, header_item_id)
+                .await
+            {
+                Ok(done) => {
+                    let stripped_str = match done.voice_pass_tools_stripped {
+                        Some(true) => "true",
+                        Some(false) => "false",
+                        None => "skipped",
+                    };
+                    let voice_eff = done
+                        .voice_effort
+                        .map(|e| e.as_str())
+                        .unwrap_or("none");
+                    let extra_headers = [
+                        (
+                            "X-Alex-Router-Config-Sha256",
+                            done.receipt.config_sha256.as_str(),
+                        ),
+                        ("X-Alex-Fractal-Action", done.decision.action_name()),
+                        ("X-Alex-Voice-Tools-Stripped", stripped_str),
+                        ("X-Alex-Decision-Effort", done.decision_effort.as_str()),
+                        ("X-Alex-Voice-Effort", voice_eff),
+                    ];
+                    let body = serde_json::to_value(&done)?;
+                    write_json_response(&mut stream, 200, &extra_headers, &body).await?;
+                }
+                Err(crate::fractal::FractalTurnError::BadRequest(msg)) => {
+                    write_json_response(
+                        &mut stream,
+                        400,
+                        &[(
+                            "X-Alex-Router-Config-Sha256",
+                            runtime.config_sha256.as_str(),
+                        )],
+                        &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                    )
+                    .await?;
+                }
+                Err(crate::fractal::FractalTurnError::Upstream(e)) => {
+                    write_json_response(
+                        &mut stream,
+                        502,
+                        &[(
+                            "X-Alex-Router-Config-Sha256",
+                            runtime.config_sha256.as_str(),
+                        )],
+                        &json!({"error": {"message": format!("{e:#}"), "type": "fractal_turn_error"}}),
+                    )
+                    .await?;
+                }
+            }
+        }
         _ => {
             write_json_response(
                 &mut stream,
@@ -342,6 +412,11 @@ async fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Parsed
                 ));
             }
             parsed_content_len = Some(cl);
+        }
+        if key == "x-alex-effort" && headers.contains_key("x-alex-effort") {
+            return Err(HttpReadError::BadRequest(
+                "duplicate X-Alex-Effort header".into(),
+            ));
         }
         headers.insert(key, val);
     }

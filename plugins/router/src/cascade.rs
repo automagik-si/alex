@@ -69,6 +69,18 @@ pub struct RouterReceipt {
     pub completion_tokens: u64,
     pub ttft_ms: u64,
     pub wall_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_action_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_decision_effort: Option<EffortLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_voice_pass_executed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_voice_pass_tools_stripped: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fractal_decision_wall_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,16 +90,16 @@ pub struct RoutedCompletion {
 }
 
 #[derive(Debug, Clone)]
-struct UpstreamCallResult {
-    response_json: Value,
-    content: String,
-    reasoning: String,
-    prompt_tokens: u64,
-    cached_tokens: u64,
-    completion_tokens: u64,
-    ttft_ms: u64,
-    spin_loop_cut: bool,
-    spin_loop_max_cos: f64,
+pub(crate) struct UpstreamCallResult {
+    pub(crate) response_json: Value,
+    pub(crate) content: String,
+    pub(crate) reasoning: String,
+    pub(crate) prompt_tokens: u64,
+    pub(crate) cached_tokens: u64,
+    pub(crate) completion_tokens: u64,
+    pub(crate) ttft_ms: u64,
+    pub(crate) spin_loop_cut: bool,
+    pub(crate) spin_loop_max_cos: f64,
 }
 
 /// Thread-safe Alex Router v1 runtime sharing one PQ-TLS `reqwest::Client`, frozen config, and
@@ -415,6 +427,12 @@ impl AlexRouterRuntime {
             completion_tokens: total_completion_tokens,
             ttft_ms: first_ttft_ms,
             wall_ms,
+            fractal_action_kind: None,
+            fractal_decision_effort: None,
+            fractal_voice_pass_executed: None,
+            fractal_voice_pass_tools_stripped: None,
+            fractal_workflow_id: None,
+            fractal_decision_wall_ms: None,
         };
 
         let mut out_json = chosen_response;
@@ -441,7 +459,98 @@ impl AlexRouterRuntime {
         })
     }
 
-    async fn call_primary_with_spin_guard(
+    pub(crate) async fn call_primary_raw_prepared(
+        &self,
+        mut payload: Value,
+    ) -> Result<UpstreamCallResult> {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("model".into(), json!(self.config.primary_engine.model));
+            crate::fractal::strip_all_tool_keys(obj);
+        }
+        if !crate::fractal::assert_zero_tool_keys(&payload) {
+            bail!("internal invariant failure: Voice pass payload still contains forbidden keys");
+        }
+        let base_voice_req = payload.clone();
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.config.primary_engine.base_url.trim_end_matches('/')
+        );
+        let api_key = self
+            .config
+            .primary_engine
+            .api_key_env
+            .as_deref()
+            .and_then(|k| std::env::var(k).ok())
+            .filter(|v| !v.trim().is_empty());
+        let timeout = Duration::from_secs(self.config.primary_engine.timeout_secs.max(5));
+        let mut res = self
+            .execute_upstream_streaming(
+                &url,
+                &self.config.primary_engine.model,
+                api_key.as_deref(),
+                payload,
+                timeout,
+                self.config.spin_loop.enabled,
+            )
+            .await?;
+
+        if res.spin_loop_cut && self.config.spin_loop.action == "cut_and_finalize" {
+            let mut fin_req = base_voice_req;
+            if let Some(obj) = fin_req.as_object_mut() {
+                obj.insert("model".into(), json!(self.config.primary_engine.model));
+                obj.insert(
+                    "max_tokens".into(),
+                    json!(self.config.spin_loop.finalize_max_tokens),
+                );
+                if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+                    let raw_think = if !res.reasoning.is_empty() {
+                        res.reasoning.as_str()
+                    } else {
+                        extract_inline_think(&res.content)
+                    };
+                    let partial_note = truncate_chars(raw_think, 1200);
+                    msgs.push(json!({
+                        "role": "assistant",
+                        "content": format!("<think>\n{partial_note}\n[reasoning cut early: loop detected]\n</think>")
+                    }));
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": "Speak the concise natural reply now without further internal repetition."
+                    }));
+                }
+            }
+            let _ = apply_prompt_tail_effort(
+                &mut fin_req,
+                EffortLevel::Off,
+                false,
+                &self.config.effort_router,
+            );
+            if let Some(obj) = fin_req.as_object_mut() {
+                crate::fractal::strip_all_tool_keys(obj);
+            }
+            if !crate::fractal::assert_zero_tool_keys(&fin_req) {
+                bail!("internal invariant failure: Voice finalization payload contains forbidden keys");
+            }
+            let fin_res = self
+                .execute_upstream_streaming(
+                    &url,
+                    &self.config.primary_engine.model,
+                    api_key.as_deref(),
+                    fin_req,
+                    timeout,
+                    false,
+                )
+                .await?;
+            res.content = fin_res.content;
+            res.response_json = fin_res.response_json;
+            res.prompt_tokens += fin_res.prompt_tokens;
+            res.cached_tokens += fin_res.cached_tokens;
+            res.completion_tokens += fin_res.completion_tokens;
+        }
+        Ok(res)
+    }
+
+    pub(crate) async fn call_primary_with_spin_guard(
         &self,
         base_req: &Value,
         effort: EffortLevel,
