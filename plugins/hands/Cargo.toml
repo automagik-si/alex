@@ -1,0 +1,27 @@
+[package]
+name = "alex-hands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native hot-mountable Rust plugin enforcing Alex Hands routing, destructive-action gate, heldout firewall, and surface receipt contracts"
+
+[lib]
+name = "alex_hands"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alex-hands"
+path = "src/main.rs"
+
+[dependencies]
+alex-mount-abi = { path = "../mount-abi" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "=0.10.9"
+tokio = { version = "1.47", default-features = false, features = ["rt", "macros", "io-std", "sync", "time"] }
+
+[dev-dependencies]
+alex-organ = { path = "../organ" }
+toml = "0.8"
+tokio = { version = "1.47", default-features = false, features = ["rt", "rt-multi-thread", "macros", "io-util", "process", "time", "sync"] }
