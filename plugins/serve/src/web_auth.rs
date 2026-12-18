@@ -277,12 +277,41 @@ pub fn is_secure_request(host: Option<&str>, x_forwarded_proto: Option<&str>) ->
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let bare = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or(host)
-    };
-    bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest
+            .strip_prefix("::1]")
+            .is_some_and(|after| after.is_empty() || after.starts_with(':'));
+    }
+    if host == "::1" {
+        return true;
+    }
+    let bare = host.split(':').next().unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare == "127.0.0.1"
+        || is_localhost_subdomain(bare)
+}
+
+fn is_localhost_subdomain(bare: &str) -> bool {
+    const SUFFIX: &str = ".localhost";
+    if bare.len() > 253 || bare.len() <= SUFFIX.len() || !bare.is_ascii() {
+        return false;
+    }
+    let (prefix, suffix) = bare.split_at(bare.len() - SUFFIX.len());
+    if !suffix.eq_ignore_ascii_case(SUFFIX) {
+        return false;
+    }
+    prefix.split('.').all(is_valid_dns_label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-'
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
 /// Format an owner-bound `Set-Cookie` header for `alex_session`.
@@ -862,5 +891,103 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_host_accepts_rfc6761_localhost_subdomains_strictly() {
+        for ok in [
+            "127.0.0.1",
+            "127.0.0.1:7700",
+            "::1",
+            "[::1]",
+            "[::1]:7700",
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "alex-hands.localhost",
+            "alex-hands.localhost:18088",
+            "a.b.LocalHost:80",
+            "0.1.localhost",
+            &format!("{}.localhost", "a".repeat(63)),
+            // 253 total bytes: 63 + 1 + 63 + 1 + 63 + 1 + 51 + 10 = 253
+            &format!(
+                "{}.{}.{}.{}.localhost",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(51)
+            ),
+        ] {
+            assert!(is_loopback_host(ok), "expected loopback host to be accepted: {ok}");
+        }
+
+        for bad in [
+            "",
+            "localhost.evil.com",
+            ".localhost",
+            "-bad.localhost",
+            "bad-.localhost",
+            "a..localhost",
+            "foo.localhost.",
+            "127.0.0.2",
+            "a_b.localhost",
+            "café.localhost",
+            "[localhost]",
+            "[alex-hands.localhost]",
+            "[::1]evil",
+            "evil.localhost.com",
+            &format!("{}.localhost", "a".repeat(64)),
+            // 254 total bytes: 63 + 1 + 63 + 1 + 63 + 1 + 52 + 10 = 254
+            &format!(
+                "{}.{}.{}.{}.localhost",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(52)
+            ),
+        ] {
+            assert!(!is_loopback_host(bad), "expected host to be rejected: {bad}");
+        }
+
+        assert!(!is_secure_request(Some("alex-hands.localhost:18088"), None));
+        assert!(is_secure_request(
+            Some("alex-hands.localhost:18088"),
+            Some("https")
+        ));
+        assert!(!is_secure_request(
+            Some("alex-hands.localhost:18088"),
+            Some("http")
+        ));
+        assert!(is_secure_request(Some("foo.localhost."), None));
+        assert!(is_secure_request(Some("foo.localhost."), Some("http")));
+        assert!(is_secure_request(Some("localhost.evil.com"), Some("http")));
+
+        assert!(check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("http://alex-hands.localhost:18088"),
+            Some("same-origin"),
+            None,
+            None,
+            true,
+            false,
+        ));
+        assert!(!check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("https://alex-hands.localhost:18088"),
+            Some("same-origin"),
+            None,
+            None,
+            false,
+            false,
+        ));
+        assert!(!check_same_origin(
+            Some("alex-hands.localhost:18088"),
+            Some("http://alex-hands.localhost:7700"),
+            Some("same-origin"),
+            None,
+            None,
+            false,
+            false,
+        ));
     }
 }

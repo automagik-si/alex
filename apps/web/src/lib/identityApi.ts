@@ -113,6 +113,7 @@ export interface AuthMethodsResponse {
     issuer: string;
     client_id: string;
     start_path?: string;
+    claim_pending?: boolean;
   };
   owner_token: {
     enabled: boolean;

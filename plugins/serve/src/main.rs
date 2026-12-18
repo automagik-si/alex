@@ -91,6 +91,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     let mut lifeline_stdin = mode == ServerMode::AppServer;
     let mut allow_unauthenticated = false;
     let mut allow_non_loopback = false;
+    let mut oidc_enable = false;
     let mut oidc_issuer: Option<String> = None;
     let mut oidc_client_id: Option<String> = None;
     let mut oidc_allowed_subs: Option<Vec<String>> = None;
@@ -140,6 +141,8 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
                        --data-dir <DIR>       Journal/media state directory (default: <runtime-dir>)\n  \
                        --alex-dir <DIR>       Persistent /alex volume root containing repo/ & runtime/ (or ALEX_DIR)\n  \
                        --web-dir <DIR>        Built single-origin SPA directory (apps/web/dist; or ALEX_WEB_DIR)\n  \
+                       --oidc-enable          Enable Automagik ID OIDC; when no allowlist is set, the first valid\n  \
+                                              sign-in atomically claims ownership (or ALEX_OIDC_ENABLED=1)\n  \
                        --oidc-issuer <URL>    Automagik ID OIDC issuer URL (default: {DEFAULT_OIDC_ISSUER}; or ALEX_OIDC_ISSUER)\n  \
                        --oidc-client-id <ID>  Automagik ID OIDC client ID (default: {DEFAULT_OIDC_CLIENT_ID}; or ALEX_OIDC_CLIENT_ID)\n  \
                        --oidc-allowed-sub <SUB> Repeatable allowed OIDC subject (overrides ALEX_OIDC_ALLOWED_SUBS)\n  \
@@ -210,6 +213,7 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
             "--data-dir" => data_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--alex-dir" => alex_dir = Some(PathBuf::from(next(&mut i, arg)?)),
             "--web-dir" => web_dir = Some(PathBuf::from(next(&mut i, arg)?)),
+            "--oidc-enable" => oidc_enable = true,
             "--oidc-issuer" => oidc_issuer = Some(next(&mut i, arg)?),
             "--oidc-client-id" => oidc_client_id = Some(next(&mut i, arg)?),
             "--oidc-allowed-sub" => {
@@ -304,13 +308,17 @@ async fn run_server_cmd(mode: ServerMode, raw: &[String]) -> Result<()> {
     if let Some(p) = web_dir {
         cfg.web_dir = Some(p);
     }
-    let any_cli_oidc = oidc_issuer.is_some()
+    let any_cli_oidc = oidc_enable
+        || oidc_issuer.is_some()
         || oidc_client_id.is_some()
         || oidc_allowed_subs.is_some()
         || oidc_allowed_emails.is_some()
         || oidc_public_origin.is_some();
     if any_cli_oidc {
         let oidc_cfg = cfg.oidc.get_or_insert_with(OidcConfig::default);
+        if oidc_enable {
+            oidc_cfg.owner_claim_enabled = true;
+        }
         if let Some(v) = oidc_issuer {
             oidc_cfg.issuer = v;
         }

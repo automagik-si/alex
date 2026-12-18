@@ -14,21 +14,32 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use alex_protocol::utc_ms;
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use rustls_platform_verifier::BuilderVerifierExt;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+#[cfg(not(unix))]
+use crate::identity_repo::{ensure_confined_dir, ensure_dir_nofollow};
+#[cfg(unix)]
+use crate::identity_repo::{ensure_confined_dir_fd, ensure_dir_nofollow, open_regular_file_at_fd};
 use crate::web_auth::{constant_time_eq_bytes, is_loopback_host, parse_authority_host_port};
 
 pub const DEFAULT_OIDC_ISSUER: &str = "https://id.automagik.si/api/auth";
@@ -44,6 +55,11 @@ pub const MAX_PENDING_LOGINS: usize = 64;
 pub const JWKS_TTL: Duration = Duration::from_secs(300);
 pub const MAX_UPSTREAM_BYTES: usize = 64 * 1024;
 
+pub const OIDC_OWNER_SCHEMA_V1: &str = "alex.oidc_owner.v1";
+
+const OIDC_OWNER_FILE_NAME: &str = "oidc_owner.json";
+const OIDC_OWNER_LOCK_NAME: &str = ".oidc_owner.lock";
+const MAX_OIDC_OWNER_BYTES: u64 = 16 * 1024;
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 const JWKS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -54,6 +70,7 @@ pub struct OidcConfig {
     pub allowed_subs: Vec<String>,
     pub allowed_emails: Vec<String>,
     pub public_origin: Option<String>,
+    pub owner_claim_enabled: bool,
 }
 
 impl Default for OidcConfig {
@@ -64,6 +81,7 @@ impl Default for OidcConfig {
             allowed_subs: Vec::new(),
             allowed_emails: Vec::new(),
             public_origin: None,
+            owner_claim_enabled: false,
         }
     }
 }
@@ -79,18 +97,24 @@ impl OidcConfig {
     /// Returns `(None, false)` when only `ALEX_OIDC_DISABLE_OWNER_TOKEN_LOGIN` is truthy —
     /// callers MUST reject starting without an enabled OIDC provider.
     pub fn from_env() -> (Option<Self>, bool) {
-        let issuer_env = non_empty_env("ALEX_OIDC_ISSUER");
-        let client_id_env = non_empty_env("ALEX_OIDC_CLIENT_ID");
-        let subs_env = non_empty_env("ALEX_OIDC_ALLOWED_SUBS");
-        let emails_env = non_empty_env("ALEX_OIDC_ALLOWED_EMAILS");
-        let public_origin_env = non_empty_env("ALEX_OIDC_PUBLIC_ORIGIN");
-        let disable_token_login = parse_bool_env("ALEX_OIDC_DISABLE_OWNER_TOKEN_LOGIN");
+        Self::from_env_with(|name| std::env::var(name).ok())
+    }
+
+    fn from_env_with<F: FnMut(&str) -> Option<String>>(mut get: F) -> (Option<Self>, bool) {
+        let issuer_env = non_empty_val(get("ALEX_OIDC_ISSUER"));
+        let client_id_env = non_empty_val(get("ALEX_OIDC_CLIENT_ID"));
+        let subs_env = non_empty_val(get("ALEX_OIDC_ALLOWED_SUBS"));
+        let emails_env = non_empty_val(get("ALEX_OIDC_ALLOWED_EMAILS"));
+        let public_origin_env = non_empty_val(get("ALEX_OIDC_PUBLIC_ORIGIN"));
+        let owner_claim_enabled = parse_bool_val(get("ALEX_OIDC_ENABLED"));
+        let disable_token_login = parse_bool_val(get("ALEX_OIDC_DISABLE_OWNER_TOKEN_LOGIN"));
 
         let any_oidc_set = issuer_env.is_some()
             || client_id_env.is_some()
             || subs_env.is_some()
             || emails_env.is_some()
-            || public_origin_env.is_some();
+            || public_origin_env.is_some()
+            || owner_claim_enabled;
 
         let owner_token_login_enabled = !disable_token_login;
         if !any_oidc_set {
@@ -103,9 +127,18 @@ impl OidcConfig {
             allowed_subs: subs_env.map(|s| split_csv(&s, false)).unwrap_or_default(),
             allowed_emails: emails_env.map(|s| split_csv(&s, true)).unwrap_or_default(),
             public_origin: public_origin_env,
+            owner_claim_enabled,
         };
         cfg.normalize();
         (Some(cfg), owner_token_login_enabled)
+    }
+
+    pub fn has_static_allowlist(&self) -> bool {
+        !self.allowed_subs.is_empty() || !self.allowed_emails.is_empty()
+    }
+
+    pub fn is_claim_mode(&self) -> bool {
+        self.owner_claim_enabled && !self.has_static_allowlist()
     }
 
     /// Trim outer whitespace, strip trailing `/` from `issuer` and `public_origin`,
@@ -183,9 +216,9 @@ impl OidcConfig {
                 bail!("OIDC allowed_emails must not contain synthetic @id.invalid addresses");
             }
         }
-        if self.allowed_subs.is_empty() && self.allowed_emails.is_empty() {
+        if !self.has_static_allowlist() && !self.owner_claim_enabled {
             bail!(
-                "OIDC requires at least one allowed owner identity via --oidc-allowed-sub / ALEX_OIDC_ALLOWED_SUBS or --oidc-allowed-email / ALEX_OIDC_ALLOWED_EMAILS"
+                "OIDC requires at least one allowed owner identity via --oidc-allowed-sub / ALEX_OIDC_ALLOWED_SUBS or --oidc-allowed-email / ALEX_OIDC_ALLOWED_EMAILS, or enable first-login owner claim via --oidc-enable / ALEX_OIDC_ENABLED=1"
             );
         }
 
@@ -287,10 +320,15 @@ pub struct OidcClient {
     http: reqwest::Client,
     pending: Mutex<VecDeque<PendingLogin>>,
     jwks: Mutex<Option<(Instant, Jwks)>>,
+    owner_store: Option<OwnerClaimStore>,
 }
 
 impl OidcClient {
-    pub fn new(mut config: OidcConfig) -> Result<Self> {
+    pub fn new(config: OidcConfig) -> Result<Self> {
+        Self::new_with_alex_dir(config, None)
+    }
+
+    pub fn new_with_alex_dir(mut config: OidcConfig, alex_dir: Option<PathBuf>) -> Result<Self> {
         config.validate()?;
         config.issuer = config.issuer.trim_end_matches('/').to_string();
         config.public_origin = config
@@ -298,6 +336,14 @@ impl OidcClient {
             .map(|s| s.trim_end_matches('/').to_string());
         config.allowed_subs = dedup_clean(config.allowed_subs, false);
         config.allowed_emails = dedup_clean(config.allowed_emails, true);
+
+        let owner_store = if config.is_claim_mode() {
+            let dir = alex_dir
+                .ok_or_else(|| anyhow::anyhow!("OIDC first-login owner claim requires an alex_dir"))?;
+            Some(OwnerClaimStore::new(dir))
+        } else {
+            None
+        };
 
         if config.issuer == DEFAULT_OIDC_ISSUER && !config.allowed_emails.is_empty() {
             eprintln!(
@@ -327,11 +373,22 @@ impl OidcClient {
             http,
             pending: Mutex::new(VecDeque::new()),
             jwks: Mutex::new(None),
+            owner_store,
         })
     }
 
     pub fn config(&self) -> &OidcConfig {
         &self.config
+    }
+
+    pub async fn is_claim_pending(&self) -> bool {
+        if !self.config.is_claim_mode() {
+            return false;
+        }
+        let Some(ref store) = self.owner_store else {
+            return false;
+        };
+        store.is_claim_pending().await
     }
 
     pub async fn begin_login(
@@ -537,25 +594,37 @@ impl OidcClient {
             None
         };
 
-        let sub_allowed = self.config.allowed_subs.iter().any(|s| s == &claims.sub);
-        let email_allowed = verified_email
-            .as_deref()
-            .is_some_and(|e| self.config.allowed_emails.iter().any(|allowed| allowed == e));
-        if !sub_allowed && !email_allowed {
-            return Err(OidcError::UnauthorizedOwner);
-        }
-
         let sanitized_name = claims.name.as_deref().and_then(sanitize_display_name);
         let display_name = sanitized_name
-            .or_else(|| verified_email.clone())
+            .or_else(|| verified_email.as_deref().and_then(sanitize_display_name))
             .unwrap_or_else(|| claims.sub.clone());
 
-        Ok(VerifiedOwner {
+        let verified = VerifiedOwner {
             issuer: claims.iss,
             sub: claims.sub,
             email: verified_email,
             display_name,
-        })
+        };
+
+        if self.config.has_static_allowlist() {
+            let sub_allowed = self.config.allowed_subs.iter().any(|s| s == &verified.sub);
+            let email_allowed = verified
+                .email
+                .as_deref()
+                .is_some_and(|e| self.config.allowed_emails.iter().any(|allowed| allowed == e));
+            if !sub_allowed && !email_allowed {
+                return Err(OidcError::UnauthorizedOwner);
+            }
+        } else if self.config.is_claim_mode() {
+            let Some(ref store) = self.owner_store else {
+                return Err(OidcError::Internal);
+            };
+            store.claim_or_verify(&verified).await?;
+        } else {
+            return Err(OidcError::UnauthorizedOwner);
+        }
+
+        Ok(verified)
     }
 
     async fn verify_jwks_signature(
@@ -774,17 +843,12 @@ fn prune_expired_pending(pending: &mut VecDeque<PendingLogin>, now: Instant) {
     pending.retain(|entry| now.saturating_duration_since(entry.created_at) <= LOGIN_TTL);
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+fn non_empty_val(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn parse_bool_env(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
+fn parse_bool_val(val: Option<String>) -> bool {
+    val.map(|s| s.trim().to_ascii_lowercase())
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
@@ -808,6 +872,18 @@ fn random_b64url<const N: usize>() -> std::result::Result<String, OidcError> {
     let mut bytes = [0u8; N];
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| OidcError::Internal)?;
     Ok(B64.encode(bytes))
+}
+
+fn random_hex<const N: usize>() -> std::result::Result<String, OidcError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; N];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| OidcError::Internal)?;
+    let mut out = String::with_capacity(N * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 fn encode_query(pairs: &[(&str, &str)]) -> String {
@@ -1033,6 +1109,517 @@ fn sanitize_display_name(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OidcOwnerRecord {
+    schema: String,
+    issuer: String,
+    sub: String,
+    display_name: String,
+    claimed_at_ms: u64,
+}
+
+impl OidcOwnerRecord {
+    fn validate(&self) -> Result<()> {
+        if self.schema != OIDC_OWNER_SCHEMA_V1 {
+            bail!(
+                "unsupported oidc owner schema `{}` (expected `{OIDC_OWNER_SCHEMA_V1}`)",
+                self.schema
+            );
+        }
+        if self.issuer.is_empty() || has_whitespace_or_control(&self.issuer) {
+            bail!("invalid issuer in {OIDC_OWNER_FILE_NAME}");
+        }
+        if !valid_subject(&self.sub) {
+            bail!("invalid sub in {OIDC_OWNER_FILE_NAME}");
+        }
+        if self.display_name.is_empty()
+            || self.display_name.chars().count() > 256
+            || self.display_name.chars().any(char::is_control)
+        {
+            bail!("invalid display_name in {OIDC_OWNER_FILE_NAME}");
+        }
+        if self.claimed_at_ms == 0 {
+            bail!("claimed_at_ms must be > 0 in {OIDC_OWNER_FILE_NAME}");
+        }
+        Ok(())
+    }
+}
+
+struct OwnerClaimStore {
+    alex_dir: PathBuf,
+    in_process_lock: Mutex<()>,
+}
+
+impl OwnerClaimStore {
+    fn new(alex_dir: PathBuf) -> Self {
+        Self {
+            alex_dir,
+            in_process_lock: Mutex::new(()),
+        }
+    }
+
+    async fn is_claim_pending(&self) -> bool {
+        let alex_dir = self.alex_dir.clone();
+        tokio::task::spawn_blocking(move || probe_claim_pending_sync(&alex_dir))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn claim_or_verify(
+        &self,
+        verified: &VerifiedOwner,
+    ) -> std::result::Result<(), OidcError> {
+        let _guard = self.in_process_lock.lock().await;
+        let alex_dir = self.alex_dir.clone();
+        let verified = verified.clone();
+        match tokio::task::spawn_blocking(move || claim_or_verify_sync(&alex_dir, &verified)).await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("warning: OIDC owner claim blocking task failed: {err}");
+                Err(OidcError::Internal)
+            }
+        }
+    }
+}
+
+fn verify_owner_matches(
+    record: &OidcOwnerRecord,
+    verified: &VerifiedOwner,
+) -> std::result::Result<(), OidcError> {
+    let iss_ok = constant_time_eq_bytes(record.issuer.as_bytes(), verified.issuer.as_bytes());
+    let sub_ok = constant_time_eq_bytes(record.sub.as_bytes(), verified.sub.as_bytes());
+    if iss_ok && sub_ok {
+        Ok(())
+    } else {
+        Err(OidcError::UnauthorizedOwner)
+    }
+}
+
+fn parse_and_validate_owner_bytes(bytes: &[u8]) -> Result<OidcOwnerRecord> {
+    let record: OidcOwnerRecord =
+        serde_json::from_slice(bytes).with_context(|| format!("parsing {OIDC_OWNER_FILE_NAME}"))?;
+    record.validate()?;
+    Ok(record)
+}
+
+fn build_owner_payload(verified: &VerifiedOwner) -> std::result::Result<Vec<u8>, OidcError> {
+    let record = OidcOwnerRecord {
+        schema: OIDC_OWNER_SCHEMA_V1.to_string(),
+        issuer: verified.issuer.clone(),
+        sub: verified.sub.clone(),
+        display_name: verified.display_name.clone(),
+        claimed_at_ms: utc_ms(),
+    };
+    if let Err(err) = record.validate() {
+        eprintln!("warning: OIDC owner claim record failed validation: {err:#}");
+        return Err(OidcError::Internal);
+    }
+    let mut payload = match serde_json::to_vec(&record) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("warning: OIDC owner claim failed serializing record: {err}");
+            return Err(OidcError::Internal);
+        }
+    };
+    payload.push(b'\n');
+    if (payload.len() as u64) > MAX_OIDC_OWNER_BYTES {
+        eprintln!("warning: OIDC owner claim record exceeds max size");
+        return Err(OidcError::Internal);
+    }
+    Ok(payload)
+}
+
+#[cfg(unix)]
+struct FlockGuard(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct TempAtGuard {
+    dir_fd: RawFd,
+    name: std::ffi::CString,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl TempAtGuard {
+    fn unlink_now(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe {
+                libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempAtGuard {
+    fn drop(&mut self) {
+        self.unlink_now();
+    }
+}
+
+#[cfg(unix)]
+enum ExistingOwner {
+    Missing,
+    Valid(OidcOwnerRecord),
+}
+
+#[cfg(unix)]
+fn probe_claim_pending_sync(alex_dir: &Path) -> bool {
+    let Ok(c_root) = std::ffi::CString::new(alex_dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let raw_root = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        return false;
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    for seg in ["runtime", "auth"] {
+        let Ok(c_seg) = std::ffi::CString::new(seg.as_bytes()) else {
+            return false;
+        };
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+
+    let Ok(c_leaf) = std::ffi::CString::new(OIDC_OWNER_FILE_NAME.as_bytes()) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+#[cfg(unix)]
+fn read_existing_owner_at_fd(auth_fd: RawFd) -> std::result::Result<ExistingOwner, OidcError> {
+    let c_leaf =
+        std::ffi::CString::new(OIDC_OWNER_FILE_NAME.as_bytes()).map_err(|_| OidcError::Internal)?;
+    let raw_fd = unsafe {
+        libc::openat(
+            auth_fd,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(ExistingOwner::Missing);
+        }
+        eprintln!("warning: OIDC owner claim failed opening {OIDC_OWNER_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC owner claim failed fstat on {OIDC_OWNER_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        eprintln!("warning: OIDC owner claim refusing non-regular {OIDC_OWNER_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    if st.st_size < 0 || (st.st_size as u64) > MAX_OIDC_OWNER_BYTES {
+        eprintln!("warning: OIDC owner claim refusing oversized {OIDC_OWNER_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    let file = std::fs::File::from(owned);
+    let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_OIDC_OWNER_BYTES as usize));
+    if let Err(err) = file.take(MAX_OIDC_OWNER_BYTES + 1).read_to_end(&mut buf) {
+        eprintln!("warning: OIDC owner claim failed reading {OIDC_OWNER_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    if (buf.len() as u64) > MAX_OIDC_OWNER_BYTES {
+        eprintln!("warning: OIDC owner claim refusing oversized {OIDC_OWNER_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    match parse_and_validate_owner_bytes(&buf) {
+        Ok(record) => Ok(ExistingOwner::Valid(record)),
+        Err(err) => {
+            eprintln!("warning: OIDC owner claim invalid {OIDC_OWNER_FILE_NAME}: {err:#}");
+            Err(OidcError::Internal)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn claim_or_verify_sync(
+    alex_dir: &Path,
+    verified: &VerifiedOwner,
+) -> std::result::Result<(), OidcError> {
+    if let Err(err) = ensure_dir_nofollow(alex_dir, None) {
+        eprintln!("warning: OIDC owner claim failed preparing alex_dir: {err:#}");
+        return Err(OidcError::Internal);
+    }
+    let auth_fd = match ensure_confined_dir_fd(alex_dir, &["runtime", "auth"], Some(0o700)) {
+        Ok(fd) => fd,
+        Err(err) => {
+            eprintln!("warning: OIDC owner claim failed preparing runtime/auth: {err:#}");
+            return Err(OidcError::Internal);
+        }
+    };
+    let auth_label = alex_dir.join("runtime").join("auth");
+    let lock_file = match open_regular_file_at_fd(
+        auth_fd.as_raw_fd(),
+        &auth_label,
+        OIDC_OWNER_LOCK_NAME,
+        true,
+        false,
+        true,
+        Some(0o600),
+    ) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("warning: OIDC owner claim failed opening lock file: {err:#}");
+            return Err(OidcError::Internal);
+        }
+    };
+    loop {
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        eprintln!("warning: OIDC owner claim failed acquiring flock: {err}");
+        return Err(OidcError::Internal);
+    }
+    let _flock_guard = FlockGuard(lock_file);
+
+    if let ExistingOwner::Valid(record) = read_existing_owner_at_fd(auth_fd.as_raw_fd())? {
+        return verify_owner_matches(&record, verified);
+    }
+
+    let payload = build_owner_payload(verified)?;
+    let tmp_name = format!(".oidc_owner.tmp.{}", random_hex::<16>()?);
+    let c_tmp = std::ffi::CString::new(tmp_name.as_bytes()).map_err(|_| OidcError::Internal)?;
+    let raw_tmp = unsafe {
+        libc::openat(
+            auth_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_tmp < 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC owner claim failed creating temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    let mut tmp_file = unsafe { std::fs::File::from_raw_fd(raw_tmp) };
+    let mut tmp_guard = TempAtGuard {
+        dir_fd: auth_fd.as_raw_fd(),
+        name: c_tmp,
+        active: true,
+    };
+
+    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC owner claim failed fchmod on temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    if let Err(err) = tmp_file.write_all(&payload) {
+        eprintln!("warning: OIDC owner claim failed writing temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    if let Err(err) = tmp_file.sync_all() {
+        eprintln!("warning: OIDC owner claim failed syncing temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    drop(tmp_file);
+
+    let c_target =
+        std::ffi::CString::new(OIDC_OWNER_FILE_NAME.as_bytes()).map_err(|_| OidcError::Internal)?;
+    let link_rc = unsafe {
+        libc::linkat(
+            auth_fd.as_raw_fd(),
+            tmp_guard.name.as_ptr(),
+            auth_fd.as_raw_fd(),
+            c_target.as_ptr(),
+            0,
+        )
+    };
+    if link_rc == 0 {
+        tmp_guard.unlink_now();
+        let _ = unsafe { libc::fsync(auth_fd.as_raw_fd()) };
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    tmp_guard.unlink_now();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return match read_existing_owner_at_fd(auth_fd.as_raw_fd())? {
+            ExistingOwner::Valid(existing) => verify_owner_matches(&existing, verified),
+            ExistingOwner::Missing => {
+                eprintln!(
+                    "warning: OIDC owner claim saw EEXIST on linkat but {OIDC_OWNER_FILE_NAME} is missing"
+                );
+                Err(OidcError::Internal)
+            }
+        };
+    }
+    eprintln!("warning: OIDC owner claim failed linkat: {err}");
+    Err(OidcError::Internal)
+}
+
+#[cfg(not(unix))]
+fn probe_claim_pending_sync(alex_dir: &Path) -> bool {
+    let Ok(root_meta) = std::fs::symlink_metadata(alex_dir) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return false;
+    }
+    let mut cur = alex_dir.to_path_buf();
+    for seg in ["runtime", "auth"] {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    cur.push(OIDC_OWNER_FILE_NAME);
+    matches!(
+        std::fs::symlink_metadata(&cur),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+#[cfg(not(unix))]
+fn read_existing_owner_path(path: &Path) -> std::result::Result<Option<OidcOwnerRecord>, OidcError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_OIDC_OWNER_BYTES
+            {
+                eprintln!("warning: OIDC owner claim refusing invalid {OIDC_OWNER_FILE_NAME}");
+                return Err(OidcError::Internal);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            eprintln!("warning: OIDC owner claim failed stating {OIDC_OWNER_FILE_NAME}: {e}");
+            return Err(OidcError::Internal);
+        }
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        eprintln!("warning: OIDC owner claim failed opening {OIDC_OWNER_FILE_NAME}: {e}");
+        OidcError::Internal
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_OIDC_OWNER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            eprintln!("warning: OIDC owner claim failed reading {OIDC_OWNER_FILE_NAME}: {e}");
+            OidcError::Internal
+        })?;
+    if (buf.len() as u64) > MAX_OIDC_OWNER_BYTES {
+        eprintln!("warning: OIDC owner claim refusing oversized {OIDC_OWNER_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    parse_and_validate_owner_bytes(&buf)
+        .map(Some)
+        .map_err(|e| {
+            eprintln!("warning: OIDC owner claim invalid {OIDC_OWNER_FILE_NAME}: {e:#}");
+            OidcError::Internal
+        })
+}
+
+#[cfg(not(unix))]
+fn claim_or_verify_sync(
+    alex_dir: &Path,
+    verified: &VerifiedOwner,
+) -> std::result::Result<(), OidcError> {
+    ensure_dir_nofollow(alex_dir, None).map_err(|e| {
+        eprintln!("warning: OIDC owner claim failed preparing alex_dir: {e:#}");
+        OidcError::Internal
+    })?;
+    ensure_confined_dir(alex_dir, &["runtime", "auth"], Some(0o700)).map_err(|e| {
+        eprintln!("warning: OIDC owner claim failed preparing runtime/auth: {e:#}");
+        OidcError::Internal
+    })?;
+    let auth_dir = alex_dir.join("runtime").join("auth");
+    let target = auth_dir.join(OIDC_OWNER_FILE_NAME);
+    if let Some(record) = read_existing_owner_path(&target)? {
+        return verify_owner_matches(&record, verified);
+    }
+    let payload = build_owner_payload(verified)?;
+    let tmp_path = auth_dir.join(format!(".oidc_owner.tmp.{}", random_hex::<16>()?));
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            eprintln!("warning: OIDC owner claim failed creating temp file: {e}");
+            OidcError::Internal
+        })?;
+    if let Err(e) = tmp.write_all(&payload).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("warning: OIDC owner claim failed writing temp file: {e}");
+        return Err(OidcError::Internal);
+    }
+    drop(tmp);
+    match std::fs::hard_link(&tmp_path, &target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            match read_existing_owner_path(&target)? {
+                Some(existing) => verify_owner_matches(&existing, verified),
+                None => Err(OidcError::Internal),
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            eprintln!("warning: OIDC owner claim failed hard_link: {e}");
+            Err(OidcError::Internal)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1633,7 @@ mod tests {
             allowed_subs: vec!["user-alice".into()],
             allowed_emails: vec![],
             public_origin: None,
+            owner_claim_enabled: false,
         }
     }
 
@@ -1159,6 +1747,7 @@ mod tests {
             allowed_subs: vec!["sub-1".into(), " sub-1 ".into(), "".into(), "sub-2".into()],
             allowed_emails: vec!["Alice@Example.COM".into(), "alice@example.com".into()],
             public_origin: Some(" https://alex.example.test/ ".into()),
+            owner_claim_enabled: false,
         };
         cfg.normalize();
         assert_eq!(cfg.issuer, "https://id.automagik.si/api/auth");
@@ -1494,5 +2083,117 @@ mod tests {
         assert!(compute_redirect_uri(None, Some("127.0.0.1:7700/foo"), false, Some(7700)).is_err());
         assert!(compute_redirect_uri(None, Some("user@127.0.0.1:7700"), false, Some(7700)).is_err());
         assert!(compute_redirect_uri(None, None, true, Some(7700)).is_err());
+    }
+
+    #[test]
+    fn owner_claim_config_from_env_and_validation() {
+        // Nothing set -> disabled, owner token login enabled.
+        let (cfg, tok_enabled) = OidcConfig::from_env_with(|_| None);
+        assert!(cfg.is_none());
+        assert!(tok_enabled);
+
+        // ALEX_OIDC_ENABLED=1 alone enables OIDC in claim mode with default issuer/client_id.
+        let (cfg, tok_enabled) = OidcConfig::from_env_with(|k| match k {
+            "ALEX_OIDC_ENABLED" => Some("1".into()),
+            _ => None,
+        });
+        let cfg = cfg.expect("expected OIDC enabled");
+        assert!(tok_enabled);
+        assert!(cfg.owner_claim_enabled);
+        assert!(!cfg.has_static_allowlist());
+        assert!(cfg.is_claim_mode());
+        assert!(cfg.validate().is_ok());
+
+        // ALEX_OIDC_ENABLED=0 alone keeps OIDC disabled.
+        let (cfg, _) = OidcConfig::from_env_with(|k| match k {
+            "ALEX_OIDC_ENABLED" => Some("0".into()),
+            _ => None,
+        });
+        assert!(cfg.is_none());
+
+        // ALEX_OIDC_ALLOWED_SUBS alone enables OIDC in static allowlist mode.
+        let (cfg, _) = OidcConfig::from_env_with(|k| match k {
+            "ALEX_OIDC_ALLOWED_SUBS" => Some("sub-1".into()),
+            _ => None,
+        });
+        let cfg = cfg.expect("expected OIDC enabled");
+        assert!(!cfg.owner_claim_enabled);
+        assert!(cfg.has_static_allowlist());
+        assert!(!cfg.is_claim_mode());
+        assert!(cfg.validate().is_ok());
+
+        // Both ALEX_OIDC_ENABLED=true and allowlist -> static allowlist wins (is_claim_mode = false).
+        let (cfg, _) = OidcConfig::from_env_with(|k| match k {
+            "ALEX_OIDC_ENABLED" => Some("true".into()),
+            "ALEX_OIDC_ALLOWED_EMAILS" => Some("alice@example.com".into()),
+            _ => None,
+        });
+        let cfg = cfg.expect("expected OIDC enabled");
+        assert!(cfg.owner_claim_enabled);
+        assert!(cfg.has_static_allowlist());
+        assert!(!cfg.is_claim_mode());
+        assert!(cfg.validate().is_ok());
+
+        // Only ALEX_OIDC_ISSUER without allowlist or ALEX_OIDC_ENABLED=1 fails closed in validate().
+        let (cfg, _) = OidcConfig::from_env_with(|k| match k {
+            "ALEX_OIDC_ISSUER" => Some("https://id.automagik.si/api/auth".into()),
+            _ => None,
+        });
+        let cfg = cfg.expect("expected Some(cfg) requiring validate()");
+        assert!(!cfg.owner_claim_enabled);
+        assert!(!cfg.is_claim_mode());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("--oidc-allowed-sub"), "err={err}");
+        assert!(err.contains("--oidc-allowed-email"), "err={err}");
+        assert!(err.contains("--oidc-enable"), "err={err}");
+        assert!(err.contains("ALEX_OIDC_ENABLED=1"), "err={err}");
+
+        // Claim mode without alex_dir fails in OidcClient::new / new_with_alex_dir.
+        let mut claim_cfg = OidcConfig::default();
+        claim_cfg.owner_claim_enabled = true;
+        assert!(OidcClient::new(claim_cfg.clone()).is_err());
+        assert!(OidcClient::new_with_alex_dir(claim_cfg, None).is_err());
+
+        // .localhost subdomain accepted for http:// public_origin and issuer.
+        let mut sub_cfg = base_config();
+        sub_cfg.public_origin = Some("http://alex-hands.localhost:18088".into());
+        assert!(sub_cfg.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn owner_claim_probe_does_not_create_dirs_and_fails_closed_on_symlinks() {
+        let dir = std::env::temp_dir().join(format!("alex-claim-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = OidcConfig::default();
+        cfg.owner_claim_enabled = true;
+        let client = OidcClient::new_with_alex_dir(cfg, Some(dir.clone())).unwrap();
+
+        // Missing runtime/auth -> claim_pending = true, and runtime/ MUST NOT be created.
+        assert!(client.is_claim_pending().await);
+        assert!(!dir.join("runtime").exists());
+
+        #[cfg(unix)]
+        {
+            // Symlinked runtime -> claim_pending = false (fail closed).
+            let outside =
+                std::env::temp_dir().join(format!("alex-claim-out-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("runtime")).unwrap();
+            assert!(!client.is_claim_pending().await);
+            std::fs::remove_file(dir.join("runtime")).unwrap();
+
+            // Regular file at runtime -> ENOTDIR -> claim_pending = false.
+            std::fs::write(dir.join("runtime"), b"not-a-dir").unwrap();
+            assert!(!client.is_claim_pending().await);
+            std::fs::remove_file(dir.join("runtime")).unwrap();
+
+            // Directory at oidc_owner.json -> claim_pending = false.
+            std::fs::create_dir_all(dir.join("runtime/auth/oidc_owner.json")).unwrap();
+            assert!(!client.is_claim_pending().await);
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

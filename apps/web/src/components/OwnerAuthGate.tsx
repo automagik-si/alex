@@ -12,7 +12,7 @@ interface OwnerAuthGateProps {
 }
 
 const FALLBACK_AUTH_METHODS: AuthMethodsResponse = {
-  automagik_id: { enabled: false, issuer: '', client_id: '' },
+  automagik_id: { enabled: false, issuer: '', client_id: '', claim_pending: false },
   owner_token: { enabled: true },
 };
 
@@ -43,6 +43,12 @@ function isValidAuthMethods(data: unknown): data is AuthMethodsResponse {
   if (
     typeof candidate.automagik_id?.enabled !== 'boolean' ||
     typeof candidate.owner_token?.enabled !== 'boolean'
+  ) {
+    return false;
+  }
+  if (
+    candidate.automagik_id.claim_pending !== undefined &&
+    typeof candidate.automagik_id.claim_pending !== 'boolean'
   ) {
     return false;
   }
@@ -169,13 +175,20 @@ export function OwnerAuthGate({ onAuthenticated }: OwnerAuthGateProps) {
     }
 
     if (methods.automagik_id.enabled) {
+      const claimPending = methods.automagik_id.claim_pending === true;
       return (
         <>
           <p className="rfc7-eyebrow">Personal Arca · Automagik ID</p>
-          <h2>Sign in to Alex</h2>
+          <h2>{claimPending ? 'Claim this Alex' : 'Sign in to Alex'}</h2>
           <p className="rfc7-muted-note">
-            Continue with Automagik ID to mint a secure <code>HttpOnly</code> session cookie.
-            Zero tokens are stored in <code>localStorage</code> or URL parameters.
+            {claimPending ? (
+              'First sign-in binds this Alex to your Automagik ID.'
+            ) : (
+              <>
+                Continue with Automagik ID to mint a secure <code>HttpOnly</code> session cookie.
+                Zero tokens are stored in <code>localStorage</code> or URL parameters.
+              </>
+            )}
           </p>
           {error && (
             <p className="rfc7-error" role="alert">
@@ -188,7 +201,11 @@ export function OwnerAuthGate({ onAuthenticated }: OwnerAuthGateProps) {
             disabled={oidcBusy || busy}
             onClick={() => void startOidc()}
           >
-            {oidcBusy ? 'Redirecting…' : 'Sign in with Automagik ID'}
+            {oidcBusy
+              ? 'Redirecting…'
+              : claimPending
+                ? 'Claim this Alex with Automagik ID'
+                : 'Sign in with Automagik ID'}
           </button>
           {methods.owner_token.enabled && (
             <details className="rfc7-auth-breakglass">

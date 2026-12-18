@@ -1816,7 +1816,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
 
     let oidc = match cfg.oidc.clone() {
         Some(oidc_cfg) => Some(Arc::new(
-            OidcClient::new(oidc_cfg).context("initializing Automagik ID OIDC client")?,
+            OidcClient::new_with_alex_dir(oidc_cfg, Some(cfg.alex_dir.clone()))
+                .context("initializing Automagik ID OIDC client")?,
         )),
         None => None,
     };
@@ -2955,11 +2956,13 @@ where
                 "issuer": oidc.config().issuer,
                 "client_id": oidc.config().client_id,
                 "start_path": OIDC_START_PATH,
+                "claim_pending": oidc.is_claim_pending().await,
             }),
             None => json!({
                 "enabled": false,
                 "issuer": DEFAULT_OIDC_ISSUER,
                 "client_id": DEFAULT_OIDC_CLIENT_ID,
+                "claim_pending": false,
             }),
         };
         let _ = write_http_json(

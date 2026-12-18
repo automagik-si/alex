@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alex_serve::daemon::{DaemonConfig, start_daemon};
 use alex_serve::oidc_auth::{
     DEFAULT_OIDC_CLIENT_ID, DEFAULT_OIDC_ISSUER, OIDC_CALLBACK_PATH, OIDC_FLOW_COOKIE_NAME,
-    OIDC_START_PATH, OidcConfig,
+    OIDC_OWNER_SCHEMA_V1, OIDC_START_PATH, OidcConfig,
 };
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
@@ -408,6 +408,7 @@ async fn start_daemon_fails_fast_on_invalid_oidc_config() {
         allowed_subs: vec![],
         allowed_emails: vec![],
         public_origin: None,
+        owner_claim_enabled: false,
     });
     let (_tx1, rx1) = watch::channel(false);
     assert!(start_daemon(cfg1, rx1).await.is_err());
@@ -426,6 +427,7 @@ async fn start_daemon_fails_fast_on_invalid_oidc_config() {
         allowed_subs: vec!["sub-alice".into()],
         allowed_emails: vec!["fake@id.invalid".into()],
         public_origin: None,
+        owner_claim_enabled: false,
     });
     let (_tx3, rx3) = watch::channel(false);
     assert!(start_daemon(cfg3, rx3).await.is_err());
@@ -440,6 +442,7 @@ async fn start_daemon_fails_fast_on_invalid_oidc_config() {
         allowed_subs: vec!["sub-alice".into()],
         allowed_emails: vec![],
         public_origin: None,
+        owner_claim_enabled: false,
     });
     let (_tx4, rx4) = watch::channel(false);
     assert!(start_daemon(cfg4, rx4).await.is_err());
@@ -457,6 +460,7 @@ async fn oidc_disabled_reports_methods_and_returns_503() {
     assert_eq!(st, 200);
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["automagik_id"]["enabled"], false);
+    assert_eq!(v["automagik_id"]["claim_pending"], false);
     assert_eq!(v["automagik_id"]["issuer"], DEFAULT_OIDC_ISSUER);
     assert_eq!(v["automagik_id"]["client_id"], DEFAULT_OIDC_CLIENT_ID);
     assert!(v["automagik_id"].get("start_path").is_none());
@@ -494,6 +498,7 @@ async fn oidc_full_flow_security_and_rotation_e2e() {
         allowed_subs: vec!["sub-alice".into()],
         allowed_emails: vec!["bob@example.com".into()],
         public_origin: None,
+        owner_claim_enabled: false,
     });
     cfg.owner_token_login_enabled = false;
     let (tx, rx) = watch::channel(false);
@@ -1037,6 +1042,7 @@ async fn oidc_public_origin_overrides_host_and_forces_secure_cookies() {
         allowed_subs: vec!["sub-alice".into()],
         allowed_emails: vec![],
         public_origin: Some("https://alex.example.test/".into()),
+        owner_claim_enabled: false,
     });
     let (tx, rx) = watch::channel(false);
     let h = start_daemon(cfg, rx).await.unwrap();
@@ -1092,6 +1098,684 @@ async fn oidc_public_origin_overrides_host_and_forces_secure_cookies() {
     let clear_sc = find_set_cookie(&head, OIDC_FLOW_COOKIE_NAME).unwrap();
     assert!(clear_sc.contains("Secure"), "expected Secure on flow clear cookie: {clear_sc}");
     assert!(clear_sc.contains("Max-Age=0"));
+
+    let _ = tx.send(true);
+    h.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_first_login_owner_claim_and_restart_e2e() {
+    let idp = MockIdp::start().await;
+    let issuer = idp.issuer();
+    let tmp = TempDirGuard::new("oidcclaim");
+    let mut cfg = base_daemon_cfg(&tmp);
+    let alex_dir = cfg.alex_dir.clone();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.clone(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: None,
+        owner_claim_enabled: true,
+    });
+
+    let (tx, rx) = watch::channel(false);
+    let h = start_daemon(cfg.clone(), rx).await.unwrap();
+    let addr = h.listen_addr.unwrap();
+    let expected_redirect = format!("http://{addr}{OIDC_CALLBACK_PATH}");
+    let owner_path = alex_dir.join("runtime").join("auth").join("oidc_owner.json");
+    assert!(!owner_path.exists());
+
+    // (a) Fresh unclaimed instance reports enabled: true, claim_pending: true.
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["automagik_id"]["enabled"], true);
+    assert_eq!(v["automagik_id"]["claim_pending"], true);
+
+    // (b) First user completes full OIDC + PKCE + JWKS flow and claims ownership.
+    let (_, q1, flow1) = start_login_params(addr).await;
+    assert_eq!(q1["scope"], "openid profile");
+    let now = now_secs();
+    idp.issue_code(
+        "code-claim-owner",
+        "alex-local",
+        &expected_redirect,
+        &q1["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q1["nonce"],
+            "exp": now + 300,
+            "sub": "sub-owner",
+            "name": "Alice Owner",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-claim-owner&state={}", q1["state"]),
+        &[("Cookie", &flow1)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302);
+    assert_eq!(header_value(&head, "Location").as_deref(), Some("/"));
+    let cookie1 = extract_cookie_pair(&head, "alex_session").expect("expected alex_session");
+    assert!(!cookie1.is_empty());
+
+    assert!(owner_path.exists(), "expected oidc_owner.json to be created");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::symlink_metadata(&owner_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected oidc_owner.json mode 0600, got {mode:04o}");
+    }
+    let owner_bytes = std::fs::read(&owner_path).unwrap();
+    let rec: Value = serde_json::from_slice(&owner_bytes).unwrap();
+    assert_eq!(rec["schema"], OIDC_OWNER_SCHEMA_V1);
+    assert_eq!(rec["issuer"], issuer);
+    assert_eq!(rec["sub"], "sub-owner");
+    assert_eq!(rec["display_name"], "Alice Owner");
+    assert!(rec["claimed_at_ms"].as_u64().is_some_and(|ms| ms > 0));
+    assert_eq!(rec.as_object().unwrap().len(), 5);
+
+    // Ensure no leftover temp files remain.
+    for entry in std::fs::read_dir(owner_path.parent().unwrap()).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".oidc_owner.tmp."),
+            "leftover temp file in runtime/auth: {name}"
+        );
+    }
+
+    // (c) /methods now reports claim_pending: false.
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["automagik_id"]["claim_pending"], false);
+
+    // (d) Same user re-authenticates -> succeeds.
+    let (_, q2, flow2) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-claim-owner-2",
+        "alex-local",
+        &expected_redirect,
+        &q2["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q2["nonce"],
+            "exp": now + 300,
+            "sub": "sub-owner",
+            "name": "Alice Owner",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-claim-owner-2&state={}", q2["state"]),
+        &[("Cookie", &flow2)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302);
+    assert_eq!(header_value(&head, "Location").as_deref(), Some("/"));
+    assert!(find_set_cookie(&head, "alex_session").is_some());
+
+    // (e) Different user -> 403 unauthorized_owner (JSON) and 302 redirect (browser), file unchanged.
+    let (_, q3, flow3) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-intruder-1",
+        "alex-local",
+        &expected_redirect,
+        &q3["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q3["nonce"],
+            "exp": now + 300,
+            "sub": "sub-intruder",
+            "name": "Intruder",
+        }),
+    )
+    .await;
+    let (st, head, body) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-intruder-1&state={}", q3["state"]),
+        &[("Accept", "application/json"), ("Cookie", &flow3)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "unauthorized_owner");
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    assert_eq!(std::fs::read(&owner_path).unwrap(), owner_bytes);
+
+    let (_, q4, flow4) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-intruder-2",
+        "alex-local",
+        &expected_redirect,
+        &q4["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q4["nonce"],
+            "exp": now + 300,
+            "sub": "sub-intruder",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-intruder-2&state={}", q4["state"]),
+        &[("Cookie", &flow4)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302);
+    assert_eq!(
+        header_value(&head, "Location").as_deref(),
+        Some("/?auth_error=unauthorized_owner")
+    );
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    assert_eq!(std::fs::read(&owner_path).unwrap(), owner_bytes);
+
+    // (j) Restart daemon on same alex_dir -> preserves claimed owner.
+    let _ = tx.send(true);
+    h.wait().await;
+
+    let (tx2, rx2) = watch::channel(false);
+    let h2 = start_daemon(cfg, rx2).await.unwrap();
+    let addr2 = h2.listen_addr.unwrap();
+    let expected_redirect2 = format!("http://{addr2}{OIDC_CALLBACK_PATH}");
+
+    let (st, _, body) = http_req(addr2, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+        false
+    );
+
+    let (_, qr1, flowr1) = start_login_params(addr2).await;
+    idp.issue_code(
+        "code-restart-owner",
+        "alex-local",
+        &expected_redirect2,
+        &qr1["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": qr1["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-owner",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr2,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-restart-owner&state={}", qr1["state"]),
+        &[("Cookie", &flowr1)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302);
+    assert_eq!(header_value(&head, "Location").as_deref(), Some("/"));
+    assert!(find_set_cookie(&head, "alex_session").is_some());
+
+    let (_, qr2, flowr2) = start_login_params(addr2).await;
+    idp.issue_code(
+        "code-restart-intruder",
+        "alex-local",
+        &expected_redirect2,
+        &qr2["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": qr2["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-intruder",
+        }),
+    )
+    .await;
+    let (st, head, body) = http_req(
+        addr2,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-restart-intruder&state={}", qr2["state"]),
+        &[("Accept", "application/json"), ("Cookie", &flowr2)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "unauthorized_owner");
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+
+    let _ = tx2.send(true);
+    h2.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_owner_claim_corrupt_and_symlink_fail_closed_e2e() {
+    let idp = MockIdp::start().await;
+    let issuer = idp.issuer();
+    let tmp = TempDirGuard::new("oidccorrupt");
+    let mut cfg = base_daemon_cfg(&tmp);
+    let alex_dir = cfg.alex_dir.clone();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.clone(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: None,
+        owner_claim_enabled: true,
+    });
+    let (tx, rx) = watch::channel(false);
+    let h = start_daemon(cfg, rx).await.unwrap();
+    let addr = h.listen_addr.unwrap();
+    let expected_redirect = format!("http://{addr}{OIDC_CALLBACK_PATH}");
+    let auth_dir = alex_dir.join("runtime").join("auth");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    let owner_path = auth_dir.join("oidc_owner.json");
+
+    // 1. Invalid JSON.
+    let bad_json = b"{not valid json";
+    std::fs::write(&owner_path, bad_json).unwrap();
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+        false
+    );
+    let (_, q1, flow1) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-corrupt-1",
+        "alex-local",
+        &expected_redirect,
+        &q1["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q1["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-owner",
+        }),
+    )
+    .await;
+    let (st, head, body) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-corrupt-1&state={}", q1["state"]),
+        &[("Accept", "application/json"), ("Cookie", &flow1)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 500);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "oidc_error");
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    assert_eq!(std::fs::read(&owner_path).unwrap(), bad_json);
+
+    // 2. Wrong schema.
+    let bad_schema = serde_json::to_vec(&json!({
+        "schema": "alex.oidc_owner.v99",
+        "issuer": issuer,
+        "sub": "sub-owner",
+        "display_name": "Alice",
+        "claimed_at_ms": 1234567890u64,
+    }))
+    .unwrap();
+    std::fs::write(&owner_path, &bad_schema).unwrap();
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+        false
+    );
+    let (_, q2, flow2) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-corrupt-2",
+        "alex-local",
+        &expected_redirect,
+        &q2["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q2["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-owner",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-corrupt-2&state={}", q2["state"]),
+        &[("Accept", "application/json"), ("Cookie", &flow2)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 500);
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    assert_eq!(std::fs::read(&owner_path).unwrap(), bad_schema);
+
+    // 3. Symlink to external file containing valid JSON.
+    #[cfg(unix)]
+    {
+        let external = tmp.0.join("external_owner.json");
+        let valid_external = serde_json::to_vec(&json!({
+            "schema": OIDC_OWNER_SCHEMA_V1,
+            "issuer": issuer,
+            "sub": "sub-owner",
+            "display_name": "Alice",
+            "claimed_at_ms": 1234567890u64,
+        }))
+        .unwrap();
+        std::fs::write(&external, &valid_external).unwrap();
+        std::fs::remove_file(&owner_path).unwrap();
+        std::os::unix::fs::symlink(&external, &owner_path).unwrap();
+
+        let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+            false
+        );
+        let (_, q3, flow3) = start_login_params(addr).await;
+        idp.issue_code(
+            "code-corrupt-3",
+            "alex-local",
+            &expected_redirect,
+            &q3["code_challenge"],
+            json!({
+                "iss": issuer,
+                "aud": "alex-local",
+                "nonce": q3["nonce"],
+                "exp": now_secs() + 300,
+                "sub": "sub-owner",
+            }),
+        )
+        .await;
+        let (st, head, _) = http_req(
+            addr,
+            "GET",
+            &format!("{OIDC_CALLBACK_PATH}?code=code-corrupt-3&state={}", q3["state"]),
+            &[("Accept", "application/json"), ("Cookie", &flow3)],
+            None,
+        )
+        .await;
+        assert_eq!(st, 500);
+        assert!(find_set_cookie(&head, "alex_session").is_none());
+        assert!(std::fs::symlink_metadata(&owner_path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&external).unwrap(), valid_external);
+    }
+
+    let _ = tx.send(true);
+    h.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_owner_claim_concurrent_race_e2e() {
+    const N: usize = 8;
+    let idp = MockIdp::start().await;
+    let issuer = idp.issuer();
+    let tmp = TempDirGuard::new("oidcrace");
+    let mut cfg = base_daemon_cfg(&tmp);
+    let alex_dir = cfg.alex_dir.clone();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.clone(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: None,
+        owner_claim_enabled: true,
+    });
+    let (tx, rx) = watch::channel(false);
+    let h = start_daemon(cfg, rx).await.unwrap();
+    let addr = h.listen_addr.unwrap();
+    let expected_redirect = format!("http://{addr}{OIDC_CALLBACK_PATH}");
+
+    let mut prepared = Vec::with_capacity(N);
+    let now = now_secs();
+    for i in 0..N {
+        let sub = format!("sub-racer-{i}");
+        let code = format!("code-racer-{i}");
+        let (_, q, flow) = start_login_params(addr).await;
+        idp.issue_code(
+            &code,
+            "alex-local",
+            &expected_redirect,
+            &q["code_challenge"],
+            json!({
+                "iss": issuer,
+                "aud": "alex-local",
+                "nonce": q["nonce"],
+                "exp": now + 300,
+                "sub": sub,
+                "name": format!("Racer {i}"),
+            }),
+        )
+        .await;
+        prepared.push((sub, code, q["state"].clone(), flow));
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(N));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (sub, code, state, flow) in prepared {
+        let b = Arc::clone(&barrier);
+        join_set.spawn(async move {
+            b.wait().await;
+            let (st, head, body) = http_req(
+                addr,
+                "GET",
+                &format!("{OIDC_CALLBACK_PATH}?code={code}&state={state}"),
+                &[("Accept", "application/json"), ("Cookie", &flow)],
+                None,
+            )
+            .await;
+            (sub, st, head, body)
+        });
+    }
+
+    let mut winners = Vec::new();
+    let mut losers = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        let (sub, st, head, body) = res.unwrap();
+        if st == 302 {
+            assert_eq!(header_value(&head, "Location").as_deref(), Some("/"));
+            assert!(
+                find_set_cookie(&head, "alex_session").is_some(),
+                "winner {sub} missing alex_session"
+            );
+            winners.push(sub);
+        } else {
+            assert_eq!(st, 403, "unexpected status for loser {sub}: {st} body={body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["code"],
+                "unauthorized_owner"
+            );
+            assert!(find_set_cookie(&head, "alex_session").is_none());
+            losers += 1;
+        }
+    }
+
+    assert_eq!(winners.len(), 1, "expected exactly 1 winner, got {winners:?}");
+    assert_eq!(losers, N - 1);
+
+    let owner_path = alex_dir.join("runtime").join("auth").join("oidc_owner.json");
+    let rec: Value = serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+    assert_eq!(rec["sub"], winners[0]);
+
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+        false
+    );
+
+    let _ = tx.send(true);
+    h.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_owner_claim_static_allowlist_override_e2e() {
+    let idp = MockIdp::start().await;
+    let issuer = idp.issuer();
+    let tmp = TempDirGuard::new("oidcstatic");
+    let mut cfg = base_daemon_cfg(&tmp);
+    let alex_dir = cfg.alex_dir.clone();
+    cfg.oidc = Some(OidcConfig {
+        issuer: issuer.clone(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec!["sub-static".into()],
+        allowed_emails: vec![],
+        public_origin: None,
+        owner_claim_enabled: true,
+    });
+    let (tx, rx) = watch::channel(false);
+    let h = start_daemon(cfg, rx).await.unwrap();
+    let addr = h.listen_addr.unwrap();
+    let expected_redirect = format!("http://{addr}{OIDC_CALLBACK_PATH}");
+    let owner_path = alex_dir.join("runtime").join("auth").join("oidc_owner.json");
+
+    let (st, _, body) = http_req(addr, "GET", "/_alex/auth/methods", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["automagik_id"]["claim_pending"],
+        false
+    );
+
+    // Allowed static user succeeds and does NOT create oidc_owner.json.
+    let (_, q1, flow1) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-static-ok",
+        "alex-local",
+        &expected_redirect,
+        &q1["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q1["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-static",
+        }),
+    )
+    .await;
+    let (st, head, _) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-static-ok&state={}", q1["state"]),
+        &[("Cookie", &flow1)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 302);
+    assert!(find_set_cookie(&head, "alex_session").is_some());
+    assert!(!owner_path.exists());
+
+    // Other user rejected with 403.
+    let (_, q2, flow2) = start_login_params(addr).await;
+    idp.issue_code(
+        "code-static-no",
+        "alex-local",
+        &expected_redirect,
+        &q2["code_challenge"],
+        json!({
+            "iss": issuer,
+            "aud": "alex-local",
+            "nonce": q2["nonce"],
+            "exp": now_secs() + 300,
+            "sub": "sub-other",
+        }),
+    )
+    .await;
+    let (st, head, body) = http_req(
+        addr,
+        "GET",
+        &format!("{OIDC_CALLBACK_PATH}?code=code-static-no&state={}", q2["state"]),
+        &[("Accept", "application/json"), ("Cookie", &flow2)],
+        None,
+    )
+    .await;
+    assert_eq!(st, 403);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], "unauthorized_owner");
+    assert!(find_set_cookie(&head, "alex_session").is_none());
+    assert!(!owner_path.exists());
+
+    let _ = tx.send(true);
+    h.wait().await;
+}
+
+#[tokio::test]
+async fn oidc_non_loopback_with_localhost_subdomain_public_origin_e2e() {
+    let tmp = TempDirGuard::new("oidcnonlb");
+    let tok_path = tmp.0.join("owner.token");
+    std::fs::write(&tok_path, "0123456789abcdef0123456789abcdef\n").unwrap();
+
+    // Without public_origin -> rejected.
+    let mut cfg_no_orig = base_daemon_cfg(&tmp);
+    cfg_no_orig.listen_addr = Some("0.0.0.0:0".parse().unwrap());
+    cfg_no_orig.allow_non_loopback = true;
+    cfg_no_orig.token_file = tok_path.clone();
+    cfg_no_orig.oidc = Some(OidcConfig {
+        issuer: "http://127.0.0.1:9999/api/auth".into(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: None,
+        owner_claim_enabled: true,
+    });
+    let (_tx0, rx0) = watch::channel(false);
+    assert!(start_daemon(cfg_no_orig, rx0).await.is_err());
+
+    // With http://alex-hands.localhost:18088 -> accepted and treats host as loopback.
+    let mut cfg_ok = base_daemon_cfg(&tmp);
+    cfg_ok.listen_addr = Some("0.0.0.0:0".parse().unwrap());
+    cfg_ok.allow_non_loopback = true;
+    cfg_ok.token_file = tok_path;
+    cfg_ok.oidc = Some(OidcConfig {
+        issuer: "http://127.0.0.1:9999/api/auth".into(),
+        client_id: "alex-local".into(),
+        allowed_subs: vec![],
+        allowed_emails: vec![],
+        public_origin: Some("http://alex-hands.localhost:18088".into()),
+        owner_claim_enabled: true,
+    });
+    let (tx, rx) = watch::channel(false);
+    let h = start_daemon(cfg_ok, rx).await.unwrap();
+    let bound_port = h.listen_addr.unwrap().port();
+    let connect_addr: SocketAddr = format!("127.0.0.1:{bound_port}").parse().unwrap();
+
+    let (st, head, body) = http_req(
+        connect_addr,
+        "GET",
+        OIDC_START_PATH,
+        &[
+            ("Accept", "application/json"),
+            ("Host", "alex-hands.localhost:18088"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    let flow_sc = find_set_cookie(&head, OIDC_FLOW_COOKIE_NAME).unwrap();
+    assert!(
+        !flow_sc.contains("Secure"),
+        "expected non-Secure cookie on http://alex-hands.localhost:18088, got {flow_sc}"
+    );
+    let auth_url = serde_json::from_str::<Value>(&body).unwrap()["authorize_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let q = parse_query(auth_url.split_once('?').unwrap().1);
+    assert_eq!(
+        q["redirect_uri"],
+        format!("http://alex-hands.localhost:18088{OIDC_CALLBACK_PATH}")
+    );
 
     let _ = tx.send(true);
     h.wait().await;
