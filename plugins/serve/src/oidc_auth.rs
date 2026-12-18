@@ -56,10 +56,16 @@ pub const JWKS_TTL: Duration = Duration::from_secs(300);
 pub const MAX_UPSTREAM_BYTES: usize = 64 * 1024;
 
 pub const OIDC_OWNER_SCHEMA_V1: &str = "alex.oidc_owner.v1";
+pub const OIDC_PENDING_SCHEMA_V1: &str = "alex.oidc_pending.v1";
+pub const OIDC_PENDING_FILE_NAME: &str = "oidc_pending.json";
 
 const OIDC_OWNER_FILE_NAME: &str = "oidc_owner.json";
 const OIDC_OWNER_LOCK_NAME: &str = ".oidc_owner.lock";
+const OIDC_PENDING_LOCK_NAME: &str = ".oidc_pending.lock";
 const MAX_OIDC_OWNER_BYTES: u64 = 16 * 1024;
+const MAX_OIDC_PENDING_BYTES: u64 = 128 * 1024;
+const LOGIN_TTL_MS: u64 = 300_000;
+const MAX_PENDING_CLOCK_SKEW_MS: u64 = 60_000;
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(10);
 const JWKS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -230,14 +236,28 @@ impl OidcConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingLogin {
     pub state: String,
     pub nonce: String,
     pub code_verifier: String,
     pub flow_binding: String,
     pub redirect_uri: String,
-    pub created_at: Instant,
+    pub created_at_ms: u64,
+}
+
+impl fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("state", &"[REDACTED]")
+            .field("nonce", &"[REDACTED]")
+            .field("code_verifier", &"[REDACTED]")
+            .field("flow_binding", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,10 +335,18 @@ impl fmt::Display for OidcError {
 
 impl std::error::Error for OidcError {}
 
+enum PendingLoginStore {
+    Memory(Mutex<VecDeque<PendingLogin>>),
+    Disk {
+        alex_dir: PathBuf,
+        in_process_lock: Mutex<()>,
+    },
+}
+
 pub struct OidcClient {
     config: OidcConfig,
     http: reqwest::Client,
-    pending: Mutex<VecDeque<PendingLogin>>,
+    pending: PendingLoginStore,
     jwks: Mutex<Option<(Instant, Jwks)>>,
     owner_store: Option<OwnerClaimStore>,
 }
@@ -337,6 +365,13 @@ impl OidcClient {
         config.allowed_subs = dedup_clean(config.allowed_subs, false);
         config.allowed_emails = dedup_clean(config.allowed_emails, true);
 
+        let pending = match alex_dir.clone() {
+            Some(dir) => PendingLoginStore::Disk {
+                alex_dir: dir,
+                in_process_lock: Mutex::new(()),
+            },
+            None => PendingLoginStore::Memory(Mutex::new(VecDeque::new())),
+        };
         let owner_store = if config.is_claim_mode() {
             let dir = alex_dir
                 .ok_or_else(|| anyhow::anyhow!("OIDC first-login owner claim requires an alex_dir"))?;
@@ -371,7 +406,7 @@ impl OidcClient {
         Ok(Self {
             config,
             http,
-            pending: Mutex::new(VecDeque::new()),
+            pending,
             jwks: Mutex::new(None),
             owner_store,
         })
@@ -417,22 +452,17 @@ impl OidcClient {
             ("code_challenge_method", "S256"),
         ]);
 
-        let now = Instant::now();
+        let now_ms = utc_ms();
         let login = PendingLogin {
             state,
             nonce,
             code_verifier,
             flow_binding: flow_binding.clone(),
             redirect_uri,
-            created_at: now,
+            created_at_ms: now_ms,
         };
 
-        let mut pending = self.pending.lock().await;
-        prune_expired_pending(&mut pending, now);
-        while pending.len() >= MAX_PENDING_LOGINS {
-            pending.pop_front();
-        }
-        pending.push_back(login);
+        self.pending.insert(login, now_ms).await?;
 
         Ok(StartedLogin {
             authorize_url: format!("{}?{query}", self.config.authorize_url()),
@@ -441,21 +471,15 @@ impl OidcClient {
     }
 
     pub async fn consume_state(&self, state: &str) -> Option<PendingLogin> {
-        self.consume_state_at(state, Instant::now()).await
+        self.consume_state_at(state, utc_ms()).await.ok().flatten()
     }
 
-    async fn consume_state_at(&self, state: &str, now: Instant) -> Option<PendingLogin> {
-        let mut pending = self.pending.lock().await;
-        let mut matched: Option<usize> = None;
-        for (idx, login) in pending.iter().enumerate() {
-            if constant_time_eq_bytes(login.state.as_bytes(), state.as_bytes()) {
-                matched = Some(idx);
-            }
-        }
-        let idx = matched?;
-        pending
-            .remove(idx)
-            .filter(|login| now.saturating_duration_since(login.created_at) <= LOGIN_TTL)
+    async fn consume_state_at(
+        &self,
+        state: &str,
+        now_ms: u64,
+    ) -> std::result::Result<Option<PendingLogin>, OidcError> {
+        self.pending.consume(state, now_ms).await
     }
 
     pub async fn complete_callback(
@@ -468,8 +492,8 @@ impl OidcClient {
         // cross-browser, or error callback invalidates the pending login.
         let state = extract_unique_state(raw_query)?;
         let login = self
-            .consume_state(&state)
-            .await
+            .consume_state_at(&state, utc_ms())
+            .await?
             .ok_or(OidcError::InvalidState)?;
 
         let flow_ok = flow_cookie
@@ -839,8 +863,14 @@ fn dedup_clean(items: impl IntoIterator<Item = String>, lowercase: bool) -> Vec<
     out
 }
 
-fn prune_expired_pending(pending: &mut VecDeque<PendingLogin>, now: Instant) {
-    pending.retain(|entry| now.saturating_duration_since(entry.created_at) <= LOGIN_TTL);
+fn is_pending_valid_at(entry: &PendingLogin, now_ms: u64) -> bool {
+    entry.created_at_ms > 0
+        && entry.created_at_ms <= now_ms.saturating_add(MAX_PENDING_CLOCK_SKEW_MS)
+        && now_ms.saturating_sub(entry.created_at_ms) <= LOGIN_TTL_MS
+}
+
+fn prune_expired_pending(pending: &mut VecDeque<PendingLogin>, now_ms: u64) {
+    pending.retain(|entry| is_pending_valid_at(entry, now_ms));
 }
 
 fn non_empty_val(val: Option<String>) -> Option<String> {
@@ -1252,6 +1282,10 @@ struct TempAtGuard {
 
 #[cfg(unix)]
 impl TempAtGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
     fn unlink_now(&mut self) {
         if self.active {
             self.active = false;
@@ -1620,6 +1654,610 @@ fn claim_or_verify_sync(
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OidcPendingFile {
+    schema: String,
+    entries: VecDeque<PendingLogin>,
+}
+
+impl OidcPendingFile {
+    fn validate(&self) -> Result<()> {
+        if self.schema != OIDC_PENDING_SCHEMA_V1 {
+            bail!("unsupported {OIDC_PENDING_FILE_NAME} schema");
+        }
+        for entry in &self.entries {
+            validate_pending_login(entry)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_pending_login(entry: &PendingLogin) -> Result<()> {
+    for field in [
+        entry.state.as_str(),
+        entry.nonce.as_str(),
+        entry.code_verifier.as_str(),
+        entry.flow_binding.as_str(),
+        entry.redirect_uri.as_str(),
+    ] {
+        if field.is_empty() || field.len() > 2048 || field.chars().any(char::is_control) {
+            bail!("invalid pending login entry in {OIDC_PENDING_FILE_NAME}");
+        }
+    }
+    if entry.created_at_ms == 0 {
+        bail!("created_at_ms must be > 0 in {OIDC_PENDING_FILE_NAME}");
+    }
+    Ok(())
+}
+
+fn parse_and_validate_pending_bytes(bytes: &[u8]) -> Result<VecDeque<PendingLogin>> {
+    let parsed: OidcPendingFile = serde_json::from_slice(bytes)
+        .map_err(|_| anyhow::anyhow!("malformed JSON in {OIDC_PENDING_FILE_NAME}"))?;
+    parsed.validate()?;
+    Ok(parsed.entries)
+}
+
+fn serialize_pending_entries(
+    entries: &VecDeque<PendingLogin>,
+) -> std::result::Result<Vec<u8>, OidcError> {
+    let file = OidcPendingFile {
+        schema: OIDC_PENDING_SCHEMA_V1.to_string(),
+        entries: entries.clone(),
+    };
+    if file.validate().is_err() {
+        eprintln!("warning: OIDC pending login store failed validation before save");
+        return Err(OidcError::Internal);
+    }
+    let mut payload = match serde_json::to_vec(&file) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("warning: OIDC pending login store failed serializing state");
+            return Err(OidcError::Internal);
+        }
+    };
+    payload.push(b'\n');
+    if (payload.len() as u64) > MAX_OIDC_PENDING_BYTES {
+        eprintln!("warning: OIDC pending login store exceeds max size");
+        return Err(OidcError::Internal);
+    }
+    Ok(payload)
+}
+
+fn insert_pending_entry(entries: &mut VecDeque<PendingLogin>, login: PendingLogin, now_ms: u64) {
+    prune_expired_pending(entries, now_ms);
+    while entries.len() >= MAX_PENDING_LOGINS {
+        entries.pop_front();
+    }
+    entries.push_back(login);
+}
+
+fn consume_pending_entry(
+    entries: &mut VecDeque<PendingLogin>,
+    state: &str,
+    now_ms: u64,
+) -> (Option<PendingLogin>, bool) {
+    let len_before = entries.len();
+    let mut matched: Option<usize> = None;
+    for (idx, login) in entries.iter().enumerate() {
+        if constant_time_eq_bytes(login.state.as_bytes(), state.as_bytes()) {
+            matched = Some(idx);
+        }
+    }
+    let removed = matched.and_then(|idx| entries.remove(idx));
+    prune_expired_pending(entries, now_ms);
+    while entries.len() > MAX_PENDING_LOGINS {
+        entries.pop_front();
+    }
+    let mutated = removed.is_some() || entries.len() != len_before;
+    let valid = removed.filter(|login| is_pending_valid_at(login, now_ms));
+    (valid, mutated)
+}
+
+impl PendingLoginStore {
+    async fn insert(
+        &self,
+        login: PendingLogin,
+        now_ms: u64,
+    ) -> std::result::Result<(), OidcError> {
+        match self {
+            Self::Memory(m) => {
+                let mut pending = m.lock().await;
+                insert_pending_entry(&mut pending, login, now_ms);
+                Ok(())
+            }
+            Self::Disk {
+                alex_dir,
+                in_process_lock,
+            } => {
+                let _guard = in_process_lock.lock().await;
+                let dir = alex_dir.clone();
+                match tokio::task::spawn_blocking(move || {
+                    insert_pending_disk_sync(&dir, login, now_ms)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        eprintln!("warning: OIDC pending login save task failed");
+                        Err(OidcError::Internal)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn consume(
+        &self,
+        state: &str,
+        now_ms: u64,
+    ) -> std::result::Result<Option<PendingLogin>, OidcError> {
+        match self {
+            Self::Memory(m) => {
+                let mut pending = m.lock().await;
+                let (valid, _) = consume_pending_entry(&mut pending, state, now_ms);
+                Ok(valid)
+            }
+            Self::Disk {
+                alex_dir,
+                in_process_lock,
+            } => {
+                let _guard = in_process_lock.lock().await;
+                let dir = alex_dir.clone();
+                let state = state.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    consume_pending_disk_sync(&dir, &state, now_ms)
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        eprintln!("warning: OIDC pending login consume task failed");
+                        Err(OidcError::Internal)
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn len(&self) -> usize {
+        match self {
+            Self::Memory(m) => m.lock().await.len(),
+            Self::Disk {
+                alex_dir,
+                in_process_lock,
+            } => {
+                let _guard = in_process_lock.lock().await;
+                let dir = alex_dir.clone();
+                tokio::task::spawn_blocking(move || count_pending_disk_sync(&dir))
+                    .await
+                    .unwrap_or(0)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    async fn last_state(&self) -> Option<String> {
+        match self {
+            Self::Memory(m) => m.lock().await.back().map(|l| l.state.clone()),
+            Self::Disk {
+                alex_dir,
+                in_process_lock,
+            } => {
+                let _guard = in_process_lock.lock().await;
+                let dir = alex_dir.clone();
+                tokio::task::spawn_blocking(move || last_pending_state_disk_sync(&dir))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_existing_auth_dir_fd(alex_dir: &Path) -> std::result::Result<Option<OwnedFd>, OidcError> {
+    let c_root = std::ffi::CString::new(alex_dir.as_os_str().as_bytes())
+        .map_err(|_| OidcError::Internal)?;
+    let raw_root = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_root < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        eprintln!("warning: OIDC pending store failed opening alex_dir: {err}");
+        return Err(OidcError::Internal);
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(raw_root) };
+    for seg in ["runtime", "auth"] {
+        let c_seg = std::ffi::CString::new(seg.as_bytes()).map_err(|_| OidcError::Internal)?;
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            eprintln!("warning: OIDC pending store failed opening runtime/auth: {err}");
+            return Err(OidcError::Internal);
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Ok(Some(dir_fd))
+}
+
+#[cfg(unix)]
+fn lock_pending_at_fd(auth_fd: RawFd, auth_label: &Path) -> std::result::Result<FlockGuard, OidcError> {
+    let lock_file = match open_regular_file_at_fd(
+        auth_fd,
+        auth_label,
+        OIDC_PENDING_LOCK_NAME,
+        true,
+        false,
+        true,
+        Some(0o600),
+    ) {
+        Ok(f) => f,
+        Err(_) => {
+            eprintln!("warning: OIDC pending store failed opening lock file");
+            return Err(OidcError::Internal);
+        }
+    };
+    loop {
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        eprintln!("warning: OIDC pending store failed acquiring flock: {err}");
+        return Err(OidcError::Internal);
+    }
+    Ok(FlockGuard(lock_file))
+}
+
+#[cfg(unix)]
+fn read_pending_at_fd(
+    auth_fd: RawFd,
+) -> std::result::Result<Option<VecDeque<PendingLogin>>, OidcError> {
+    let c_leaf = std::ffi::CString::new(OIDC_PENDING_FILE_NAME.as_bytes())
+        .map_err(|_| OidcError::Internal)?;
+    let raw_fd = unsafe {
+        libc::openat(
+            auth_fd,
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        eprintln!("warning: OIDC pending store failed opening {OIDC_PENDING_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC pending store failed fstat on {OIDC_PENDING_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        eprintln!("warning: OIDC pending store refusing non-regular {OIDC_PENDING_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    if st.st_size < 0 || (st.st_size as u64) > MAX_OIDC_PENDING_BYTES {
+        eprintln!("warning: OIDC pending store refusing oversized {OIDC_PENDING_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    let file = std::fs::File::from(owned);
+    let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_OIDC_PENDING_BYTES as usize));
+    if let Err(err) = file.take(MAX_OIDC_PENDING_BYTES + 1).read_to_end(&mut buf) {
+        eprintln!("warning: OIDC pending store failed reading {OIDC_PENDING_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    if (buf.len() as u64) > MAX_OIDC_PENDING_BYTES {
+        eprintln!("warning: OIDC pending store refusing oversized {OIDC_PENDING_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    match parse_and_validate_pending_bytes(&buf) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(_) => {
+            eprintln!("warning: OIDC pending store invalid {OIDC_PENDING_FILE_NAME}");
+            Err(OidcError::Internal)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_pending_at_fd(
+    auth_fd: RawFd,
+    entries: &VecDeque<PendingLogin>,
+) -> std::result::Result<(), OidcError> {
+    let payload = serialize_pending_entries(entries)?;
+    let tmp_name = format!(".oidc_pending.tmp.{}", random_hex::<16>()?);
+    let c_tmp = std::ffi::CString::new(tmp_name.as_bytes()).map_err(|_| OidcError::Internal)?;
+    let raw_tmp = unsafe {
+        libc::openat(
+            auth_fd,
+            c_tmp.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_tmp < 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC pending store failed creating temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    let mut tmp_file = unsafe { std::fs::File::from_raw_fd(raw_tmp) };
+    let mut tmp_guard = TempAtGuard {
+        dir_fd: auth_fd,
+        name: c_tmp,
+        active: true,
+    };
+
+    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC pending store failed fchmod on temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    if let Err(err) = tmp_file.write_all(&payload) {
+        eprintln!("warning: OIDC pending store failed writing temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    if let Err(err) = tmp_file.sync_all() {
+        eprintln!("warning: OIDC pending store failed syncing temp file: {err}");
+        return Err(OidcError::Internal);
+    }
+    drop(tmp_file);
+
+    let c_target = std::ffi::CString::new(OIDC_PENDING_FILE_NAME.as_bytes())
+        .map_err(|_| OidcError::Internal)?;
+    let rc = unsafe {
+        libc::renameat(
+            auth_fd,
+            tmp_guard.name.as_ptr(),
+            auth_fd,
+            c_target.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        eprintln!("warning: OIDC pending store failed renaming {OIDC_PENDING_FILE_NAME}: {err}");
+        return Err(OidcError::Internal);
+    }
+    tmp_guard.disarm();
+    let _ = unsafe { libc::fsync(auth_fd) };
+    Ok(())
+}
+
+#[cfg(unix)]
+fn insert_pending_disk_sync(
+    alex_dir: &Path,
+    login: PendingLogin,
+    now_ms: u64,
+) -> std::result::Result<(), OidcError> {
+    if ensure_dir_nofollow(alex_dir, None).is_err() {
+        eprintln!("warning: OIDC pending store failed preparing alex_dir");
+        return Err(OidcError::Internal);
+    }
+    let auth_fd = match ensure_confined_dir_fd(alex_dir, &["runtime", "auth"], Some(0o700)) {
+        Ok(fd) => fd,
+        Err(_) => {
+            eprintln!("warning: OIDC pending store failed preparing runtime/auth");
+            return Err(OidcError::Internal);
+        }
+    };
+    let auth_label = alex_dir.join("runtime").join("auth");
+    let _flock_guard = lock_pending_at_fd(auth_fd.as_raw_fd(), &auth_label)?;
+
+    let mut entries = read_pending_at_fd(auth_fd.as_raw_fd())?.unwrap_or_default();
+    insert_pending_entry(&mut entries, login, now_ms);
+    write_pending_at_fd(auth_fd.as_raw_fd(), &entries)
+}
+
+#[cfg(unix)]
+fn consume_pending_disk_sync(
+    alex_dir: &Path,
+    state: &str,
+    now_ms: u64,
+) -> std::result::Result<Option<PendingLogin>, OidcError> {
+    let Some(auth_fd) = open_existing_auth_dir_fd(alex_dir)? else {
+        return Ok(None);
+    };
+    let c_leaf = std::ffi::CString::new(OIDC_PENDING_FILE_NAME.as_bytes())
+        .map_err(|_| OidcError::Internal)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            auth_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        return Ok(None);
+    }
+
+    let auth_label = alex_dir.join("runtime").join("auth");
+    let _flock_guard = lock_pending_at_fd(auth_fd.as_raw_fd(), &auth_label)?;
+
+    let Some(mut entries) = read_pending_at_fd(auth_fd.as_raw_fd())? else {
+        return Ok(None);
+    };
+    let (valid, mutated) = consume_pending_entry(&mut entries, state, now_ms);
+    if mutated {
+        write_pending_at_fd(auth_fd.as_raw_fd(), &entries)?;
+    }
+    Ok(valid)
+}
+
+#[cfg(all(unix, test))]
+fn count_pending_disk_sync(alex_dir: &Path) -> usize {
+    let Ok(Some(auth_fd)) = open_existing_auth_dir_fd(alex_dir) else {
+        return 0;
+    };
+    read_pending_at_fd(auth_fd.as_raw_fd())
+        .ok()
+        .flatten()
+        .map_or(0, |entries| entries.len())
+}
+
+#[cfg(all(unix, test))]
+fn last_pending_state_disk_sync(alex_dir: &Path) -> Option<String> {
+    let Ok(Some(auth_fd)) = open_existing_auth_dir_fd(alex_dir) else {
+        return None;
+    };
+    read_pending_at_fd(auth_fd.as_raw_fd())
+        .ok()
+        .flatten()
+        .and_then(|entries| entries.back().map(|l| l.state.clone()))
+}
+
+#[cfg(not(unix))]
+fn read_pending_path(path: &Path) -> std::result::Result<Option<VecDeque<PendingLogin>>, OidcError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_OIDC_PENDING_BYTES
+            {
+                eprintln!("warning: OIDC pending store refusing invalid {OIDC_PENDING_FILE_NAME}");
+                return Err(OidcError::Internal);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            eprintln!("warning: OIDC pending store failed stating {OIDC_PENDING_FILE_NAME}: {e}");
+            return Err(OidcError::Internal);
+        }
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        eprintln!("warning: OIDC pending store failed opening {OIDC_PENDING_FILE_NAME}: {e}");
+        OidcError::Internal
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_OIDC_PENDING_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            eprintln!("warning: OIDC pending store failed reading {OIDC_PENDING_FILE_NAME}: {e}");
+            OidcError::Internal
+        })?;
+    if (buf.len() as u64) > MAX_OIDC_PENDING_BYTES {
+        eprintln!("warning: OIDC pending store refusing oversized {OIDC_PENDING_FILE_NAME}");
+        return Err(OidcError::Internal);
+    }
+    parse_and_validate_pending_bytes(&buf)
+        .map(Some)
+        .map_err(|_| {
+            eprintln!("warning: OIDC pending store invalid {OIDC_PENDING_FILE_NAME}");
+            OidcError::Internal
+        })
+}
+
+#[cfg(not(unix))]
+fn write_pending_path(
+    auth_dir: &Path,
+    entries: &VecDeque<PendingLogin>,
+) -> std::result::Result<(), OidcError> {
+    let payload = serialize_pending_entries(entries)?;
+    let tmp_path = auth_dir.join(format!(".oidc_pending.tmp.{}", random_hex::<16>()?));
+    let target = auth_dir.join(OIDC_PENDING_FILE_NAME);
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            eprintln!("warning: OIDC pending store failed creating temp file: {e}");
+            OidcError::Internal
+        })?;
+    if let Err(e) = tmp.write_all(&payload).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("warning: OIDC pending store failed writing temp file: {e}");
+        return Err(OidcError::Internal);
+    }
+    drop(tmp);
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        eprintln!("warning: OIDC pending store failed renaming {OIDC_PENDING_FILE_NAME}: {e}");
+        return Err(OidcError::Internal);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn insert_pending_disk_sync(
+    alex_dir: &Path,
+    login: PendingLogin,
+    now_ms: u64,
+) -> std::result::Result<(), OidcError> {
+    ensure_dir_nofollow(alex_dir, None).map_err(|_| OidcError::Internal)?;
+    ensure_confined_dir(alex_dir, &["runtime", "auth"], Some(0o700))
+        .map_err(|_| OidcError::Internal)?;
+    let auth_dir = alex_dir.join("runtime").join("auth");
+    let target = auth_dir.join(OIDC_PENDING_FILE_NAME);
+    let mut entries = read_pending_path(&target)?.unwrap_or_default();
+    insert_pending_entry(&mut entries, login, now_ms);
+    write_pending_path(&auth_dir, &entries)
+}
+
+#[cfg(not(unix))]
+fn consume_pending_disk_sync(
+    alex_dir: &Path,
+    state: &str,
+    now_ms: u64,
+) -> std::result::Result<Option<PendingLogin>, OidcError> {
+    let auth_dir = alex_dir.join("runtime").join("auth");
+    let target = auth_dir.join(OIDC_PENDING_FILE_NAME);
+    let Some(mut entries) = read_pending_path(&target)? else {
+        return Ok(None);
+    };
+    let (valid, mutated) = consume_pending_entry(&mut entries, state, now_ms);
+    if mutated {
+        write_pending_path(&auth_dir, &entries)?;
+    }
+    Ok(valid)
+}
+
+#[cfg(all(not(unix), test))]
+fn count_pending_disk_sync(alex_dir: &Path) -> usize {
+    let target = alex_dir
+        .join("runtime")
+        .join("auth")
+        .join(OIDC_PENDING_FILE_NAME);
+    read_pending_path(&target)
+        .ok()
+        .flatten()
+        .map_or(0, |entries| entries.len())
+}
+
+#[cfg(all(not(unix), test))]
+fn last_pending_state_disk_sync(alex_dir: &Path) -> Option<String> {
+    let target = alex_dir
+        .join("runtime")
+        .join("auth")
+        .join(OIDC_PENDING_FILE_NAME);
+    read_pending_path(&target)
+        .ok()
+        .flatten()
+        .and_then(|entries| entries.back().map(|l| l.state.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1772,23 +2410,25 @@ mod tests {
                 started.authorize_url
             );
             assert!(!started.flow_binding.is_empty());
-            let st = client.pending.lock().await.back().unwrap().state.clone();
+            let st = client.pending.last_state().await.unwrap();
             states.push(st);
         }
-        assert_eq!(client.pending.lock().await.len(), MAX_PENDING_LOGINS);
+        assert_eq!(client.pending.len().await, MAX_PENDING_LOGINS);
         // Oldest evicted.
         assert!(client.consume_state(&states[0]).await.is_none());
         // Second succeeds once, then replay fails.
         assert!(client.consume_state(&states[1]).await.is_some());
         assert!(client.consume_state(&states[1]).await.is_none());
-        // Advance past TTL: expired entry is rejected and removed on consume.
-        let future = Instant::now() + LOGIN_TTL + Duration::from_secs(1);
-        let len_before = client.pending.lock().await.len();
-        assert!(client.consume_state_at(&states[2], future).await.is_none());
-        assert_eq!(client.pending.lock().await.len(), len_before - 1);
-        // Pruning at `future` removes the remaining expired entries.
-        prune_expired_pending(&mut *client.pending.lock().await, future);
-        assert_eq!(client.pending.lock().await.len(), 0);
+        // Advance past TTL: expired entry is rejected and all expired entries are pruned.
+        let future_ms = utc_ms() + LOGIN_TTL_MS + 1_000;
+        assert!(
+            client
+                .consume_state_at(&states[2], future_ms)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(client.pending.len().await, 0);
     }
 
     #[tokio::test]
@@ -1810,7 +2450,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st = client.pending.lock().await.back().unwrap().state.clone();
+        let st = client.pending.last_state().await.unwrap();
 
         // Duplicate state rejected without consuming.
         let err = client
@@ -1840,7 +2480,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st_missing = client.pending.lock().await.back().unwrap().state.clone();
+        let st_missing = client.pending.last_state().await.unwrap();
         let err = client
             .complete_callback(&format!("state={st_missing}&code=abc"), None, None)
             .await
@@ -1853,7 +2493,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st_wrong = client.pending.lock().await.back().unwrap().state.clone();
+        let st_wrong = client.pending.last_state().await.unwrap();
         let err = client
             .complete_callback(
                 &format!("state={st_wrong}&code=abc"),
@@ -1870,7 +2510,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st2 = client.pending.lock().await.back().unwrap().state.clone();
+        let st2 = client.pending.last_state().await.unwrap();
         let err = client
             .complete_callback(
                 &format!("state={st2}&error=access_denied"),
@@ -1887,7 +2527,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st_iss = client.pending.lock().await.back().unwrap().state.clone();
+        let st_iss = client.pending.last_state().await.unwrap();
         let err = client
             .complete_callback(
                 &format!("state={st_iss}&error=access_denied&iss=https%3A%2F%2Fevil.test"),
@@ -1904,7 +2544,7 @@ mod tests {
             .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
             .await
             .unwrap();
-        let st3 = client.pending.lock().await.back().unwrap().state.clone();
+        let st3 = client.pending.last_state().await.unwrap();
         let err = client
             .complete_callback(
                 &format!("state={st3}&code=abc"),
@@ -2192,6 +2832,146 @@ mod tests {
             std::fs::create_dir_all(dir.join("runtime/auth/oidc_owner.json")).unwrap();
             assert!(!client.is_claim_pending().await);
             let _ = std::fs::remove_dir_all(&outside);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_logins_persist_across_client_restart_with_0600_cap_ttl_and_redaction() {
+        let dir = std::env::temp_dir().join(format!("alex-pending-disk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pending_path = dir
+            .join("runtime")
+            .join("auth")
+            .join(OIDC_PENDING_FILE_NAME);
+
+        let client1 = OidcClient::new_with_alex_dir(base_config(), Some(dir.clone())).unwrap();
+        // Construction alone does not create runtime/.
+        assert!(!dir.join("runtime").exists());
+
+        let started = client1
+            .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
+            .await
+            .unwrap();
+        assert!(pending_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::symlink_metadata(&pending_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on oidc_pending.json, got {mode:04o}");
+            let auth_mode = std::fs::symlink_metadata(pending_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(auth_mode, 0o700, "expected 0700 on runtime/auth, got {auth_mode:04o}");
+        }
+        let st1 = client1.pending.last_state().await.unwrap();
+        drop(client1);
+
+        // Brand-new OidcClient instance pointing at the same alex_dir consumes st1 once.
+        let client2 = OidcClient::new_with_alex_dir(base_config(), Some(dir.clone())).unwrap();
+        let consumed = client2
+            .consume_state(&st1)
+            .await
+            .expect("pending login must survive client restart");
+        assert_eq!(consumed.state, st1);
+        assert_eq!(consumed.flow_binding, started.flow_binding);
+        // Debug redacts all secret fields.
+        let dbg = format!("{consumed:?}");
+        assert!(!dbg.contains(&consumed.state), "state leaked in Debug: {dbg}");
+        assert!(!dbg.contains(&consumed.nonce), "nonce leaked in Debug: {dbg}");
+        assert!(
+            !dbg.contains(&consumed.code_verifier),
+            "code_verifier leaked in Debug: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&consumed.flow_binding),
+            "flow_binding leaked in Debug: {dbg}"
+        );
+
+        // Single-use across restarts: replay fails on both client2 and fresh client3.
+        assert!(client2.consume_state(&st1).await.is_none());
+        let client3 = OidcClient::new_with_alex_dir(base_config(), Some(dir.clone())).unwrap();
+        assert!(client3.consume_state(&st1).await.is_none());
+        assert_eq!(client3.pending.len().await, 0);
+
+        // Disk store enforces MAX_PENDING_LOGINS FIFO cap and TTL pruning.
+        let mut states = Vec::new();
+        for _ in 0..=MAX_PENDING_LOGINS {
+            client3
+                .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
+                .await
+                .unwrap();
+            states.push(client3.pending.last_state().await.unwrap());
+        }
+        assert_eq!(client3.pending.len().await, MAX_PENDING_LOGINS);
+        assert!(client3.consume_state(&states[0]).await.is_none());
+
+        let future_ms = utc_ms() + LOGIN_TTL_MS + 1_000;
+        assert!(
+            client3
+                .consume_state_at(&states[1], future_ms)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(client3.pending.len().await, 0);
+
+        // Corrupt JSON fails closed without modifying the file.
+        let corrupt = b"{not-valid-pending-json";
+        std::fs::write(&pending_path, corrupt).unwrap();
+        assert_eq!(
+            client3
+                .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
+                .await,
+            Err(OidcError::Internal)
+        );
+        assert_eq!(
+            client3
+                .complete_callback("state=abc&code=123", Some("flow"), None)
+                .await,
+            Err(OidcError::Internal)
+        );
+        assert_eq!(std::fs::read(&pending_path).unwrap(), corrupt);
+
+        // Symlinked oidc_pending.json fails closed without following or overwriting target.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside_pending.json");
+            let valid_outside = serde_json::to_vec(&json!({
+                "schema": OIDC_PENDING_SCHEMA_V1,
+                "entries": []
+            }))
+            .unwrap();
+            std::fs::write(&outside, &valid_outside).unwrap();
+            std::fs::remove_file(&pending_path).unwrap();
+            std::os::unix::fs::symlink(&outside, &pending_path).unwrap();
+
+            assert_eq!(
+                client3
+                    .begin_login(format!("http://127.0.0.1:7700{OIDC_CALLBACK_PATH}"))
+                    .await,
+                Err(OidcError::Internal)
+            );
+            assert_eq!(
+                client3
+                    .complete_callback("state=abc&code=123", Some("flow"), None)
+                    .await,
+                Err(OidcError::Internal)
+            );
+            assert!(
+                std::fs::symlink_metadata(&pending_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&outside).unwrap(), valid_outside);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
