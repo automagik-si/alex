@@ -29,9 +29,9 @@ use std::time::{Duration, Instant};
 
 use alex_agentd::alex_llm::{
     AlexLlmClient, AlexLlmConfig, CanonicalModelSpec, ChatMessage, DEFAULT_BASE_URL, DEFAULT_MODEL,
-    LlmError, StreamEvent, StreamTurnOpts, ThinkingLevel, TokenUsage, canonical_model_catalog, compute_tok_s,
-    default_context_window_for_model, default_max_tokens_for_model, estimate_messages_tokens,
-    fetch_enriched_model_catalog, resolve_api_key_with_source,
+    ThinkingLevel, TokenUsage, canonical_model_catalog, default_context_window_for_model,
+    default_max_tokens_for_model, estimate_messages_tokens, fetch_enriched_model_catalog,
+    resolve_api_key_with_source,
 };
 use alex_agentd::media::Store as MediaStore;
 use alex_protocol::deploy::{CONTEXT_NONE, InstanceIdentity};
@@ -52,8 +52,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
-use alex_harness::agent_loop::DEFAULT_MAX_TURNS;
-use alex_harness::prompt::{PromptProfile, resolve_system_prompt};
+use alex_harness::agent_loop::{
+    DEFAULT_MAX_PARALLEL, DEFAULT_MAX_TURNS, ExistingLoopOpts, LoopStreamEvent, ToolExecutorHook,
+    discover_owner_capabilities_index, run_existing_messages_loop,
+};
+use alex_harness::prompt::{PromptProfile, resolve_system_prompt_with_alex_dir};
 use crate::anthropic_bridge::{
     AnthropicBridgeConfig, handle_anthropic_messages, handle_count_tokens,
 };
@@ -67,10 +70,17 @@ use crate::diagnose::{
     ApproveJobRequest, DiagnoseManager, DiagnosePolicy, DiagnoseTriggerOutcome,
     DiagnoseTriggerRequest, HcDiagnoseWorkerRunner, LiveGitHubIssueTransport,
 };
+use crate::escape_velocity::{
+    EscapeVelocityRuntime, matches_any_topic, parse_topic_filters,
+};
 use crate::fractal_cx::{FractalCxConfig, FractalCxDispatcher};
 use crate::hc_bridge::{HcRuntime, serve_job_terminal_websocket};
-use crate::identity_repo::{AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, VolumeLock};
+use crate::identity_repo::{
+    AlexVolumeLayout, IdentityRepo, IdentityUpdateRequest, RepoCommitMeta, VolumeLock,
+};
+use crate::inspection::{InspectTokenMintRequest, handle_inspect_request};
 use crate::jobs::{CreateJobRequest, JobKind, JobStatus, JobStore};
+use crate::plugin_ingress::{IngressCaller, PluginHttpRequest, PluginHttpResponse};
 use crate::settings_repo::{PatchSettingValueRequest, SettingsRepo, UpsertSettingRequest};
 use crate::flight_recorder::{
     CallerRole, FlightRecorder, LlmTurnRecord, ProbeExecutor, ProbeTargetResult, SessionScope,
@@ -90,11 +100,7 @@ use crate::oidc_auth::{
 use crate::web_auth::{
     OwnerSessionStore, SESSION_COOKIE_NAME, SpaAssetOutcome, build_clear_cookie_header,
     build_set_cookie_header, check_safe_read_same_site, check_same_origin, extract_cookie,
-    has_query_token_param, is_api_path, is_secure_request, open_spa_asset,
-};
-use alex_harness::compaction::{
-    RadixCompactOpts, RadixCompactionInput, compact_messages_radix_async,
-    compact_messages_tiered_async, decide_radix_compaction,
+    has_query_token_param, is_api_path, is_secure_request, open_spa_asset, open_vendor_asset,
 };
 use alex_harness::runtime_token::load_or_create_token;
 use alex_harness::multimodal::parse_openai_content_parts;
@@ -105,7 +111,6 @@ use alex_harness::tools::tool_definitions;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SUBMIT_CHARS: usize = 32_768;
-const MAX_EMERGENCY_COMPACTIONS_PER_TURN: usize = 3;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +205,7 @@ impl DaemonConfig {
             .map(PathBuf::from);
         let alex_dir = std::env::var_os("ALEX_DIR")
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("ALEX_HOME").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| runtime_dir.join("alex"));
         let web_dir = std::env::var_os("ALEX_WEB_DIR")
@@ -373,21 +379,75 @@ struct Daemon {
     diagnose: Arc<DiagnoseManager>,
     supervision: Arc<SupervisionStore>,
     ui_connect: Arc<UiConnectStore>,
+    escape_velocity: Arc<EscapeVelocityRuntime>,
     #[cfg(test)]
     pre_nonstream_finish_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
     #[cfg(test)]
     pre_stream_header_barrier: Arc<Mutex<Option<(watch::Sender<bool>, watch::Receiver<bool>)>>>,
 }
 
+/// Commit turn messages and clear active-turn ownership ONLY when `persist_messages` is true
+/// AND `turn_id` still matches `s.active_turn_id`.
+///
+/// Prevents a cancelled or stale turn from overwriting a newer active turn's `s.messages` or
+/// clearing the newer turn's `busy` / `cancel_tx` slot. Returns `true` when the caller should
+/// clear `self.cancel_tx`.
+fn commit_turn_session_state(
+    s: &mut SessionState,
+    turn_id: &str,
+    messages: Vec<ChatMessage>,
+    persist_messages: bool,
+) -> bool {
+    if !persist_messages {
+        return false;
+    }
+    if s.active_turn_id.as_deref() == Some(turn_id) {
+        s.messages = messages;
+        s.busy = false;
+        s.active_turn_id = None;
+        s.active_response_id = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Write and flush one journal line BEFORE advancing `journal_last_seq`.
+/// Returns `Err(detail)` on write/flush/poison failure without advancing `journal_last_seq`.
+fn record_journal_line(
+    journal_file: &std::sync::Mutex<Option<std::fs::File>>,
+    journal_last_seq: &AtomicU64,
+    seq: u64,
+    line: &str,
+) -> std::result::Result<(), String> {
+    match journal_file.lock() {
+        Ok(mut guard) => {
+            if let Some(file) = guard.as_mut()
+                && let Err(err) = file.write_all(line.as_bytes()).and_then(|()| file.flush())
+            {
+                return Err(format!("journal write failed at seq {seq}: {err}"));
+            }
+        }
+        Err(_) => {
+            return Err(format!("journal file mutex poisoned at seq {seq}"));
+        }
+    }
+    journal_last_seq.store(seq, Ordering::Release);
+    Ok(())
+}
+
 impl Daemon {
     fn stamp_and_publish(&self, event: Event, cause: Option<String>) -> Envelope {
         let env = self.stamper.lock().expect("stamper").stamp(event, cause);
-        self.journal_last_seq.store(env.seq, Ordering::Relaxed);
-        if let Ok(mut guard) = self.journal_file.lock()
-            && let Some(file) = guard.as_mut()
+        let line = env.to_line();
+        if let Err(detail) =
+            record_journal_line(&self.journal_file, &self.journal_last_seq, env.seq, &line)
         {
-            let _ = file.write_all(env.to_line().as_bytes());
+            eprintln!("alex-serve journal fault: {detail}");
+            let fault_env = self.ephemeral_envelope(Event::JournalFault { detail });
+            let _ = self.bus.send(Arc::new(fault_env));
         }
+
         let _ = self.bus.send(Arc::new(env.clone()));
         env
     }
@@ -514,9 +574,9 @@ impl Daemon {
             return vec![];
         }
         #[cfg(feature = "mounts")]
-        let mut defs = self.mount_dispatcher.tool_definitions(false);
+        let mut defs = self.mount_dispatcher.tool_definitions(scope.is_privileged());
         #[cfg(not(feature = "mounts"))]
-        let mut defs = tool_definitions(false);
+        let mut defs = tool_definitions(scope.is_privileged());
 
         if scope.is_privileged() && !defs.iter().any(|d| d.name == "self_diagnose") {
             defs.push(self_diagnose_tool_def());
@@ -921,8 +981,9 @@ impl Daemon {
                 (s.model.clone(), s.thinking, s.messages.clone())
             } else {
                 let mut out = Vec::with_capacity(2);
-                let sys = resolve_system_prompt(
+                let sys = resolve_system_prompt_with_alex_dir(
                     &self.cfg.cwd,
+                    Some(&self.cfg.alex_dir),
                     None,
                     PromptProfile {
                         enable_tools: self.cfg.enable_tools,
@@ -1024,7 +1085,6 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn start_openai_turn(
         self: &Arc<Self>,
         model_override: Option<&str>,
@@ -1080,8 +1140,9 @@ impl Daemon {
                 let has_sys = messages_override.iter().any(|m| matches!(m, ChatMessage::System(_)));
                 let mut out = Vec::with_capacity(messages_override.len() + usize::from(!has_sys));
                 if !has_sys {
-                    let sys = resolve_system_prompt(
+                    let sys = resolve_system_prompt_with_alex_dir(
                         &self.cfg.cwd,
+                        Some(&self.cfg.alex_dir),
                         None,
                         PromptProfile {
                             enable_tools: self.cfg.enable_tools,
@@ -1205,7 +1266,7 @@ impl Daemon {
         mut messages: Vec<ChatMessage>,
         persist_messages: bool,
         max_tokens_override: Option<u32>,
-        mut cancel_rx: watch::Receiver<bool>,
+        cancel_rx: watch::Receiver<bool>,
         live_tx: Option<mpsc::UnboundedSender<LiveTurnEvent>>,
         scope: SessionScope,
     ) {
@@ -1240,414 +1301,416 @@ impl Daemon {
         };
 
         let tools = self.resolved_tool_definitions_for_scope(&scope);
-        let mut effective_ctx_window = client.config.context_window;
-        let mut known_input_tokens: u64 = 0;
-        let mut last_clean_len = messages.len();
-        let mut turn_usage = TokenUsage::default();
-        let mut last_ttft_ms: Option<u64> = None;
-        let mut last_decode_tok_s = 0.0f64;
-        let mut final_status = ResponseStatus::Completed;
-        let mut error_detail: Option<String> = None;
-        let mut final_content = String::new();
-        let mut final_reasoning = String::new();
-        let mut needs_turn_separator = false;
-        let mut last_kv_hit_pct: Option<f64> = None;
-        let mut last_kv_pressure: Option<f64> = None;
-        let mut observed_http_status: Option<u16> = None;
-        let mut observed_retries: u32 = 0;
-
-        'turns: for step in 1..=self.cfg.max_turns.max(1) {
-            if *cancel_rx.borrow() {
-                final_status = ResponseStatus::Cancelled;
-                break 'turns;
-            }
-
-            let est_before = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
-            let radix_dec = decide_radix_compaction(&RadixCompactionInput {
-                est_tokens: est_before,
-                context_window: effective_ctx_window,
-                message_count: messages.len(),
-                last_kv_hit_pct,
-                last_kv_pressure,
-            });
-            if radix_dec.should_compact {
-                let stage = compact_messages_radix_async(
-                    &client,
-                    &mut messages,
-                    &tools,
-                    effective_ctx_window,
-                    false,
-                    &self.cfg.data_dir.join("journal.jsonl"),
-                    RadixCompactOpts {
-                        session_id: Some(response_id.as_str()),
-                        prefer_warm_fork: radix_dec.prefer_warm_fork,
-                    },
-                )
-                .await;
-                let est_after = estimate_messages_tokens(&messages, &tools);
-                known_input_tokens = est_after;
-                last_kv_hit_pct = None;
-                last_clean_len = messages.len();
-                self.stamp_and_publish(
-                    Event::Log {
-                        level: "info".into(),
-                        msg: format!(
-                            "alex compacted context ({stage}, {}) · ~{est_before} -> ~{est_after} tokens",
-                            radix_dec.zone.as_str()
-                        ),
-                    },
-                    Some(decision_env_id.clone()),
-                );
-            }
-
-            let step_started = Instant::now();
-            let mut emergency_attempts = 0usize;
-            let turn_res = loop {
-                if *cancel_rx.borrow() {
-                    final_status = ResponseStatus::Cancelled;
-                    break 'turns;
+        let (task_types, workflows, include_capabilities) = if scope.is_privileged() {
+            let (tt, wf, cap_idx, inc_caps) = discover_owner_capabilities_index(
+                &self.cfg.cwd,
+                self.cfg.enable_tools,
+                self.cfg.enable_tools,
+            );
+            if let Some(idx) = cap_idx {
+                let already_present = messages.iter().any(|m| match m {
+                    ChatMessage::User { parts } => parts.iter().any(|p| match p {
+                        alex_agentd::alex_llm::ContentPart::Text(t) => {
+                            t.contains("<available_skills>")
+                                || t.contains("<available_task_types>")
+                                || t.contains("<available_workflows>")
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                });
+                if !already_present
+                    && let Some(ChatMessage::User { parts }) = messages.last_mut()
+                {
+                    parts.insert(
+                        0,
+                        alex_agentd::alex_llm::ContentPart::Text(format!("{idx}\n\n")),
+                    );
                 }
-                let cur_known = estimate_messages_tokens(&messages, &tools).max(known_input_tokens);
-                let mut first_token_ms: Option<u64> = None;
-                let rid = response_id.as_str();
-                let dec = decision_env_id.as_str();
-                let stream_opts = StreamTurnOpts {
-                    known_input_tokens: Some(cur_known),
-                    context_window_override: Some(effective_ctx_window),
-                    session_id: Some(response_id.clone()),
-                    alex_lane: Some(if self.cfg.enable_tools { "coding" } else { "reasoning" }),
-                    alex_turn: Some(step),
-                    alex_turn_kind: Some("main"),
-                    ..StreamTurnOpts::default()
-                };
-                let step_separator: Option<&'static str> = if needs_turn_separator {
-                    if final_content.ends_with("\n\n") {
-                        None
-                    } else if final_content.ends_with('\n') {
-                        Some("\n")
-                    } else {
-                        Some("\n\n")
-                    }
-                } else {
-                    None
-                };
-                let mut emitted_step_separator = false;
-                let stream_fut = client.stream_turn_with_opts(
-                    &messages,
-                    &tools,
-                    stream_opts,
-                    |ev| {
-                        if first_token_ms.is_none() && !matches!(ev, StreamEvent::RetryIncident(_)) {
-                            first_token_ms = Some(step_started.elapsed().as_millis() as u64);
-                        }
-                        match ev {
-                            StreamEvent::RetryIncident(inc) if !inc.exhausted => {
-                                observed_retries = observed_retries.saturating_add(1);
-                            }
-                            StreamEvent::ReasoningDelta(delta) if !delta.is_empty() => {
-                                if let Some(tx) = &live_tx {
-                                    let _ = tx.send(LiveTurnEvent::ReasoningDelta(delta.to_string()));
-                                }
-                            }
-                            StreamEvent::ContentDelta(delta) if !delta.is_empty() => {
-                                if !emitted_step_separator {
-                                    emitted_step_separator = true;
-                                    if let Some(sep) = step_separator {
-                                        if let Some(tx) = &live_tx {
-                                            let _ = tx.send(LiveTurnEvent::ContentDelta(sep.to_string()));
-                                        }
-                                        if persist_messages {
-                                            self.stamp_and_publish(
-                                                Event::AgentDelta {
-                                                    response_id: rid.to_string(),
-                                                    text: sep.to_string(),
-                                                },
-                                                Some(dec.to_string()),
-                                            );
-                                        } else {
-                                            let env = self.ephemeral_envelope(Event::AgentDelta {
-                                                response_id: rid.to_string(),
-                                                text: sep.to_string(),
-                                            });
-                                            let _ = self.bus.send(Arc::new(env));
-                                        }
-                                    }
-                                }
-                                if let Some(tx) = &live_tx {
-                                    let _ = tx.send(LiveTurnEvent::ContentDelta(delta.to_string()));
-                                }
-                                if persist_messages {
-                                    self.stamp_and_publish(
-                                        Event::AgentDelta {
-                                            response_id: rid.to_string(),
-                                            text: delta.to_string(),
-                                        },
-                                        Some(dec.to_string()),
-                                    );
-                                } else {
-                                    // Stateless HTTP turns stay strictly RAM-only: never write visitor reply text to journal.jsonl.
-                                    let env = self.ephemeral_envelope(Event::AgentDelta {
-                                        response_id: rid.to_string(),
-                                        text: delta.to_string(),
-                                    });
-                                    let _ = self.bus.send(Arc::new(env));
-                                }
-                            }
-                            _ => {}
-                        }
-                    },
-                );
+            }
+            (Some(tt), Some(wf), inc_caps)
+        } else {
+            (None, None, false)
+        };
 
-                let res = tokio::select! {
-                    r = stream_fut => r,
-                    _ = wait_cancelled(&mut cancel_rx) => {
-                        final_status = ResponseStatus::Cancelled;
-                        break 'turns;
-                    }
-                };
+        struct TurnStreamBridgeState {
+            final_content: String,
+            final_reasoning: String,
+            needs_turn_separator: bool,
+            emitted_step_separator_for_turn: u64,
+            tool_start_children: std::collections::HashMap<String, LiveChildMeta>,
+            failed_tools: Vec<String>,
+        }
 
-                match res {
-                    Ok(r) => {
-                        observed_http_status = Some(200);
-                        if first_token_ms.is_some() {
-                            last_ttft_ms = first_token_ms;
-                        }
-                        break r;
-                    }
-                    Err(err) => {
-                        if let Some(LlmError::ContextOverflow(ov)) = err.downcast_ref::<LlmError>()
-                            && emergency_attempts < MAX_EMERGENCY_COMPACTIONS_PER_TURN
-                        {
-                            emergency_attempts += 1;
-                            if let Some(max_ctx) = ov.max_context {
-                                effective_ctx_window = (max_ctx as u32).max(4_096);
-                            }
-                            let stage = compact_messages_tiered_async(
-                                &client,
-                                &mut messages,
-                                &tools,
-                                effective_ctx_window,
-                                emergency_attempts >= 2,
-                                &self.cfg.data_dir.join("journal.jsonl"),
-                            )
-                            .await;
-                            let after = estimate_messages_tokens(&messages, &tools);
-                            known_input_tokens = after;
-                            last_clean_len = messages.len();
-                            self.stamp_and_publish(
-                                Event::Log {
-                                    level: "warn".into(),
-                                    msg: format!("alex emergency compaction ({stage}) · ~{after} tokens"),
-                                },
-                                Some(decision_env_id.clone()),
-                            );
-                            continue;
-                        }
-                        observed_http_status = match err.downcast_ref::<LlmError>() {
-                            Some(LlmError::MediaBadRequest { status, .. }) => Some(*status),
-                            Some(LlmError::Transient { status, .. }) => *status,
-                            Some(LlmError::Fatal { status, .. }) => *status,
-                            Some(LlmError::ContextOverflow(_)) => Some(400),
-                            Some(LlmError::StreamIncomplete { .. }) | None => None,
-                        };
-                        final_status = ResponseStatus::Failed;
-                        error_detail = Some(format!("{err:#}"));
-                        break 'turns;
-                    }
+        let bridge_state = Arc::new(std::sync::Mutex::new(TurnStreamBridgeState {
+            final_content: String::new(),
+            final_reasoning: String::new(),
+            needs_turn_separator: false,
+            emitted_step_separator_for_turn: 0,
+            tool_start_children: std::collections::HashMap::new(),
+            failed_tools: Vec::new(),
+        }));
+
+        let daemon_ev = Arc::clone(&self);
+        let bridge_ev = Arc::clone(&bridge_state);
+        let live_tx_ev = live_tx.clone();
+        let rid_ev = response_id.clone();
+        let dec_ev = decision_env_id.clone();
+        let model_ev = model.clone();
+        let thinking_ev = thinking;
+
+        let on_event: Arc<dyn Fn(LoopStreamEvent) + Send + Sync> = Arc::new(move |ev| match ev {
+            LoopStreamEvent::ReasoningDelta { delta, .. } if !delta.is_empty() => {
+                if let Some(tx) = &live_tx_ev {
+                    let _ = tx.send(LiveTurnEvent::ReasoningDelta(delta));
                 }
-            };
-
-            let wall_ms = step_started.elapsed().as_millis() as u64;
-            if let Some(gw_ctx) = turn_res.timing.gateway_headers.x_alex_context_window
-                && gw_ctx >= 4_096
-            {
-                effective_ctx_window = gw_ctx;
             }
-            if let Some(kv_p) = turn_res.timing.gateway_headers.x_alex_kv_pressure {
-                last_kv_pressure = Some(kv_p);
-            }
-            let u = &turn_res.usage;
-            if u.prompt_tokens > 0 {
-                last_kv_hit_pct = Some(((u.cached_tokens as f64 / u.prompt_tokens as f64) * 100.0).clamp(0.0, 100.0));
-            }
-            if u.prompt_tokens > 0 || u.completion_tokens > 0 {
-                turn_usage.add(u);
-                known_input_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
-                let decode_ms = last_ttft_ms.map(|t| wall_ms.saturating_sub(t)).unwrap_or(wall_ms);
-                last_decode_tok_s = compute_tok_s(u.completion_tokens, decode_ms);
-                self.stamp_and_publish(
-                    Event::Log {
-                        level: "info".into(),
-                        msg: format!(
-                            "alex turn {response_id} step {step} · model={model} thinking={} ttft_ms={} decode_tok_s={:.1} prompt={} cached={} completion={} reasoning={}",
-                            thinking.as_str(),
-                            last_ttft_ms.unwrap_or(0),
-                            last_decode_tok_s,
-                            u.prompt_tokens,
-                            u.cached_tokens,
-                            u.completion_tokens,
-                            u.reasoning_tokens,
-                        ),
-                    },
-                    Some(decision_env_id.clone()),
-                );
-            }
-
-            if !turn_res.content.is_empty() {
-                if needs_turn_separator {
-                    if !final_content.ends_with("\n\n") {
-                        if final_content.ends_with('\n') {
-                            final_content.push('\n');
+            LoopStreamEvent::ContentDelta { turn, delta } if !delta.is_empty() => {
+                let sep_to_emit = {
+                    let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.needs_turn_separator && st.emitted_step_separator_for_turn != turn {
+                        st.emitted_step_separator_for_turn = turn;
+                        if st.final_content.ends_with("\n\n") {
+                            None
+                        } else if st.final_content.ends_with('\n') {
+                            Some("\n")
                         } else {
-                            final_content.push_str("\n\n");
+                            Some("\n\n")
                         }
+                    } else {
+                        None
                     }
-                    needs_turn_separator = false;
+                };
+                if let Some(sep) = sep_to_emit {
+                    if let Some(tx) = &live_tx_ev {
+                        let _ = tx.send(LiveTurnEvent::ContentDelta(sep.to_string()));
+                    }
+                    if persist_messages {
+                        daemon_ev.stamp_and_publish(
+                            Event::AgentDelta {
+                                response_id: rid_ev.clone(),
+                                text: sep.to_string(),
+                            },
+                            Some(dec_ev.clone()),
+                        );
+                    } else {
+                        let env = daemon_ev.ephemeral_envelope(Event::AgentDelta {
+                            response_id: rid_ev.clone(),
+                            text: sep.to_string(),
+                        });
+                        let _ = daemon_ev.bus.send(Arc::new(env));
+                    }
                 }
-                final_content.push_str(&turn_res.content);
-            }
-            if let Some(rc) = &turn_res.reasoning_content
-                && !rc.is_empty()
-            {
-                final_reasoning.push_str(rc);
-            }
-
-            messages.push(ChatMessage::Assistant {
-                content: if turn_res.content.is_empty() { None } else { Some(turn_res.content.clone()) },
-                reasoning_content: turn_res.reasoning_content.clone(),
-                tool_calls: turn_res.tool_calls.clone(),
-            });
-
-            if turn_res.tool_calls.is_empty() {
-                final_status = ResponseStatus::Completed;
-                break 'turns;
-            }
-
-            let mut cancelled_mid_tools = false;
-            let mut pending_pngs = Vec::new();
-            let mut pending_media = Vec::new();
-            for tc in &turn_res.tool_calls {
-                if *cancel_rx.borrow() {
-                    cancelled_mid_tools = true;
-                    break;
+                if let Some(tx) = &live_tx_ev {
+                    let _ = tx.send(LiveTurnEvent::ContentDelta(delta.clone()));
                 }
-                let args_preview = redact_tool_preview(&tc.arguments, 240);
-                let start_child = extract_child_meta(&tc.name, &tc.arguments, None, &tc.id);
-                self.stamp_and_publish(
+                if persist_messages {
+                    daemon_ev.stamp_and_publish(
+                        Event::AgentDelta {
+                            response_id: rid_ev.clone(),
+                            text: delta,
+                        },
+                        Some(dec_ev.clone()),
+                    );
+                } else {
+                    // Stateless HTTP turns stay strictly RAM-only: never write visitor reply text to journal.jsonl.
+                    let env = daemon_ev.ephemeral_envelope(Event::AgentDelta {
+                        response_id: rid_ev.clone(),
+                        text: delta,
+                    });
+                    let _ = daemon_ev.bus.send(Arc::new(env));
+                }
+            }
+            LoopStreamEvent::Compaction {
+                zone,
+                stage,
+                before_tokens,
+                after_tokens,
+                ..
+            } => {
+                daemon_ev.stamp_and_publish(
+                    Event::Log {
+                        level: if zone == "http_400_overflow" { "warn" } else { "info" }.into(),
+                        msg: format!(
+                            "alex compacted context ({stage}, {zone}) · ~{before_tokens} -> ~{after_tokens} tokens"
+                        ),
+                    },
+                    Some(dec_ev.clone()),
+                );
+            }
+            LoopStreamEvent::TurnCompleted {
+                turn,
+                ttft_ms,
+                decode_tok_s,
+                usage,
+                content,
+                reasoning,
+                tool_call_count,
+                ..
+            } => {
+                {
+                    let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    if !content.is_empty() {
+                        if st.needs_turn_separator {
+                            if !st.final_content.ends_with("\n\n") {
+                                if st.final_content.ends_with('\n') {
+                                    st.final_content.push('\n');
+                                } else {
+                                    st.final_content.push_str("\n\n");
+                                }
+                            }
+                            st.needs_turn_separator = false;
+                        }
+                        st.final_content.push_str(&content);
+                    }
+                    if let Some(rc) = reasoning
+                        && !rc.is_empty()
+                    {
+                        st.final_reasoning.push_str(&rc);
+                    }
+                    if tool_call_count > 0 && !st.final_content.is_empty() {
+                        st.needs_turn_separator = true;
+                    }
+                }
+                if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+                    daemon_ev.stamp_and_publish(
+                        Event::Log {
+                            level: "info".into(),
+                            msg: format!(
+                                "alex turn {rid_ev} step {turn} · model={model_ev} thinking={} ttft_ms={} decode_tok_s={:.1} prompt={} cached={} completion={} reasoning={}",
+                                thinking_ev.as_str(),
+                                ttft_ms.unwrap_or(0),
+                                decode_tok_s,
+                                usage.prompt_tokens,
+                                usage.cached_tokens,
+                                usage.completion_tokens,
+                                usage.reasoning_tokens,
+                            ),
+                        },
+                        Some(dec_ev.clone()),
+                    );
+                }
+            }
+            LoopStreamEvent::ToolStarted {
+                call_id,
+                name,
+                arguments,
+                ..
+            } => {
+                let args_preview = redact_tool_preview(&arguments, 240);
+                let start_child = extract_child_meta(&name, &arguments, None, &call_id);
+                if let Some(ref child) = start_child {
+                    let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    st.tool_start_children.insert(call_id.clone(), child.clone());
+                }
+                daemon_ev.stamp_and_publish(
                     Event::Log {
                         level: "info".into(),
-                        msg: format!("alex tool start · {} ({})", tc.name, summarize_args(&tc.arguments)),
+                        msg: format!("alex tool start · {name} ({})", summarize_args(&arguments)),
                     },
-                    Some(decision_env_id.clone()),
+                    Some(dec_ev.clone()),
                 );
-                if let Some(tx) = &live_tx {
+                if let Some(tx) = &live_tx_ev {
                     let _ = tx.send(LiveTurnEvent::ToolStarted {
-                        call_id: tc.id.clone(),
-                        name: tc.name.clone(),
+                        call_id,
+                        name,
                         args_preview,
-                        child: start_child.clone(),
+                        child: start_child,
                     });
                 }
-                let tool_t0 = Instant::now();
-                let exec = tokio::select! {
-                    out = self.execute_tool_call_for_scope(&tc.name, &tc.arguments, &turn_id, &scope) => Some(out),
-                    _ = wait_cancelled(&mut cancel_rx) => None,
+            }
+            LoopStreamEvent::ToolFinished {
+                call_id,
+                name,
+                arguments,
+                ok,
+                duration_ms,
+                output,
+                ..
+            } => {
+                let output_preview = redact_tool_preview(&output, 320);
+                let start_child = {
+                    let mut st = bridge_ev.lock().unwrap_or_else(|e| e.into_inner());
+                    if !ok {
+                        st.failed_tools.push(name.clone());
+                    }
+                    st.tool_start_children.remove(&call_id)
                 };
-                let Some(outcome) = exec else {
-                    cancelled_mid_tools = true;
-                    break;
-                };
-                let duration_ms = tool_t0.elapsed().as_millis() as u64;
-                let output_preview = redact_tool_preview(&outcome.output, 320);
                 let finish_child =
-                    extract_child_meta(&tc.name, &tc.arguments, Some(&outcome.output), &tc.id)
-                        .or(start_child);
-                if let Some(tx) = &live_tx {
+                    extract_child_meta(&name, &arguments, Some(&output), &call_id).or(start_child);
+                if let Some(tx) = &live_tx_ev {
                     let _ = tx.send(LiveTurnEvent::ToolFinished {
-                        call_id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        ok: outcome.ok,
+                        call_id,
+                        name: name.clone(),
+                        ok,
                         duration_ms,
                         output_preview,
                         child: finish_child,
                     });
                 }
-                if !outcome.ok {
-                    // Self-diagnostic tool failures carry `DiagnoseWorkflow` provenance so
-                    // rate-limit / validation errors NEVER trigger recursive auto-fault notices!
-                    let provenance = if tc.name == "self_diagnose" {
-                        SpanProvenance::DiagnoseWorkflow { depth: 1 }
-                    } else {
-                        SpanProvenance::UserTurn
-                    };
-                    self.flight_recorder
-                        .record_error(
-                            scope.principal_id.clone(),
-                            scope.session_id.clone(),
-                            Some(turn_id.clone()),
-                            provenance,
-                            "tool",
-                            "tool_exec_failed",
-                            None,
-                            0,
-                            "",
-                        )
-                        .await;
-                }
-                self.stamp_and_publish(
+                daemon_ev.stamp_and_publish(
                     Event::Log {
-                        level: if outcome.ok { "info" } else { "warn" }.into(),
-                        msg: format!("alex tool done · {} ok={} bytes={}", tc.name, outcome.ok, outcome.output.len()),
+                        level: if ok { "info" } else { "warn" }.into(),
+                        msg: format!("alex tool done · {name} ok={ok} bytes={}", output.len()),
                     },
-                    Some(decision_env_id.clone()),
+                    Some(dec_ev.clone()),
                 );
-                if let Some((label, png)) = outcome.attached_png {
-                    pending_pngs.push((label, png));
-                }
-                if !outcome.attached_media.is_empty() {
-                    pending_media.extend(outcome.attached_media);
-                }
-                messages.push(ChatMessage::Tool {
-                    tool_call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    content: outcome.output,
-                });
             }
+            LoopStreamEvent::ChildEvent {
+                child_id,
+                label,
+                kind,
+                status,
+                ..
+            } => {
+                daemon_ev.stamp_and_publish(
+                    Event::Log {
+                        level: "info".into(),
+                        msg: format!("alex child · {kind}:{child_id} ({label}) status={status}"),
+                    },
+                    Some(dec_ev.clone()),
+                );
+            }
+            _ => {}
+        });
 
-            if !final_content.is_empty() {
-                needs_turn_separator = true;
-            }
-            if cancelled_mid_tools {
-                messages.truncate(last_clean_len);
-                final_status = ResponseStatus::Cancelled;
-                break 'turns;
-            }
-            for (label, png) in pending_pngs {
-                let caption = format!("Inline lossless PNG `{label}` ({}x{}, {} bytes).", png.width, png.height, png.bytes);
-                messages.push(ChatMessage::user_png(caption, &png));
-            }
-            for (label, part) in pending_media {
-                messages.push(ChatMessage::user_parts(vec![
-                    alex_agentd::alex_llm::ContentPart::Text(format!("Inline multimodal attachment `{label}`:")),
-                    part,
-                ]));
-            }
-            last_clean_len = messages.len();
+        let daemon_tools = Arc::clone(&self);
+        let turn_id_tools = turn_id.clone();
+        let scope_tools = scope.clone();
+        let tool_executor: ToolExecutorHook = Arc::new(move |name: String, args: String| {
+            let daemon_c = Arc::clone(&daemon_tools);
+            let tid_c = turn_id_tools.clone();
+            let scope_c = scope_tools.clone();
+            Box::pin(async move {
+                // Delegate Core `task` / `spawn_agent` directly to Core's subagent orchestrator on Owner turns.
+                if scope_c.is_privileged() && matches!(name.as_str(), "task" | "spawn_agent") {
+                    return None;
+                }
+                Some(
+                    daemon_c
+                        .execute_tool_call_for_scope(&name, &args, &tid_c, &scope_c)
+                        .await,
+                )
+            })
+        });
+
+        let mut known_input_tokens: u64 = 0;
+        let loop_res = run_existing_messages_loop(
+            &client,
+            Arc::clone(&self.tool_ctx),
+            ExistingLoopOpts {
+                workspace: self.cfg.cwd.clone(),
+                run_id: turn_id.clone(),
+                session_id: response_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                enable_tools: self.cfg.enable_tools,
+                allow_subagents: self.cfg.enable_tools && scope.is_privileged(),
+                include_capabilities,
+                max_turns: self.cfg.max_turns.max(1),
+                max_parallel: DEFAULT_MAX_PARALLEL,
+                fast: false,
+                verify_after_edit: false,
+                tools_override: Some(tools.clone()),
+                tool_executor: Some(tool_executor),
+                cancel_rx: Some(cancel_rx.clone()),
+                on_event: Some(on_event),
+                event_sink: None,
+                mcp_vision_passthrough: true,
+                session_log: None,
+                ephemeral_log_path: Some(self.cfg.data_dir.join("journal.jsonl")),
+                task_types,
+                workflows,
+            },
+            &mut messages,
+            &mut known_input_tokens,
+        )
+        .await;
+
+        let (mut final_content, mut final_reasoning, failed_tools) = {
+            let mut st = bridge_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut st.final_content),
+                std::mem::take(&mut st.final_reasoning),
+                std::mem::take(&mut st.failed_tools),
+            )
+        };
+
+        for failed_tool_name in failed_tools {
+            // Self-diagnostic tool failures carry `DiagnoseWorkflow` provenance so
+            // rate-limit / validation errors NEVER trigger recursive auto-fault notices!
+            let provenance = if failed_tool_name == "self_diagnose" {
+                SpanProvenance::DiagnoseWorkflow { depth: 1 }
+            } else {
+                SpanProvenance::UserTurn
+            };
+            self.flight_recorder
+                .record_error(
+                    scope.principal_id.clone(),
+                    scope.session_id.clone(),
+                    Some(turn_id.clone()),
+                    provenance,
+                    "tool",
+                    "tool_exec_failed",
+                    None,
+                    0,
+                    "",
+                )
+                .await;
         }
 
-        let est_after = estimate_messages_tokens(&messages, &tools);
-        let mut clear_cancel = false;
-        {
-            let mut s = self.session.lock().await;
-            if persist_messages {
-                s.messages = messages;
-                if s.active_turn_id.as_deref() == Some(turn_id.as_str()) {
-                    s.busy = false;
-                    s.active_turn_id = None;
-                    s.active_response_id = None;
-                    clear_cancel = true;
+        let (
+            mut final_status,
+            error_detail,
+            turn_usage,
+            last_ttft_ms,
+            last_decode_tok_s,
+            effective_ctx_window,
+            observed_http_status,
+            observed_retries,
+        ) = match loop_res {
+            Ok(outcome) => {
+                let status = if outcome.cancelled || *cancel_rx.borrow() {
+                    ResponseStatus::Cancelled
+                } else if outcome.error_detail.is_some() || outcome.status == "llm_error" {
+                    ResponseStatus::Failed
+                } else {
+                    ResponseStatus::Completed
+                };
+                if final_content.is_empty() && !outcome.final_answer.is_empty() && status == ResponseStatus::Completed {
+                    final_content = outcome.final_answer;
                 }
+                if final_reasoning.is_empty()
+                    && let Some(rc) = outcome.final_reasoning
+                {
+                    final_reasoning = rc;
+                }
+                (
+                    status,
+                    outcome.error_detail,
+                    outcome.usage,
+                    outcome.last_ttft_ms,
+                    outcome.last_decode_tok_s,
+                    outcome.effective_context_window,
+                    outcome.observed_http_status,
+                    outcome.observed_retries,
+                )
             }
+            Err(err) => (
+                ResponseStatus::Failed,
+                Some(format!("{err:#}")),
+                TokenUsage::default(),
+                None,
+                0.0,
+                client.config.context_window,
+                None,
+                0,
+            ),
+        };
+
+        let est_after = estimate_messages_tokens(&messages, &tools);
+        let clear_cancel = {
+            let mut s = self.session.lock().await;
+            let cleared = commit_turn_session_state(&mut s, &turn_id, messages, persist_messages);
             s.telemetry.turns += 1;
             if last_ttft_ms.is_some() {
                 s.telemetry.last_ttft_ms = last_ttft_ms;
@@ -1658,7 +1721,8 @@ impl Daemon {
             s.telemetry.usage.add(&turn_usage);
             s.telemetry.estimated_context_tokens = est_after;
             s.telemetry.context_window = effective_ctx_window;
-        }
+            cleared
+        };
         if clear_cancel {
             *self.cancel_tx.lock().await = None;
         }
@@ -1762,19 +1826,10 @@ impl Daemon {
         messages: Vec<ChatMessage>,
         persist_messages: bool,
     ) {
-        let mut clear_cancel = false;
-        {
+        let clear_cancel = {
             let mut s = self.session.lock().await;
-            if persist_messages {
-                s.messages = messages;
-                if s.active_turn_id.as_deref() == Some(turn_id) {
-                    s.busy = false;
-                    s.active_turn_id = None;
-                    s.active_response_id = None;
-                    clear_cancel = true;
-                }
-            }
-        }
+            commit_turn_session_state(&mut s, turn_id, messages, persist_messages)
+        };
         if clear_cancel {
             *self.cancel_tx.lock().await = None;
         }
@@ -1873,6 +1928,8 @@ pub struct DaemonHandle {
     pub session_id: String,
     pub boot_id: String,
     pub token: String,
+    pub identity_repo: Arc<IdentityRepo>,
+    pub escape_velocity: Arc<EscapeVelocityRuntime>,
     #[cfg(test)]
     pub sessions: Arc<OwnerSessionStore>,
     #[cfg(test)]
@@ -2016,12 +2073,13 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
     let start_ctx_window = cfg
         .context_window
         .unwrap_or_else(|| default_context_window_for_model(&start_model));
-    let system_prompt = resolve_system_prompt(
+    let system_prompt = resolve_system_prompt_with_alex_dir(
         &cfg.cwd,
+        Some(&cfg.alex_dir),
         None,
         PromptProfile {
             enable_tools: cfg.enable_tools,
-            enable_subagents: false,
+            enable_subagents: cfg.enable_tools,
             visual_qc: false,
             has_completion_gate: false,
         },
@@ -2178,6 +2236,10 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         UiConnectStore::open(alex_layout.runtime_dir.clone())
             .context("initializing single-origin UI connect store")?,
     );
+    let escape_velocity = Arc::new(
+        EscapeVelocityRuntime::open(Arc::clone(&identity_repo))
+            .context("initializing Escape Velocity runtime")?,
+    );
     if let Some(ref url) = cfg.supervision_delivery_url {
         let bridge = crate::supervision::HttpSupervisionDeliveryBridge::new(
             url.clone(),
@@ -2229,7 +2291,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         #[cfg(feature = "mounts")]
         mount_dispatcher,
         _volume_lock: volume_lock,
-        identity_repo,
+        identity_repo: Arc::clone(&identity_repo),
         cards_repo,
         settings_repo,
         jobs,
@@ -2240,6 +2302,7 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         diagnose,
         supervision: Arc::clone(&supervision),
         ui_connect,
+        escape_velocity: Arc::clone(&escape_velocity),
         #[cfg(test)]
         pre_nonstream_finish_barrier: Arc::new(Mutex::new(None)),
         #[cfg(test)]
@@ -2379,6 +2442,8 @@ pub async fn start_daemon(mut cfg: DaemonConfig, mut shutdown_rx: watch::Receive
         session_id,
         boot_id,
         token,
+        identity_repo,
+        escape_velocity,
         #[cfg(test)]
         sessions,
         #[cfg(test)]
@@ -3236,6 +3301,186 @@ where
         return;
     }
 
+    // Escape Velocity static ESM vendor assets (`GET /_alex/vendor/*`) served from `web_dir/vendor/`
+    // with `Access-Control-Allow-Origin: *`, immutable caching, and strict FD-anchored O_NOFOLLOW confinement.
+    if let Some(vendor_subpath) = path.strip_prefix("/_alex/vendor/") {
+        if req.method == "OPTIONS" {
+            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nCache-Control: public, max-age=86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        if req.method != "GET" && req.method != "HEAD" {
+            let _ = write_http_json(
+                &mut stream,
+                405,
+                &json!({ "error": "method not allowed on /_alex/vendor/" }),
+            )
+            .await;
+            return;
+        }
+        let head_only = req.method == "HEAD";
+        let Some(ref web_dir) = daemon.cfg.web_dir else {
+            let _ = write_http_json_for_method(
+                &mut stream,
+                404,
+                &[("Access-Control-Allow-Origin", "*")],
+                &json!({ "error": "vendor assets not configured" }),
+                head_only,
+            )
+            .await;
+            return;
+        };
+        match open_vendor_asset(web_dir, vendor_subpath) {
+            SpaAssetOutcome::Serve(asset) => {
+                let _ = write_http_vendor_static(
+                    &mut stream,
+                    &asset.bytes,
+                    asset.content_type,
+                    asset.cache_control,
+                    head_only,
+                )
+                .await;
+            }
+            SpaAssetOutcome::NotFound => {
+                let _ = write_http_json_for_method(
+                    &mut stream,
+                    404,
+                    &[("Access-Control-Allow-Origin", "*")],
+                    &json!({ "error": "vendor asset not found" }),
+                    head_only,
+                )
+                .await;
+            }
+            SpaAssetOutcome::Forbidden => {
+                let _ = write_http_json_for_method(
+                    &mut stream,
+                    403,
+                    &[("Access-Control-Allow-Origin", "*")],
+                    &json!({ "error": "forbidden vendor asset path" }),
+                    head_only,
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    // Escape Velocity live-tsx module & sandbox iframe endpoints (`/_alex/mod/*`, `/_alex/sandbox/*`):
+    // credential-free so `<iframe sandbox="allow-scripts">` (opaque origin) can load compiled ESM & CSS.
+    #[cfg(feature = "live-tsx")]
+    if path.starts_with("/_alex/mod/") || path.starts_with("/_alex/sandbox/") {
+        if let Some(resp) = daemon
+            .escape_velocity
+            .tsx_host()
+            .handle_request(&req.method, &req.path)
+        {
+            let wire = resp.to_http1_bytes();
+            let _ = stream.write_all(&wire).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+    }
+
+    // Escape Velocity plugin HTTP ingress (`ALL /_alex/p/<plugin>/*`):
+    // enforces manifest route matching and visibility (`owner` | `link` | `public`) before QuickJS.
+    if path.starts_with("/_alex/p/") {
+        let caller = if bearer_ok || api_key_ok {
+            IngressCaller::Owner {
+                principal: "owner".to_string(),
+                session_id: Some(daemon.session_id.clone()),
+            }
+        } else if let Some(raw_tok) = cookie_token {
+            match daemon.sessions.verify(raw_tok).await {
+                Some(info) => {
+                    let is_safe_method = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                    let csrf_ok = if is_safe_method {
+                        check_safe_read_same_site(
+                            req.host.as_deref(),
+                            req.origin.as_deref(),
+                            req.sec_fetch_site.as_deref(),
+                            is_secure,
+                        )
+                    } else {
+                        check_same_origin(
+                            req.host.as_deref(),
+                            req.origin.as_deref(),
+                            req.sec_fetch_site.as_deref(),
+                            req.x_alex_csrf.as_deref(),
+                            Some(&info.csrf_token),
+                            false,
+                            is_secure,
+                        )
+                    };
+                    if !csrf_ok {
+                        let _ = write_http_json(
+                            &mut stream,
+                            403,
+                            &json!({ "refused": "csrf", "error": { "message": "Cross-origin or missing CSRF proof refused" } }),
+                        )
+                        .await;
+                        return;
+                    }
+                    if matches!(info.role, CallerRole::Owner) {
+                        let principal = if info.display_name.trim().is_empty() {
+                            "owner".to_string()
+                        } else {
+                            info.display_name
+                        };
+                        IngressCaller::Owner {
+                            principal,
+                            session_id: Some(info.session_digest),
+                        }
+                    } else {
+                        IngressCaller::Anonymous
+                    }
+                }
+                None => IngressCaller::Anonymous,
+            }
+        } else {
+            IngressCaller::Anonymous
+        };
+
+        let resp = daemon
+            .escape_velocity
+            .plugin_ingress()
+            .handle(PluginHttpRequest {
+                method: req.method.clone(),
+                raw_path: req.path.clone(),
+                headers: req.headers.clone(),
+                body: req.body.clone(),
+                caller,
+            })
+            .await;
+        let _ = write_plugin_http_response(&mut stream, &resp, req.method == "HEAD").await;
+        return;
+    }
+
+    // Escape Velocity scoped read-only inspection API (`GET /_alex/inspect/*`, except Owner-only
+    // `POST /_alex/inspect/tokens` which falls through to the Owner + CSRF gate below).
+    if path.starts_with("/_alex/inspect/") && path != "/_alex/inspect/tokens" {
+        let model = {
+            let s = daemon.session.lock().await;
+            s.model.clone()
+        };
+        let inspect_ctx = daemon.escape_velocity.build_inspection_context(
+            &daemon.instance_id,
+            &daemon.session_id,
+            &model,
+            Arc::clone(&daemon.flight_recorder),
+            Arc::clone(&daemon.jobs),
+        );
+        let resp = handle_inspect_request(
+            &inspect_ctx,
+            &req.method,
+            &req.path,
+            req.authorization.as_deref(),
+        )
+        .await;
+        let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
+        return;
+    }
+
     // Single-origin SPA asset & client-route serving (`apps/web/dist`) on non-API GET/HEAD requests.
     if (req.method == "GET" || req.method == "HEAD")
         && !is_api_path(path)
@@ -3477,7 +3722,7 @@ where
                     let _ = write_all_cancellable(
                         &mut stream,
                         &proxied.body,
-                        fcx_cancel_rx.as_deref_mut(),
+                        fcx_cancel_rx,
                     )
                     .await;
                 }
@@ -3504,12 +3749,12 @@ where
                     } else {
                         (502u16, "fractal_cx_error")
                     };
-                    let mut fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
+                    let fcx_cancel_rx = fcx_active_reg.as_mut().map(|(_, _, rx)| rx);
                     let _ = write_http_json_cancellable(
                         &mut stream,
                         status,
                         &json!({ "error": { "message": format!("FractalCx microVM dispatch failed: {msg}"), "type": err_type, "code": err_type } }),
-                        fcx_cancel_rx.as_deref_mut(),
+                        fcx_cancel_rx,
                     )
                     .await;
                 }
@@ -3730,6 +3975,254 @@ where
                 }
                 _ => {
                     let _ = write_http_json(&mut stream, 404, &json!({ "error": "unknown coding agent action" })).await;
+                }
+            }
+        }
+        ("GET", "/_alex/plugins/status") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: plugin status requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let status = daemon.escape_velocity.status_json();
+            let _ = write_http_json(&mut stream, 200, &status).await;
+        }
+        ("POST", "/_alex/plugins/reload") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: plugin reload requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let summary = daemon.escape_velocity.reload_from_repo().await;
+            let status_code = if summary.ok { 200 } else { 422 };
+            let _ = write_http_json(&mut stream, status_code, &json!(summary)).await;
+        }
+        ("POST", "/_alex/repo/rollback") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: repo rollback requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            #[derive(serde::Deserialize, Default)]
+            struct RollbackPayload {
+                #[serde(default)]
+                rev: Option<String>,
+            }
+            let payload: RollbackPayload = if req.body.is_empty() {
+                RollbackPayload::default()
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid rollback payload: {e}") }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            let meta = RepoCommitMeta::default().with_session(&daemon.session_id);
+            let res = match payload.rev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(rev) => daemon.identity_repo.revert_to_rev(rev, meta).await,
+                None => daemon.identity_repo.rollback_to_good(meta).await,
+            };
+            match res {
+                Ok(snap) => {
+                    let reload = daemon.escape_velocity.reload_from_repo().await;
+                    let good_rev = daemon.identity_repo.good_rev().await.ok().flatten();
+                    let _ = write_http_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "head_sha": snap.head_sha,
+                            "good_rev": good_rev,
+                            "snapshot": snap,
+                            "reload": reload,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        e.http_status(),
+                        &json!({ "error": e.to_string() }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/_alex/inspect/tokens") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: minting inspect tokens requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            #[derive(serde::Deserialize)]
+            struct MintInspectTokenPayload {
+                #[serde(default = "default_inspect_principal")]
+                principal: String,
+                #[serde(default)]
+                allowed_sessions: Vec<String>,
+                #[serde(default = "default_true_flag")]
+                can_read_traces: bool,
+                #[serde(default)]
+                ttl_ms: Option<u64>,
+            }
+            fn default_inspect_principal() -> String {
+                "owner-inspect".to_string()
+            }
+            fn default_true_flag() -> bool {
+                true
+            }
+            let payload: MintInspectTokenPayload = if req.body.is_empty() {
+                MintInspectTokenPayload {
+                    principal: default_inspect_principal(),
+                    allowed_sessions: Vec::new(),
+                    can_read_traces: true,
+                    ttl_ms: None,
+                }
+            } else {
+                match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid inspect token payload: {e}") }),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            };
+            match daemon.escape_velocity.inspect_tokens().mint(InspectTokenMintRequest {
+                principal: payload.principal,
+                allowed_sessions: payload.allowed_sessions,
+                can_read_traces: payload.can_read_traces,
+                ttl_ms: payload.ttl_ms,
+            }) {
+                Ok((raw_token, record)) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        201,
+                        &json!({
+                            "ok": true,
+                            "token": raw_token,
+                            "record": record,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let resp = e.to_response();
+                    let _ = write_http_json(&mut stream, resp.status, &resp.body).await;
+                }
+            }
+        }
+        ("GET", "/_alex/events") => {
+            if !matches!(caller_scope.role, CallerRole::Owner) {
+                let _ = write_http_json(
+                    &mut stream,
+                    403,
+                    &json!({ "error": "forbidden: /_alex/events requires Owner scope" }),
+                )
+                .await;
+                return;
+            }
+            let mut revocations = daemon.sessions.subscribe_revocations();
+            let bound_cookie_digest = verified_cookie.as_ref().map(|i| i.session_digest.clone());
+            let cookie_expires_at_ms = verified_cookie.as_ref().map(|i| i.expires_at_ms);
+            if let Some(ref d) = bound_cookie_digest
+                && !daemon.sessions.is_digest_active(d).await
+            {
+                let _ = write_http_json(&mut stream, 401, &json!({ "error": "session revoked" })).await;
+                return;
+            }
+            let topic_filters = parse_topic_filters(req.path.split_once('?').map(|(_, q)| q));
+            let mut rx = daemon.escape_velocity.subscribe_events();
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: keepalive\n\n";
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            let expiry_deadline = cookie_expires_at_ms.map(|exp_ms| {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                tokio::time::Instant::now() + Duration::from_millis(exp_ms.saturating_sub(now_ms))
+            });
+            loop {
+                tokio::select! {
+                    _ = async {
+                        match expiry_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        break;
+                    }
+                    rev = revocations.recv() => {
+                        match rev {
+                            Ok(digest) if bound_cookie_digest.as_deref() == Some(digest.as_str()) => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(ref d) = bound_cookie_digest
+                                    && !daemon.sessions.is_digest_active(d).await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        if let Some(ref d) = bound_cookie_digest
+                            && !daemon.sessions.is_digest_active(d).await
+                        {
+                            break;
+                        }
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok(topic_ev) => {
+                                if matches_any_topic(&topic_filters, &topic_ev.topic) {
+                                    let frame = topic_ev.to_sse_frame();
+                                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         }
@@ -4684,10 +5177,11 @@ where
                     channel_filter = Some(v);
                 } else if k == "cursor" && !v.is_empty() {
                     cursor = v.parse::<usize>().ok();
-                } else if k == "limit" && !v.is_empty() {
-                    if let Ok(n) = v.parse::<usize>() {
-                        limit = n;
-                    }
+                } else if k == "limit"
+                    && !v.is_empty()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    limit = n;
                 }
             }
             let list = daemon
@@ -6040,20 +6534,20 @@ where
                 }
                 LiveTurnEvent::Finished { status, content, usage, .. } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
-                    if let Some(ref conv_id) = supervised_conv_id {
-                        if !cancelled_by_takeover {
-                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
-                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
-                                    daemon
-                                        .supervision
-                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                                        .await
-                                {
-                                    cancelled_by_takeover = true;
-                                }
-                            } else if daemon.supervision.is_ai_paused(conv_id).await {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && !cancelled_by_takeover
+                    {
+                        if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                daemon
+                                    .supervision
+                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                    .await
+                            {
                                 cancelled_by_takeover = true;
                             }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
+                            cancelled_by_takeover = true;
                         }
                     }
                     let finish_reason = if cancelled_by_takeover {
@@ -6142,14 +6636,12 @@ where
                 } else if !*cancel_watch.borrow()
                     && status == ResponseStatus::Completed
                     && !content.trim().is_empty()
-                {
-                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                    && let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
                         .supervision
                         .record_assistant_reply(conv_id, &content, Vec::new(), None)
                         .await
-                    {
-                        paused_by_takeover = true;
-                    }
+                {
+                    paused_by_takeover = true;
                 }
                 if paused_by_takeover {
                     // Takeover committed right before/during completion (even on Failed turns):
@@ -6538,20 +7030,20 @@ where
                 }
                 LiveTurnEvent::Finished { status, content, reasoning, usage, error } => {
                     let mut cancelled_by_takeover = *cancel_watch.borrow();
-                    if let Some(ref conv_id) = supervised_conv_id {
-                        if !cancelled_by_takeover {
-                            if status == ResponseStatus::Completed && !content.trim().is_empty() {
-                                if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
-                                    daemon
-                                        .supervision
-                                        .record_assistant_reply(conv_id, &content, Vec::new(), None)
-                                        .await
-                                {
-                                    cancelled_by_takeover = true;
-                                }
-                            } else if daemon.supervision.is_ai_paused(conv_id).await {
+                    if let Some(ref conv_id) = supervised_conv_id
+                        && !cancelled_by_takeover
+                    {
+                        if status == ResponseStatus::Completed && !content.trim().is_empty() {
+                            if let Err(crate::supervision::SupervisionError::Conflict { .. }) =
+                                daemon
+                                    .supervision
+                                    .record_assistant_reply(conv_id, &content, Vec::new(), None)
+                                    .await
+                            {
                                 cancelled_by_takeover = true;
                             }
+                        } else if daemon.supervision.is_ai_paused(conv_id).await {
+                            cancelled_by_takeover = true;
                         }
                     }
                     let suppressed = cancelled_by_takeover || status == ResponseStatus::Cancelled;
@@ -6650,14 +7142,12 @@ where
                 } else if !*cancel_watch.borrow()
                     && status == ResponseStatus::Completed
                     && !content.trim().is_empty()
-                {
-                    if let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
+                    && let Err(crate::supervision::SupervisionError::Conflict { .. }) = daemon
                         .supervision
                         .record_assistant_reply(conv_id, &content, Vec::new(), None)
                         .await
-                    {
-                        paused_by_takeover = true;
-                    }
+                {
+                    paused_by_takeover = true;
                 }
                 if paused_by_takeover {
                     // Suppress accumulated content/reasoning for EVERY takeover-paused turn,
@@ -6885,7 +7375,6 @@ struct ParsedHttpRequest {
     x_alex_customer_label: Option<String>,
     upgrade: Option<String>,
     sec_websocket_key: Option<String>,
-    #[cfg(feature = "mounts")]
     headers: std::collections::BTreeMap<String, String>,
     body: Vec<u8>,
 }
@@ -6935,7 +7424,6 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
     let mut x_alex_customer_label: Option<String> = None;
     let mut upgrade: Option<String> = None;
     let mut sec_websocket_key: Option<String> = None;
-    #[cfg(feature = "mounts")]
     let mut headers = std::collections::BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -6995,7 +7483,6 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                         }
                         None => accept = Some(val.to_string()),
                     }
-                    #[cfg(feature = "mounts")]
                     headers
                         .entry(key)
                         .and_modify(|existing: &mut String| {
@@ -7065,7 +7552,6 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
                     sec_websocket_key = Some(val.to_string());
                 }
                 _ => {
-                    #[cfg(feature = "mounts")]
                     if !key.is_empty() {
                         headers.insert(key, val.to_string());
                     }
@@ -7110,7 +7596,6 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::result:
         x_alex_customer_label,
         upgrade,
         sec_websocket_key,
-        #[cfg(feature = "mounts")]
         headers,
         body,
     })
@@ -7129,6 +7614,8 @@ fn http_reason_phrase(code: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -7225,6 +7712,61 @@ async fn write_http_static<S: AsyncWrite + Unpin>(
     stream.write_all(header.as_bytes()).await?;
     if !head_only {
         stream.write_all(bytes).await?;
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn write_http_vendor_static<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    content_type: &str,
+    cache_control: &str,
+    head_only: bool,
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: {cache_control}\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(bytes).await?;
+    }
+    stream.shutdown().await?;
+    Ok(())
+}
+
+async fn write_plugin_http_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    resp: &PluginHttpResponse,
+    head_only: bool,
+) -> Result<()> {
+    let reason = http_reason_phrase(resp.status);
+    let mut header = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
+    let mut has_cl = false;
+    let mut has_conn = false;
+    for (k, v) in &resp.headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            has_cl = true;
+        }
+        if k.eq_ignore_ascii_case("connection") {
+            has_conn = true;
+        }
+        header.push_str(k);
+        header.push_str(": ");
+        header.push_str(v);
+        header.push_str("\r\n");
+    }
+    if !has_cl {
+        header.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    }
+    if !has_conn {
+        header.push_str("Connection: close\r\n");
+    }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(&resp.body).await?;
     }
     stream.shutdown().await?;
     Ok(())
@@ -11489,6 +12031,180 @@ mod tests {
         assert_eq!(meeseeks.kind, "subagent");
         assert_eq!(meeseeks.child_id, "msx-42");
         assert_eq!(meeseeks.label, "Browser Scout");
+
+        let _ = stx.send(true);
+        h.wait().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commit_turn_session_state_commits_active_and_ignores_stale_or_nonpersistent_turns() {
+        let mut state = SessionState {
+            model: "alex-pro".into(),
+            thinking: ThinkingLevel::High,
+            answer_rev: 1,
+            catalog: Vec::new(),
+            messages: vec![ChatMessage::user_text("newer turn prompt")],
+            busy: true,
+            active_turn_id: Some("turn-2".into()),
+            active_response_id: Some("resp-2".into()),
+            telemetry: TelemetryState::default(),
+        };
+
+        // 1. Stale/cancelled turn (`turn-1`) MUST NOT overwrite `turn-2`'s messages or clear active slot!
+        let stale_cleared = commit_turn_session_state(
+            &mut state,
+            "turn-1",
+            vec![ChatMessage::user_text("stale cancelled turn")],
+            true,
+        );
+        assert!(!stale_cleared);
+        assert!(state.busy);
+        assert_eq!(state.active_turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(state.active_response_id.as_deref(), Some("resp-2"));
+        assert_eq!(state.messages.len(), 1);
+        assert!(matches!(
+            &state.messages[0],
+            ChatMessage::User { parts } if matches!(parts.first(), Some(alex_agentd::alex_llm::ContentPart::Text(t)) if t == "newer turn prompt")
+        ));
+
+        // 2. Non-persistent turn (`persist_messages = false`) MUST NOT mutate session state even with matching id!
+        let nonpersist_cleared = commit_turn_session_state(
+            &mut state,
+            "turn-2",
+            vec![ChatMessage::user_text("visitor message")],
+            false,
+        );
+        assert!(!nonpersist_cleared);
+        assert!(state.busy);
+        assert_eq!(state.active_turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(state.messages.len(), 1);
+
+        // 3. Active persistent turn (`turn-2`) commits messages and clears busy + active ids!
+        let active_cleared = commit_turn_session_state(
+            &mut state,
+            "turn-2",
+            vec![
+                ChatMessage::user_text("newer turn prompt"),
+                ChatMessage::Assistant {
+                    content: Some("completed answer".into()),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                },
+            ],
+            true,
+        );
+        assert!(active_cleared);
+        assert!(!state.busy);
+        assert!(state.active_turn_id.is_none());
+        assert!(state.active_response_id.is_none());
+        assert_eq!(state.messages.len(), 2);
+
+        // 4. Subsequent late stale finish after slot is idle MUST NOT overwrite committed messages!
+        let late_cleared = commit_turn_session_state(
+            &mut state,
+            "turn-1",
+            vec![ChatMessage::user_text("late overwrite attempt")],
+            true,
+        );
+        assert!(!late_cleared);
+        assert_eq!(state.messages.len(), 2);
+
+        // 5. Journal write+flush MUST succeed before advancing `journal_last_seq`; write error leaves seq unchanged!
+        let tmp_j = std::env::temp_dir().join(format!("alex-journal-seq-{}.jsonl", uuid::Uuid::new_v4()));
+        let writable = OpenOptions::new().create(true).append(true).open(&tmp_j).unwrap();
+        let j_mutex = std::sync::Mutex::new(Some(writable));
+        let j_seq = AtomicU64::new(0);
+        record_journal_line(&j_mutex, &j_seq, 7, "{\"seq\":7}\n").expect("writable journal succeeds");
+        assert_eq!(j_seq.load(Ordering::Acquire), 7);
+        assert_eq!(std::fs::read_to_string(&tmp_j).unwrap(), "{\"seq\":7}\n");
+
+        // Replace with read-only handle so write_all fails fail-closed without advancing journal_last_seq.
+        let readonly = std::fs::File::open(&tmp_j).unwrap();
+        *j_mutex.lock().unwrap() = Some(readonly);
+        let err = record_journal_line(&j_mutex, &j_seq, 8, "{\"seq\":8}\n")
+            .expect_err("read-only journal must return fault");
+        assert!(err.contains("journal write failed at seq 8"), "{err}");
+        assert_eq!(j_seq.load(Ordering::Acquire), 7, "journal_last_seq must NOT advance on write failure");
+        let _ = std::fs::remove_file(&tmp_j);
+    }
+
+    #[tokio::test]
+    async fn commit_turn_session_state_stamp_and_publish_and_owner_core_skills_parity() {
+        let tmp = short_test_tmp("ev-t1");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(ws.join(".alex/skills/custom-check")).unwrap();
+        std::fs::write(
+            ws.join(".alex/skills/custom-check/SKILL.md"),
+            "---\nname: custom-check\ndescription: Verify live Escape Velocity skill discovery.\n---\nRun checks.\n",
+        )
+        .unwrap();
+
+        let received_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let bodies_c = Arc::clone(&received_bodies);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let b = Arc::clone(&bodies_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    b.lock().await.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Core loop parity ok.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":6,\"total_tokens\":36}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = DaemonConfig::from_defaults(tmp.join("rt"), ws.clone());
+        cfg.base_url = format!("http://{llm_addr}/v1");
+        cfg.allow_unauthenticated = true;
+        cfg.listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        let (stx, srx) = watch::channel(false);
+        let h = start_daemon(cfg, srx).await.expect("start daemon");
+        let addr = h.listen_addr.unwrap();
+        let req_body = serde_json::json!({
+            "model": "alex-pro",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Check discovered skills."}]
+        })
+        .to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            h.token,
+            req_body.len(),
+            req_body
+        );
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let raw = String::from_utf8_lossy(&out).to_string();
+        assert!(raw.contains("Core loop parity ok."), "unexpected reply: {raw}");
+
+        // Verify Owner turn received Core's discovered `<available_skills>` AND `task` tool definition!
+        let seen = received_bodies.lock().await;
+        assert!(!seen.is_empty());
+        assert!(
+            seen[0].contains("custom-check"),
+            "Owner turn must include Core-discovered skill in prompt: {}",
+            seen[0]
+        );
+        assert!(
+            seen[0].contains("\"name\":\"task\""),
+            "Owner turn must include Core `task` subagent tool: {}",
+            seen[0]
+        );
 
         let _ = stx.send(true);
         h.wait().await;

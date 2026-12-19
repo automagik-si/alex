@@ -1029,6 +1029,56 @@ fn read_index_html_confined(web_dir: &Path) -> SpaAssetOutcome {
     }
 }
 
+/// Open a prebuilt ESM vendor asset strictly confined inside `<web_dir>/vendor/`
+/// (served on `GET /_alex/vendor/*` with `O_NOFOLLOW` + `S_IFREG`, no SPA fallback).
+pub fn open_vendor_asset(web_dir: &Path, vendor_subpath: &str) -> SpaAssetOutcome {
+    let lower = vendor_subpath.to_ascii_lowercase();
+    if vendor_subpath.is_empty()
+        || vendor_subpath.contains('\0')
+        || vendor_subpath.contains('\\')
+        || vendor_subpath.contains("..")
+        || lower.contains("%00")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return SpaAssetOutcome::Forbidden;
+    }
+
+    let rel_str = vendor_subpath.trim_start_matches('/');
+    let mut segments: Vec<&str> = vec!["vendor"];
+    for seg in rel_str.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with('.') || seg.contains('%') {
+            return SpaAssetOutcome::Forbidden;
+        }
+        let p = Path::new(seg);
+        if p.components().count() != 1
+            || !matches!(p.components().next(), Some(Component::Normal(_)))
+        {
+            return SpaAssetOutcome::Forbidden;
+        }
+        segments.push(seg);
+    }
+
+    if segments.len() <= 1 {
+        return SpaAssetOutcome::NotFound;
+    }
+
+    match read_confined_regular_file(web_dir, &segments) {
+        ConfinedRead::Ok(bytes) => {
+            let leaf = segments.last().copied().unwrap_or("");
+            let content_type = mime_for_filename(leaf);
+            SpaAssetOutcome::Serve(OpenedAsset {
+                bytes,
+                content_type,
+                cache_control: "public, max-age=31536000, immutable",
+            })
+        }
+        ConfinedRead::Forbidden => SpaAssetOutcome::Forbidden,
+        ConfinedRead::NotFound => SpaAssetOutcome::NotFound,
+    }
+}
+
 enum ConfinedRead {
     Ok(Vec<u8>),
     NotFound,

@@ -38,7 +38,6 @@ version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/automagik-si/alex"
-homepage = "https://github.com/automagik-si/alex"
 description = "Automagik-native Rust coding, multimodal, and benchmark agent runtime"
 
 [workspace.dependencies]
