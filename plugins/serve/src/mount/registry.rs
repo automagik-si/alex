@@ -12,7 +12,10 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alex_agentd::alex_llm::ToolDef;
-use alex_harness::tools::{ToolContext, ToolOutcome, tool_definitions as builtin_tool_definitions};
+use alex_harness::tools::{
+    ToolContext, ToolOutcome,
+    tool_definitions_with_capabilities as builtin_tool_definitions_with_capabilities,
+};
 use alex_mount_abi::{
     EgressAuthorizeParams, EgressDecision, HealthResult, HelloParams, HelloResult, HostIdentity,
     LogicalRequest, LogicalResponse, MOUNT_ABI_VERSION, MountCapability, MountSpec, MountsFile,
@@ -657,11 +660,13 @@ impl MountRegistry {
         let next_gen = prev_gen.saturating_add(1);
         let now_ms = now_unix_ms();
 
-        // Builtin tool names cannot be shadowed by mounted plugins.
-        let builtin_names: BTreeSet<String> = builtin_tool_definitions(true)
+        // Builtin tool names (including privileged capability & subagent tools) cannot be shadowed by mounted plugins.
+        let mut builtin_names: BTreeSet<String> = builtin_tool_definitions_with_capabilities(true, true)
             .into_iter()
             .map(|td| td.name)
             .collect();
+        builtin_names.insert("spawn_agent".to_string());
+        builtin_names.insert("self_diagnose".to_string());
 
         // 2. Stage N+1 inert: hello -> health -> tools.list -> catalog_sha256 -> attestation verify.
         let mut staged_order: Vec<String> = Vec::new();
@@ -2036,7 +2041,18 @@ impl DualToolDispatcher {
     /// Build OpenAI-compatible tool definitions preserving `tool_definitions(include_task)` byte-exact
     /// at the prefix and appending deterministically sorted JS/Native tools ONLY when registered.
     pub fn tool_definitions(&self, include_task: bool) -> Vec<ToolDef> {
-        let mut defs = builtin_tool_definitions(include_task);
+        self.tool_definitions_with_capabilities(include_task, false)
+    }
+
+    /// Build OpenAI-compatible tool definitions preserving
+    /// `tool_definitions_with_capabilities(include_task, include_capabilities)` byte-exact at the
+    /// prefix and appending deterministically sorted JS/Native tools ONLY when registered.
+    pub fn tool_definitions_with_capabilities(
+        &self,
+        include_task: bool,
+        include_capabilities: bool,
+    ) -> Vec<ToolDef> {
+        let mut defs = builtin_tool_definitions_with_capabilities(include_task, include_capabilities);
         let builtin_names: BTreeSet<String> = defs.iter().map(|d| d.name.clone()).collect();
         let snap = self.registry.snapshot();
 

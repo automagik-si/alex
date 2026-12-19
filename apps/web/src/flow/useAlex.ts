@@ -176,6 +176,122 @@ export function applyLiveToolEvent(
   ev: LiveToolEvent,
 ): { toolCalls: LiveToolCallRecord[]; spawnedChildren: SpawnedChildRecord[] } {
   const nextCalls = prevCalls.map((c) => ({ ...c }));
+  const nextChildren = prevChildren.map((ch) => ({
+    ...ch,
+    calls: ch.calls.map((c) => ({ ...c })),
+  }));
+
+  const ensureChild = (
+    childId: string,
+    defaults?: Partial<SpawnedChildRecord>,
+  ): SpawnedChildRecord => {
+    let ch = nextChildren.find((item) => item.childId === childId);
+    if (!ch) {
+      ch = {
+        childId,
+        label: defaults?.label || childId,
+        kind: defaults?.kind || 'subagent',
+        slot: defaults?.slot,
+        taskPreview: defaults?.taskPreview,
+        taskPrompt: defaults?.taskPrompt,
+        transcript: defaults?.transcript ?? '',
+        reasoning: defaults?.reasoning ?? '',
+        summary: defaults?.summary,
+        durationMs: defaults?.durationMs,
+        statusDetail: defaults?.statusDetail,
+        status: defaults?.status ?? 'working',
+        calls: [],
+      };
+      nextChildren.push(ch);
+    }
+    return ch;
+  };
+
+  if (ev.type === 'child_started') {
+    const ch = ensureChild(ev.child_id, {
+      label: ev.label,
+      kind: ev.kind,
+      slot: ev.slot_id || undefined,
+      taskPrompt: ev.task,
+      taskPreview: ev.task.length > 140 ? `${ev.task.slice(0, 139)}…` : ev.task,
+      status: 'working',
+    });
+    if (ev.label) ch.label = ev.label;
+    if (ev.kind) ch.kind = ev.kind;
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    if (ev.task) {
+      ch.taskPrompt = ev.task;
+      ch.taskPreview = ev.task.length > 140 ? `${ev.task.slice(0, 139)}…` : ev.task;
+    }
+    ch.status = 'working';
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_delta') {
+    const ch = ensureChild(ev.child_id, { status: 'working' });
+    if (ev.text_delta) ch.transcript = `${ch.transcript ?? ''}${ev.text_delta}`;
+    if (ev.reasoning_delta) ch.reasoning = `${ch.reasoning ?? ''}${ev.reasoning_delta}`;
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_tool_started') {
+    const ch = ensureChild(ev.child_id, { status: 'working', slot: ev.slot_id || undefined });
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    const callRec: LiveToolCallRecord = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: 'running',
+      argsPreview: ev.args_preview || '',
+      child: {
+        child_id: ch.childId,
+        label: ch.label,
+        kind: ch.kind,
+        slot: ch.slot,
+        task_preview: ch.taskPreview,
+      },
+    };
+    const idx = ch.calls.findIndex((c) => c.callId === ev.call_id);
+    if (idx >= 0) ch.calls[idx] = callRec;
+    else ch.calls.push(callRec);
+    ch.status = 'working';
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_tool_finished') {
+    const ch = ensureChild(ev.child_id, { status: 'working', slot: ev.slot_id || undefined });
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    const idx = ch.calls.findIndex((c) => c.callId === ev.call_id);
+    const prev = idx >= 0 ? ch.calls[idx] : null;
+    const callRec: LiveToolCallRecord = {
+      callId: ev.call_id,
+      tool: ev.tool,
+      status: ev.ok ? 'done' : 'error',
+      argsPreview: prev?.argsPreview ?? '',
+      outputPreview: ev.output_preview || '',
+      durationMs: ev.duration_ms,
+      child: {
+        child_id: ch.childId,
+        label: ch.label,
+        kind: ch.kind,
+        slot: ch.slot,
+        task_preview: ch.taskPreview,
+      },
+    };
+    if (idx >= 0) ch.calls[idx] = callRec;
+    else ch.calls.push(callRec);
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
+  if (ev.type === 'child_finished') {
+    const ch = ensureChild(ev.child_id);
+    if (ev.slot_id) ch.slot = ev.slot_id;
+    ch.status = ev.ok ? 'done' : 'error';
+    ch.statusDetail = ev.status;
+    ch.summary = ev.summary || undefined;
+    ch.durationMs = ev.duration_ms;
+    return { toolCalls: nextCalls, spawnedChildren: nextChildren };
+  }
+
   const existingIdx = nextCalls.findIndex((c) => c.callId === ev.call_id);
   let updatedCall: LiveToolCallRecord;
 
@@ -204,28 +320,20 @@ export function applyLiveToolEvent(
     else nextCalls.push(updatedCall);
   }
 
-  const nextChildren = prevChildren.map((ch) => ({
-    ...ch,
-    calls: ch.calls.map((c) => ({ ...c })),
-  }));
   const meta = updatedCall.child;
   if (meta) {
-    let ch = nextChildren.find((item) => item.childId === meta.child_id);
-    if (!ch) {
-      ch = {
-        childId: meta.child_id,
-        label: meta.label,
-        kind: meta.kind,
-        slot: meta.slot,
-        taskPreview: meta.task_preview,
-        status: 'working',
-        calls: [],
-      };
-      nextChildren.push(ch);
-    } else {
-      if (meta.label) ch.label = meta.label;
-      if (meta.slot) ch.slot = meta.slot;
-      if (meta.task_preview) ch.taskPreview = meta.task_preview;
+    const ch = ensureChild(meta.child_id, {
+      label: meta.label,
+      kind: meta.kind,
+      slot: meta.slot,
+      taskPreview: meta.task_preview,
+      taskPrompt: meta.task_preview,
+    });
+    if (meta.label) ch.label = meta.label;
+    if (meta.slot) ch.slot = meta.slot;
+    if (meta.task_preview) {
+      ch.taskPreview = meta.task_preview;
+      if (!ch.taskPrompt) ch.taskPrompt = meta.task_preview;
     }
     const callIdx = ch.calls.findIndex((c) => c.callId === updatedCall.callId);
     if (callIdx >= 0) ch.calls[callIdx] = updatedCall;
